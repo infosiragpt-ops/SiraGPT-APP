@@ -488,8 +488,14 @@ router.post(
           pct: 3,
         });
       }
+      // «Crea una presentación con mi logo»: the picture of an earlier chat.
+      const pictures = hasSelection || standaloneDocument ? [] : await require('../services/media/picture-memory').picturesForDocument({
+        prisma, userId: req.user.id, chatId, prompt, fileIds: requestedFileIds, signal: controller.signal,
+        everywhere: () => require('../services/memory/automatic').readAutomaticMemory(prisma, req.user.id, req.body),
+      }).catch((error) => { console.warn('[doc] picture memory unavailable:', error?.code || error?.name); return []; });
+      if (pictures.length) send({ type: 'stage', label: 'Usando tu imagen de otro chat', pct: 4 });
       controller.signal.throwIfAborted();
-      const runnerFileIds = turnContext.fileIds;
+      const runnerFileIds = [...new Set([...turnContext.fileIds, ...pictures])];
       const [explicitReferenceFiles, projectContext, previousAssistantContent] = await Promise.all([
         loadReferenceFiles(runnerFileIds, req.user.id),
         hasSelection || standaloneDocument ? null : loadProjectContextForChat(chatId, req.user.id),

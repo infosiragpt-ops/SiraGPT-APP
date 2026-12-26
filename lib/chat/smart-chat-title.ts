@@ -9,6 +9,8 @@
  *      normalization so the sidebar reads cleanly without mutating DB rows.
  */
 
+import { isSmallTalk } from "../../backend/src/services/chat-title"
+
 const ACTION_VERB_TYPOS: Record<string, string> = {
   transcirbir: "transcribir",
   transcibrir: "transcribir",
@@ -344,7 +346,20 @@ export function isUpgradeableChatTitle(title: unknown): boolean {
   const raw = String(title ?? "").trim()
   if (!raw) return true
   const lower = raw.toLowerCase()
-  if (GENERIC_PLACEHOLDER_TITLES.has(lower)) return true
+  if (GENERIC_PLACEHOLDER_TITLES.has(lower) || isSmallTalk(raw)) return true
   const normalized = normalizeDisplayChatTitle(raw, "").toLowerCase()
   return BARE_ACTION_VERBS.has(normalized)
+}
+
+/**
+ * The name for a chat that opened with «Hola»: its first real request, as the
+ * server names it when that turn is saved. "" when the chat has its own name.
+ */
+export function titleFromFirstRequest(
+  title: unknown,
+  messages: ReadonlyArray<{ role?: string; content?: unknown; files?: unknown }> = [],
+): string {
+  if (!isSmallTalk(title)) return ""
+  const request = messages.find((message) => message?.role?.toUpperCase() === "USER" && message.content && !isSmallTalk(message.content))
+  return request ? deriveSmartChatTitle(request.content, Array.isArray(request.files) ? request.files : [], "") : ""
 }

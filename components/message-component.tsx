@@ -38,7 +38,6 @@ import { recordedTaskActivity } from "@/lib/agent-task-activity"
 import type { AgentTaskState } from "@/lib/agent-task-service"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 
-import { Badge } from "@/components/ui/badge"
 import { Textarea } from "@/components/ui/textarea"
 import GmailConnectionCard from "./GmailConnectionCard"
 import GoogleServicesConnectionCard from "./GoogleServicesConnectionCard"
@@ -73,7 +72,7 @@ import { streamingMarkdownBlocks } from '@/lib/markdown-block-split'
 import { repairStreamingTail } from '@/lib/markdown/repair-streaming-tail'
 import { DownloadButtons } from './download-buttons';
 import TableControls from './TableControls';
-import ImageGenerationEffect from './ImageGenerationEffect';
+import ImageGenerationEffect, { IMAGE_CAPTION_CLASS, IMAGE_FRAME_WIDTH, imageFrame } from './ImageGenerationEffect';
 // import CodePreview from './code-preview';
 import { parseCodeFromContent, hasWebDevelopmentCode, combineWebCode, detectCodeType } from '@/lib/code-detection';
 const ChartComponent = dynamic(() => import('./chart-component'), {
@@ -84,6 +83,7 @@ import { FigmaDiagramDisplay } from './figma-diagram-component';
 import { PlanArtifactDisplay } from './plan/plan-artifact-display';
 import { VizArtifactDisplay } from './viz/viz-artifact-display';
 import { DocArtifactDisplay } from './doc/doc-artifact-display';
+import { DOCUMENT_ACTION_CLASS, DOCUMENT_ACTION_ICON_CLASS, DOCUMENT_CARD_CLASS, DocumentArtifactIcon } from './doc/document-artifact-chrome';
 import { InteractiveArtifactDisplay } from './artifact/interactive-artifact-display';
 import { PresentationView } from './presentation-view';
 import { CustomCodeBlock } from "./ui/custom-code-block"
@@ -198,6 +198,7 @@ const getAttachmentMime = (file: any) =>
     String(file?.mimeType || file?.contentType || '').toLowerCase();
 
 const isRenderableImageAttachment = (file: any) => {
+    if (file?.type === 'document') return false; // the SVG or the PDF of a picture is a file to download
     const mimeType = getAttachmentMime(file);
     const extension = getAttachmentExtension(file);
 
@@ -876,6 +877,7 @@ const GeneratedImageCard = ({
     const [selection, setSelection] = React.useState<{ x: number; y: number; width: number; height: number } | null>(null);
     const artifact = src.match(/\/api\/agent\/artifact\/([a-f0-9]{6,64})(?:[/?#]|$)/i)?.[1];
     const resolvedFileId = file.fileId || (artifact ? `artifact:${artifact}` : file.id);
+    const sized = file.width > 0 && file.height > 0;
 
     const pointFromEvent = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
         const rect = frameRef.current?.getBoundingClientRect();
@@ -952,7 +954,8 @@ const GeneratedImageCard = ({
         <div
             ref={frameRef}
             className={cn(
-                "group/image relative inline-block rounded-xl bg-muted/30 shadow-sm",
+                "group/image relative rounded-xl bg-muted/30 shadow-sm",
+                sized ? "block" : "inline-block",
                 editMode && "cursor-crosshair touch-none ring-2 ring-sky-500/70"
             )}
             onPointerDown={beginSelection}
@@ -961,11 +964,12 @@ const GeneratedImageCard = ({
             onPointerCancel={() => setDragStart(null)}
         >
             <div className="relative overflow-hidden rounded-xl">
-                <NextImage unoptimized width={1024} height={1024}
+                <NextImage unoptimized width={file.width || 1024} height={file.height || 1024}
                     src={src}
-                    alt={`Generated image ${index + 1}`}
+                    alt={file.formatLabel || `Imagen ${index + 1}`}
                     className={cn(
-                        "block w-auto max-w-full h-auto max-h-[250px] sm:max-h-[400px] object-contain transition duration-200",
+                        "block h-auto transition duration-200",
+                        sized ? "w-full" : "w-auto max-w-full max-h-[250px] sm:max-h-[400px] object-contain",
                         editMode ? "select-none opacity-90" : "cursor-pointer hover:opacity-95"
                     )}
                     loading="lazy"
@@ -1047,6 +1051,21 @@ type MessageMarkdownProps = {
     canPreview: boolean;
     onPreview: () => void;
     onExpandTable: (table: ExpandedTablePayload) => void;
+};
+
+/** A table of an answer. Up to three columns fit the phone; more of them scroll sideways, and only those say so. */
+const AnswerTable = ({ node, controls, children }: { node: any; controls?: React.ReactNode; children: React.ReactNode }) => {
+    const head = node?.children?.find((child: any) => child.tagName === 'thead')?.children?.find((child: any) => child.tagName === 'tr');
+    const scrolls = (head?.children?.filter((child: any) => child.tagName === 'th').length ?? 0) > 3;
+    return (
+        <div className="group relative mt-3">
+            {controls}
+            <div className="overflow-x-auto w-full min-w-0 scrollbar-thin scrollbar-thumb-gray-400 scrollbar-track-transparent hover:scrollbar-thumb-gray-600" style={{ WebkitOverflowScrolling: 'touch', maxWidth: '100vw' }}>
+                <table className="font-sans border-collapse border border-muted mb-3 w-full" style={scrolls ? { minWidth: "520px" } : undefined}>{children}</table>
+            </div>
+            {scrolls && <div className="mt-1 block select-none text-center font-sans text-xs text-muted-foreground md:hidden">Desliza para ver la tabla completa</div>}
+        </div>
+    );
 };
 
 // Optimized message content rendering with performance safeguards.
@@ -1204,14 +1223,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
     // survives every token without invalidating MemoMarkdownBlock.
     const streamingComponents = useMemo(() => ({
         ...baseComponents,
-        table: ({ children }: any) => (
-            <div className="group relative mt-3">
-                <div className="overflow-x-auto w-full min-w-0 scrollbar-thin scrollbar-thumb-gray-400 scrollbar-track-transparent hover:scrollbar-thumb-gray-600" style={{ WebkitOverflowScrolling: 'touch', maxWidth: '100vw' }}>
-                    <table className="font-sans border-collapse border border-muted mb-3 w-full" style={{ minWidth: "520px" }}>{children}</table>
-                </div>
-                <div className="block md:hidden mt-1 text-xs text-muted-foreground text-center select-none">Desliza para ver la tabla completa</div>
-            </div>
-        ),
+        table: ({ node, children }: any) => <AnswerTable node={node}>{children}</AnswerTable>,
         code: ({ node, inline, className, children, ...props }: any) => {
             const match = /language-([\w-]+)/.exec(className || '');
             // Misma heurística que CodeBlock (ver comentario ahí):
@@ -1315,19 +1327,20 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 : null;
 
             return (
-                <div className="group relative mt-3">
-                    <TableControls
-                        content={fullContent}
-                        messageId={messageId}
-                        tableData={selectedTableData}
-                        onExpand={handleExpand}
-                        title={title}
-                    />
-                    <div className="overflow-x-auto w-full min-w-0 scrollbar-thin scrollbar-thumb-gray-400 scrollbar-track-transparent hover:scrollbar-thumb-gray-600" style={{ WebkitOverflowScrolling: 'touch', maxWidth: '100vw' }}>
-                        <table className="font-sans border-collapse border border-muted mb-3 w-full" style={{ minWidth: "520px" }}>{children}</table>
-                    </div>
-                    <div className="block md:hidden mt-1 text-xs text-muted-foreground text-center select-none">Desliza para ver la tabla completa</div>
-                </div>
+                <AnswerTable
+                    node={node}
+                    controls={(
+                        <TableControls
+                            content={fullContent}
+                            messageId={messageId}
+                            tableData={selectedTableData}
+                            onExpand={handleExpand}
+                            title={title}
+                        />
+                    )}
+                >
+                    {children}
+                </AnswerTable>
             );
         },
         code: CodeBlock,
@@ -2925,7 +2938,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     // File display logic - optimized for images
     const FileDisplay = () => {
         if (picture) {
-            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -2954,9 +2967,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         }
 
 
-        return (
-            <>
-                {Array.isArray(parsedFiles) && parsedFiles.length > 0 && message.role === "ASSISTANT" && 
+        const documentCards = (
+                Array.isArray(parsedFiles) && parsedFiles.length > 0 && message.role === "ASSISTANT" &&
                     parsedFiles.some(f => f.type === 'document' && !(f.name && f.name.match(/Thesis_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.docx/))) && (
                     <div className="mt-3 space-y-3">
                         {parsedFiles
@@ -2991,109 +3003,71 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     Boolean(htmlPreview) ||
                                     ['docx', 'doc', 'pdf', 'html', 'htm', 'xlsx', 'xls', 'pptx', 'ppt', 'csv', 'odt', 'ods', 'odp', 'rtf'].includes(extension)
                                 );
-                                const getFileIcon = () => {
-                                    const officeKind = officeKindForName(fileNameLower) || (isPowerPoint ? 'powerpoint' : null);
-                                    if (officeKind) {
-                                        return <OfficeFileIcon kind={officeKind} size={40} className="h-10 w-10" title={officeKindLabel(officeKind)} />;
-                                    }
-                                    return <FileText className="h-10 w-10 text-primary" />;
-                                };
-
-                                const getFileTypeLabel = () => {
-                                    if (fileNameLower.endsWith('.pdf')) return 'PDF';
-                                    if (fileNameLower.endsWith('.docx') || fileNameLower.endsWith('.doc')) return 'Word';
-                                    if (isPowerPoint) return 'PowerPoint';
-                                    return 'Documento';
-                                };
-
-                                const formatFileSize = (bytes: number) => {
-                                    if (!bytes) return '';
-                                    const kb = bytes / 1024;
-                                    if (kb < 1024) return `${kb.toFixed(1)} KB`;
-                                    return `${(kb / 1024).toFixed(1)} MB`;
-                                };
+                                const details = [
+                                    sentDocumentKindLabel(fileName, file.mimeType),
+                                    formatSentDocumentSize(file.size),
+                                ].filter(Boolean).join(" · ");
 
                                 return (
-                                    <Card key={index} className="p-5 hover:shadow-lg transition-all duration-200 border-2 border-border/50 hover:border-primary/30 bg-gradient-to-br from-card to-card/50">
-                                        <div className="flex items-start gap-4">
-                                            <div className="flex-shrink-0 p-3 rounded-xl bg-primary/5">
-                                                {getFileIcon()}
-                                            </div>
-                                            <div className="flex-1 min-w-0 space-y-3">
-                                                <div>
-                                                    <div className="flex items-center gap-2 mb-1">
-                                                        <h4 className="font-semibold text-base truncate">{fileName}</h4>
-                                                        <Badge variant="secondary" className="text-xs font-medium">
-                                                            {getFileTypeLabel()}
-                                                        </Badge>
-                                                    </div>
-                                                    {file.size && (
-                                                        <p className="text-xs text-muted-foreground font-medium">
-                                                            {formatFileSize(file.size)}
-                                                        </p>
-                                                    )}
-                                                </div>
-
-                                                <div className="flex flex-wrap gap-2">
-                                                    <Button
-                                                        variant="outline"
-                                                        size="sm"
-                                                        onClick={async () => {
-                                                            try {
-                                                                if (!resolvedDownloadUrl) throw new Error('Missing download URL');
-                                                                await downloadUrlAsFile(resolvedDownloadUrl, fileName);
-                                                                toast.success('Descarga iniciada');
-                                                            } catch (error) {
-                                                                notifyDownloadFailure(error, "No se pudo descargar");
-                                                            }
-                                                        }}
-                                                        className="h-9 px-4 font-medium hover:bg-primary/10"
-                                                    >
-                                                        <Download className="h-4 w-4 mr-2" />
-                                                        Descargar
-                                                    </Button>
-
-                                                    {canPreviewFile && (
-                                                        <Button
-                                                            variant="default"
-                                                            size="sm"
-                                                            onClick={() => onDocumentPreview && onDocumentPreview({
-                                                                url: previewUrl,
-                                                                downloadUrl: resolvedDownloadUrl || undefined,
-                                                                filename: fileName,
-                                                                fileId: file.id,
-                                                                artifactId: file.artifactId,
-                                                                // High-fidelity: for file-backed generated docs
-                                                                // (esp. xlsx/pptx) render the real soffice→PDF
-                                                                // instead of a client HTML table. The /render
-                                                                // endpoint converts any office format and the
-                                                                // viewer falls back to the client renderer on 4xx.
-                                                                previewPdfUrl: file.id && !htmlPreview && extension !== 'html' && extension !== 'htm'
-                                                                    ? `/api/files/${file.id}/render?target=pdf`
-                                                                    : undefined,
-                                                            })}
-                                                            className="h-9 px-4 font-medium shadow-sm hover:shadow-md"
-                                                        >
-                                                            <Eye className="h-4 w-4 mr-2" />
-                                                            Previsualizar
-                                                        </Button>
-                                                    )}
-                                                </div>
-                                            </div>
+                                    <div key={index} role="group" aria-label={`Archivo: ${fileName}`} className={cn(DOCUMENT_CARD_CLASS, "flex items-center gap-3 p-3")}>
+                                        <DocumentArtifactIcon format={extension} />
+                                        <div className="min-w-0 flex-1">
+                                            <p className="truncate text-sm font-semibold" title={fileName}>{fileName}</p>
+                                            <p className="mt-0.5 text-xs text-muted-foreground">{details}</p>
                                         </div>
-                                    </Card>
+                                        {canPreviewFile && (
+                                            <button
+                                                type="button"
+                                                title={`Ver ${fileName}`}
+                                                aria-label={`Ver documento: ${fileName}`}
+                                                className={DOCUMENT_ACTION_CLASS}
+                                                onClick={() => onDocumentPreview?.({
+                                                    url: previewUrl,
+                                                    downloadUrl: resolvedDownloadUrl || undefined,
+                                                    filename: fileName,
+                                                    fileId: file.id,
+                                                    artifactId: file.artifactId,
+                                                    // High-fidelity: for file-backed generated docs
+                                                    // (esp. xlsx/pptx) render the real soffice→PDF
+                                                    // instead of a client HTML table. The /render
+                                                    // endpoint converts any office format and the
+                                                    // viewer falls back to the client renderer on 4xx.
+                                                    previewPdfUrl: file.id && !htmlPreview && extension !== 'html' && extension !== 'htm'
+                                                        ? `/api/files/${file.id}/render?target=pdf`
+                                                        : undefined,
+                                                })}
+                                            >
+                                                <Eye className={DOCUMENT_ACTION_ICON_CLASS} aria-hidden="true" />
+                                            </button>
+                                        )}
+                                        <button
+                                            type="button"
+                                            title={`Descargar ${fileName}`}
+                                            aria-label={`Descargar documento: ${fileName}`}
+                                            className={DOCUMENT_ACTION_CLASS}
+                                            onClick={async () => {
+                                                try {
+                                                    if (!resolvedDownloadUrl) throw new Error('Missing download URL');
+                                                    await downloadUrlAsFile(resolvedDownloadUrl, fileName);
+                                                } catch (error) {
+                                                    notifyDownloadFailure(error, "No se pudo descargar");
+                                                }
+                                            }}
+                                        >
+                                            <Download className={DOCUMENT_ACTION_ICON_CLASS} aria-hidden="true" />
+                                        </button>
+                                    </div>
                                 );
                             })
                         }
                     </div>
-                )}
-                {/* Image gallery - ASSISTANT-only. USER messages render
-                    their image attachments via the dedicated block below
-                    (which already handles file.path -> backend URL). Running
-                    BOTH for USER caused a duplicate render that surfaced
-                    "Failed to load image" because this branch did not have
-                    the file.path fallback. */}
-                {((message.role === "ASSISTANT" && Array.isArray(parsedFiles) && parsedFiles.length > 0 && parsedFiles.some(isRenderableImageAttachment)) ||
+                )
+        );
+        // Image gallery - ASSISTANT-only. USER messages render their image
+        // attachments via the dedicated block below (which already handles
+        // file.path -> backend URL).
+        const pictures = (
+                ((message.role === "ASSISTANT" && Array.isArray(parsedFiles) && parsedFiles.length > 0 && parsedFiles.some(isRenderableImageAttachment)) ||
                     (message.role === "ASSISTANT" && visibleMessageContent.startsWith('http') &&
                         (visibleMessageContent.includes('oaidalleapiprodscus') || visibleMessageContent.includes('dalle') || visibleMessageContent.includes('/api/images/')))) && (
                         <div className="mt-4 flex flex-wrap items-start gap-3">
@@ -3112,8 +3086,10 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     }
                                 };
 
+                                const sized = file.width > 0 && file.height > 0;
                                 return (
-                                    <div key={index} className="relative inline-block group/img">
+                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, file.width) : undefined}>
+                                    <div className="relative group/img">
                                         {imageLoading[`file-${index}`] && (
                                             <div className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-800 rounded-lg">
                                                 <ThinkingStatusLoader state="generando-imagen" hideLabel compact density="glyph" announce={false} />
@@ -3121,7 +3097,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         )}
                                         {imageError[`file-${index}`] ? (
                                             <div className="bg-gray-100 dark:bg-gray-800 rounded-lg p-4 text-center">
-                                                <p className="text-sm text-gray-500">Failed to load image</p>
+                                                <p className="text-sm text-gray-500">No se pudo cargar la imagen</p>
                                             </div>
                                         ) : (
                                             <>
@@ -3156,6 +3132,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                             </>
                                         )}
                                     </div>
+                                    {file.formatLabel && <figcaption className={IMAGE_CAPTION_CLASS}>{file.formatLabel}</figcaption>}
+                                    </figure>
                                 );
                             })}
                             {/* Handle direct image URLs in content - don't show base64 or long URLs */}
@@ -3169,7 +3147,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         )}
                                         {imageError['content-image'] ? (
                                             <div className="bg-gray-100 dark:bg-gray-800 rounded-lg p-4 text-center">
-                                                <p className="text-sm text-gray-500">Failed to load image</p>
+                                                <p className="text-sm text-gray-500">No se pudo cargar la imagen</p>
                                             </div>
                                         ) : (
                                             <NextImage unoptimized width={1024} height={1024}
@@ -3187,7 +3165,15 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     </div>
                                 )}
                         </div>
-                    )}
+                    )
+        );
+
+        return (
+            <>
+                {/* The PDF of a picture comes after the picture. */}
+                {Array.isArray(parsedFiles) && parsedFiles[0] && isRenderableImageAttachment(parsedFiles[0])
+                    ? <>{pictures}{documentCards}</>
+                    : <>{documentCards}{pictures}</>}
                 {/*
                   * USER-side attachment rendering.
                   *   Images  → rendered inline here (they are visual content,

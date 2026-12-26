@@ -162,9 +162,24 @@ function deriveChatTitleFromPrompt(prompt, attachedFiles) {
   return (lastSpace > 30 ? cut.slice(0, lastSpace) : cut).trimEnd() + '…';
 }
 
+// «Hola», «Buenos días, SiraGPT», «hola, ¿cómo estás?», «ok, gracias»: small talk names nothing.
+const SMALL_TALK = new Set((
+  'hola holaa holaaa ola hey hi hello hallo oi ola buenas buenos buen bueno dia dias tarde tardes noche noches '
+  + 'good morning afternoon evening saludos que tal como estas esta estan va todo bien how are you '
+  + 'gracias thanks ok vale sira siragpt gpt amigo amiga equipo there'
+).split(' '));
+const SMALL_TALK_START = /^(?:h?ola+|hey|hi|hello|hallo|oi|buen[oa]?s?|good|saludos|ok|vale|gracias|thanks)$/;
+
+/** Text that only greets or thanks, so it cannot name a chat. */
+function isSmallTalk(text) {
+  const words = String(text || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  return words.length > 0 && words.length <= 8 && SMALL_TALK_START.test(words[0]) && words.every((word) => SMALL_TALK.has(word));
+}
+
+/** A name nobody chose: a placeholder, a bare verb or small talk. The next request names the chat. */
 function shouldUpgradePersistedChatTitle(currentTitle) {
   const raw = String(currentTitle || '').trim();
-  if (!raw) return true;
+  if (!raw || isSmallTalk(raw)) return true;
   const lower = raw.toLowerCase();
   if (lower === 'new chat' || lower === 'nuevo chat') return true;
   const fixed = lower
@@ -174,4 +189,11 @@ function shouldUpgradePersistedChatTitle(currentTitle) {
   return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);
 }
 
-module.exports = { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle };
+/** The name a chat has after this request: its own, or the one the request gives it. */
+function chatTitleAfter(currentTitle, prompt, attachedFiles) {
+  const title = String(currentTitle || '').trim();
+  if (!shouldUpgradePersistedChatTitle(title)) return currentTitle;
+  return isSmallTalk(prompt) && isSmallTalk(title) ? currentTitle : deriveChatTitleFromPrompt(prompt, attachedFiles);
+}
+
+module.exports = { chatTitleAfter, deriveChatTitleFromPrompt, isSmallTalk, shouldUpgradePersistedChatTitle };

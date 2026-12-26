@@ -111,7 +111,7 @@ test('generate_image passes the requested model through to the engine', async ()
   assert.equal(r.ok, true);
   assert.equal(engineCalls.generate.length, 1);
   assert.equal(engineCalls.generate[0].model, 'fal-ai/flux/schnell');
-  assert.equal(engineCalls.generate[0].aspectRatio, 'wide');
+  assert.equal(engineCalls.generate[0].aspectRatio, '16:9');
   assert.equal(engineCalls.generate[0].quality, 'hd');
   assert.equal(r.provider, 'openai');
   assert.ok(r.filename.endsWith('.png'));
@@ -268,7 +268,7 @@ test('generate_image understands spoken framing ("vertical") without explicit ar
   const ctx = fakeCtx();
   const r = await tool('generate_image').execute({ prompt: 'dame una imagen vertical de un perro' }, ctx);
   assert.equal(r.ok, true);
-  assert.equal(engineCalls.generate[0].aspectRatio, 'portrait');
+  assert.equal(engineCalls.generate[0].aspectRatio, '3:4');
   assert.equal(r.frame, '3:4');
   assert.match(engineCalls.generate[0].prompt, /Image framing requirement/);
 });
@@ -279,7 +279,7 @@ test('generate_image keeps explicit args over spoken context', async () => {
     fakeCtx()
   );
   assert.equal(r.ok, true);
-  assert.equal(engineCalls.generate[0].aspectRatio, 'square');
+  assert.equal(engineCalls.generate[0].aspectRatio, '1:1');
 });
 
 test('edit_image scopes "cambia el cielo" to the target and preserves the rest', async () => {
@@ -594,14 +594,14 @@ test('edit_image on a plain edit keeps the source frame and records the real rat
   const ctx = fakeCtx();
   const r = await tool('edit_image').execute({ instruction: 'cambia el cielo a rosa', imageUrl: dataUrl }, ctx);
   assert.equal(r.ok, true, r.error);
-  assert.equal(engineCalls.edit[0].aspectRatio, null);
+  assert.equal(engineCalls.edit[0].aspectRatio, '16:9', 'the editor is asked for the canvas of the picture');
   const meta = JSON.parse(fs.readFileSync(path.join(ARTIFACT_DIR, `${r.id}.json`), 'utf8'));
   assert.equal(meta.aspectRatio, '16:9');
   assert.equal(ctx._events.find((e) => e.type === 'file_artifact').artifact.aspectRatio, '16:9');
   assert.equal(ctx._events.find((e) => e.type === 'file_artifact').artifact.prompt, 'cambia el cielo a rosa');
   const ignored = await tool('edit_image').execute({ instruction: 'cambia el cielo a rosa', imageUrl: dataUrl, aspectRatio: 'portrait' }, fakeCtx());
   assert.equal(ignored.ok, true);
-  assert.equal(engineCalls.edit[1].aspectRatio, null, 'an LLM aspectRatio on a plain edit is ignored');
+  assert.equal(engineCalls.edit[1].aspectRatio, '16:9', 'an LLM aspectRatio on a plain edit is ignored');
   engineEditResult = { ok: true, images: [{ b64: png.toString('base64') }], provider: 'gemini', model: 'gemini-2.5-flash-image', attempts: [] };
   const spoken = await tool('edit_image').execute({ instruction: 'hazla vertical', imageUrl: dataUrl }, fakeCtx());
   assert.equal(spoken.ok, true, spoken.error);

@@ -49,6 +49,7 @@ test('empty picker may use org preferred; never remaps a live pick to Kimi', () 
 
 test('lookupPickerDisplayName uses the visible catalog label, not a raw id', () => {
   assert.equal(lookupPickerDisplayName('x-ai/grok-4.20'), 'Grok 4.2');
+  assert.equal(lookupPickerDisplayName('gpt-6-luna'), 'GPT 6 Luna', 'the same name in the box and under the answer');
   assert.equal(lookupPickerDisplayName('anthropic/claude-opus-4.7'), 'Opus 4.7');
 });
 

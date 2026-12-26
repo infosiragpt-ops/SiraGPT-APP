@@ -1,5 +1,6 @@
 import { imageAssetsFromMessages } from "@/lib/image-workspace"
 import { isImageAnalysisPrompt } from "@/lib/ai-service"
+import { asksOnlyForFormat } from "../../backend/src/services/media/picture-format"
 import { asksForWords, linkedPictures, pictureOrdinal, pictureRequest, saysHowItShouldBe, turnsIntoText } from "../../backend/src/services/media/media-request"
 
 /**
@@ -88,6 +89,7 @@ export function ordersChange(text: string): boolean {
 }
 
 export function isImageEditFollowup(text: string): boolean {
+  if (asksOnlyForFormat(text)) return true
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 40) return false
   if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NEW_THING_RE.test(value) || pictureRequest(text).asks || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false
@@ -103,6 +105,7 @@ export function isImageEditFollowup(text: string): boolean {
  * "cambia el color del vestido a rojo". Questions/analysis stay on vision chat.
  */
 export function isAttachedImageEditPrompt(text: string): boolean {
+  if (asksOnlyForFormat(text)) return true
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 50) return false
   if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false

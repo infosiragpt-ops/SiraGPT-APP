@@ -19,6 +19,7 @@
  */
 
 const { pictureCount } = require('../media/media-request');
+const { canvasName, nearestRatio, orientationOf, readFormat, readQuality } = require('../media/picture-format');
 
 // ── Normalisation (accent + case insensitive, typo-tolerant) ─────────────
 
@@ -229,13 +230,8 @@ function detectReferenceCue(text) {
 // has its own shape («crea un banner con este logo»): the output frame comes
 // from the deliverable, never from the reference's pixels.
 const FRAMED_DELIVERABLE_RE = /\b(banners?|portadas?|covers?|cabeceras?|encabezados?|posters?|carteles|cartel|flyers?|afiches?|miniaturas?|thumbnails?|wallpapers?|fondos? de pantalla|histori(?:a|as)|story|stories|reels?|avatar(?:es)?|iconos?|icons?|stickers?|fotos? de perfil|profile pictures?)\b/;
-const FOLLOWUP_DELIVERABLE_PREP_RE = /\b(?:como|para|en formato|convertirl[oa] en|pasarl[oa] a|adaptarl[oa] (?:a|para)|as a|into a)\s+(?:una?\s+|la\s+|el\s+|mi\s+)?(banners?|portadas?|covers?|cabeceras?|encabezados?|posters?|carteles|cartel|flyers?|afiches?|miniaturas?|thumbnails?|wallpapers?|fondos? de pantalla|histori(?:a|as)|story|stories|reels?|avatar(?:es)?|iconos?|icons?|stickers?|fotos? de perfil|profile pictures?)\b/;
 
-function deliverableNounToFrame(noun) {
-  if (/^(?:histori|story|stories|reel)/.test(noun)) return { frame: '9:16', orientation: 'portrait', deliverable: noun };
-  if (/^(?:avatar|icon|sticker|foto|profile)/.test(noun)) return { frame: '1:1', orientation: 'square', deliverable: noun };
-  return { frame: '16:9', orientation: 'landscape', deliverable: noun };
-}
+const frameOf = (format) => (format ? { frame: nearestRatio(format), orientation: orientationOf(format) } : null);
 
 function detectReferenceDeliverableFrame(text) {
   const norm = canonicalText(text);
@@ -243,22 +239,7 @@ function detectReferenceDeliverableFrame(text) {
   const withoutMaterial = norm.replace(new RegExp(`\\b(?:con|de|usando|from|with|sobre|desde|a partir de|basad[ao]s? en)\\s+(?:este|esta|estos|estas|mi|mis|this|my|la|el)\\s+${REFERENCE_IMAGE_NOUN}\\b`, 'g'), ' ');
   const match = withoutMaterial.match(FRAMED_DELIVERABLE_RE);
   if (!match) return null;
-  return deliverableNounToFrame(match[1]);
-}
-
-/**
- * Conversational deliverable adaptation of an existing chat image
- * («quiero el gato como portada de Facebook», «ahora para historia de Instagram»):
- * requires an explicit conversion preposition (`como`, `para`, `en formato`,
- * `as a`, `into a`) so object mentions inside a scene («con el logo más grande»)
- * never accidentally reframe the image.
- */
-function detectFollowupDeliverableFrame(text) {
-  const norm = canonicalText(text);
-  if (!norm || /\b(?:inserta(?:r)?|pega(?:r)?|incrusta(?:r)?|adjunta(?:r)?)\b/.test(norm)) return null;
-  const match = norm.match(FOLLOWUP_DELIVERABLE_PREP_RE);
-  if (!match) return null;
-  return deliverableNounToFrame(match[1]);
+  return { ...frameOf(readFormat(withoutMaterial) || { width: 16, height: 9 }), deliverable: match[1] };
 }
 
 // The user names the PREVIOUS image as the thing to edit while attaching a
@@ -362,13 +343,16 @@ function detectFrameOnly(text) {
   return besidesTheFrame(text) ? null : detectImageReframe(text);
 }
 
-function resolveReframeDirective(text, aspectRatio) {
+/** @param {object} [format] the exact canvas the words name (picture-format.js) */
+function resolveReframeDirective(text, aspectRatio, format = null) {
   const detected = (aspectRatio && detectImageFrame(aspectRatio)) || detectImageReframe(text) || detectImageFrame(text);
   const ratio = detected && detected.frame ? detected.frame : '3:4';
   const orientation = detected && detected.orientation ? detected.orientation : 'portrait';
-  const composition = (IMAGE_FRAMES[ratio] && IMAGE_FRAMES[ratio].prompt) || 'vertical portrait composition';
+  const composition = format
+    ? `${canvasName(format)} canvas`
+    : `${(IMAGE_FRAMES[ratio] && IMAGE_FRAMES[ratio].prompt) || 'vertical portrait composition'} (${ratio})`;
   const parts = [
-    `Professionally reframe THIS exact photograph to a ${composition} (${ratio}).`,
+    `Professionally reframe THIS exact photograph to a ${composition}.`,
     'Keep the same scene, subjects, location, lighting, weather, colors, camera style and identity.',
     'Do not invent a different place, person, animal or subject.',
     'Extend ONLY the transparent canvas outside the source photograph. Never crop, stretch or replace the existing photograph.',
@@ -426,53 +410,15 @@ const TOOL_ORIENTATION_FOR_FRAME = {
  * @returns {{frame: string, orientation: 'square'|'portrait'|'landscape'}|null}
  */
 function detectImageFrame(text) {
-  const norm = canonicalText(text);
-  if (!norm) return null;
-
-  const colon = norm.match(/\b(1:1|2:3|3:2|3:4|9:16|4:3|16:9)\b/);
-  if (colon) {
-    const frame = colon[1];
-    return { frame, orientation: IMAGE_FRAMES[frame].orientation };
-  }
-  const cross = norm.match(/\b(1x1|2x3|3x2|3x4|9x16|4x3|16x9)\b/);
-  if (cross) {
-    const frame = cross[1].replace('x', ':');
-    return { frame, orientation: IMAGE_FRAMES[frame].orientation };
-  }
-
-  // Full-screen vertical surfaces → tall 9:16.
-  if (/\b(histori(?:a|as)|story|stories|reels?|tiktok|status|shorts?|(?:para|de) (?:el |mi )?(?:movil|celular|telefono)|formato movil)\b/.test(norm)) {
-    return { frame: '9:16', orientation: 'portrait' };
-  }
-  if (/\b(?:fondos? de (?:pantalla|escritorio)|wallpapers?)\b/.test(norm) && /\b(?:escritorio|pc|computadora|laptop|monitor|desktop)\b/.test(norm)) {
-    return { frame: '16:9', orientation: 'landscape' };
-  }
-  // Generic vertical / portrait → 3:4.
-  if (/\b(vertical|retrato|portrait|mas alto que ancho)\b/.test(norm)) {
-    return { frame: '3:4', orientation: 'portrait' };
-  }
-  // Square marks (profile pictures, logos, avatars, icons).
-  if (/\b(cuadrad[oa]s?|square|post de instagram|foto de perfil|avatar|logo|logotipo|icono)\b/.test(norm)) {
-    return { frame: '1:1', orientation: 'square' };
-  }
-  // Horizontal / landscape / rectangular / social-wide → 16:9.
-  if (/\b(rectangular(?:es)?|horizontal(?:es)?|apaisad[oa]s?|panoramic[oa]s?|landscape|widescreen|para youtube|youtube|miniatura|thumbnail|portada|portadas|facebook|banner|banners|cover|cabecera|encabezado|cartel|carteles|flyer|flyers|poster|posters|afiche|afiches|mas ancho que alto)\b/.test(norm)) {
-    return { frame: '16:9', orientation: 'landscape' };
-  }
-
-  return null;
+  return frameOf(readFormat(text));
 }
 
 // ── Quality ───────────────────────────────────────────────────────────────
 
 function detectImageQuality(text) {
-  const norm = canonicalText(text);
-  if (!norm) return null;
-  if (/\b(4k|ultra hd|ultra alta|calidad maxima|maxima calidad)\b/.test(norm)) return '4K';
-  if (/\b(2k|hd|alta calidad|alta resolucion|alta definicion|high quality|muy nitid[oa]|super nitid[oa])\b/.test(norm)) return '2K';
-  if (/\b(1k|calidad media|media calidad|standard|estandar)\b/.test(norm)) return '1K';
-  if (/\b(512px|baja calidad|calidad baja|borrador|rapida|low)\b/.test(norm)) return '512px';
-  return null;
+  const spoken = readQuality(text);
+  if (spoken) return spoken;
+  return /\b(?:2k|hd|alta calidad|alta definicion|high quality|muy nitid[oa]|super nitid[oa])\b/.test(canonicalText(text)) ? '2K' : null;
 }
 
 function toolQualityFor(appQuality) {
@@ -1036,6 +982,5 @@ module.exports = {
   detectPreviousImageCue,
   detectSpokenImageFrame,
   detectReferenceDeliverableFrame,
-  detectFollowupDeliverableFrame,
   pickEditLanguage,
 };

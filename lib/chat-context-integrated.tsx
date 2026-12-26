@@ -27,7 +27,7 @@ import { looksLikeExplicitDocumentEdit } from "./document-sandbox-client"
 import { isQuoteTurn } from "./agentes-coding/quote-message"
 import { documentRevision, isDocumentReply } from "./document-revisions"
 import { collectMessageFileIds } from "./chat/composer-files"
-import { deriveSmartChatTitle } from "./chat/smart-chat-title"
+import { deriveSmartChatTitle, titleFromFirstRequest } from "./chat/smart-chat-title"
 import { filterTextCatalogModels, isActiveCatalogSelection, pickPreferredCatalogModel, resolveCatalogModel } from "./chat/catalog-model"
 import { collectRecentDocumentContextIds, composeTurn, normalizeMessageAttachment, parseMessageFiles, type TurnChoices } from "./chat/turn-request"
 import { canReplayComposerRequest, composerGenerateFlags, composerRevision, sameComposerRevision } from "./chat/composer-session"
@@ -518,6 +518,9 @@ function createActivityHandlers(opts: {
     onRequestBrief: (brief: RequestBriefPayload) => {
       if (isCancelled()) return
       patchPlaceholder((msg: any) => ({ ...msg, requestBrief: brief }))
+    },
+    onAnswerPictures: (files: object[]) => {
+      if (!isCancelled()) patchPlaceholder((msg: any) => ({ ...msg, files }))
     },
     // The turn ended with a clarifying question: the decision panel above
     // the composer reads `metadata.kind === "clarification"` (lib/chat-work-
@@ -4284,6 +4287,16 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   const currentChatId = currentChat?.id ?? null
   const currentChatTitle = currentChat?.title ?? null
+
+  // A chat that opened with «Hola» takes its name from the first real request
+  // as soon as it is sent; the server saves the same name with that turn.
+  const requestTitle = titleFromFirstRequest(currentChatTitle, currentChat?.messages)
+  useEffect(() => {
+    if (!requestTitle || !currentChatId) return
+    const named = (chat: Chat) => (chat?.id === currentChatId ? { ...chat, title: requestTitle } : chat)
+    setCurrentChat(prev => prev && named(prev))
+    setChats(prev => prev.map(named))
+  }, [currentChatId, requestTitle])
 
   // Identity-stable wrappers for the action callbacks exposed on
   // ChatListContext. Several of the originals (`createNewChat`,

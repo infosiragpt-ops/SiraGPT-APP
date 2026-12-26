@@ -1423,6 +1423,8 @@ async function runBoundedLiteralTranslation(shieldedPrompt, {
   }
 }
 
+const isHalfTranslated = (scene) => Boolean(scene.hasSpanish && scene.untranslatedTokens.length && scene.coverage < 0.85);
+
 /**
  * Compile the high-attention `Exact scene specification:` block for `directImagePrompt`.
  *
@@ -1469,9 +1471,7 @@ async function compilePromptFidelitySpec(rawPrompt, {
   let source = 'offline-compiler';
 
   const needsOpenVocabUpgrade = Boolean(
-    tier1.hasSpanish
-    && tier1.untranslatedTokens.length > 0
-    && tier1.coverage < 0.85
+    isHalfTranslated(tier1)
     && (
       typeof translateComplete === 'function'
       || (allowLiveTranslation && visionRuntimeCandidates(env).length > 0)
@@ -1503,8 +1503,13 @@ async function compilePromptFidelitySpec(rawPrompt, {
     }
   }
 
+  // «A miniature for youtube on top of recetas of ceviche»: half translated, it
+  // misleads the model more than the person's own words, already in the prompt.
+  // The lock on a colour or a count is still worth it.
+  if (source === 'offline-compiler' && isHalfTranslated(tier1) && !tier1.hasStrongLiteralTrait) finalScene = '';
+
   return {
-    clause: `Exact scene specification: ${finalScene}`,
+    clause: finalScene && `Exact scene specification: ${finalScene}`,
     englishScene: finalScene,
     source,
     coverage: tier1.coverage,

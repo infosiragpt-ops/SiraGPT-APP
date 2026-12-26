@@ -39,6 +39,20 @@ test('real PNG masks use transparency for edits and preserve opaque areas', asyn
   assert.deepEqual(await sharp(out).extract({ left: 0, top: 0, width: 1, height: 4 }).raw().toBuffer(), await sharp(original).extract({ left: 0, top: 0, width: 1, height: 4 }).raw().toBuffer());
 });
 
+test('an edit without a mask keeps the shape of the picture and the detail that was painted', async () => {
+  const canvas = await prepareEditCanvas({ imageBuffer: await png(800, 450, '#ff0000ff') });
+  const sizeAfter = async (width, height) => {
+    const { width: w, height: h } = await sharp(await finishEditCanvas(await png(width, height, '#0000ffff'), canvas)).metadata();
+    return [w, h];
+  };
+  assert.deepEqual(await sizeAfter(1536, 864), [1536, 864]);
+  assert.deepEqual(await sizeAfter(400, 225), [800, 450]);
+  // A square answer is cut to the shape of the picture, not squashed into it.
+  const halves = await sharp(await png(900, 900, '#0000ffff')).composite([{ input: await png(900, 100, '#ffffffff'), left: 0, top: 0 }]).png().toBuffer();
+  const [first] = (await sharp(await finishEditCanvas(halves, canvas)).raw().toBuffer()).subarray(0, 1);
+  assert.equal(first, 0, 'what was above the picture is gone');
+});
+
 test('invalid masks, empty masks and excessive canvases fail before generation', async () => {
   const original = await png(4, 4, '#ff0000ff');
   for (const mask of [await png(2, 2, '#00000000'), await png(4, 4, '#ffffffff')]) {

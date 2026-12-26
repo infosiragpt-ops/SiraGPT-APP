@@ -4,7 +4,6 @@
 
 import * as React from "react"
 import {
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -21,8 +20,11 @@ import {
   Send,
   Share2,
   X,
+  type LucideIcon,
 } from "lucide-react"
 import { toast } from "sonner"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { cn, downloadBlob } from "@/lib/utils"
 import { authenticatedFetch } from "@/lib/authenticated-fetch"
 import {
@@ -49,174 +51,245 @@ export interface ImageActionMenuProps {
   className?: string
 }
 
-type MenuPanel = "root" | "video" | "forward"
+const PANEL_TITLES = { root: "", video: "Duración del video", forward: "Reenviar imagen" }
+type MenuPanel = keyof typeof PANEL_TITLES
 
+const PHONE_MAX_WIDTH = 640
+
+async function readPicture(url: string) {
+  const response = await authenticatedFetch(url, { credentials: "include" })
+  if (!response.ok) throw new Error("No se pudo leer la imagen")
+  return response.blob()
+}
+
+/** The clipboard only takes PNG: a JPG or a WebP is converted. */
+async function pictureAsPng(url: string) {
+  const picture = await readPicture(url)
+  if (picture.type === "image/png") return picture
+  const bitmap = await createImageBitmap(picture)
+  const canvas = document.createElement("canvas")
+  canvas.width = bitmap.width
+  canvas.height = bitmap.height
+  canvas.getContext("2d")?.drawImage(bitmap, 0, 0)
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((png) => (png ? resolve(png) : reject(new Error("No se pudo convertir la imagen"))), "image/png")
+  })
+}
+
+async function copyPicture(image: ChatImageActionPayload) {
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": pictureAsPng(image.url) })])
+    toast.success("Imagen copiada")
+  } catch {
+    toast.error("Este navegador no pudo copiar la imagen. Descárgala.")
+  }
+}
+
+async function sharePicture(image: ChatImageActionPayload) {
+  const name = image.name || "imagen.png"
+  try {
+    const picture = await readPicture(image.url)
+    await navigator.share({ files: [new File([picture], name, { type: picture.type || "image/png" })], title: name })
+  } catch (error) {
+    if ((error as Error)?.name !== "AbortError") await copyPicture(image)
+  }
+}
+
+async function downloadPicture(image: ChatImageActionPayload) {
+  try {
+    downloadBlob(await readPicture(image.url), image.name || "imagen.png")
+  } catch {
+    toast.error("No se pudo descargar la imagen")
+  }
+}
+
+function MenuAction({ icon: Icon, label, opensPanel, onSelect }: {
+  icon: LucideIcon
+  label: string
+  opensPanel?: boolean
+  onSelect: () => void
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onSelect}
+      className="flex min-h-9 w-full items-center gap-3 rounded-lg px-2.5 text-left text-[13px] font-medium outline-none transition-colors hover:bg-accent focus-visible:bg-accent max-sm:min-h-12 max-sm:px-3 max-sm:text-[15px]"
+    >
+      <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {opensPanel && <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />}
+    </button>
+  )
+}
+
+function VideoDuration({ onChoose }: { onChoose: (seconds: number) => void }) {
+  const [value, setValue] = React.useState("30")
+  const [unit, setUnit] = React.useState<"seconds" | "minutes">("seconds")
+  const changeUnit = (next: typeof unit) => {
+    setUnit(next)
+    if (next === "minutes" && Number(value) > 5) setValue("1")
+    if (next === "seconds" && Number(value) <= 5) setValue("30")
+  }
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault()
+    const seconds = parseCustomVideoDuration(value, unit)
+    if (seconds) onChoose(seconds)
+    else toast.error("Indica una duración válida (de 4 segundos hasta 5 minutos).")
+  }
+  return (
+    <div className="space-y-2 px-1 pb-1" data-testid="image-action-video-panel">
+      <div className="grid grid-cols-4 gap-1">
+        {VIDEO_DURATION_PRESETS.map((preset) => (
+          <button
+            key={preset.seconds}
+            type="button"
+            onClick={() => onChoose(preset.seconds)}
+            className="h-8 rounded-lg border bg-background text-[12px] font-medium tabular-nums transition-colors hover:bg-foreground hover:text-background max-sm:h-11 max-sm:text-sm"
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+      <form onSubmit={submit} className="flex items-center gap-1.5 border-t pt-2">
+        <input
+          type="number"
+          min={1}
+          max={unit === "minutes" ? 5 : 300}
+          step={unit === "minutes" ? "0.5" : "1"}
+          value={value}
+          aria-label="Duración personalizada del video"
+          onChange={(event) => setValue(event.target.value)}
+          className="h-8 w-16 rounded-lg border bg-background px-2 text-xs tabular-nums outline-none focus:border-foreground max-sm:h-11 max-sm:text-base"
+        />
+        <div className="inline-flex h-8 rounded-lg border p-0.5 text-[11px] max-sm:h-11 max-sm:text-sm">
+          {(["seconds", "minutes"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={unit === option}
+              onClick={() => changeUnit(option)}
+              className={cn("rounded-md px-2 font-medium transition-colors", unit === option ? "bg-foreground text-background" : "text-muted-foreground")}
+            >
+              {option === "seconds" ? "seg" : "min"}
+            </button>
+          ))}
+        </div>
+        <button
+          type="submit"
+          className="ml-auto h-8 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-85 max-sm:h-11 max-sm:text-sm"
+        >
+          Usar
+        </button>
+      </form>
+    </div>
+  )
+}
+
+/** Up and down go through the actions, as in every menu. */
+function moveBetweenActions(event: React.KeyboardEvent<HTMLElement>) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key]
+  const actions = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+  if (!step || !actions.length) return
+  event.preventDefault()
+  const now = actions.indexOf(document.activeElement as HTMLElement)
+  actions[(now + step + actions.length) % actions.length].focus()
+}
+
+/** The arrow over a picture: a menu beside it, or a sheet at the bottom of a phone. */
 export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageActionMenuProps) {
-  const [open, setOpen] = React.useState(false)
-  const [panel, setPanel] = React.useState<MenuPanel>("root")
-  const [customValue, setCustomValue] = React.useState("30")
-  const [customUnit, setCustomUnit] = React.useState<"seconds" | "minutes">("seconds")
-  const [copied, setCopied] = React.useState(false)
-  const [pinned, setPinned] = React.useState(() => isImagePinned(image.chatId, image.fileId || image.id))
-  const containerRef = React.useRef<HTMLDivElement | null>(null)
-  const triggerRef = React.useRef<HTMLButtonElement | null>(null)
-
   const pinKey = image.fileId || image.id
+  const [open, setOpen] = React.useState(false)
+  const [onPhone, setOnPhone] = React.useState(false)
+  const [panel, setPanel] = React.useState<MenuPanel>("root")
+  const [pinned, setPinned] = React.useState(() => isImagePinned(image.chatId, pinKey))
+  // An action takes the person somewhere (the composer, a dialog): the focus stays there.
+  const acted = React.useRef(false)
 
   React.useEffect(() => {
-    setPinned(isImagePinned(image.chatId, pinKey))
-    const onPinChanged = () => setPinned(isImagePinned(image.chatId, pinKey))
-    window.addEventListener(PINNED_IMAGES_EVENT, onPinChanged)
-    return () => window.removeEventListener(PINNED_IMAGES_EVENT, onPinChanged)
+    const readPin = () => setPinned(isImagePinned(image.chatId, pinKey))
+    readPin()
+    window.addEventListener(PINNED_IMAGES_EVENT, readPin)
+    return () => window.removeEventListener(PINNED_IMAGES_EVENT, readPin)
   }, [image.chatId, pinKey])
 
-  React.useEffect(() => {
-    if (!open) return
-    const onPointerDown = (event: MouseEvent) => {
-      if (!containerRef.current?.contains(event.target as Node)) {
-        setOpen(false)
-        setPanel("root")
-      }
+  const changeOpen = (next: boolean) => {
+    if (next) {
+      setOnPhone(window.innerWidth < PHONE_MAX_WIDTH)
+      setPanel("root")
+      acted.current = false
     }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault()
-        event.stopPropagation()
-        if (panel !== "root") {
-          setPanel("root")
-        } else {
-          setOpen(false)
-          triggerRef.current?.focus()
-        }
-      }
-    }
-    document.addEventListener("mousedown", onPointerDown)
-    window.addEventListener("keydown", onKeyDown)
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown)
-      window.removeEventListener("keydown", onKeyDown)
-    }
-  }, [open, panel])
-
-  const closeMenu = () => {
+    setOpen(next)
+  }
+  const act = (action: () => unknown) => () => {
+    acted.current = true
     setOpen(false)
-    setPanel("root")
+    void action()
   }
 
-  const handleReply = () => {
-    closeMenu()
-    dispatchImageReply(image)
-  }
-
-  const handlePrecisionEdit = () => {
-    closeMenu()
-    dispatchImagePrecisionEdit(image)
-  }
-
-  const handleConvertToVideo = (durationSeconds: number) => {
-    closeMenu()
-    dispatchImageToVideo({ ...image, durationSeconds })
-  }
-
-  const handleCustomVideoSubmit = (event: React.FormEvent) => {
-    event.preventDefault()
-    const parsed = parseCustomVideoDuration(customValue, customUnit)
-    if (!parsed) {
-      toast.error("Indica una duración válida (de 4 segundos hasta 5 minutos).")
-      return
-    }
-    handleConvertToVideo(parsed)
-  }
-
-  const handleTogglePin = () => {
+  const togglePin = () => {
     if (!image.chatId) {
       toast.error("Abre o guarda la conversación para fijar esta imagen.")
-      closeMenu()
       return
     }
-    const result = togglePinnedImage(image.chatId, {
-      id: pinKey,
-      fileId: image.fileId,
-      url: image.url,
-      name: image.name,
-      prompt: image.prompt,
-      aspectRatio: image.aspectRatio,
-      messageId: image.messageId,
-    })
+    const { id: _id, chatId, ...picture } = image
+    const result = togglePinnedImage(chatId as string, { ...picture, id: pinKey })
     setPinned(result.pinned)
-    closeMenu()
     toast.success(result.pinned ? "Imagen fijada en este chat" : "Imagen desfijada")
   }
 
-  const handleCopyImage = async () => {
-    try {
-      const response = await authenticatedFetch(image.url, { credentials: "include" })
-      if (!response.ok) throw new Error("fetch failed")
-      const blob = await response.blob()
-      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-        const pngBlob = blob.type === "image/png" ? blob : new Blob([await blob.arrayBuffer()], { type: "image/png" })
-        await navigator.clipboard.write([new ClipboardItem({ [pngBlob.type]: pngBlob })])
-        setCopied(true)
-        toast.success("Imagen copiada al portapapeles")
-        setTimeout(() => setCopied(false), 1800)
-        closeMenu()
-        return
-      }
-      await navigator.clipboard?.writeText(image.url)
-      toast.success("Enlace de imagen copiado")
-      closeMenu()
-    } catch {
-      try {
-        await navigator.clipboard?.writeText(image.url)
-        toast.success("Enlace de imagen copiado")
-      } catch {
-        toast.error("No se pudo copiar la imagen en este navegador.")
-      }
-      closeMenu()
-    }
+  const surface = {
+    "data-testid": "image-action-menu",
+    onKeyDown: moveBetweenActions,
+    onEscapeKeyDown: (event: KeyboardEvent) => {
+      if (panel === "root") return
+      event.preventDefault()
+      setPanel("root")
+    },
+    onCloseAutoFocus: (event: Event) => {
+      if (acted.current) event.preventDefault()
+    },
   }
 
-  const handleNativeShare = async () => {
-    try {
-      const response = await authenticatedFetch(image.url, { credentials: "include" })
-      if (!response.ok) throw new Error("fetch failed")
-      const blob = await response.blob()
-      const file = new File([blob], image.name || "imagen.png", { type: blob.type || "image/png" })
-      if (navigator.share && navigator.canShare?.({ files: [file] })) {
-        await navigator.share({ files: [file], title: image.name || "Imagen" })
-        closeMenu()
-        return
-      }
-      if (navigator.share) {
-        await navigator.share({ title: image.name || "Imagen", url: image.url })
-        closeMenu()
-        return
-      }
-      await handleCopyImage()
-    } catch (error: any) {
-      if (error?.name !== "AbortError") {
-        await handleCopyImage()
-      } else {
-        closeMenu()
-      }
-    }
-  }
-
-  const handleDownload = async () => {
-    closeMenu()
-    if (onDownload) {
-      await onDownload()
-      return
-    }
-    try {
-      const response = await authenticatedFetch(image.url, { credentials: "include" })
-      if (!response.ok) throw new Error("download failed")
-      downloadBlob(await response.blob(), image.name || "imagen.png")
-      toast.success("Descarga iniciada")
-    } catch {
-      toast.error("No se pudo descargar la imagen")
-    }
-  }
+  const actions = (
+    <>
+      {panel !== "root" && (
+        <button
+          type="button"
+          onClick={() => setPanel("root")}
+          className="mb-1 flex min-h-8 w-full items-center gap-1.5 rounded-lg px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground max-sm:min-h-11 max-sm:text-sm"
+        >
+          <ChevronLeft aria-hidden="true" className="h-4 w-4" />
+          {PANEL_TITLES[panel]}
+        </button>
+      )}
+      {panel === "root" && (
+        <div role="menu" aria-label="Acciones para esta imagen">
+          <MenuAction icon={Reply} label="Responder a esta imagen" onSelect={act(() => dispatchImageReply(image))} />
+          <MenuAction icon={Paintbrush} label="Editar algo en concreto" onSelect={act(() => dispatchImagePrecisionEdit(image))} />
+          <MenuAction icon={Film} label="Convertir en video" opensPanel onSelect={() => setPanel("video")} />
+          <MenuAction icon={Forward} label="Reenviar" opensPanel onSelect={() => setPanel("forward")} />
+          <MenuAction icon={pinned ? PinOff : Pin} label={pinned ? "Desfijar imagen" : "Fijar imagen"} onSelect={act(togglePin)} />
+          <div role="separator" className="my-1 border-t" />
+          {onOpen && <MenuAction icon={Maximize2} label="Ampliar" onSelect={act(onOpen)} />}
+          <MenuAction icon={Download} label="Descargar" onSelect={act(onDownload || (() => downloadPicture(image)))} />
+        </div>
+      )}
+      {panel === "video" && (
+        <VideoDuration onChoose={(durationSeconds) => act(() => dispatchImageToVideo({ ...image, durationSeconds }))()} />
+      )}
+      {panel === "forward" && (
+        <div role="menu" aria-label={PANEL_TITLES.forward} data-testid="image-action-forward-panel">
+          <MenuAction icon={MessageSquarePlus} label="Nuevo chat con esta imagen" onSelect={act(() => dispatchImageForward({ ...image, mode: "new-chat" }))} />
+          <MenuAction icon={Send} label="Enviar a otro chat…" onSelect={act(() => dispatchImageForward({ ...image, mode: "pick-chat" }))} />
+          <MenuAction icon={Copy} label="Copiar imagen" onSelect={act(() => copyPicture(image))} />
+          {typeof navigator.share === "function" && (
+            <MenuAction icon={Share2} label="Compartir…" onSelect={act(() => sharePicture(image))} />
+          )}
+        </div>
+      )}
+    </>
+  )
 
   return (
     <>
@@ -224,29 +297,16 @@ export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageA
         <span
           data-testid="image-pinned-badge"
           title="Imagen fijada"
-          className="pointer-events-none absolute left-2.5 top-2.5 z-20 inline-flex items-center gap-1 rounded-full bg-zinc-950/70 px-2 py-0.5 text-[11px] font-medium text-white shadow-sm backdrop-blur-sm"
+          className="pointer-events-none absolute left-2 top-2 z-20 inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm"
         >
           <Pin className="h-3 w-3" />
           <span>Fijada</span>
         </span>
       )}
 
-      {/* Subtle WhatsApp-style top-right gradient scrim on hover so the chevron
-          stays legible on bright and dark images alike. */}
       <div
-        aria-hidden="true"
         className={cn(
-          "pointer-events-none absolute right-0 top-0 z-10 h-16 w-20 rounded-tr-xl bg-gradient-to-bl from-black/50 via-black/15 to-transparent transition-opacity duration-150",
-          open
-            ? "opacity-100"
-            : "opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/image:opacity-100 group-focus-within/image:opacity-100",
-        )}
-      />
-
-      <div
-        ref={containerRef}
-        className={cn(
-          "absolute right-2 top-2 z-30 transition-opacity duration-150",
+          "absolute right-2 top-2 z-20 transition-opacity duration-150",
           open
             ? "opacity-100"
             : "opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/image:opacity-100 focus-within:opacity-100",
@@ -255,275 +315,47 @@ export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageA
         onClick={(event) => event.stopPropagation()}
         onPointerDown={(event) => event.stopPropagation()}
       >
-        <button
-          ref={triggerRef}
-          type="button"
-          data-testid="image-action-chevron"
-          aria-label="Opciones de imagen"
-          aria-haspopup="menu"
-          aria-expanded={open}
-          title="Opciones de imagen"
-          onClick={(event) => {
-            event.stopPropagation()
-            setOpen((prev) => {
-              const next = !prev
-              if (!next) setPanel("root")
-              return next
-            })
-          }}
-          className={cn(
-            "flex h-7 w-7 items-center justify-center rounded-full bg-zinc-950/65 text-white shadow-sm backdrop-blur-sm transition duration-150 hover:bg-zinc-950/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/90",
-            open && "bg-zinc-950/90",
-          )}
-        >
-          <ChevronDown className={cn("h-4 w-4 transition-transform duration-150", open && "rotate-180")} />
-        </button>
-
-        {open && (
-          <div
-            role="menu"
-            aria-label="Acciones para esta imagen"
-            data-testid="image-action-menu"
-            className="absolute right-0 top-9 z-50 w-[268px] overflow-hidden rounded-2xl border border-zinc-200/90 bg-white/98 p-1.5 text-zinc-900 shadow-xl backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-950/98 dark:text-zinc-100"
+        <Popover open={open && !onPhone} onOpenChange={changeOpen}>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-testid="image-action-chevron"
+              aria-label="Opciones de imagen"
+              aria-haspopup="menu"
+              title="Opciones de imagen"
+              className="flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/15 backdrop-blur-sm transition-colors hover:bg-black/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            >
+              <ChevronDown className={cn("h-4 w-4 transition-transform duration-150", open && "rotate-180")} />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            {...surface}
+            aria-label="Opciones de imagen"
+            align="end"
+            sideOffset={6}
+            collisionPadding={12}
+            hideWhenDetached
+            className="w-60 rounded-xl p-1.5"
           >
-            {panel === "root" && (
-              <div className="flex flex-col gap-0.5">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={handleReply}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 focus-visible:bg-zinc-100 focus-visible:outline-none dark:hover:bg-zinc-900 dark:focus-visible:bg-zinc-900"
-                >
-                  <Reply className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-medium leading-tight">Responder a esta imagen</span>
-                    <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Llévala al chat para describir cambios</span>
-                  </span>
-                </button>
+            {actions}
+          </PopoverContent>
+        </Popover>
 
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={handlePrecisionEdit}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 focus-visible:bg-zinc-100 focus-visible:outline-none dark:hover:bg-zinc-900 dark:focus-visible:bg-zinc-900"
-                >
-                  <Paintbrush className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-medium leading-tight">Editar algo en concreto</span>
-                    <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Edición milimétrica con pincel o zona</span>
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => setPanel("video")}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 focus-visible:bg-zinc-100 focus-visible:outline-none dark:hover:bg-zinc-900 dark:focus-visible:bg-zinc-900"
-                >
-                  <Film className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-medium leading-tight">Convertir en video</span>
-                    <span className="block text-[11px] text-zinc-500 dark:text-zinc-400">Elige segundos o minutos</span>
-                  </span>
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => setPanel("forward")}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 focus-visible:bg-zinc-100 focus-visible:outline-none dark:hover:bg-zinc-900 dark:focus-visible:bg-zinc-900"
-                >
-                  <Forward className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="min-w-0 flex-1 font-medium leading-tight">Reenviar</span>
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={handleTogglePin}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 focus-visible:bg-zinc-100 focus-visible:outline-none dark:hover:bg-zinc-900 dark:focus-visible:bg-zinc-900"
-                >
-                  {pinned ? (
-                    <PinOff className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  ) : (
-                    <Pin className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  )}
-                  <span className="min-w-0 flex-1 font-medium leading-tight">
-                    {pinned ? "Desfijar imagen" : "Fijar imagen"}
-                  </span>
-                </button>
-
-                <div className="my-1 border-t border-zinc-100 dark:border-zinc-800/80" />
-
-                <div className="grid grid-cols-2 gap-1">
-                  {onOpen && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        closeMenu()
-                        onOpen()
-                      }}
-                      className="flex items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-900"
-                    >
-                      <Maximize2 className="h-3.5 w-3.5" />
-                      <span>Ampliar</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => void handleDownload()}
-                    className={cn(
-                      "flex items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-900",
-                      !onOpen && "col-span-2",
-                    )}
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Descargar</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {panel === "video" && (
-              <div className="flex flex-col gap-2 p-1" data-testid="image-action-video-panel">
-                <button
-                  type="button"
-                  onClick={() => setPanel("root")}
-                  className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                  <span>Duración del video</span>
-                </button>
-
-                <div className="grid grid-cols-4 gap-1">
-                  {VIDEO_DURATION_PRESETS.map((preset) => (
-                    <button
-                      key={preset.seconds}
-                      type="button"
-                      onClick={() => handleConvertToVideo(preset.seconds)}
-                      className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-1.5 py-1.5 text-center text-[12px] font-medium tabular-nums text-zinc-800 transition hover:border-zinc-900 hover:bg-zinc-900 hover:text-white dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-white dark:hover:bg-white dark:hover:text-zinc-950"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
-
-                <form onSubmit={handleCustomVideoSubmit} className="mt-0.5 flex flex-col gap-1.5 border-t border-zinc-100 pt-2 dark:border-zinc-800">
-                  <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Duración personalizada (hasta 5 min)</span>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={1}
-                      max={customUnit === "minutes" ? 5 : 300}
-                      step={customUnit === "minutes" ? "0.5" : "1"}
-                      value={customValue}
-                      aria-label="Duración personalizada del video"
-                      onChange={(event) => setCustomValue(event.target.value)}
-                      className="h-8 w-16 rounded-lg border border-zinc-200 bg-white px-2 text-xs tabular-nums outline-none focus:border-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:focus:border-white"
-                    />
-                    <div className="inline-flex h-8 rounded-lg border border-zinc-200 p-0.5 text-[11px] dark:border-zinc-700">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomUnit("seconds")
-                          if (Number(customValue) <= 5) setCustomValue("30")
-                        }}
-                        className={cn(
-                          "rounded-md px-2 font-medium transition",
-                          customUnit === "seconds" ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-950" : "text-zinc-500",
-                        )}
-                      >
-                        seg
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomUnit("minutes")
-                          if (Number(customValue) > 5) setCustomValue("1")
-                        }}
-                        className={cn(
-                          "rounded-md px-2 font-medium transition",
-                          customUnit === "minutes" ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-950" : "text-zinc-500",
-                        )}
-                      >
-                        min
-                      </button>
-                    </div>
-                    <button
-                      type="submit"
-                      className="ml-auto inline-flex h-8 items-center justify-center rounded-lg bg-zinc-900 px-2.5 text-xs font-medium text-white transition hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
-                    >
-                      Usar
-                    </button>
-                  </div>
-                </form>
-              </div>
-            )}
-
-            {panel === "forward" && (
-              <div className="flex flex-col gap-0.5 p-0.5" data-testid="image-action-forward-panel">
-                <button
-                  type="button"
-                  onClick={() => setPanel("root")}
-                  className="mb-0.5 flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-900 dark:hover:text-zinc-100"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                  <span>Reenviar imagen</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenu()
-                    dispatchImageForward({ ...image, mode: "new-chat" })
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 dark:hover:bg-zinc-900"
-                >
-                  <MessageSquarePlus className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="font-medium">Nuevo chat con esta imagen</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    closeMenu()
-                    dispatchImageForward({ ...image, mode: "pick-chat" })
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 dark:hover:bg-zinc-900"
-                >
-                  <Send className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="font-medium">Enviar a otro chat…</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => void handleCopyImage()}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 dark:hover:bg-zinc-900"
-                >
-                  {copied ? <Check className="h-4 w-4 shrink-0 text-emerald-600" /> : <Copy className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />}
-                  <span className="font-medium">Copiar imagen</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => void handleNativeShare()}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition hover:bg-zinc-100 dark:hover:bg-zinc-900"
-                >
-                  <Share2 className="h-4 w-4 shrink-0 text-zinc-600 dark:text-zinc-300" />
-                  <span className="font-medium">Compartir…</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+        <Sheet open={open && onPhone} onOpenChange={changeOpen}>
+          <SheetContent
+            {...surface}
+            side="bottom"
+            closeLabel="Cerrar"
+            aria-describedby={undefined}
+            className="max-h-[85dvh] overflow-y-auto rounded-t-2xl p-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] data-[state=closed]:duration-200 data-[state=open]:duration-300"
+          >
+            <div className="mb-1 flex items-center gap-3 border-b p-2 pb-3 pr-12">
+              <img src={image.url} alt="" className="h-11 w-11 shrink-0 rounded-lg border object-cover" />
+              <SheetTitle className="line-clamp-2 min-w-0 text-[15px] leading-snug">{image.prompt?.trim() || image.name || "Imagen"}</SheetTitle>
+            </div>
+            {actions}
+          </SheetContent>
+        </Sheet>
       </div>
     </>
   )

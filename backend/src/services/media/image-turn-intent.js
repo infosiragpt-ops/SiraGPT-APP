@@ -13,69 +13,31 @@
 
 const directive = require('../agents/image-directive');
 const { pictureRequest } = require('./media-request');
+const { asksOnlyForFormat, canvasName, readNewFormat } = require('./picture-format');
 
 const norm = (text) => directive.canonicalizeImageTypos(directive.normalizeImageText(text))
   .replace(/[¡!¿?"«»“”]/g, ' ').replace(/\s+/g, ' ').trim();
 
-// ── Frames ────────────────────────────────────────────────────────────────
-
-// Published canvases wider than the composer's own ratios.
-const PLATFORM_CANVASES = [
-  { key: 'facebook-cover', label: 'portada de Facebook', width: 820, height: 312,
-    re: /\b(?:portadas?|covers?|banners?|cabeceras?|encabezados?)\b(?:\s+(?:de|del|para|en|for|mi|la|el|pagina|page|perfil))*\s+(?:facebook|fb)\b|\b(?:facebook|fb)\s+(?:cover|banner|header)\b/ },
-  { key: 'x-header', label: 'encabezado de X', width: 1500, height: 500,
-    re: /\b(?:portadas?|covers?|banners?|cabeceras?|encabezados?)\b(?:\s+(?:de|del|para|en|for|mi|la|el|perfil))*\s+(?:twitter|x)\b|\b(?:twitter|x)\s+(?:cover|banner|header)\b/ },
-];
-
-function detectPlatformCanvas(text) {
-  const value = norm(text);
-  const hit = PLATFORM_CANVASES.find((entry) => entry.re.test(value));
-  return hit ? { key: hit.key, label: hit.label, width: hit.width, height: hit.height } : null;
-}
-
-// «rectángulo» is a frame only in a framing position; «dibuja un rectángulo
-// rojo alrededor del logo» asks for a shape.
-const RECTANGLE_FRAME_RE = /\b(?:sea|quede|este|en|a|como|formato|(?:forma|formato) de|hazl[ao]|ponl[ao]|dejal[ao]|vuelvel[ao]|version)\s+(?:en\s+)?(?:un\s+|mas\s+)?(?:rectangulo|rectangular|alargad[oa]|anch[oa])\b/;
-const VERTICAL_RE = /\b(?:vertical|retrato|portrait)\b/;
-
-/**
- * The frame the user asks an EXISTING picture to take, or null. `canvas` is
- * the exact published size when the platform has one; `frame` is the nearest
- * ratio every provider understands.
- */
-function detectAdaptationFrame(text) {
-  const value = norm(text);
-  if (!value) return null;
-  const platform = detectPlatformCanvas(value);
-  if (platform) return { frame: '16:9', orientation: 'landscape', deliverable: platform.label, canvas: { width: platform.width, height: platform.height } };
-  const spoken = directive.detectSpokenImageFrame(value);
-  if (spoken) return spoken;
-  const deliverable = directive.detectFollowupDeliverableFrame(value);
-  if (deliverable) return deliverable;
-  if (RECTANGLE_FRAME_RE.test(value)) {
-    return VERTICAL_RE.test(value) ? { frame: '3:4', orientation: 'portrait' } : { frame: '16:9', orientation: 'landscape' };
-  }
-  return null;
-}
-
-/** «vertical 9:16 (historia)» */
-function canvasName(target, language = 'en') {
-  const size = target.canvas ? `${target.canvas.width}:${target.canvas.height}` : target.frame;
-  const shape = { portrait: 'vertical', square: language === 'en' ? 'square' : 'cuadrado' }[target.orientation] || 'horizontal';
-  return `${shape} ${size}${target.deliverable ? ` (${target.deliverable})` : ''}`;
-}
+// ── A finished design on another canvas ───────────────────────────────────
 
 const FILLS_THE_CANVAS = 'Redistribute and resize the elements so the composition fills the whole new canvas naturally; do not stretch, crop or frame the original or leave side bars. Keep all text and logos at least 8% away from every edge.';
 
-/** What a change drawn on a new frame adds to its instruction. */
-const newCanvas = (target) => `Draw it on a ${canvasName(target)} canvas. ${FILLS_THE_CANVAS}`;
+/**
+ * What a change drawn on a new canvas adds to its instruction.
+ * @param {object} format  picture-format.js
+ * @param {string} [safe]  what the model cannot paint of it (picture-file.js)
+ */
+const newCanvas = (format, safe = '') => [`Draw it on a ${canvasName(format)} canvas.`, FILLS_THE_CANVAS, format.note, safe].filter(Boolean).join(' ');
 
-/** Provider instruction for moving a finished design to another frame. */
-function adaptationPrompt(instruction, target, { language = 'es' } = {}) {
-  return language === 'en'
-    ? `${instruction}\n\nAdapt THIS SAME design to a new canvas: ${canvasName(target)}. It is the same piece: except for what the request changes, keep the brand, logo, every text word for word, products, objects, colors and style. Do not change the subject, invent content or remove elements. ${FILLS_THE_CANVAS}`
-    : `${instruction}\n\nAdapta ESTE MISMO diseño a un lienzo ${canvasName(target, language)}. Es la misma pieza: salvo lo que el pedido cambia, conserva la marca, el logo, todos los textos palabra por palabra, los productos, objetos, colores y estilo. No cambies de tema, no inventes contenido ni quites elementos. Redistribuye y reescala los elementos para que la composición ocupe todo el lienzo nuevo con naturalidad; no estires, recortes ni enmarques el original, ni dejes franjas laterales. Mantén todos los textos y logos al menos a un 8% de cada borde.`;
-}
+/** Provider instruction for moving a finished design to another canvas. */
+const adaptationPrompt = (instruction, format, safe) => `${instruction}
+
+Adapt THIS SAME design to a new canvas. It is the same piece: except for what the request changes, keep the brand, logo, every text word for word and in its language, products, objects, colors and style. Do not change the subject, invent content or remove elements. ${newCanvas(format, safe)}`;
+
+/** «un logo y una tarjeta»: another piece of the same set, made from the first one. */
+const companionPrompt = (instruction, format, safe) => `${instruction}
+
+The picture is the first piece of that request. Design the next one: ${format.name}. It belongs to the same set (same brand, logo, colors, lettering and style), composed as a professional ${format.name} is, not as a copy of the first piece on another canvas. Do not invent data such as telephones, addresses or prices. ${newCanvas(format, safe)}`;
 
 // ── Continuation or new picture ───────────────────────────────────────────
 
@@ -116,16 +78,12 @@ function continuesRecentImage(text) {
     if (currentNamed || (PART_OBJECT_RE.test(value) && !ownPicture)) return true;
     // «hazme un banner para Facebook»: a format with no subject of its own is
     // the format for this design; «un banner de zapatos» is another picture.
-    const rest = value
-      .replace(new RegExp(`\\b(?:${CREATE}|${WANT}|${ARTICLE}|${PICTURE}|${NEW_QUALIFIER})\\b`, 'g'), ' ')
-      .replace(/\b(?:facebook|fb|instagram|whatsapp|youtube|tiktok|linkedin|twitter|historias?|story|pagina|perfil|redes|sociales|horizontal|vertical|cuadrad[oa]|rectangular|para|de|del|en|mi|la|el|por|favor|porfavor|for|my|the)\b/g, ' ')
-      .trim();
-    return !rest && !new RegExp(`\\b${NEW_QUALIFIER}\\s+${PICTURE}\\b`).test(value) && Boolean(detectPlatformCanvas(value) || directive.detectImageFrame(value));
+    return asksOnlyForFormat(text) && !new RegExp(`\\b${NEW_QUALIFIER}\\s+${PICTURE}\\b`).test(value);
   }
   if (ownPicture) return false;
   if (currentNamed || PART_OBJECT_RE.test(value)) return true;
   if (BARE_SCENE_RE.test(value)) return false;
-  if (CHANGE_RE.test(value) || DEFINITE_LEAD_RE.test(value) || detectAdaptationFrame(value)) return true;
+  if (CHANGE_RE.test(value) || DEFINITE_LEAD_RE.test(value) || readNewFormat(text) || asksOnlyForFormat(text)) return true;
   const words = value.split(' ').length;
   if (words <= 3) return true;
   // «afiche de pizza con queso», «paisaje de montañas al atardecer»: a scene
@@ -136,4 +94,4 @@ function continuesRecentImage(text) {
 /** True for a picture described by itself, whatever picture the chat shows. */
 const describesNewPicture = (text) => pictureRequest(text).direct && !continuesRecentImage(text);
 
-module.exports = { detectPlatformCanvas, detectAdaptationFrame, adaptationPrompt, canvasName, newCanvas, continuesRecentImage, describesNewPicture };
+module.exports = { adaptationPrompt, companionPrompt, newCanvas, continuesRecentImage, describesNewPicture };

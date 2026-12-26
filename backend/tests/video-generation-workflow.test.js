@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const { chatTitleAfter } = require('../src/services/chat-title');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
 const { buildFalVideoInputPayload, validateFalVideoSettings, resolveFalVideoModelRequest } = require('../src/services/fal-video-model-catalog');
 
@@ -92,7 +93,7 @@ function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = n
       get: (url, ...args) => handlers.set(`GET ${url}`, args.at(-1)),
     },
     body: () => chain, authenticateToken() {}, requirePaidPlan: () => () => {},
-    validationResult: () => ({ isEmpty: () => true }),
+    validationResult: () => ({ isEmpty: () => true }), chatTitleAfter,
     require: (name) => name === 'axios' ? {
       post: (url, body, options) => internal('post', url, body, options),
       get: (url, options) => internal('get', url, null, options),

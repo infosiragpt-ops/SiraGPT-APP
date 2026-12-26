@@ -103,6 +103,21 @@ test('a change is made on the picture that the message is about', async () => {
   assert.equal(cards, 1);
 });
 
+test('a picture of another chat is what the drawing of the answer is made with', async (t) => {
+  await picture('USER', 'este es mi logo', 70);
+  const [{ files }] = h.db.rows.splice(0);
+  const [findMany, query] = [h.prisma.chat.findMany, h.prisma.$queryRawUnsafe];
+  t.after(() => Object.assign(h.prisma, { $queryRawUnsafe: query }) && Object.assign(h.prisma.chat, { findMany }));
+  h.prisma.chat.findMany = async () => [{ id: 'chat-1' }, { id: 'shop' }];
+  h.prisma.$queryRawUnsafe = async (sql) => (/JOIN "chats"/.test(sql) && /"files"/.test(sql)
+    ? [{ chatId: 'shop', chatTitle: 'Tienda', role: 'USER', content: 'este es mi logo', files, timestamp: new Date(Date.now() - 86_400_000) }] : []);
+  script = [['generate_image', { prompt: 'Publicación para una zapatería' }], ['finalize', { answer: 'Zapatos con historia.' }]];
+  const { content, cards } = await answer('escribe un post sobre mi zapatería y haz una imagen con el logo que te pasé');
+  assert.deepEqual(drawn, [['change', 70]]);
+  assert.equal(cards, 1);
+  assert.match(content, /Zapatos con historia\.$/);
+});
+
 test('the words are delivered when the picture is not, with the reason', async () => {
   script = [TALE];
   let { content } = await answer('crea un cuento y dibújalo');

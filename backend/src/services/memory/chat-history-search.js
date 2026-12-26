@@ -77,10 +77,9 @@ function normalizeRows(rows) {
 /**
  * Search the user's past chats. `{ ok, mode: 'fts'|'ilike', results[] }`. Never throws.
  */
-async function searchUserMessages(userId, query, { lang = 'spanish', chatId = null, excludeChatId = null, limit = 8 } = {}) {
+async function searchUserMessages(userId, query, { lang = 'spanish', chatId = null, excludeChatId = null, limit = 8, db = prisma() } = {}) {
   const q = String(query || '').trim();
   if (!userId || q.length < 2) return { ok: false, error: 'query_too_short', results: [] };
-  const db = prisma();
   if (!db || typeof db.$queryRawUnsafe !== 'function') return { ok: false, error: 'db_unavailable', results: [] };
   try {
     const { sql, params } = buildFtsQuery({ userId, query: q, lang, chatId, excludeChatId, limit });

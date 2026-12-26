@@ -185,4 +185,4 @@ function drawnPictureFile(id, userId) {
   };
 }
 
-module.exports = { readChat, picturesInView, besidePicture, picturesForTurn, drawnPictureFile };
+module.exports = { readChat, readableText, picturesOf, noneIsPicture, picturesInView, besidePicture, picturesForTurn, drawnPictureFile };

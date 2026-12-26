@@ -38,6 +38,23 @@ describe("what a message wants with a picture", () => {
     expect((await read("ahora en azul", { messages: [drawn], says: edit })).verdict).toEqual({ kind: "edit", pictureId: "gato-1" })
     expect((await read("ponle un sombrero", { attachedIds: ["foto-1"], says: edit })).verdict).toEqual({ kind: "edit", pictureId: "foto-1" })
     expect((await read("escribe feliz dia arriba", { says: edit })).verdict).toBeNull()
+    // The server finds a picture of another chat.
+    expect((await read("mejora la foto que te mandé", { says: edit })).verdict).toMatchObject({ kind: "edit" })
+    expect((await read("ponle mi logo a la foto que te mandé ayer", { messages: [drawn], says: { kind: "edit", pictureId: "gato-1" } })).verdict).toEqual({ kind: "edit", pictureId: null })
+    // The one in view, sent or replied to.
+    expect((await read("ponle el logo que te pasé ayer", { messages: [drawn], says: edit })).verdict).toEqual({ kind: "edit", pictureId: "gato-1" })
+    expect((await read("mejora la foto que te mandé ayer", { repliedId: "foto-1", says: edit })).verdict).toEqual({ kind: "edit", pictureId: "foto-1" })
+  })
+
+  it("seeing a picture again is answered in the chat, without waiting", async () => {
+    for (const text of ["muéstrame el logo que te pasé", "pásame otra vez la foto de mi perro", "¿dónde están los dibujos que hicimos?"]) {
+      expect(await read(text, { says: { kind: "draw" } }), text).toEqual({ verdict: null, asked: false })
+      expect(await read(text, { messages: [drawn], says: { kind: "draw" } }), text).toEqual({ verdict: null, asked: false })
+    }
+    // Something made with one is for the picked model to say.
+    for (const text of ["usa el logo que te pasé en una tarjeta", "crea una tarjeta con mi logo", "ponle mi logo a la foto que te mandé ayer"]) {
+      expect(await read(text, { says: { kind: "draw" } }), text).toMatchObject({ verdict: { kind: "draw" }, asked: true })
+    }
   })
 
   it("decides by the words when the model does not answer", async () => {

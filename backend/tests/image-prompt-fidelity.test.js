@@ -181,6 +181,11 @@ test('Tier-2 open-vocabulary literal translator: upgrades rare Spanish nouns, pr
   assert.equal(fallback.source, 'offline-compiler');
   assert.match(fallback.englishScene, /vivid sky-blue dog \(#7DD3FC\)/);
 
+  // Half translated and with nothing to lock, it would only mislead: the person's own words are enough.
+  for (const prompt of ['una miniatura para youtube sobre recetas de ceviche', 'una casa sin techo junto al malecón', 'Créame una imagen de una coca cola de costado']) {
+    assert.equal((await compilePromptFidelitySpec(prompt)).clause, '', prompt);
+  }
+
   // Plain English prompt without surreal traits skips redundant scene spec.
   const nativeEn = await compilePromptFidelitySpec('a golden retriever running in a sunlit meadow');
   assert.equal(nativeEn.clause, '');

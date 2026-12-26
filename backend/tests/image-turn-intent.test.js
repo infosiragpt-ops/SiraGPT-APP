@@ -8,15 +8,15 @@ const { classifyImageRequest } = require('../src/services/agents/media-intent');
 const { resolveImageOperation } = require('../src/services/media/image-input-selection');
 const engine = require('../src/services/media/image-engine');
 const key = require('../src/services/media/image-background-key');
+const { readNewFormat, wholeRatio } = require('../src/services/media/picture-format');
 
 // The exact message from the report (typo included).
 const REPORTED = 'quiero que sea rectángulo par aportada de Facebook';
 
 test('the reported message keeps the picture and asks for a Facebook cover', () => {
   assert.equal(intent.continuesRecentImage(REPORTED), true);
-  const target = intent.detectAdaptationFrame(REPORTED);
-  assert.equal(target.frame, '16:9');
-  assert.deepEqual(target.canvas, { width: 820, height: 312 });
+  const { name, width, height } = readNewFormat(REPORTED);
+  assert.deepEqual([name, width, height], ['portada de Facebook', 1640, 624]);
   assert.equal(resolveImageOperation({ prompt: REPORTED, hasRecentImage: true, imageComposer: true }), 'edit');
   assert.equal(classifyImageRequest(REPORTED, { hasRecentImage: true }).operation, 'edit'); // chat with no tool
 });
@@ -51,11 +51,11 @@ test('a picture described by itself is new even next to another one', () => {
 });
 
 test('a rectangle is a format only when it describes the picture', () => {
-  assert.equal(intent.detectAdaptationFrame('hazlo rectangular').frame, '16:9');
-  assert.equal(intent.detectAdaptationFrame('para historia de instagram').frame, '9:16');
+  assert.equal(wholeRatio(readNewFormat('hazlo rectangular')), '16:9');
+  assert.equal(wholeRatio(readNewFormat('para historia de instagram')), '9:16');
   for (const prompt of ['pon un rectángulo rojo', 'dibuja un rectángulo alrededor del logo', 'cambia el color',
     'cambia esto a azul\n\nZona marcada por el usuario: desde la izquierda 10 %, desde arriba 10 %, ancho 40 %, alto 40 %.']) {
-    assert.equal(intent.detectAdaptationFrame(prompt), null, prompt);
+    assert.equal(readNewFormat(prompt), null, prompt);
   }
 });
 

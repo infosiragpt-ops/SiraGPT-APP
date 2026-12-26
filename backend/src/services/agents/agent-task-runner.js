@@ -4110,6 +4110,17 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         if (controller.signal.aborted || externalSignal?.aborted) throw contextErr;
         console.warn('[agent-task-runner] previous-turn context unavailable:', contextErr?.message || contextErr);
       }
+      // «Crea una presentación con mi logo»: the picture of an earlier chat.
+      const pictures = await require('../media/picture-memory').picturesForDocument({
+        prisma, userId: user.id, chatId, prompt: agentRunnerText, fileIds: files, signal: controller.signal,
+        everywhere: () => require('../memory/automatic').readAutomaticMemory(prisma, user.id, { disableMemory: task.disableMemory }),
+      }).catch((error) => { console.warn('[agent-task-runner] picture memory unavailable:', error?.code || error?.name); return []; });
+      if (pictures.length) {
+        agentRunnerFileIds = [...new Set([...(agentRunnerFileIds || []), ...pictures])];
+        stepIdCounter += 1;
+        emit({ type: 'step_start', id: `s${stepIdCounter}`, label: 'Usando tu imagen de otro chat', icon: 'search' });
+        emit({ type: 'step_done', id: `s${stepIdCounter}`, ok: true });
+      }
     };
     // One AgentRunner turn: the finished task when it delivered a verified
     // file, else null with `agentRunnerFailure` set (never throws, except on

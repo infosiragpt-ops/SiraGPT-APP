@@ -736,6 +736,12 @@ function GeneralSection() {
             { value: "fr", label: "Français" },
           ]}
         />
+        <SwitchRow
+          title="Corrector automático"
+          desc="Corrige la escritura mientras escribes un mensaje (español e inglés)"
+          checked={settings.autocorrect}
+          onChange={(v) => update({ autocorrect: v })}
+        />
         <SelectRow
           title="Formato de fecha"
           value={settings.dateFormat}

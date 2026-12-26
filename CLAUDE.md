@@ -2954,8 +2954,7 @@ Pedido de Jorge: «la transcripción nunca debe fallar… cualquier tipo de audi
 
 Reporte de Luis: «quiero que sea rectángulo par aportada de Facebook» tras una imagen creó un anuncio de autos ajeno y, al responder o usar el visor, devolvió dos veces el mismo cuadrado.
 - **Continuación o imagen nueva** (`backend/src/services/media/image-turn-intent.js`, puro): `continuesRecentImage` invierte el criterio del compositor de Imágenes (`resolveImageOperation({ imageComposer: true })`): con una imagen en el chat, el mensaje la EDITA salvo que describa otra («crea un logo de una cafetería», «un gato astronauta»). Los demás llamadores conservan el criterio anterior.
-- **Formato pedido**: `detectAdaptationFrame` lee «rectángulo» solo como formato (no «dibuja un rectángulo rojo»), portadas y banners; tolera «par aportada». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`. `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos. Portada de Facebook 820×312 y encabezado de X 1500×500 (`canvas`).
-- **Tamaños** (`image-engine.js` `openAIImageSizeFor`): `gpt-image-2+` recibe el tamaño exacto (múltiplos de 16, ≤ 3:1); antes 16:9 salía 3:2 y se recortaba cortando texto. `gpt-image-1*` sigue con tres tamaños; un proveedor sin tamaños libres entrega 16:9.
+- **Formato pedido**: ver «Imágenes en todos los formatos». El formato dicho gana al del origen por las tres vías (compositor, responder, visor) y en `edit_image`; `adaptationPrompt` pide recomponer el MISMO diseño con todos sus textos.
 - **Quitar fondo** (`image-background-key.js`): si la API rechaza `background: transparent` (400), el MISMO modelo pinta un fondo plano y el color se vuelve alfa aquí. Un resultado opaco nunca se entrega.
 - **Visor**: Tamaño con formato predefinido completa la imagen con IA (`reframe`); con píxeles exactos sigue local. «Portada de Facebook» en un clic. Anotar con texto edita lo marcado; sin texto guarda los trazos. Comentar → «Aplicar comentarios». El lightbox plano sigue (decisión del 2026-09-30) y suma «Editar».
 - **Chat sin herramienta** (`lib/chat/image-followup.ts`): un pedido claro de edición justo después de una respuesta con imagen va a esa imagen; lo demás sigue en el chat.
@@ -3063,6 +3062,89 @@ palabras solas.
   transparente (`media/image-cutout.js`).
 - Tests: `backend/tests/picture-instruction.test.js`, casos en `image-generation-workflow`, `image-reframe`,
   `image-cutout`, `image-directive`.
+
+### Imágenes en todos los formatos y con dirección de arte (added 2026-12-25)
+
+Luis: «le pedí en miniatura y no me dio, debería darme en todos los formatos que le pido» (llegó un cuadrado) y «que con
+las instrucciones nada más podamos generar imágenes muy buenas».
+- **Un lector para todos** (`media/picture-format.js`, puro; el navegador importa el mismo archivo): redes, papel con sus
+  píxeles a 300 ppp, medidas (px y cm), proporciones, «vertical», «en 4K», varios a la vez («historia, post y portada de
+  Facebook», «todos los formatos») y tipos de archivo. Un formato es `{ name, width, height, exact, dpi?, note?,
+  redesign? }`; `note` dice al modelo lo propio del lugar (la hora de YouTube tapa la esquina). «Ponle un banner atrás»
+  o «una chica con un afiche» son la escena, no el formato. Para un lugar nuevo, se añade una fila ahí y nada más.
+- **Lo que se entrega** (`media/picture-file.js`): los píxeles exactos del formato, con nombre propio, y además PDF, TIFF,
+  ICO o SVG cuando se piden. El SVG se traza de verdad (`@neplex/vectorizer`, MIT); `fileNote` pide un diseño de colores
+  planos. AI, EPS y PSD no se hacen aquí: va el que abren esos programas y el pie de la imagen lo dice.
+- **Cada proveedor recibe su forma más cercana** (`image-engine.js` `paintedShape`); si no puede pintar esa proporción,
+  `keepInside` le dice qué franja se entrega. Lo que sobra se recorta, nunca se aplasta.
+- **La ruta trabaja por lienzos** (`canvases` en `/generate-image`): uno por formato. De una imagen, cada formato sale de
+  ella; de cero, el primero es el diseño y los demás se hacen desde él. El mismo dibujo en otro archivo o tamaño
+  (`onlyConverts`) se hace aquí, sin modelo ni cobro.
+- **Dirección de arte** (`media/picture-prompt.js`): el modelo que eligió la persona escribe el encargo como lo haría un
+  estudio (tema, luz, cámara, materiales, textos), con la conversación y el documento de los que habla. Varias imágenes son
+  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`flawInPicture`)
+  y dibuja otra vez lo que salió mal, si queda tiempo. Sin respuesta, lo redactan las reglas de siempre.
+- **En el chat**: la tarjeta de carga ya tiene la forma y el nombre de cada formato, y la imagen ocupa ese mismo lugar.
+- Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
+  `image-generation-workflow` y `visual-media-tools`, `tests/lib/cloud-picture.test.ts`.
+
+### El chat recuerda las imágenes de la persona (added 2026-12-25)
+
+Luis: «sería como skill de imágenes o memoria, algo así». Funciona solo, sin botón ni ajuste nuevo: «ponle mi logo a la
+foto que te mandé ayer», «muéstrame las zapatillas que hicimos», «¿qué decía la pizarra del lunes?», «crea una
+presentación con mi logo».
+- **Leer** (`media/picture-recall.js`, puro; el navegador importa el mismo archivo): qué imágenes de antes nombra un
+  mensaje, hasta tres, y para qué es cada una: la que cambia, una parte (`part`) o el estilo (`look`). `show` es solo
+  volver a verlas; «busca la foto que te mandé y ponle un marco» es un cambio (`more`). «dame el afiche» puede ser uno por
+  hacer (`known: false`): lo decide el modelo elegido, que lee la conversación, y nunca sale uno de otro chat.
+- **Encontrar** (`media/picture-memory.js`): no se guarda nada aparte. Lo que se dijo donde se mandó o se dibujó, y las
+  fechas, dan hasta 10 candidatas; un modelo que ve dice cuál es. Sin él solo vale una coincidencia clara. Con la memoria
+  apagada en Ajustes busca solo en el chat abierto. Los días son los del reloj de la persona (`timeZone`).
+- **Usar**: en la respuesta (`picturesForAnswer`: evento SSE `answer_pictures`, y se guardan con ella), en la imagen
+  (`placeInPicture`, en `/generate-image`) y en el documento (`picturesForDocument`, en `/api/doc/generate` y en las
+  tareas). Un logo es material: la imagen se pinta a partir de él, nunca de una descripción. Si falta algo imprescindible
+  se pide adjuntarlo en vez de inventarlo.
+- La imagen propia de otro chat se puede seguir cambiando en este (`anyChat` en `image-source.js`): el dueño siempre se
+  comprueba.
+- Tests: `backend/tests/{picture-recall,picture-memory,picture-memory-http}.test.js`, casos en `image-generation-workflow`,
+  `media-request`, `picture-judge` y `document-chat-http`, y `e2e/chat-picture-editor.spec.ts`.
+
+### Acabado del chat: menú de la imagen, tablas, título y apertura (added 2026-12-25)
+
+Capturas de Luis en su iPhone: el menú de la imagen salía cortado y transparente, y el chat seguía llamándose «Hola».
+- **Menú de la imagen** (`components/chat/image-action-menu.tsx`): ventana en computadora y hoja inferior en el teléfono,
+  siempre opaca y dentro de la pantalla. La tarjeta de carga es una figura con pie, sin franjas.
+- **Opacidades** (`tailwind.config.js`): existe cada paso de 0 a 100. Antes `bg-white/72` y otras 111 clases no pintaban
+  nada; de ahí salían los menús transparentes.
+- **Tablas** (`AnswerTable` en `message-component.tsx`): hasta tres columnas caben en el teléfono; con más, se desliza y
+  lo dice.
+- **Título** (`backend/src/services/chat-title.js`, que también usa el navegador): un chat que empezó con un saludo toma
+  el nombre del primer pedido (`chatTitleAfter`, `titleFromFirstRequest`).
+- **Abrir un chat**: queda al final aunque sus imágenes carguen después, y un enlace `&message=` abre en ese mensaje.
+  Enfocar o agrandar el cuadro no mueve a quien lee más arriba.
+- Un documento (`type: 'document'`) nunca se trata como imagen. El nombre del modelo se escribe igual en la respuesta y
+  en el selector («GPT 6 Luna»).
+
+## Corrector de escritura en el cuadro de mensaje (added 2026-12-25)
+
+Pedido de Luis («corrector de escritura también automático», tras escribir «peor agrégale una Pepsi parada»): corrige la
+palabra recién terminada, como el teclado de un teléfono, en español e inglés y sin salir del navegador.
+- **Motor** (`lib/writing/correct.ts`, puro, ~0,2 ms por palabra): erratas de teclado, letras que suenan igual, acentos,
+  palabras pegadas y las que se confunden según lo que las rodea (pero/peor, esta/está, hecho/echo, your/you're). Cambia
+  solo lo que está claro. No toca nombres, enlaces, archivos, código, comillas, texto pegado, otro idioma, el voseo ni las
+  palabras que ya usa la conversación. Las reglas de cada confusión están en `misplaced`; los errores de siempre, en
+  `common-mistakes.ts`.
+- **En el cuadro** (`lib/writing/live-corrector.ts`): corrige al terminar la palabra, y la última al enviar. Lo dice en la
+  línea de abajo («Corregí «cuabdo» → «cuando» · Deshacer»). Deshacer, Retroceso justo después o Ctrl+Z devuelven lo
+  escrito, y esa palabra no se vuelve a corregir. Se apaga en Ajustes → General → «Corrector automático» (`autocorrect`).
+- **Diccionario** (`lib/writing/lexicon.bin`, 0,9 MB): se baja al tocar el cuadro, no con la página, y se carga por
+  partes para no frenar la escritura. Lo construye `scripts/writing/build-lexicon.mjs` con frases CC0 de Common Voice,
+  formas verbales y listas propias (`vocabulary.*.txt`, `accented-e.es.txt`: esas frases no traen ninguna «é»). Una
+  palabra que falte se añade a esas listas y se vuelve a construir.
+- **Medir** antes de cambiar umbrales: `node scripts/writing/measure.mjs <common-voice>/server/data` usa frases que el
+  motor no leyó. Hoy: un cambio indebido cada 200 a 4.000 palabras limpias (casi todos corrigen errores del propio
+  texto), 80 a 88 % de las erratas corregidas y 94 a 98 % de precisión.
+- Tests: `tests/lib/writing-corrector.test.ts` (115 frases reales) y `e2e/chat-writing-corrector.spec.ts`.
 
 ## Escribir sin demora en un chat largo (added 2026-12-24)
 

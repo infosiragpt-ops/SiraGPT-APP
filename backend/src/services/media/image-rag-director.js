@@ -73,7 +73,7 @@ function collapseSpaces(text) {
 
 // ── Idempotent Direction Stripping ────────────────────────────────────────
 
-const DIRECTION_HEAD_RE = /^(?:Reference continuity lock:\s*Depict the exact same subject[\s\S]*?or signature markings(?:;\s*mandatory active attributes:[^.]+)?\.(?:\s*Compose as a clean [0-9:]+ \([^)]+\) layout with balanced breathing room around the subject and zero unintended text or UI chrome\.)?\s*|Mandatory chromatic specification:\s*[^.]+\.\s*)/i;
+const DIRECTION_HEAD_RE = /^(?:Reference continuity lock:\s*Depict the exact same subject[\s\S]*?or signature markings(?:;\s*mandatory active attributes:[^.]+)?\.(?:\s*Compose as a clean (?:[0-9:]+ )?\([^)]+\) layout with balanced breathing room around the subject and zero unintended text or UI chrome\.)?\s*|Mandatory chromatic specification:\s*[^.]+\.\s*)/i;
 const INLINE_FIDELITY_RE = /\s*(?:Exact scene specification:|Exact edit target:)\s*[\s\S]*?(?=\s*(?:Image framing requirement:|Subject visual DNA \(keep consistent[^:]*\):|Mandatory visual state:|Reference visual attributes:|Series visual continuity:|Visual direction:|$))/i;
 const DIRECTION_TAIL_RE = /\s*(?:Subject visual DNA \(keep consistent[^:]*\):|Mandatory visual state:|Reference visual attributes:|Series visual continuity:|Visual direction:|\n\nReference visual attributes:|\n\nSeries visual continuity:|\n\nVisual direction:)[\s\S]*$/i;
 

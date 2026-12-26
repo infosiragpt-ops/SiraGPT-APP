@@ -424,7 +424,7 @@ function detectImageFollowupEdit(norm) {
   // «quiero que sea rectángulo para portada de Facebook», «hazlo horizontal»:
   // a format for the existing picture, with no new subject.
   if (!NEW_SUBJECT_CREATION_GUARD_RE.test(norm) && FOLLOWUP_FORMAT_LEAD_RE.test(norm)
-    && require('../media/image-turn-intent').detectAdaptationFrame(norm)) return true;
+    && require('../media/picture-format').readNewFormat(norm)) return true;
   const attribute = FOLLOWUP_ATTRIBUTE_RE.test(norm) || IMAGE_NOUNS.test(norm);
   if (EDIT_VERB.test(norm) && attribute) return true;
   if (FOLLOWUP_SAME_RE.test(norm)) return true;

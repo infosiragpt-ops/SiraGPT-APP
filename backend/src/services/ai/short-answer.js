@@ -18,22 +18,22 @@ const ABOUT_THE_MESSAGE = new Set([400, 413, 422]);
 const resting = new Map();
 
 /** The provider's own fields for «do not think about it». */
-function leastEffort(provider, model) {
+function leastEffort(provider, model, maxTokens = MAX_TOKENS) {
   // GPT-6 takes an effort of none only by name.
   if (/^openai$/i.test(provider) && toolsNeedEffortNone(model)) return { reasoning_effort: 'none' };
-  const at = (thinkingLevel) => resolveProviderEffortFields({ provider, model, thinkingLevel, thinkingLevelExplicit: true, maxTokens: MAX_TOKENS });
+  const at = (thinkingLevel) => resolveProviderEffortFields({ provider, model, thinkingLevel, thinkingLevelExplicit: true, maxTokens });
   const off = at('disabled');
   return Object.keys(off).length ? off : at('minimal');
 }
 
 /**
- * @param {{ client: object, provider: string, model: string, system: string, user: string|object[], timeoutMs?: number, signal?: AbortSignal }} request
- *   `user` can carry pictures, as the content parts of a message.
+ * @param {{ client: object, provider: string, model: string, system: string, user: string|object[], timeoutMs?: number, maxTokens?: number, temperature?: number, signal?: AbortSignal }} request
+ *   `user` can carry pictures, as the content parts of a message; `maxTokens` leaves room for a page of text.
  * @returns {Promise<string|null>} null when the model did not answer in time or could not
  */
-async function shortAnswer({ client, provider, model, system, user, timeoutMs = 6000, signal, now = Date.now }) {
-  // One that is slow to look at pictures still answers words at once.
-  const key = `${provider}:${model}${Array.isArray(user) ? ':pictures' : ''}`;
+async function shortAnswer({ client, provider, model, system, user, timeoutMs = 6000, maxTokens = MAX_TOKENS, temperature = 0, signal, now = Date.now }) {
+  // One that is slow to look at pictures or to write a page still says a word at once.
+  const key = `${provider}:${model}${Array.isArray(user) ? ':pictures' : ''}${maxTokens > MAX_TOKENS ? ':page' : ''}`;
   if (resting.get(key) > now() || signal?.aborted) return null;
   resting.delete(key);
   const deadline = AbortSignal.timeout(timeoutMs);
@@ -41,10 +41,10 @@ async function shortAnswer({ client, provider, model, system, user, timeoutMs = 
     const response = await client.chat.completions.create({
       model,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      temperature: 0,
+      temperature,
       stream: false,
-      [getProviderRuntimeProfile({ provider, modelId: model }).maxTokensField || 'max_tokens']: MAX_TOKENS,
-      ...leastEffort(provider, model),
+      [getProviderRuntimeProfile({ provider, modelId: model }).maxTokensField || 'max_tokens']: maxTokens,
+      ...leastEffort(provider, model, maxTokens),
     }, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline, maxRetries: 0 });
     const content = response?.choices?.[0]?.message?.content;
     return typeof content === 'string' && content.trim() ? content : null;
@@ -54,4 +54,22 @@ async function shortAnswer({ client, provider, model, system, user, timeoutMs = 
   }
 }
 
-module.exports = { shortAnswer, leastEffort, _resting: resting };
+/**
+ * Puts a question with pictures to a model that sees, when the one of the turn does not.
+ * @returns {((question: { system: string, user: object[], timeoutMs: number }) => Promise<string|null>)|null} null without one.
+ */
+function visionReader(signal) {
+  const eyes = require('../agent-runner').buildVisionLadderClient();
+  return eyes && (async ({ system, user, timeoutMs }) => {
+    const answer = await eyes.chat.completions.create({
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      temperature: 0,
+      max_tokens: MAX_TOKENS,
+    }, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)].filter(Boolean)) }, {
+      accept: (response) => Boolean(response?.choices?.[0]?.message?.content),
+    });
+    return answer?.choices?.[0]?.message?.content || null;
+  });
+}
+
+module.exports = { shortAnswer, leastEffort, visionReader, _resting: resting };

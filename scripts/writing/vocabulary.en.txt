@@ -1,0 +1,8 @@
+# What people write to an assistant. Own list; every word is common.
+hi hello hey thanks thank please okay ok yeah yep nope sorry welcome
+i'm i've i'll i'd you're you've you'll you'd he's she's it's we're we've we'll they're they've that's there's what's where's who's how's let's don't doesn't didn't won't wouldn't can't couldn't shouldn't isn't aren't wasn't weren't haven't hasn't hadn't ain't
+make create write draw design edit change remove add delete fix improve translate summarize explain show give find search compare calculate solve download upload share send convert resize crop rotate generate update schedule remind
+file files folder document documents spreadsheet spreadsheets presentation slides slide template report reports summary essay thesis resume cover letter email emails invoice budget chart charts graph graphs table tables image images picture pictures photo photos logo logos icon icons thumbnail thumbnails banner banners poster posters flyer flyers sticker stickers background backgrounds video videos audio song songs podcast transcript subtitles
+app apps website websites landing page pages button buttons login password username browser phone laptop screen keyboard software code bug bugs database server api frontend backend dashboard javascript typescript python react
+today tomorrow yesterday morning tonight week weekend month monday tuesday wednesday thursday friday saturday sunday january february march april june july august september october november december
+really actually probably definitely maybe basically literally pretty awesome great perfect nice cool amazing beautiful professional modern minimalist colorful bright dark

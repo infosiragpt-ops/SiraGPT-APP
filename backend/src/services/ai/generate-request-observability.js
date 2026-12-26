@@ -245,6 +245,7 @@ const ALLOWED_EVENTS = new Set([
   'persistence.retry_crashed',
   'persistence.retry_scheduled',
   'persistence.started',
+  'pictures.memory_failed',
   'preferences.organization_lookup_failed',
   'profile.inference_applied',
   'profile.load_failed',

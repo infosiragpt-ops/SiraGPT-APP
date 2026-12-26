@@ -12,17 +12,39 @@ const messages = [
 const nothingSent = { messages, imageIds: [], fileIds: [] }
 
 describe("the picture that a message asks for", () => {
-  it("sends the words; the format, amount and quality in them only shape its card", () => {
-    const picture = pictureFor("genera 3 fotos de un bosque en 4k, formato vertical", { kind: "draw" }, nothingSent)
-    expect(picture).toMatchObject({ aspectRatio: "9:16", imageCount: 3, sourceUrl: undefined })
+  it("sends the words; the format and the amount in them only shape its card", () => {
+    const picture = pictureFor("genera 3 fotos de un bosque, formato vertical", { kind: "draw" }, nothingSent)
+    expect(picture).toMatchObject({ aspectRatio: "3:4", imageCount: 3, sourceUrl: undefined })
     // The server reads the format and the amount from the words.
-    expect(picture.request).toEqual({ prompt: "genera 3 fotos de un bosque en 4k, formato vertical", operation: "generate", quality: "4K" })
+    expect(picture.request).toEqual({ prompt: "genera 3 fotos de un bosque, formato vertical", operation: "generate" })
+    expect(pictureCard("dame 12 imágenes de gatos").imageCount).toBe(5) // what the server makes at once
+  })
+
+  // Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos los formatos que le pido».
+  it("has the shape and the name of the format that the words ask for", () => {
+    const asked = pictureFor("Está perfecto esta última ahora quiero que sea una miniatura para youtube", { kind: "edit", pictureId: "drawn" }, nothingSent)
+    expect(asked).toMatchObject({ aspectRatio: "1280:720", label: "miniatura de YouTube · 1280 × 720", imageCount: 1, sourceUrl: expect.stringMatching(/drawn\.png$/) })
+
+    const several = pictureFor("dámela en historia de Instagram y portada de Facebook", { kind: "edit", pictureId: "drawn" }, nothingSent)
+    expect(several).toMatchObject({ imageCount: 2, formats: [
+      { aspectRatio: "1080:1920", label: "historia de Instagram · 1080 × 1920" },
+      { aspectRatio: "1640:624", label: "portada de Facebook · 1640 × 624" },
+    ] })
+    // A marked zone changes only what is inside it.
+    const selection = { x: 1, y: 1, width: 20, height: 20 }
+    expect(pictureCard("pon aquí un banner para YouTube", { target: { fileId: "photo", operation: "edit", selection }, source: { id: "photo", url: "/photo.png", name: "photo", width: 1200, height: 800 } }))
+      .toMatchObject({ aspectRatio: "1200:800", imageCount: 1 })
   })
 
   it("changes the picture in view, the one replied to or the one sent, in its own format", () => {
     const inView = pictureFor("ponle un sombrero", { kind: "edit", pictureId: "drawn" }, nothingSent)
     expect(inView).toMatchObject({ aspectRatio: "16:9", sourceUrl: expect.stringMatching(/drawn\.png$/) })
     expect(inView.request).toEqual({ prompt: "ponle un sombrero", fileId: "drawn", operation: "edit", replyToImage: true })
+
+    // «mejora la foto que te mandé ayer», in a new chat: the server finds it.
+    const before = pictureFor("mejora la foto que te mandé ayer", { kind: "edit", pictureId: null }, nothingSent)
+    expect(before.request).toEqual({ prompt: "mejora la foto que te mandé ayer", operation: "edit" })
+    expect(before.sourceUrl).toBeUndefined()
 
     const replied = { fileId: "photo", operation: "edit" as const, replyToImage: true, aspectRatio: "3:2" }
     expect(pictureFor("más clara", { kind: "edit", pictureId: "drawn" }, { ...nothingSent, replied })).toMatchObject({

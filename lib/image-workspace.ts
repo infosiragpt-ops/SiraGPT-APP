@@ -63,7 +63,8 @@ export function imageAssetsFromMessages(messages: any[], chatId?: string): Works
     try { if (typeof files === 'string') files = JSON.parse(files) } catch { files = [] }
     if (!Array.isArray(files)) continue
     for (const file of files) {
-      if (!file || file.deletedAt || !(file.type === 'image' || /^image\//.test(file.mimeType || file.mime || file.type || ''))) continue
+      // The PDF or the SVG of a picture is a file, not another picture.
+      if (!file || file.deletedAt || file.type === 'document' || !(file.type === 'image' || /^image\//.test(file.mimeType || file.mime || file.type || ''))) continue
       const asset = imageAssetFromFile(file, message.chatId || chatId, message.id)
       if (!asset.url || seen.has(asset.id)) continue
       seen.add(asset.id)

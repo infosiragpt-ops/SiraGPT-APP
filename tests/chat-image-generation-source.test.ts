@@ -29,7 +29,7 @@ describe("chat image generation resilience source contract", () => {
     )
     assert.match(
       aiRoute,
-      /const\s+imageUrl\s*=\s*publicUploadUrl\(`\/uploads\/images\/\$\{filename\}`\)/,
+      /url:\s*publicUploadUrl\(`\/uploads\/images\/\$\{filename\}`\)/,
       "generated image messages should not bake stale localhost BASE_URL values into chat files"
     )
     assert.doesNotMatch(

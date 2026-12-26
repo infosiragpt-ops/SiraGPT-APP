@@ -66,7 +66,7 @@ function sameModelId(a?: string | null, b?: string | null): boolean {
 
 function titleCaseModelToken(token: string): string {
   if (/^\d/.test(token)) return token
-  if (/^(gpt|okr|tts|stt|llm)$/i.test(token)) return token.toUpperCase()
+  if (/^(gpt|okr|tts|stt|llm|oss|glm)$/i.test(token)) return token.toUpperCase()
   return token.charAt(0).toUpperCase() + token.slice(1)
 }
 

@@ -19,15 +19,18 @@
  *   - gpt-image-1* only accepts sizes 1024x1024|1536x1024|1024x1536 and
  *     quality auto|high|medium|low; it REJECTS response_format.
  *   - dall-e-* needs response_format:'b64_json' and the legacy sizes.
- *   - Google's OpenAI-compatible images endpoint REJECTS response_format.
+ *   - Google is called with its own SDK: its OpenAI-compatible endpoint only
+ *     paints squares.
  *   - OpenRouter generates images via chat.completions with
  *     modalities:['image','text'] and its original model id.
  *   - fal.ai uses its own SDK with an image_size enum.
- *   - xAI images.generate supports model/prompt/n/response_format only.
+ *   - Grok 2 Image supports model/prompt/n/response_format only.
  *
  * All network clients are lazy-required and injectable (see _internal
  * seams) so unit tests run fully offline.
  */
+
+const { nearestRatio } = require('./picture-format');
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.IMAGE_GEN_TIMEOUT_MS) || 120_000;
 
@@ -123,12 +126,6 @@ function normalizeAspectRatio(value) {
   return '1:1';
 }
 
-function ratioOrientation(ratio) {
-  const [w, h] = String(ratio).split(':').map((n) => Number.parseFloat(n));
-  if (!Number.isFinite(w) || !Number.isFinite(h) || w === h) return 'square';
-  return w > h ? 'wide' : 'portrait';
-}
-
 // Accepts the app's '512px'|'1K'|'2K'|'4K' tokens AND the agent tool's
 // 'standard'|'hd' tokens; normalizes to the app token space.
 function normalizeQuality(value) {
@@ -141,12 +138,12 @@ function normalizeQuality(value) {
   return '2K';
 }
 
-function gptImageSizeFor(ratio) {
-  const o = ratioOrientation(ratio);
-  if (o === 'wide') return '1536x1024';
-  if (o === 'portrait') return '1024x1536';
-  return '1024x1024';
-}
+// The models that know three sizes paint the one nearest to the canvas.
+const GPT_IMAGE_1_SIZES = { '1:1': '1024x1024', '2:3': '1024x1536', '3:2': '1536x1024' };
+const DALL_E_SIZES = { '1:1': '1024x1024', '4:7': '1024x1792', '7:4': '1792x1024' };
+const nearestSize = (sizes, ratio, canvas) => sizes[nearestRatio(canvasOf(ratio, canvas), Object.keys(sizes))];
+const gptImageSizeFor = (ratio, canvas) => nearestSize(GPT_IMAGE_1_SIZES, ratio, canvas);
+const dallESizeFor = (ratio, canvas) => nearestSize(DALL_E_SIZES, ratio, canvas);
 
 // gpt-image-2 and later take any size with edges in multiples of 16, up to
 // 3840 px and 3:1, between 655,360 and 8,294,400 px. Older gpt-image models
@@ -154,11 +151,13 @@ function gptImageSizeFor(ratio) {
 // through its own text.
 const FLEXIBLE_GPT_IMAGE_RE = /^gpt-image-[2-9]/i;
 const FLEXIBLE_AREA = 1536 * 1024;
+const LARGEST_AREA = 2560 * 1440; // «en 4K»: above it OpenAI calls the size experimental
 
-function flexibleGptImageSize(width, height) {
+function flexibleGptImageSize(width, height, quality) {
+  const area = quality === '4K' ? LARGEST_AREA : FLEXIBLE_AREA;
   const ratio = Math.min(3, Math.max(1 / 3, width / height));
-  if (Math.abs(Math.log(ratio)) < 0.03) return '1024x1024';
-  const ideal = Math.sqrt(FLEXIBLE_AREA * ratio);
+  if (Math.abs(Math.log(ratio)) < 0.03) return quality === '4K' ? '1920x1920' : '1024x1024';
+  const ideal = Math.sqrt(area * ratio);
   let best = null;
   // Within ±8% of the target area, the size whose ratio is most exact.
   for (let w = Math.ceil((ideal * 0.92) / 16) * 16; w <= ideal * 1.08; w += 16) {
@@ -171,12 +170,12 @@ function flexibleGptImageSize(width, height) {
 }
 
 /** Output size for this model: the exact canvas when it can paint it. */
-function openAIImageSizeFor(model, ratio, canvas) {
-  if (!FLEXIBLE_GPT_IMAGE_RE.test(String(model || ''))) return ratio ? gptImageSizeFor(ratio) : 'auto';
-  if (canvas && canvas.width > 0 && canvas.height > 0) return flexibleGptImageSize(canvas.width, canvas.height);
+function openAIImageSizeFor(model, ratio, canvas, quality) {
+  if (!FLEXIBLE_GPT_IMAGE_RE.test(String(model || ''))) return ratio || canvas ? gptImageSizeFor(ratio, canvas) : 'auto';
+  if (canvas && canvas.width > 0 && canvas.height > 0) return flexibleGptImageSize(canvas.width, canvas.height, quality);
   if (!ratio) return 'auto';
   const [w, h] = ratio.split(':').map(Number);
-  return flexibleGptImageSize(w, h);
+  return flexibleGptImageSize(w, h, quality);
 }
 
 function gptImageQualityFor(quality) {
@@ -187,13 +186,6 @@ function gptImageQualityFor(quality) {
     case '4K': return 'high';
     default: return 'auto';
   }
-}
-
-function dallESizeFor(ratio) {
-  const o = ratioOrientation(ratio);
-  if (o === 'wide') return '1792x1024';
-  if (o === 'portrait') return '1024x1792';
-  return '1024x1024';
 }
 
 function dallEQualityFor(quality) {
@@ -213,8 +205,65 @@ function falImageSizeFor(ratio) {
   }
 }
 
+// ── The shapes each model paints ──────────────────────────────────────────
+// From the providers' own SDKs. A canvas outside its list is painted at the
+// nearest shape and finished afterwards (picture-file.js).
+const BASIC_RATIOS = ['1:1', '3:4', '4:3', '9:16', '16:9'];
+const GEMINI_RATIOS = [...BASIC_RATIOS, '2:3', '3:2', '4:5', '5:4', '21:9'];
+const STRIP_RATIOS = [...GEMINI_RATIOS, '1:4', '4:1', '1:8', '8:1'];
+const GROK_RATIOS = [...BASIC_RATIOS, '2:3', '3:2', '1:2', '2:1', '9:19.5', '19.5:9', '9:20', '20:9'];
+
+const FLUX_RE = /^fal-ai\/flux(?:-pro)?\/(?:v1\.1|schnell|dev|krea)$/;
+
+/** Null for a model that takes any size. */
+function ratiosOf(provider, model) {
+  const name = String(model || '').toLowerCase();
+  if (provider === 'openai') return FLEXIBLE_GPT_IMAGE_RE.test(name) ? null : Object.keys(/^dall-e/.test(name) ? DALL_E_SIZES : GPT_IMAGE_1_SIZES);
+  if (provider === 'xai') return /imagine/.test(name) ? GROK_RATIOS : ['4:3'];
+  if (provider === 'fal') return FLUX_RE.test(name) ? null : BASIC_RATIOS;
+  if (/imagen/.test(name)) return BASIC_RATIOS;
+  return /gemini-3\.1-flash/.test(name) ? STRIP_RATIOS : GEMINI_RATIOS;
+}
+
+const paintedRatio = (provider, model, canvas) => nearestRatio(canvas, ratiosOf(provider, model) || undefined);
+
+/**
+ * The proportions of what the model will paint for this canvas.
+ * @returns {{ width: number, height: number }}
+ */
+function paintedShape({ provider, model, canvas }) {
+  const named = String(provider || '').trim().toLowerCase();
+  const route = PROVIDERS.includes(named) ? { provider: named, model } : resolveImageModelRoute(model) || {};
+  const ratios = ratiosOf(route.provider, route.model);
+  if (ratios) {
+    const [width, height] = nearestRatio(canvas, ratios).split(':').map(Number);
+    return { width, height };
+  }
+  const widest = 3;
+  const shape = canvas.width / canvas.height;
+  if (shape > widest) return { width: widest, height: 1 };
+  return shape < 1 / widest ? { width: 1, height: widest } : { width: canvas.width, height: canvas.height };
+}
+
+const canvasOf = (ratio, canvas) => {
+  if (canvas && canvas.width > 0 && canvas.height > 0) return canvas;
+  const [width, height] = ratio.split(':').map(Number);
+  return { width, height };
+};
+
+/** FLUX takes any size up to about one megapixel, in steps of 32. */
+function falSizeFor(model, canvas) {
+  const ratio = nearestRatio(canvas, BASIC_RATIOS);
+  const [w, h] = ratio.split(':').map(Number);
+  if (ratiosOf('fal', String(model).toLowerCase()) || Math.abs(Math.log(canvas.width / canvas.height / (w / h))) < 0.02) return falImageSizeFor(ratio);
+  const shape = Math.min(3, Math.max(1 / 3, canvas.width / canvas.height));
+  const width = Math.min(1440, Math.round(Math.sqrt(1024 * 1024 * shape) / 32) * 32);
+  return { width, height: Math.min(1440, Math.round(width / shape / 32) * 32) };
+}
+
 function openRouterImageSizeFor(quality) {
-  return quality === '2K' || quality === '4K' ? '2K' : '1K';
+  if (quality === '4K') return '4K';
+  return quality === '2K' ? '2K' : '1K';
 }
 
 function stripImageDataUrl(value) {
@@ -331,8 +380,8 @@ async function generateWithOpenAI({ model, prompt, ratio, quality, n, signal, ti
   const useModel = model || DEFAULT_MODEL_BY_PROVIDER.openai;
   const isGptImage = /^(gpt-image|chatgpt-image)/.test(useModel.toLowerCase());
   const payload = isGptImage
-    ? { model: useModel, prompt, n, size: openAIImageSizeFor(useModel, ratio, canvas), quality: gptImageQualityFor(quality) }
-    : { model: useModel, prompt, n, size: dallESizeFor(ratio), quality: dallEQualityFor(quality), response_format: 'b64_json' };
+    ? { model: useModel, prompt, n, size: openAIImageSizeFor(useModel, ratio, canvas, quality), quality: gptImageQualityFor(quality) }
+    : { model: useModel, prompt, n, size: dallESizeFor(ratio, canvas), quality: dallEQualityFor(quality), response_format: 'b64_json' };
   const call = (body, label = `openai:${useModel}`) => withTimeout(
     client.images.generate(body, { signal, timeout: timeoutMs }),
     timeoutMs,
@@ -353,21 +402,38 @@ async function generateWithOpenAI({ model, prompt, ratio, quality, n, signal, ti
   return imageResponseDataToBase64s(response?.data || [], signal);
 }
 
-async function generateWithGemini({ model, prompt, n, signal, timeoutMs }) {
-  const client = createOpenAIClient({
-    apiKey: providerApiKey('gemini'),
-    baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-  });
+// Google's OpenAI-compatible endpoint only paints squares: a 16:9 request lost
+// almost half of its picture to the crop. Its own API paints the shape.
+async function generateWithGemini({ model, prompt, ratio, canvas, quality, n, signal, timeoutMs }) {
+  const ai = createGoogleGenAIClient();
   const useModel = model || DEFAULT_MODEL_BY_PROVIDER.gemini;
-  // Google's OpenAI-compatible endpoint returns b64_json by default and
-  // rejects the response_format parameter.
+  const aspectRatio = paintedRatio('gemini', useModel, canvasOf(ratio, canvas));
+  const large = quality === '2K' || quality === '4K';
+  if (/^imagen/i.test(useModel)) {
+    const response = await withTimeout(
+      ai.models.generateImages({ model: useModel, prompt, config: {
+        numberOfImages: Math.min(n, 4), aspectRatio, abortSignal: signal,
+        ...(large && !/fast|imagen-3/i.test(useModel) ? { imageSize: '2K' } : {}),
+      } }),
+      timeoutMs,
+      `gemini:${useModel}`
+    );
+    return (response?.generatedImages || []).map(({ image }) => image?.imageBytes).filter(Boolean);
+  }
   const response = await withTimeout(
-    client.images.generate({ model: useModel, prompt, n, size: '1024x1024' }, { signal }),
+    ai.models.generateContent({ model: useModel, contents: [{ text: prompt }], config: {
+      abortSignal: signal, responseModalities: ['TEXT', 'IMAGE'],
+      imageConfig: { aspectRatio, ...geminiSize(useModel, quality) },
+    } }),
     timeoutMs,
     `gemini:${useModel}`
   );
-  return (response?.data || []).map((d) => d.b64_json || stripImageDataUrl(d.url)).filter(Boolean);
+  return geminiPictures(response);
 }
+
+// Gemini 2.5 has a single size.
+const geminiSize = (model, quality) => (/^gemini-2\./.test(model) || !quality ? {} : { imageSize: quality === '512px' ? '1K' : quality });
+const geminiPictures = (response) => (response?.candidates?.[0]?.content?.parts || []).map((part) => part.inlineData?.data).filter(Boolean);
 
 function extractOpenRouterImageBase64s(response) {
   const message = response?.choices?.[0]?.message || {};
@@ -388,7 +454,7 @@ function extractOpenRouterImageBase64s(response) {
   return candidates.map(stripImageDataUrl).filter(Boolean);
 }
 
-async function generateWithOpenRouter({ model, prompt, ratio, quality, n, signal, timeoutMs }) {
+async function generateWithOpenRouter({ model, prompt, ratio, canvas, quality, n, signal, timeoutMs }) {
   const client = createOpenAIClient({
     apiKey: providerApiKey('openrouter'),
     baseURL: 'https://openrouter.ai/api/v1',
@@ -404,7 +470,7 @@ async function generateWithOpenRouter({ model, prompt, ratio, quality, n, signal
         model: useModel,
         messages: [{ role: 'user', content: prompt }],
         modalities: ['image', 'text'],
-        image_config: { aspect_ratio: ratio, image_size: openRouterImageSizeFor(quality) },
+        image_config: { aspect_ratio: paintedRatio('openrouter', useModel, canvasOf(ratio, canvas)), image_size: openRouterImageSizeFor(quality) },
         stream: false,
       }, { signal }),
       timeoutMs,
@@ -418,12 +484,12 @@ async function generateWithOpenRouter({ model, prompt, ratio, quality, n, signal
   return callOnce(model || DEFAULT_MODEL_BY_PROVIDER.openrouter);
 }
 
-async function generateWithFal({ model, prompt, ratio, n, signal, timeoutMs }) {
+async function generateWithFal({ model, prompt, ratio, canvas, n, signal, timeoutMs }) {
   const fal = createFalClient();
   const endpoint = String(model || DEFAULT_MODEL_BY_PROVIDER.fal).trim() || DEFAULT_MODEL_BY_PROVIDER.fal;
   const result = await withTimeout(
     fal.subscribe(endpoint, {
-      input: { prompt, image_size: falImageSizeFor(ratio), num_images: Math.min(n, 4) },
+      input: { prompt, image_size: falSizeFor(endpoint, canvasOf(ratio, canvas)), num_images: Math.min(n, 4) },
       logs: false,
     }),
     timeoutMs,
@@ -447,13 +513,14 @@ async function generateWithFal({ model, prompt, ratio, n, signal, timeoutMs }) {
   return b64s;
 }
 
-async function generateWithXai({ model, prompt, n, signal, timeoutMs }) {
+async function generateWithXai({ model, prompt, ratio, canvas, quality, n, signal, timeoutMs }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('xai'), baseURL: 'https://api.x.ai/v1' });
   const useModel = model || DEFAULT_MODEL_BY_PROVIDER.xai;
-  // xAI's images endpoint accepts model/prompt/n/response_format only —
-  // no size/quality parameters.
+  // Grok 2 Image takes no shape or size; Grok Imagine does.
+  const shape = /imagine/i.test(useModel)
+    ? { aspect_ratio: paintedRatio('xai', useModel, canvasOf(ratio, canvas)), resolution: quality === '2K' || quality === '4K' ? '2k' : '1k' } : {};
   const response = await withTimeout(
-    client.images.generate({ model: useModel, prompt, n, response_format: 'b64_json' }, { signal }),
+    client.images.generate({ model: useModel, prompt, n, response_format: 'b64_json', ...shape }, { signal }),
     timeoutMs,
     `xai:${useModel}`
   );
@@ -469,8 +536,8 @@ const GENERATORS = {
 };
 
 // Max images per request — matches the app picker (1..5) and the
-// /generate-image route validation. Providers that reject batch sizes fall
-// back to sequential single-image calls (see attemptProviderImages).
+// /generate-image route validation. Providers that reject batch sizes make
+// them one per call, at the same time (see attemptProviderImages).
 const MAX_IMAGES_PER_REQUEST = 5;
 
 function isQuotaOrAuthError(err) {
@@ -481,8 +548,8 @@ function isQuotaOrAuthError(err) {
 }
 
 /**
- * True when a provider rejected the BATCH size (not the prompt itself), so a
- * sequential single-image retry on the SAME provider is worth attempting.
+ * True when a provider rejected the BATCH size (not the prompt itself), so
+ * asking the SAME provider for one image per call is worth attempting.
  * Never true for quota/auth/moderation failures — those must fail over (or
  * fail), never multiply into N doomed calls.
  */
@@ -497,11 +564,11 @@ function isBatchSizeError(err) {
 }
 
 /**
- * Call one provider asking for n images, filling up to n with sequential
- * single-image calls on the SAME provider when the provider returns fewer
- * (e.g. OpenRouter yields one image per chat completion, fal caps
- * num_images at 4). Providers that reject the batch size outright (gpt-image
- * models that only allow n=1) are retried as n sequential singles.
+ * Call one provider asking for n images, filling up to n with single-image
+ * calls on the SAME provider, at the same time, when the provider returns
+ * fewer (e.g. OpenRouter yields one image per chat completion, fal caps
+ * num_images at 4) or rejects the batch size outright (gpt-image models that
+ * only allow n=1).
  * Throws the original error when nothing usable comes back.
  */
 async function attemptProviderImages(provider, { model, prompt, ratio, quality, n, signal, timeoutMs, canvas }) {
@@ -509,34 +576,20 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
     model, prompt, ratio, quality, n: count,
     signal, timeoutMs, canvas,
   });
+  let made = [];
   try {
-    const first = await callOnce(n);
-    if (first && first.length >= n) return first.slice(0, n);
-    if (first && first.length >= 1) {
-      const acc = [...first];
-      for (let i = acc.length; i < n; i += 1) {
-        if (signal && signal.aborted) throw signal.reason || new Error('aborted');
-        const more = await callOnce(1);
-        if (more && more.length) acc.push(more[0]);
-        else break;
-      }
-      if (acc.length) return acc.slice(0, n);
-    }
-    throw new Error('provider returned no image data');
+    made = (await callOnce(n)) || [];
+    if (!made.length) throw new Error('provider returned no image data');
   } catch (err) {
-    if (signal && signal.aborted) throw err;
-    if (n > 1 && isBatchSizeError(err)) {
-      const acc = [];
-      for (let i = 0; i < n; i += 1) {
-        if (signal && signal.aborted) throw signal.reason || new Error('aborted');
-        const more = await callOnce(1);
-        if (more && more.length) acc.push(more[0]);
-        else throw err;
-      }
-      return acc.slice(0, n);
-    }
-    throw err;
+    if (signal?.aborted || n === 1 || !isBatchSizeError(err)) throw err;
   }
+  if (made.length >= n) return made.slice(0, n);
+  // This provider makes one picture each time: the missing ones, all at once.
+  const singles = await Promise.allSettled(Array.from({ length: n - made.length }, () => callOnce(1)));
+  if (signal?.aborted) throw signal.reason || new Error('aborted');
+  made.push(...singles.map(({ value }) => value?.[0]).filter(Boolean));
+  if (!made.length) throw singles[0].reason || new Error('provider returned no image data');
+  return made;
 }
 
 // ── Public: generateImage ─────────────────────────────────────────────────
@@ -597,8 +650,6 @@ async function generateImage(spec = {}) {
     const model = step.model || DEFAULT_MODEL_BY_PROVIDER[step.provider];
     const attemptSignal = createAttemptSignal(spec.signal, timeoutMs, `${step.provider}:${model}`);
     try {
-      // Single call when possible; sequential singles on the same provider
-      // when it rejects the batch size or returns fewer images.
       const b64s = await attemptProviderImages(step.provider, {
         model, prompt, ratio, quality, n, canvas: spec.canvas,
         signal: attemptSignal.signal, timeoutMs,
@@ -628,7 +679,7 @@ async function generateImage(spec = {}) {
 
 // ── Edit adapters ─────────────────────────────────────────────────────────
 
-async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceImages = [], timeoutMs, signal, aspectRatio, quality }) {
+async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceImages = [], timeoutMs, signal, aspectRatio, quality, canvas }) {
   const ai = createGoogleGenAIClient();
   const useModel = model || EDIT_MODEL_BY_PROVIDER.gemini;
   const response = await withTimeout(
@@ -637,8 +688,8 @@ async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceI
       config: {
         abortSignal: signal, responseModalities: ['TEXT', 'IMAGE'],
         imageConfig: {
-          ...(aspectRatio ? { aspectRatio: normalizeAspectRatio(aspectRatio) } : {}),
-          ...(!/^gemini-2\./.test(useModel) && quality ? { imageSize: normalizeQuality(quality) === '512px' ? '1K' : normalizeQuality(quality) } : {}),
+          ...(aspectRatio || canvas ? { aspectRatio: paintedRatio('gemini', useModel, canvasOf(normalizeAspectRatio(aspectRatio), canvas)) } : {}),
+          ...geminiSize(useModel, quality && normalizeQuality(quality)),
         },
       },
       contents: [
@@ -650,11 +701,9 @@ async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceI
     timeoutMs,
     `gemini-edit:${useModel}`
   );
-  const parts = response?.candidates?.[0]?.content?.parts || [];
-  for (const part of parts) {
-    if (part.inlineData && part.inlineData.data) return [part.inlineData.data];
-  }
-  throw new Error('Gemini no devolvió una imagen editada.');
+  const [picture] = geminiPictures(response);
+  if (!picture) throw new Error('Gemini no devolvió una imagen editada.');
+  return [picture];
 }
 
 async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, n = 1, maskBuffer, background, canvas }) {
@@ -673,7 +722,7 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
   } catch { /* unit tests and runtimes without File still pass a Buffer */ }
   const useModel = model || EDIT_MODEL_BY_PROVIDER.openai;
   // 'auto' keeps the source frame; a fixed 1024x1024 squared every 16:9 / 3:4 edit.
-  const size = openAIImageSizeFor(useModel, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas);
+  const size = openAIImageSizeFor(useModel, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas, quality && normalizeQuality(quality));
   const request = (extra = {}) => withTimeout(
     client.images.edit({
       image: referenceFiles.length ? [imageFile, ...referenceFiles] : imageFile,
@@ -718,7 +767,7 @@ function editedImages(response) {
   return images;
 }
 
-async function editWithOpenRouter({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality }) {
+async function editWithOpenRouter({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, canvas }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('openrouter'), baseURL: 'https://openrouter.ai/api/v1' });
   const response = await withTimeout(client.chat.completions.create({
     model,
@@ -729,7 +778,7 @@ async function editWithOpenRouter({ model, prompt, imageBuffer, mimeType, refere
     ] }],
     modalities: ['image', 'text'], stream: false,
     image_config: {
-      ...(aspectRatio ? { aspect_ratio: normalizeAspectRatio(aspectRatio) } : {}),
+      ...(aspectRatio || canvas ? { aspect_ratio: paintedRatio('openrouter', model, canvasOf(normalizeAspectRatio(aspectRatio), canvas)) } : {}),
       ...(quality ? { image_size: openRouterImageSizeFor(normalizeQuality(quality)) } : {}),
     },
   }, { signal }), timeoutMs, 'image-edit');
@@ -874,6 +923,7 @@ module.exports = {
   generateImage: instrumentImageEngine('image', generateImage),
   editImage: instrumentImageEngine('image-edit', editImage),
   canEditImage,
+  paintedShape,
   resolveImageModelRoute,
   listConfiguredProviders,
   isProviderConfigured,
@@ -889,6 +939,7 @@ module.exports = {
     dallESizeFor,
     dallEQualityFor,
     falImageSizeFor,
+    falSizeFor,
     openRouterImageSizeFor,
     stripImageDataUrl,
     extractOpenRouterImageBase64s,

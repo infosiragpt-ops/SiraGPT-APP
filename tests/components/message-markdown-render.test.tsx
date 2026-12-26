@@ -51,6 +51,20 @@ describe("MessageComponent markdown rendering", () => {
     expect(cells[1]?.style.textAlign).toBe("right")
   })
 
+  it("fits a small table on the phone and says a wide one scrolls", () => {
+    const table = (columns: number) => [
+      `|${" Título |".repeat(columns)}`, `|${"---|".repeat(columns)}`, `|${" 10 |".repeat(columns)}`, "",
+    ].join("\n")
+    for (const [columns, scrolls] of [[2, false], [3, false], [4, true]] as const) {
+      for (const streaming of [false, true]) {
+        const { container, queryByText, unmount } = render(renderMessage({ content: table(columns) }, streaming))
+        expect(Boolean(container.querySelector("table")!.style.minWidth), `${columns} columns`).toBe(scrolls)
+        expect(Boolean(queryByText("Desliza para ver la tabla completa")), `${columns} columns`).toBe(scrolls)
+        unmount()
+      }
+    }
+  })
+
   it("does not remount already-rendered markdown while the answer streams", () => {
     const { container, rerender } = render(renderMessage({ content: "Primer párrafo.\n\nSegundo" }, true))
     const first = Array.from(container.querySelectorAll("p")).find((p) => p.textContent === "Primer párrafo.")

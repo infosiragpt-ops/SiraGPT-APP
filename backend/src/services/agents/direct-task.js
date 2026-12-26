@@ -208,13 +208,13 @@ async function closeDirectTasks({ graceMs = 3000 } = {}) {
 
 /** A chat still without a name takes it from its first request, and moves to the top of the list. */
 async function nameChat({ userId, chatId, prompt, files = [] }) {
-  const { deriveChatTitleFromPrompt, shouldUpgradePersistedChatTitle } = require('../chat-title');
+  const { chatTitleAfter } = require('../chat-title');
   const db = database();
   const chat = await db.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
   if (!chat) return;
   await db.chat.update({ where: { id: chatId }, data: {
     updatedAt: new Date(),
-    title: shouldUpgradePersistedChatTitle(chat.title) ? deriveChatTitleFromPrompt(prompt, files) : chat.title,
+    title: chatTitleAfter(chat.title, prompt, files),
   } });
 }
 
