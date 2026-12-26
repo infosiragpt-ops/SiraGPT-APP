@@ -55,7 +55,7 @@ function conversation() {
     add,
     /** What the chat does with a message: reads it with the conversation and gives it to the engine. */
     async say(prompt, steps = []) {
-      script = steps;
+      script = [...steps];
       asked.length = 0;
       const documentTurn = await readDocumentTurn({ prisma, ...ME, prompt });
       add('USER', prompt);
@@ -65,25 +65,28 @@ function conversation() {
       });
       assert.equal(turn.ok, true, `«${prompt}»: ${turn.stoppedReason} ${turn.errorMessage || ''}`);
       add('ASSISTANT', turn.summary, turn.artifacts.map(({ id, filename, format, downloadUrl }) => ({ type: 'doc', artifactId: id, filename, format, url: downloadUrl })));
-      const [{ id, filename }] = turn.artifacts;
-      const buffer = await loadArtifactBuffer(saved.find((row) => row.id === id));
-      const zip = new PizZip(buffer);
-      const slides = listPptxSlides(buffer).map(({ partName }) => zip.file(partName).asText());
-      return { kind: documentTurn.kind, id, filename, slides, titles: TOPICS.filter((topic) => slides.some((xml) => xml.includes(topic))) };
+      const files = await Promise.all(turn.artifacts.map(async ({ id, filename }) => {
+        const buffer = await loadArtifactBuffer(saved.find((row) => row.id === id));
+        const zip = new PizZip(buffer);
+        const slides = listPptxSlides(buffer).map(({ partName }) => zip.file(partName).asText());
+        return { id, filename, slides, titles: TOPICS.filter((topic) => slides.some((xml) => xml.includes(topic))) };
+      }));
+      return { kind: documentTurn.kind, ...files[0], files };
     },
   };
 }
 
 const call = (name, args) => ({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: `call-${name}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } }] });
-const FILE = 'outputs/Gestion_administrativa.pptx';
-const MAKE = [
+const make = (filename, title) => [
   call('create_presentation', {
-    filename: 'Gestion_administrativa.pptx', topic: 'gestión administrativa', title: 'Gestión administrativa',
-    outline: TOPICS.map((title) => ({ title: `${title} en la empresa`, bullets: ['Define objetivos claros', 'Asigna responsables', 'Mide los resultados cada mes'], notes: `Notas de ${title}` })),
+    filename, topic: title, title,
+    outline: TOPICS.map((topic) => ({ title: `${topic} en la empresa`, bullets: ['Define objetivos claros', 'Asigna responsables', 'Mide los resultados cada mes'], notes: `Notas de ${topic}` })),
   }),
-  call('inspect_document', { path: FILE }),
-  call('verify_visual', { after: FILE, checklist: ['PPT de la gestión administrativa'] }),
+  call('inspect_document', { path: `outputs/${filename}` }),
+  call('verify_visual', { after: `outputs/${filename}`, checklist: [`PPT de ${title}`] }),
 ];
+const MAKE = make('Gestion_administrativa.pptx', 'Gestión administrativa');
+const COLOUR_RE = /SiraDeco\[user-color:([0-9A-F]{6})\]/;
 
 test('hola → una PPT → «cámbialo a color rosado»: the same slides in pink, and back', { skip: !ready && 'LibreOffice, poppler and python-pptx are needed', timeout: 600_000 }, async () => {
   const chat = conversation();
@@ -96,7 +99,7 @@ test('hola → una PPT → «cámbialo a color rosado»: the same slides in pink
   assert.deepEqual([pink.kind, pink.titles, pink.slides.length], ['change', TOPICS, first.slides.length]);
   assert.notEqual(pink.id, first.id);
   assert.equal(chat.asked.length, 0);
-  const [colour] = /SiraDeco\[user-color:([0-9A-F]{6})\]/.exec(pink.slides.join('')).slice(1);
+  const [, colour] = COLOUR_RE.exec(pink.slides.join(''));
   const [red, green, blue] = colour.match(/../g).map((part) => parseInt(part, 16));
   assert.ok(red > green && blue > green, `pink: ${colour}`);
   assert.ok(pink.slides.every((xml) => xml.includes(colour)));
@@ -113,4 +116,17 @@ test('hola → una PPT → «cámbialo a color rosado»: the same slides in pink
   assert.deepEqual([blueOne.kind, blueOne.titles, blueOne.slides.length], ['change', TOPICS, first.slides.length]);
   const again = await chat.say('dame la ppt otra vez');
   assert.deepEqual([again.kind, again.id], ['same', blueOne.id]);
+});
+
+test('«las dos en rosado» changes each of the two presentations, and «la primera», only that one', { skip: !ready && 'LibreOffice, poppler and python-pptx are needed', timeout: 600_000 }, async () => {
+  const chat = conversation();
+  await chat.say('dame una PPT de la gestión administrativa', MAKE);
+  await chat.say('ahora una ppt de marketing digital', make('Marketing_digital.pptx', 'Marketing digital'));
+  const both = await chat.say('las dos en rosado');
+  assert.equal(chat.asked.length, 0);
+  assert.deepEqual(both.files.map(({ filename }) => filename).sort(), ['Gestion_administrativa-v2.pptx', 'Marketing_digital-v2.pptx']);
+  const [, one] = COLOUR_RE.exec(both.files[0].slides.join(''));
+  assert.ok(both.files.every(({ slides, titles }) => titles.length === TOPICS.length && slides.every((xml) => xml.includes(one))));
+  const first = await chat.say('la primera ponla en azul');
+  assert.deepEqual([first.files.length, /^Gestion_administrativa/.test(first.filename)], [1, true]);
 });
