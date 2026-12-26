@@ -218,6 +218,9 @@ const nextConfig = {
       enforce: 'pre',
       use: [{ loader: projectRoot + '/scripts/local-spreadsheet-fonts.cjs' }],
     })
+    // It only names the other files of its folder: a page that takes the logo
+    // from it doesn't carry the ones it never shows.
+    config.module.rules.push({ test: /[\\/]components[\\/]brand[\\/]index\.ts$/, sideEffects: false })
     if (!isServer) {
       if (!dev && config.optimization?.splitChunks?.cacheGroups) {
         // Next's framework and large-library groups retain priority. Only
@@ -246,7 +249,10 @@ const nextConfig = {
           // common controls, including both static and lazy route entries.
           sharedUtilities: shared('ui-utilities', /[\\/]lib[\\/](?:utils|native[\\/]clipboard|documents[\\/](?:model|version-error))\.ts$/),
           sharedRuntime: shared('runtime-common', /[\\/](?:node_modules[\\/]eventsource-parser[\\/]|lib[\\/](?:agents-home-path|sse-client|client-logs|plans-catalog)\.ts$|components[\\/]auth-guard\.tsx$|hooks[\\/]use-mobile\.tsx$)/),
-          sharedWorkspace: shared('workspace-common', /[\\/](?:lib[\\/](?:projects-service|github-service|attachment-url|rich-clipboard)\.ts|components[\\/]office-file-icon\.tsx|backend[\\/]src[\\/]config[\\/]document-batch-policy\.js)$/, 2),
+          // Parts that a page opens later are named by a dozen pages.
+          sharedLazy: shared('runtime-lazy', /[\\/]node_modules[\\/]next[\\/]dist[\\/](?:shared[\\/]lib[\\/](?:lazy-dynamic[\\/]|app-dynamic)|server[\\/]app-render[\\/]async-local-storage)/),
+          adminFrame: shared('admin-common', /[\\/]components[\\/]admin[\\/]admin-chrome\.tsx$/),
+          sharedWorkspace: shared('workspace-common', /[\\/](?:lib[\\/](?:projects-service|github-service|attachment-url|rich-clipboard|composer[\\/](?:chunked-upload|upload-batching))\.ts|components[\\/]office-file-icon\.tsx|backend[\\/]src[\\/]config[\\/]document-batch-policy\.js)$/, 2),
           sharedDocumentTools: {
             ...shared('document-tools', /[\\/]lib[\\/]documents[\\/](?:xml-package|epub-package|slide-(?:duplicate|item|insert|frame|picture|order)|word-(?:image-xml|picture|defaults)|workbook-(?:calculation|append)|json-fields|pdf-(?:layout|marks)|studio|presenter)\.ts$/, 2),
             chunks: 'async',
