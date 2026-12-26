@@ -194,17 +194,19 @@ function createCredentialedCorsOptions(allowed) {
     origin: makeOriginCallback(allowed),
     credentials: true,
     optionsSuccessStatus: 200,
+    // The page counts what is left of a job with the server's clock (lib/server-clock.ts).
+    exposedHeaders: ['Date'],
   };
 }
 
 // Only generation responses carry a cursor bound to an authenticated user
 // and chat. Reuse the same origin check for those responses and leave
-// preflights and the exposed headers of all other routes untouched.
+// preflights and the other routes without it.
 function createCredentialedCorsDelegate(allowed) {
   const defaults = createCredentialedCorsOptions(allowed);
   const stream = {
     ...defaults,
-    exposedHeaders: ['X-Stream-Id', 'X-Stream-Cursor', 'X-Stream-Replay'],
+    exposedHeaders: [...defaults.exposedHeaders, 'X-Stream-Id', 'X-Stream-Cursor', 'X-Stream-Replay'],
   };
   return (req, callback) => {
     const recovery = req.headers.origin && (

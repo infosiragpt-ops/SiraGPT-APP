@@ -154,6 +154,9 @@ test('the line of a video says when it began and what the last ones like it took
   assert.ok(wait.startedAt >= before && wait.startedAt <= Date.now());
   assert.equal(wait.expectedMs, 180_000, 'three clips, one after another');
   h.db.rows.length = 0;
+  await ask({ target_duration: 300 });
+  assert.equal(line().wait.expectedMs, 720_000, 'twelve is the most it makes');
+  h.db.rows.length = 0;
   await ask();
   provider.render.fail(Object.assign(new Error('invalid input'), { status: 422 }));
   await lineIs('failed');

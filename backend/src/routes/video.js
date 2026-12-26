@@ -921,15 +921,12 @@ router.post('/generate', [
         modelDisplayName: modelRouting.model?.displayName || resolvedModel,
         usingPairedEndpoint: modelRouting.usingPairedEndpoint
       };
-      // A longer video is several clips, one after another.
-      const clips = Math.ceil((Number(req.body.target_duration) || 0) / numericDuration) || 1;
-      takesTime(operationData, [endsAsGif(operationData) ? 'as-gif' : 'clip', resolvedModel, effectiveResolution, `${duration}`], clips);
-      activeOperations.set(operationId, operationData);
-
       const requestedTargetDuration = Number(req.body.target_duration);
       const targetDurationSeconds = Number.isFinite(requestedTargetDuration) && requestedTargetDuration > numericDuration
         ? Math.min(300, Math.round(requestedTargetDuration))
         : numericDuration;
+      takesTime(operationData, [endsAsGif(operationData) ? 'as-gif' : 'clip', resolvedModel, effectiveResolution, `${duration}`], { targetDurationSeconds, clipDurationSeconds: numericDuration });
+      activeOperations.set(operationId, operationData);
 
       // Start video generation with Fal.ai (async)
       generateVideoAsync(operationId, directedPrompt, effectiveAspectRatio, duration, effectiveNegativePrompt, filename, req.user.id, inputImageUrls, resolvedModel, effectiveResolution, effectiveAudio, {
@@ -1102,8 +1099,10 @@ async function sameVideoAsGif(req) {
 }
 
 /** What the last ones like it took: the page counts from here, and its end teaches the next (services/wait-times.js). */
-function takesTime(operation, names, clips = 1) {
+function takesTime(operation, names, length = {}) {
   const startedAt = Date.now();
+  // A longer video is several clips, one after another.
+  const clips = require('../services/video-duration-planner').planVideoSegments(length).segmentCount;
   operation.wait = { startedAt, expectedMs: waitTimes.expected(['video', ...names], clips) };
   operation.took = () => [['video', ...names], Date.now() - startedAt, clips];
 }
