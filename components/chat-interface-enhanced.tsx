@@ -6682,6 +6682,8 @@ function ChatInterfaceContent() {
         const payload = {
           prompt,
           chatId: currentChat?.id,
+          model: selectedModel,
+          provider: selectProvider,
         };
 
         const response = await apiClient.processSpotifyCommand(payload);
@@ -12000,6 +12002,7 @@ But first, you need to connect your Spotify account securely using the button be
           prompt,
           chatId: currentChat?.id,
           model: selectedModel,
+          provider: selectProvider,
           type: 'gmail',
         };
 
@@ -12128,6 +12131,7 @@ But first, you need to connect your Gmail account securely using the button belo
           prompt,
           chatId: currentChat?.id,
           model: selectedModel,
+          provider: selectProvider,
         };
 
         const response = await apiClient.generateGoogleServicesResponse(payload);

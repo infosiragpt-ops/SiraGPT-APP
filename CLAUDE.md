@@ -3334,6 +3334,20 @@ Un mensaje escrito mientras el chat trabaja esperaba en la página: al cerrarla 
 - Tests: `backend/tests/chat-queue{,-http}.test.js`, `tests/lib/{cloud-queue,turn-request}.test.ts`,
   `e2e/chat-direct-receipt.spec.ts` (página cerrada y recarga, con la ruta real).
 
+## Apps del chat: Gmail, Calendar, Drive y Spotify (added 2026-12-26)
+
+Un mensaje con una app encendida («+ → Apps») tenía un camino aparte en cada una: Gmail solo recordaba sus propias
+respuestas y solo funcionaba con un modelo de OpenAI, Spotify leía el último mensaje con `gpt-3.5-turbo` y Calendar con
+Drive usaban `gpt-4o`. Ahora las cuatro son un solo turno (`backend/src/services/connected-app-turn.js`): el modelo que la
+persona eligió (`pickedModelRuntime`), la conversación completa (`chat-thread.js`) y las herramientas de esa app, en el
+mismo bucle del chat (`react-agent.js`).
+- **Herramientas**: `gmailReadTools` (buscar y leer; en Gmail nada se envía ni se borra desde el chat), `google-mcp.tools`
+  y `spotify-mcp.tools`. Un evento se cambia o se borra solo por el id de la lista, nunca «el primero».
+- Lo que Spotify encontró va en `metadata` y `deliveriesOf` lo cuenta: «más de la segunda» sabe cuál es.
+- La página envía estos pedidos una sola vez (`appTurn` en `lib/api.ts`): repetidos crearían el evento dos veces.
+- Un modelo que no se puede usar: 503 con el motivo en palabras. Permiso ausente, vencido o incompleto: la tarjeta para conectar.
+- Tests: `backend/tests/connected-apps-turn.test.js`, `tests/lib/connected-app-turn.test.ts`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`

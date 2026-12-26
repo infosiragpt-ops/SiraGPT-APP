@@ -90,6 +90,13 @@ function deliveriesOf(message) {
     if (!name && !file.prompt && !id && !file.url) continue;
     found.push({ kind, id, name, format: formatOf(file), about: kind === 'document' ? '' : oneLine(file.prompt || file.title, 300) });
   }
+  // The cards of Spotify are kept apart from the words and the files of their answer.
+  const { type, data } = message.metadata || {};
+  for (const [list, name] of type === 'spotify_results' ? [['tracks', 'Canciones'], ['artists', 'Artistas'], ['playlists', 'Listas']] : []) {
+    const items = (Array.isArray(data?.[list]) ? data[list] : []).filter((item) => item?.name);
+    const text = items.map((item, index) => `${index + 1}. ${item.name}${item.artists?.length ? `, de ${item.artists.map((artist) => artist?.name).join(' y ')}` : ''}`).join('; ');
+    if (text) found.push({ kind: 'piece', id: null, name: `${name} de Spotify`, format: '', about: '', text });
+  }
   return found;
 }
 

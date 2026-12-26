@@ -23,10 +23,7 @@ before(() => {
   swap(prisma.user, 'findUnique', async ({ where: { id } }) => (
     { id, spotifyTokens: JSON.stringify({ access_token: `${id}-access`, refresh_token: `${id}-refresh` }) }));
   swap(prisma.user, 'update', async ({ where, data }) => { updates[where.id] = JSON.parse(decrypt(data.spotifyTokens)); });
-  swap(globalThis, 'fetch', async () => {
-    await soon();
-    return Response.json({ choices: [{ message: { content: '{"type":"get_history","query":"","limit":20}' } }] });
-  });
+  swap(prisma.message, 'findMany', async () => []);
   swap(SpotifyWebApi.prototype, 'getMyRecentlyPlayedTracks', async function recent() {
     if (expired.includes(this.getAccessToken())) throw Object.assign(new Error('expired'), { statusCode: 401 });
     return { body: { items: [{ track: { name: `heard by ${this.getAccessToken()}` } }] } };
@@ -39,7 +36,17 @@ before(() => {
 beforeEach(() => { expired = []; updates = {}; });
 after(() => { for (const [owner, name, value] of saved) owner[name] = value; });
 
-const bothAsk = async () => (await Promise.all(['ana', 'beto'].map((id) => spotify.processCommand('mi historial', id))))
+// The picked model: it looks at the history and answers.
+const model = () => {
+  const steps = [['recently_played', '{}'], ['finalize', '{"answer":"Listo."}']];
+  return { chat: { completions: { create: async () => {
+    await soon();
+    const [name, args] = steps.shift();
+    return { choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: name, type: 'function', function: { name, arguments: args } }] } }] };
+  } } } };
+};
+const bothAsk = async () => (await Promise.all(['ana', 'beto'].map((id) => (
+  spotify.processCommand('mi historial', id, { chatId: `chat-of-${id}`, runtime: { client: model(), provider: 'DeepSeek', model: 'deepseek-v4-flash' } })))))
   .map(({ tracks }) => tracks[0].name);
 
 test('each person gets the answer of their own account', async () => {

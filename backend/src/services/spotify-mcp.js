@@ -6,6 +6,7 @@ const {
   verifyOAuthState,
 } = require('./oauth-state');
 const { getSpotifyCallbackURL } = require('../config/oauth-url-policy');
+const { answerWithApp } = require('./connected-app-turn');
 
 // OAuth `state` must be a SIGNED token, not the bare userId — otherwise an
 // attacker who completes the consent flow can tamper `state` to a victim's id
@@ -57,93 +58,13 @@ function readSpotifyTokens(stored) {
   return JSON.parse(decrypt(stored));
 }
 
-// Helper function to analyze user intent using OpenAI
-async function analyzeIntent(message) {
-  const systemPrompt = `You are a Spotify assistant. Analyze the user's message and determine their intent.
-    
-    Respond with a JSON object containing:
-    - type: one of 'search_tracks', 'search_artists', 'search_playlists', 'get_recommendations', 'get_history', or 'general'
-    - query: the search query or artist name (empty string if not applicable)
-    - limit: the number of items to return (default to 5 if not specified, 20 for history)
-    - confidence: a number between 0 and 1 indicating how confident you are about the intent
-    
-    Examples:
-    - "Show me 10 songs by The Weeknd" -> {"type": "search_tracks", "query": "The Weeknd", "limit": 10, "confidence": 0.95}
-    - "Find 3 playlists for workout" -> {"type": "search_playlists", "query": "workout", "limit": 3, "confidence": 0.9}
-    - "Show me songs by The Weeknd" -> {"type": "search_tracks", "query": "The Weeknd", "limit": 5, "confidence": 0.95}
-    - "Show my listening history" -> {"type": "get_history", "query": "", "limit": 20, "confidence": 0.98}
-    - "What have I been listening to?" -> {"type": "get_history", "query": "", "limit": 20, "confidence": 0.95}
-    - "What's your favorite color?" -> {"type": "general", "query": "", "limit": null, "confidence": 0.8}`;
+const SPOTIFY_TURN = `The person turned on their Spotify for this message. You can search it and see what they played lately; you cannot play, save or change anything.
+What you find is shown under your answer as cards: present it in one short sentence instead of repeating the list.`;
 
-  try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "gpt-3.5-turbo",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message },
-        ],
-        temperature: 0.3,
-        max_tokens: 200,
-      }),
-      // Bound the call so a stalled OpenAI socket can't hang the Spotify
-      // chat request forever; the catch below degrades gracefully on abort.
-      signal: AbortSignal.timeout(Number(process.env.SPOTIFY_MCP_OPENAI_TIMEOUT_MS) || 15000),
-    });
-
-    const data = await response.json();
-    const content = data.choices[0].message.content;
-
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
-    }
-
-    return { type: "general", query: "", confidence: 0.5 };
-  } catch (error) {
-    console.error("OpenAI Intent Analysis Error:", error);
-    return { type: "general", query: "", confidence: 0 };
-  }
-}
-
-// Helper function to generate a general response using OpenAI
-async function generateResponse(message, conversationHistory = []) {
-  try {
-    const messages = [
-      ...conversationHistory.map((msg) => ({
-        role: msg.role,
-        content: msg.content,
-      })),
-      { role: "user", content: message },
-    ];
-
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "gpt-3.5-turbo",
-        messages,
-        temperature: 0.7,
-        max_tokens: 500,
-      }),
-      signal: AbortSignal.timeout(Number(process.env.SPOTIFY_MCP_OPENAI_TIMEOUT_MS) || 15000),
-    });
-
-    const data = await response.json();
-    return data.choices[0].message.content;
-  } catch (error) {
-    console.error("OpenAI Response Generation Error:", error);
-    return "Sorry, I encountered an error while processing your request.";
-  }
-}
+/** What a model reads of the songs, artists and playlists that were found; the cards carry the rest. */
+const named = (found) => Object.fromEntries(Object.entries(found).map(([kind, items]) => [kind, items.filter(Boolean).map(({ name, artists, album, genres }) => ({
+  name, artists: artists?.map((artist) => artist.name), album: album?.name, genres,
+}))]));
 
 const spotifyService = {
   async connect(userId) {
@@ -237,33 +158,44 @@ const spotifyService = {
     return { tracks: data.body.items.map(item => item.track) };
   },
 
-  async processCommand(prompt, userId) {
+  /** What a model can do with this account; `onFound` receives what the answer shows. */
+  tools(client, userId, onFound) {
+    const tool = (name, description, fields, action, usual = 5) => ({
+      name,
+      description,
+      parameters: {
+        type: 'object',
+        properties: { ...fields, limit: { type: 'integer', minimum: 1, maximum: 50, description: `How many; ${usual} unless the person says.` } },
+        required: Object.keys(fields),
+      },
+      execute: async ({ query, limit = usual }) => {
+        const found = await this.makeSpotifyApiCall(client, () => action(query, limit), userId);
+        if (Object.values(found).some(({ length }) => length)) onFound(found);
+        return named(found);
+      },
+    });
+    const query = { type: 'string', description: 'Names of songs, artists, albums or a mood, as they are written in Spotify.' };
+    return [
+      tool('search_tracks', 'Songs.', { query }, (words, limit) => this.searchTracks(client, words, limit)),
+      tool('search_artists', 'Artists.', { query }, (words, limit) => this.searchArtists(client, words, limit)),
+      tool('search_playlists', 'Playlists.', { query }, (words, limit) => this.searchPlaylists(client, words, limit)),
+      tool('songs_like', 'Songs like those of an artist.', { query: { type: 'string', description: 'The artist.' } }, (artist, limit) => this.getRecommendations(client, artist, limit)),
+      tool('recently_played', 'What the person played lately, the newest first.', {}, (_words, limit) => this.getRecentlyPlayed(client, limit), 20),
+    ];
+  },
+
+  /** @param {{ chatId?: string|null, runtime: { client: object, provider: string, model: string }|null }} turn  its chat, and where the picked model runs */
+  async processCommand(prompt, userId, { chatId, runtime }) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user || !user.spotifyTokens) {
       return { requiresConnection: true };
     }
     const client = spotifyFor(readSpotifyTokens(user.spotifyTokens));
-
-    const intent = await analyzeIntent(prompt);
-
-    const apiCallWrapper = (apiCall) => this.makeSpotifyApiCall(client, apiCall, userId);
-
-    switch (intent.type) {
-      case 'search_tracks':
-        return await apiCallWrapper(() => this.searchTracks(client, intent.query, intent.limit));
-      case 'search_artists':
-        return await apiCallWrapper(() => this.searchArtists(client, intent.query, intent.limit));
-      case 'search_playlists':
-        return await apiCallWrapper(() => this.searchPlaylists(client, intent.query, intent.limit));
-      case 'get_recommendations':
-        return await apiCallWrapper(() => this.getRecommendations(client, intent.query, intent.limit));
-      case 'get_history':
-        return await apiCallWrapper(() => this.getRecentlyPlayed(client, intent.limit));
-      case 'general':
-      default:
-        const response = await generateResponse(prompt);
-        return { generalResponse: response };
-    }
+    let shown = {};
+    const generalResponse = await answerWithApp({
+      runtime, userId, chatId, prompt, system: SPOTIFY_TURN, tools: this.tools(client, userId, (found) => { shown = found; }),
+    });
+    return { ...shown, generalResponse };
   },
 };
 

@@ -2646,6 +2646,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 prompt: initialContent,
                 chatId: newChat.id,
                 model: selectedModel,
+                provider: selectProvider,
                 type: 'gmail',
               });
               break;
@@ -2659,6 +2660,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 prompt: initialContent,
                 chatId: newChat.id,
                 model: selectedModel,
+                provider: selectProvider,
               });
               break;
             case 'spotify':
@@ -2667,6 +2669,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               await apiClient.processSpotifyCommand({
                 prompt: initialContent,
                 chatId: newChat.id,
+                model: selectedModel,
+                provider: selectProvider,
               });
               break;
             case 'computer-use':
