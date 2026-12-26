@@ -3013,7 +3013,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
     el video que empezó (`addVideoMessage`, `onSent`).
   - **GIF** (`media/gif-request.js` pura, `media/video-gif.js`): «conviértela en gif» termina como un GIF animado de verdad, una
     imagen más del chat; si no se puede hacer, queda el video pagado. «pásalo a gif» tras un video sale de ese mismo, sin
-    render ni costo. Hasta 15 s y 480 px por lado.
+    render ni costo. Hasta 15 s y 480 px por lado. «crea un gif de un perro corriendo», desde cero, es un video que termina
+    en GIF (`media-request.videoRequest`, también en la herramienta `generate_video`). «haz un gif con estas fotos» las pone
+    una tras otra, gratis (`picture-sheet.slideShow`): `picture-which.oneByOne` gana aunque el modelo diga MOVE.
 - **Cualquier tipo de foto** (`media/picture-for-model.js`): los modelos leen PNG, JPEG y WebP. Un GIF, AVIF, HEIC, BMP,
   TIFF o SVG les llega como copia en uno de ellos (una animación, como su primer cuadro), tanto para mirarla
   (`ai-service.prepareImageForVision`) como para editarla o usarla de referencia (`image-source.js`).

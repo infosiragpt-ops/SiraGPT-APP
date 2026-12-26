@@ -552,6 +552,26 @@ test("a set on the phone: two in a row, and what was foreseen is asked of all of
   expect(errors).toEqual([])
 })
 
+test("a GIF of the pictures of the chat puts them together: no video is paid for", async ({ page }) => {
+  const { asked, videos, file, send, finish, errors } = await openSet(page)
+  const logos = ["Moderno", "Clásico", "Minimalista"].map((name, index) => file(`logo-${index + 1}`, name))
+  await send("dame 3 logos para mi cafetería", { kind: "draw" })
+  await expect.poll(() => asked.length).toBe(1)
+  finish(logos)
+  await expect(page.locator("figure img")).toHaveCount(3)
+  // Its first words ask for a new GIF, which is a video. Nobody else reads them here.
+  const composer = page.locator("textarea:visible").last()
+  await composer.pressSequentially("crea un gif")
+  await expect(composer).toHaveAttribute("placeholder", /video/i)
+  await composer.pressSequentially(" con estas imágenes")
+  await expect(composer).toHaveAttribute("placeholder", /^(?:Escribe un mensaje|Type a message)/)
+  await composer.press("Enter")
+  await expect.poll(() => asked.length).toBe(2)
+  expect(asked[1]).toMatchObject({ prompt: "crea un gif con estas imágenes", operation: "edit", fileId: "logo-1", referenceFileIds: ["logo-2", "logo-3"] })
+  expect(videos).toEqual([])
+  expect(errors).toEqual([])
+})
+
 const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 for (const [ends, how] of Object.entries({
   starts: "its video is there from Send, and then becomes a GIF",

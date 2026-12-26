@@ -3,6 +3,7 @@ import { isImageAnalysisPrompt } from "@/lib/ai-service"
 import { asksOnlyForFormat } from "../../backend/src/services/media/picture-format"
 import { asksForWords, linkedPictures, pictureOrdinal, pictureRequest, picturesMeant, saysHowItShouldBe, turnsIntoText } from "../../backend/src/services/media/media-request"
 import { pictureAct, placesOf } from "../../backend/src/services/media/picture-which"
+import { wantsGif } from "../../backend/src/services/media/gif-request"
 
 /**
  * What the words alone say, for when the picked model did not answer
@@ -152,7 +153,7 @@ export function plainPictureOrder(text: string, messages: any[], sent: string[])
   const act = pictureAct(text)
   if (!act && !picturesMeant(text, inView.length)) return null
   const pictureIds = placesOf(act || "edit", [], text, { inView: inView.length, total: all.length }).map((place) => all[place])
-  if (act === "join" && pictureIds.length < 2) return null
+  if (act === "join" && pictureIds.length < 2) return wantsGif(text) ? { kind: "move", pictureIds } : null
   // «vuelve a la anterior», and there is only one.
   if (act === "again" && all.length < 2) return null
   return { kind: act || "edit", pictureIds }

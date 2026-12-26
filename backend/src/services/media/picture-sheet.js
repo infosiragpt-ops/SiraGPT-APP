@@ -2,8 +2,8 @@
 
 /**
  * What is done with pictures without painting them again: several on one sheet
- * (a collage, one beside the other, before and after), one cut into parts, or
- * all of them in one PDF. Every photo stays as it is.
+ * (a collage, one beside the other, before and after), one after another in a
+ * GIF, one cut into parts, or all of them in one PDF. Every photo stays as it is.
  */
 
 const sharp = require('sharp');
@@ -11,12 +11,14 @@ const sharp = require('sharp');
 const MOST_ON_SHEET = 24;
 const SHEET_WIDTH = 2400;
 const LONGEST_SHEET = 6000;
+const SLIDE_SIDE = 640; // twelve photos of this side are a GIF that still travels by chat
 const MARGIN = 0.02; // of the longest side of the sheet
 const TITLE = 0.075;
 const LABEL = 0.032;
 
 // What the words ask for, when no model reads them.
 const SHEETS = [
+  ['slides', /\bgifs?\b/],
   ['pages', /\b(?:en|a|como|in|into|as)\s+(?:(?:un|una|el|mismo|solo|unico|a|one|single)\s+)*(?:archivo\s+)?pdf\b/],
   ['row', /\b(?:lado a lado|una? al lado (?:de la|del) otr[ao]|en (?:una )?fila|side by side|antes y despues|before and after)\b/],
   ['column', /\b(?:una? (?:debajo|encima|arriba) (?:de la|del) otr[ao]|en (?:una )?columna|one above the other)\b/],
@@ -123,6 +125,27 @@ async function placeTogether(pictures, { layout = 'grid', title = '', labels = [
     .png().toBuffer();
 }
 
+/** How long each one stays: «cada una 2 segundos», or «un gif de 10 segundos» shared among them. */
+function secondsEach(request, count) {
+  const said = Number(/(\d+(?:[.,]\d+)?)\s*(?:s|seg|segs|segundos?|sec|secs|seconds?)\b/i.exec(request)?.[1]?.replace(',', '.'));
+  if (!said) return 1;
+  return Math.min(10, Math.max(0.1, /\b(?:cada|each|per)\b/i.test(request) ? said : said / count));
+}
+
+/**
+ * Several pictures one after another in an animated GIF, each one whole.
+ * The first one, or the format asked for, says its shape.
+ * @returns {Promise<Buffer>}
+ */
+async function slideShow(pictures, { seconds = 1, format = null } = {}) {
+  const opened = await Promise.all(pictures.map(upright));
+  const { width, height } = format || opened[0].info;
+  const scale = Math.min(1, SLIDE_SIDE / Math.max(width, height));
+  const frame = { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+  const frames = await Promise.all(opened.map(({ data }) => read(data).resize({ ...frame, fit: 'contain', background: '#ffffff' }).flatten({ background: '#ffffff' }).png().toBuffer()));
+  return sharp(frames, { join: { animated: true } }).gif({ delay: frames.map(() => Math.round(seconds * 1000)), loop: 0, effort: 5 }).toBuffer();
+}
+
 /**
  * One picture cut into equal parts, from left to right and from top to bottom.
  * @returns {Promise<Buffer[]>}
@@ -135,4 +158,4 @@ async function cutInParts(picture, { columns, rows }) {
     .extract({ left: (index % columns) * width, top: Math.floor(index / columns) * height, width, height }).png().toBuffer()));
 }
 
-module.exports = { MOST_ON_SHEET, askedSheet, placeTogether, cutInParts };
+module.exports = { MOST_ON_SHEET, askedSheet, placeTogether, slideShow, secondsEach, cutInParts };

@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { askedSheet, placeTogether, cutInParts } = require('../src/services/media/picture-sheet');
+const { askedSheet, placeTogether, slideShow, secondsEach, cutInParts } = require('../src/services/media/picture-sheet');
 const { pagesOf } = require('../src/services/media/picture-file');
 
 const RED = [200, 40, 40]; const BLUE = [40, 40, 200]; const GREEN = [40, 160, 80];
@@ -46,6 +46,20 @@ test('the sheet has the size that was asked for and nothing is cut', async () =>
   const { width, height } = await sharp(paper).metadata();
   assert.deepEqual([width, height], [620, 877]);
   assert.ok(Math.abs(ratioOf(await placeOf(paper, RED)) - 1.5) < 0.03 && Math.abs(ratioOf(await placeOf(paper, BLUE)) - 2 / 3) < 0.03);
+});
+
+test('several go one after another in a GIF, each one whole and as long as it was asked for', async () => {
+  const photos = await Promise.all([photo(1280, 960, RED), photo(300, 600, BLUE), photo(640, 480, GREEN)]);
+  const gif = await slideShow(photos, { seconds: 2 });
+  const { format, pages, pageHeight, width, delay, loop } = await sharp(gif, { animated: true }).metadata();
+  assert.deepEqual([format, pages, width, pageHeight, delay, loop], ['gif', 3, 640, 480, [2000, 2000, 2000], 0]);
+  const second = await sharp(gif, { page: 1 }).png().toBuffer();
+  const { width: across, height: high } = await placeOf(second, BLUE);
+  assert.deepEqual([across, high], [240, 480]);
+  const square = await sharp(await slideShow(photos, { format: { width: 1080, height: 1080 } }), { animated: true }).metadata();
+  assert.deepEqual([square.width, square.pageHeight, square.delay[0]], [640, 640, 1000]);
+
+  for (const [request, seconds] of [['haz un gif con estas fotos', 1], ['un gif, cada una 2 segundos', 2], ['un gif de 10 segundos', 2], ['0,5 s each', 0.5], ['un gif de 900 segundos', 10]]) assert.equal(secondsEach(request, 5), seconds, request);
 });
 
 test('a picture is cut into equal parts from left to right', async () => {

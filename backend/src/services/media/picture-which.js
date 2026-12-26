@@ -26,17 +26,26 @@ const JOIN_RE = new RegExp([
 const BEFORE_AFTER_RE = /\b(?:antes y despu[eé]s|before and after)\W*$/i;
 const CLIP = '(?:videos?|gif|animacion|clip|animation)';
 const MOVE_RE = new RegExp([
-  '^(?:me )?anima(?:r|me)?(?:l[oae]s?)?(?=$| (?:l[ao]s?|est[ae]s?|es[ae]s?|un poco|con|para|por)\\b)', '^animate (?:it|this|them|the)\\b', '^bring (?:it|them|this) to life\\b',
+  '^(?:me )?anima(?:r|me)?(?:l[oae]s?)?(?=$| (?:l[ao]s?|est[ae]s?|es[ae]s?|un poco|con|para|por|(?:en|como|a) (?:un )?gif)\\b)', '^animate (?:it|this|them|the)\\b', '^bring (?:it|them|this) to life\\b',
   '^(?:dale|darle|dales|give it) (?:vida|movimiento|life|motion|some (?:life|motion))\\b', '^(?:haz|hacer|hagas|make) (?:que )?(?:(?:se|it|them|this) )?(?:mueva|muevan|move|cobren? vida|tengan? movimiento)\\b',
   `^(?:conviert|transform|pas|haz|vuelv|pon)[a-z]{0,3}?(?:me)?(?:l[oae]s?| ${THIS_ONE}) (?:en |a )?(?:un |una )?${CLIP}\\b`, `^(?:turn|make|convert) (?:it|this|them|${THIS_ONE}) (?:in)?to an? ${CLIP}\\b`,
   // «haz un video de esta imagen», never «con las fotos de mi viaje».
   `^(?!no\\b).{0,40}\\b${CLIP}\\b.{0,24}\\b(?:de|con|desde|usando|of|with|from|using) (?:${THIS_ONE}|ell[ao]s?|est[aeo]s?|es[aeo]s?|l[ao]s? (?:primer|segund|tercer|cuart|quint|ultim)[ao]s?|it|this|them|these)(?=$| (?:con|en|que|donde|y|para|por|where|that|and|for|in)\\b| del? (?!mis?\\b|nuestr|una? ))`,
 ].join('|'));
 
+const THESE = '(?:tod[ao]s|amb[ao]s|ell[ao]s|(?:l[ao]s|est[ao]s|es[ao]s|mis) (?:(?:dos|tres|cuatro|cinco|seis|\\d{1,2})\\b|(?:\\w+ )?(?:imagenes|fotos|fotografias|dibujos|ilustraciones|logos)\\b)|them|these|both|all|(?:the|my) (?:two|three|\\d{1,2}|pictures|images|photos))\\b';
+const ONE_BY_ONE_RE = new RegExp([
+  `^(?:me )?(?:pon|met[ae]|junt[ae]|un[ae]|convierte|pas[ae]|transforma|haz|arma|put|turn|make|convert)(?:me)?(?:l[ao]s\\b| ${THESE}).*\\bgifs?\\b`,
+  `\\bgifs?\\b.{0,24}\\b(?:con|de|usando|with|from|of|using) ${THESE}`,
+].join('|'));
+
+/** «haz un gif con estas fotos»: they go one after another. Only «anímalas» makes them move. */
+const oneByOne = (text) => ordersIn(text).some((order) => ONE_BY_ONE_RE.test(order));
+
 /** What the words order of the pictures of the chat, when nobody read the message: «again», «join», «move», or null. */
 function pictureAct(text) {
   const orders = ordersIn(text);
-  if (bindsPictures(text) || BEFORE_AFTER_RE.test(text) || orders.some((order) => JOIN_RE.test(order))) return 'join';
+  if (bindsPictures(text) || BEFORE_AFTER_RE.test(text) || oneByOne(text) || orders.some((order) => JOIN_RE.test(order))) return 'join';
   // «vuelve a la primera y ponla en azul» changes it.
   if (orders.length !== 1) return null;
   return MOVE_RE.test(orders[0]) ? 'move' : AGAIN_RE.test(orders[0]) ? 'again' : null;
@@ -68,4 +77,4 @@ function placesOf(act, said, text, { inView, total }) {
   return [ordersIn(text).some((order) => FIRST_RE.test(order)) ? total - 1 : inView];
 }
 
-module.exports = { pictureAct, placesOf };
+module.exports = { pictureAct, placesOf, oneByOne };

@@ -83,7 +83,9 @@ const CARRIED_PICTURE_RE = new RegExp(`^${NEW_PICTURE}`);
 const ONLY_PICTURE_RE = new RegExp(`^(${SOME})?${ADJ}${KIND_OF}${NOUN}$`);
 const DRAWN_RE = new RegExp(`^(?:me |nos )?(?:${DRAW}|${DRAW_EN})\\s+(.+)$`);
 
-const RECORDINGS = nouns('videos?', 'video ?clips?', 'clips?', 'reels?', 'cortometrajes?', 'animacion(?:es)?', 'trailers?', 'teasers?', 'cancion(?:es)?', 'musica', 'melodias?', 'instrumental(?:es)?', 'banda sonora', 'pistas? (?:de musica|de audio|musical(?:es)?|instrumental(?:es)?)', 'efectos? de sonido', 'jingles?',
+const MOVING = ['videos?', 'video ?clips?', 'clips?(?! ?art\\b)', 'reels?', 'cortometrajes?', 'animacion(?:es)?', 'animations?', '(?:animated )?gifs?', 'trailers?', 'teasers?'];
+const VIDEOS = nouns(...MOVING);
+const RECORDINGS = nouns(...MOVING, 'cancion(?:es)?', 'musica', 'melodias?', 'instrumental(?:es)?', 'banda sonora', 'pistas? (?:de musica|de audio|musical(?:es)?|instrumental(?:es)?)', 'efectos? de sonido', 'jingles?',
   'temas? musical(?:es)?', 'audios?', 'voz', 'voces', 'narracion(?:es)?', 'locucion(?:es)?', 'podcasts?', 'audiolibros?', 'doblaje', 'songs?', 'music', 'tunes?', 'beats?', 'soundtracks?', 'voice ?overs?');
 const MADE_RECORDING_RE = new RegExp(`^(?:me |nos )?(?:${CREATE}|(?:compon(?:e|er|ga|gas)?|grab(?:a|ar|e|es))${PRON}|${CREATE_EN}|compose|record)${AFTER_VERB}(?:${SOME}|(?:el|la|los|las|the)\\s+)?${ADJ}${NOUN}`);
 const WISHED_RECORDING_RE = new RegExp(`^(?:${WISH})${AFTER_VERB}${SOME}${ADJ}${NOUN}`);
@@ -304,7 +306,7 @@ function pictureCount(text) {
 }
 
 /** The message asks for a new video, song, voice or other recording. */
-function recordingRequest(text) {
+function recordingRequest(text, kinds = RECORDINGS) {
   let carried = false;
   return clausesOf(fold(text)).some((clause) => {
     if (REFUSED_RE.test(clause)) { carried = REFUSED_ORDER_RE.test(clause); return false; }
@@ -312,13 +314,15 @@ function recordingRequest(text) {
     // «quiero ver un video de cómo sumar» looks for one; «una animación en css» is code.
     if (/^(?:quier|quisiera|me gustaria)\w* ver\b/.test(body) || CODE_RE.test(body)) return false;
     for (const text of new Set([body, body.replace(CONTEXT_FIRST_RE, '')])) {
-      const order = marked(text, RECORDINGS);
+      const order = marked(text, kinds);
       if (MADE_RECORDING_RE.test(order) || WISHED_RECORDING_RE.test(order) || (carried && CARRIED_RECORDING_RE.test(order))) return true;
     }
     if (ORDER_RE.test(body)) carried = true;
     return false;
   });
 }
+/** The message asks for a new video, animation or GIF: not for «una canción para mi video». */
+const videoRequest = (text) => recordingRequest(text, VIDEOS);
 
 /**
  * The message wants words back (an answer, a solution, a text, a file), so a
@@ -495,7 +499,8 @@ function pictureDoubt(text, { inView = false } = {}) {
   if (asks) return 'any';
   if (!inView && namesAFile(raw)) return null;
   if (WITH_A_PICTURE_RE.test(raw) || IN_PICTURES_RE.test(raw)) return 'any';
-  if (!inView && !recalled) return !bare && mayBeVisual(raw) ? 'any' : null;
+  // «crea un gif de un perro corriendo» moves, like a video of it.
+  if (!inView && !recalled) return !bare && mayBeVisual(raw) && !recordingRequest(text) ? 'any' : null;
   const clauses = clausesOf(raw);
   if (!clauses.length || isSmallTalk(clauses.join(' '))) return null;
   if (HOW_IT_LOOKS_RE.test(raw) || SUGGESTED_RE.test(raw)) return 'any';
@@ -563,4 +568,4 @@ const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jp
 const linkedPictures = (content) => [...String(content || '').matchAll(PICTURE_LINK_RE)]
   .map(([, id, name]) => ({ id: `artifact:${id}`, name, figure: !DRAWN_NAME_RE.test(name) }));
 
-module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };
+module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, videoRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };

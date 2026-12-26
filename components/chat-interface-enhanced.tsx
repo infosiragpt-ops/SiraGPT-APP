@@ -6984,6 +6984,13 @@ But first, you need to connect your Spotify account securely using the button be
       }
       return;
     }
+    // Its first words turned it on, and they were about something else: «crea un gif… con estas fotos».
+    if (!wantsVideo && autoVideoActivationRef.current && input.trim()) {
+      autoVideoActivationRef.current = false;
+      isVideoGenerationActiveRef.current = false;
+      setIsVideoGenerationActive(false);
+      setChatType('text');
+    }
   }, [
     chatType,
     closeAllToolsAndConnectors,
@@ -11471,9 +11478,11 @@ But first, you need to connect your Spotify account securely using the button be
         // A zone was marked on it: the text says the change.
         picture = { kind: asksAboutPicture(msg) ? 'about' : 'edit' };
       } else if (videoTool && !imageEditTarget) {
-        // «haz un video de la segunda»: the words say which one moves.
-        picture = pictureTurn ? { kind: 'draw' } : imageIds.length || pictureAct(msg) !== 'move' ? null
-          : plainPictureOrder(msg, chatToUpdate?.messages || [], []);
+        // «haz un video de la segunda»: the words say which one moves. Several in one GIF are only put together.
+        const [act, history] = [pictureAct(msg), chatToUpdate?.messages || []];
+        if (pictureTurn) picture = { kind: 'draw' };
+        else if (act === 'join' && wantsGif(msg)) picture = plainPictureOrder(msg, history, imageIds);
+        else if (act === 'move' && !imageIds.length) picture = plainPictureOrder(msg, history, []);
       } else if (!codingWorkspace && !githubConnectionRequest && !summarizing && !(turnWebSearch && !filesToSend.length)
         && chatType !== 'thesis' && !isComputerUseActive && chatType !== 'computer-use') {
         const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
@@ -11521,6 +11530,8 @@ But first, you need to connect your Spotify account securely using the button be
       }
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
       if (videoTool && !picture) {
+        // It stays for what is said next about the video.
+        autoVideoActivationRef.current = false;
         isGeneratingVideoRef.current = true;
         isVideoGenerationActiveRef.current = true;
         setIsVideoGenerationActive(true);
@@ -12346,7 +12357,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (activeChatId) markLocalJobBusy(activeChatId, videoController);
     const promptAspectRatio = extractRequestedVideoAspectRatio(prompt);
     const promptResolution = extractRequestedVideoResolution(prompt);
-    const promptAudio = extractRequestedVideoAudio(prompt);
+    // A GIF is silent: its sound would only cost more.
+    const promptAudio = wantsGif(prompt) ? false : extractRequestedVideoAudio(prompt);
     const sourceImageUrls = explicitSourceImageUrls
       ?? ((!files?.length && shouldUseLatestImageForVideo(prompt))
         ? collectLatestVideoReferenceUrls(currentChat?.messages || [])

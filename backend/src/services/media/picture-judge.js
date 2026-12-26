@@ -17,7 +17,7 @@
 
 const { isImageAttachment } = require('../image-attachment-vision');
 const { pictureDoubt, picturesMeant, PICTURE_IN_VIEW } = require('./media-request');
-const { placesOf } = require('./picture-which');
+const { placesOf, oneByOne } = require('./picture-which');
 const { readChat, picturesInView } = require('./chat-pictures');
 const { recalledPictures } = require('./picture-recall');
 const { describePiece } = require('../chat-pieces');
@@ -36,14 +36,14 @@ const WORDS = Object.keys(WANTS).join('|');
 const MEANINGS = {
   DRAW: 'the person wants a new picture and the message says what it shows; it may carry words or labels. «dibuja un gato», «crea una princesa inca», «un logo para mi cafetería», «afiche de se busca empleado», «un flyer para una pollada este sábado», «la célula animal con sus partes», «una infografía del dengue», «portada para mi libro de poemas», «quiero ver a un perro manejando un taxi».',
   EDIT: 'the picture in view has to change, or be made again in another way. «ahora en azul», «ponle un sombrero», «escribe Feliz Día arriba», «que el perro sea negro», «lo mismo pero de noche», «no me gusta el fondo», «más grande», or «tradúcelo al inglés» over a poster drawn here. So is the same picture for another place, or in another size or type of file: «para portada de Facebook», «ahora en A4», «en 4K», «dámela en PDF».',
-  JOIN: 'several pictures become one result: something of one goes into another, or they go side by side, in a collage, in a before and after or in one PDF. «haz un collage con todas», «júntalas», «une las dos», «pon el logo de la primera en la segunda», «ponlas todas en un PDF».',
+  JOIN: 'several pictures become one result: something of one goes into another, or they go side by side, in a collage, in a before and after, in one PDF or one after another in a GIF. «haz un collage con todas», «júntalas», «une las dos», «pon el logo de la primera en la segunda», «ponlas todas en un PDF», «haz un gif con estas fotos».',
   AGAIN: 'the person goes back to a picture that is already here, as it is, or keeps one of several. «vuelve a la anterior», «deshaz el cambio», «me gustaba más la primera», «me quedo con la segunda». With a change to it, it is EDIT.',
   MOVE: 'a picture that is here has to move: a video, an animation or an animated GIF made from it, or that video made again in another way. «anímala», «dale movimiento», «haz que se mueva», «conviértela en video»; after its video, «más lento», «que también sonría». Another pose in a still picture is EDIT.',
   CHANGE: 'the chart, diagram, plan or app in view has to change, be corrected or be made again in another way: its data, colours, titles, language, type, size, order or parts. «cámbiale el color a rojo», «agrega abril con 30», «ponlo en líneas», «en inglés», «ordénalo de mayor a menor», «está mal, son 45», «haz la sala más grande», «que también calcule el IGV».',
   ANOTHER: 'the person wants another chart of data, flow chart, organization chart, concept map, floor plan or small app, and not a change of the one in view. «ahora uno de los gastos», «haz un organigrama de la empresa», «una calculadora con esos datos».',
   BOTH: 'the person wants a picture and also something in words, or a picture of something that is explained only in the conversation. «resume la clase y haz una imagen de portada», «haz una imagen de lo que me explicaste», «ilustra el cuento».',
   ABOUT: 'the person wants words about a picture of this chat, or written from it: an answer, a solution, an explanation, its text, a title, a phrase, a story. «¿cuál es la respuesta correcta?», «¿y la 3?», «resuélvelo», «hazlo por mí» or «completa el cuadro» over homework, «qué dice», «pásalo a texto», «una frase para esta foto».',
-  TEXT: 'everything else: a question, an explanation, how to do or draw something, ideas, a joke, a story, the wording of a post or a poster, a prompt, code, a page or an app, a recipe, a craft, a table, a file, a video of something that is not a picture of this chat, music, a search, thanks.',
+  TEXT: 'everything else: a question, an explanation, how to do or draw something, ideas, a joke, a story, the wording of a post or a poster, a prompt, code, a page or an app, a recipe, a craft, a table, a file, a video or an animated GIF of something that is not a picture of this chat, music, a search, thanks.',
 };
 
 const COSTLY = 'Drawing is slow and costs money, and a picture nobody asked for is the worst mistake. Naming a picture is not asking for one: «¿qué formato de imagen es mejor?», «ideas para un logo» and «¿puedes crear imágenes?» are TEXT. So are a QR code, a geometric figure with its measures and the cover page of a thesis or homework: the chat makes them with other tools.';
@@ -201,8 +201,9 @@ async function judgePicture({ prisma, userId, chatId, prompt, repliedId = null, 
     system: instructions(offered, { fromBefore, numbered }),
     user: question({ prompt, conversation: conversation.slice(0, PICTURE_IN_VIEW).reverse(), view, sentNames: sent.names, offered, numbered }),
   });
-  const word = readWord(reply, offered);
-  if (!word) return null;
+  const read = readWord(reply, offered);
+  if (!read) return null;
+  const word = read === 'MOVE' && several && oneByOne(prompt) ? 'JOIN' : read;
   const among = { inView: view.pictures.length, total: pictures.length };
   const said = readNumbers(reply, word, among);
   const named = several && NUMBERED.includes(word) && (said.length || word === 'JOIN' || word === 'AGAIN' || picturesMeant(prompt, among.inView))

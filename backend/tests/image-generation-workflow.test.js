@@ -1308,6 +1308,13 @@ test('a collage, the parts of a picture and a document of several are made here,
   }
   const parts = await made('divídela en 3 para un carrusel', { fileId: 'one', ...chatModel }, async () => 'SPLIT 3x1');
   assert.deepEqual(parts.files.map(({ title, processing }) => [title, processing]), [['1 de 3', 'local-split'], ['2 de 3', 'local-split'], ['3 de 3', 'local-split']]);
+  for (const [body, reader] of [[{ ...three, ...chatModel }, async () => 'PLACE SLIDES'], [three]]) {
+    const { files: [gif, ...others], calls: { saves: [{ buffer, options }] } } = await made('haz un gif con estas fotos', body, reader);
+    assert.deepEqual([gif.processing, gif.next, others.length], ['local-slides', undefined, 0]);
+    // It is saved as it is, still moving.
+    const [saved] = await require('../src/services/media/picture-file').pictureFiles(buffer, options);
+    assert.deepEqual([saved.type, saved.buffer === buffer], ['gif', true]);
+  }
   const pages = await made('ponlas todas en un pdf', three);
   assert.deepEqual([pages.files.map(({ type, name }) => [type, name]), pages.said], [[['document', 'imagenes.pdf']], 'Listo: 3 imágenes en un PDF, una en cada página.']);
 });

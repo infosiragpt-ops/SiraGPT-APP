@@ -12671,7 +12671,8 @@ router.post(
           version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
           operation, width, height,
           aspectRatio: canvas.aspectRatio,
-          ...(jobs.length === 1 ? {
+          // A change of an animated GIF would leave one still picture of it.
+          ...(jobs.length === 1 && processing !== 'local-slides' ? {
             next: result.next?.length ? result.next : usuallyNext(prompt, { of: its.source?.source, cutOut: Boolean(background) || processing === 'local-cutout' }),
           } : {}),
           substitutedFrom: result.substitutedFrom || null,
@@ -12741,16 +12742,17 @@ router.post(
       const arrange = async () => {
         if (sheet?.layout === 'pages') return saveBound(sourceImages.map(({ buffer }) => buffer));
         const [{ format }] = target.canvases;
-        const made = split
-          ? await pictureSheet.cutInParts(sourceImage.buffer, split)
-          : [await pictureSheet.placeTogether(sourceImages.map(({ buffer }) => buffer), { ...sheet, format })];
+        const slides = sheet?.layout === 'slides';
+        const together = sourceImages.map(({ buffer }) => buffer);
+        const made = split ? await pictureSheet.cutInParts(sourceImage.buffer, split)
+          : [slides ? await pictureSheet.slideShow(together, { seconds: pictureSheet.secondsEach(prompt, together.length), format }) : await pictureSheet.placeTogether(together, { ...sheet, format })];
         pieces = split ? made.map((_, index) => ({ name: `${index + 1} de ${made.length}` })) : [];
         jobs = await Promise.all(made.map(async (buffer, index) => {
           const { width, height } = await shapeOf(buffer);
-          return { target, piece: pieces[index], canvas: { format: split ? null : format, size: { width, height }, aspectRatio: pictureFormats.nearestRatio({ width, height }) } };
+          return { target, piece: pieces[index], canvas: { format: split || slides ? null : format, size: { width, height }, aspectRatio: pictureFormats.nearestRatio({ width, height }) } };
         }));
         for (const [index, job] of jobs.entries()) {
-          await saveJob(job, { b64: made[index].toString('base64'), processing: split ? 'local-split' : 'local-sheet' });
+          await saveJob(job, { b64: made[index].toString('base64'), processing: split ? 'local-split' : slides ? 'local-slides' : 'local-sheet' });
         }
       };
 

@@ -434,6 +434,29 @@ test('generate_video resolves a cataloged fal model and builds its payload', asy
   }
 });
 
+test('generate_video delivers an animated GIF when the person asked for one', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clip-')), 'clip.mp4');
+  require('node:child_process').execFileSync('ffmpeg', ['-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=10', '-c:v', 'mpeg4', file]);
+  const clip = fs.readFileSync(file);
+  const inputs = [];
+  process.env.FAL_KEY = 'fal-test';
+  require.cache[require.resolve('@fal-ai/client')] = {
+    exports: { fal: { config: () => {}, subscribe: async (_endpoint, { input }) => { inputs.push(input); return { data: { video: { url: 'https://fal.example/clip.mp4' } } }; } } },
+  };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, arrayBuffer: async () => clip }));
+  t.after(() => { delete process.env.FAL_KEY; delete require.cache[require.resolve('@fal-ai/client')]; });
+
+  const made = async (userQuery) => {
+    const ctx = fakeCtx({ userQuery });
+    const result = await tool('generate_video').execute({ prompt: 'a cat dances' }, ctx);
+    const { artifact } = ctx._events.find(({ type }) => type === 'file_artifact');
+    return [result.mime, artifact.format, path.extname(artifact.filename), inputs.at(-1).generate_audio];
+  };
+  // A GIF has no sound, so none is paid for.
+  assert.deepEqual(await made('un gif de un gato bailando'), ['image/gif', 'gif', '.gif', false]);
+  assert.deepEqual(await made('un video de un gato bailando'), ['video/mp4', 'mp4', '.mp4', true]);
+});
+
 test('image picker context overrides inferred tool model and survives artifact metadata', async () => {
   const ctx = fakeCtx({ imageModel: 'openai/gpt-image-2', imageProvider: 'openrouter', imageQuality: '4K', prisma: { chat: { findFirst: async () => ({ id: 'chat-1' }) }, message: { findMany: async () => [] } } });
   const generated = await tool('generate_image').execute({ prompt: 'beach', model: 'other-model', quality: 'standard' }, ctx);

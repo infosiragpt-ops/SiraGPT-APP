@@ -169,6 +169,9 @@ test('with several pictures the model also says which ones, and the words comple
     ['vuelve a la anterior', 'AGAIN', 'again', ['viejo']],
     ['me quedo con la tercera', 'AGAIN 3', 'again', ['barco']],
     ['anímala', 'MOVE 3', 'move', ['barco']],
+    // Several pictures in one GIF go one after another.
+    ['haz un gif con estas fotos', 'MOVE ALL', 'join', ['taza', 'grano', 'barco']],
+    ['anímalas en un gif', 'MOVE ALL', 'move', ['taza', 'grano', 'barco']],
   ]) {
     const { verdict } = await turn(prompt, { messages, reply });
     assert.deepEqual(verdict, { kind, pictureId: ids[0], pictureIds: ids }, `${prompt}: ${reply}`);
