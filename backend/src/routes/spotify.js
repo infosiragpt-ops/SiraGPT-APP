@@ -4,6 +4,7 @@ const spotifyService = require('../services/spotify-mcp');
 const { encrypt } = require('../utils/encryption');
 const prisma = require('../config/database');
 const { authenticateToken } = require('../middleware/auth');
+const { isOwnChat } = require('../utils/own-chat');
 const { getSpotifyPostCallbackURL } = require('../config/oauth-url-policy');
 const {
   isOAuthStateInfrastructureError,
@@ -81,11 +82,13 @@ router.get('/callback', requireSpotifyOAuth, async (req, res) => {
 
 // Route to process Spotify commands
 router.post('/command', authenticateToken, async (req, res) => {
-  const { prompt, chatId } = req.body;
+  const { prompt, chatId, model, provider } = req.body;
   const userId = req.user.id;
 
   try {
-    const result = await spotifyService.processCommand(prompt, userId);
+    if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
+    const runtime = await require('./ai').pickedModelRuntime(req, { provider, model });
+    const result = await spotifyService.processCommand(prompt, userId, { chatId, runtime });
 
     if (chatId) {
       await prisma.message.create({
@@ -135,7 +138,7 @@ router.post('/command', authenticateToken, async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to process Spotify command' });
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Failed to process Spotify command' });
   }
 });
 

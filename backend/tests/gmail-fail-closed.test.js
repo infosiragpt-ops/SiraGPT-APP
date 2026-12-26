@@ -9,14 +9,18 @@ const actions = require('../src/services/codex/company-operations/external-actio
 
 const root = path.resolve(__dirname, '..');
 
-test('Gmail chat connector never auto-approves mutating tools', () => {
+test('the chat has no tool that writes, sends or deletes in Gmail', async () => {
+  const { gmailReadTools } = require('../src/services/gmail-user-client');
+  const called = [];
+  const mailbox = new Proxy({}, { get: (_target, name) => async () => { called.push(name); return name === 'getThread' ? { messages: [] } : []; } });
+  const tools = gmailReadTools(mailbox);
+  assert.deepEqual(tools.map(({ name }) => name), ['search_emails', 'read_thread']);
+  for (const { execute } of tools) await execute({ query: 'in:inbox', threadId: 't1' });
+  assert.deepEqual(called, ['getEmails', 'getThread']);
   const source = fs.readFileSync(path.join(root, 'src/routes/ai.js'), 'utf8');
-  assert.doesNotMatch(source, /require_approval:\s*["']never["']/);
-  assert.match(source, /require_approval:\s*\{\s*always:\s*\{\s*read_only:\s*false\s*\}\s*\}/);
-  assert.match(source, /mcp_approval_request/);
-  assert.match(source, /findGmailMutationToolCall\(resp\)/);
-  assert.match(source, /return !GMAIL_READ_ONLY_MCP_TOOLS\.has\(name\)/);
+  assert.doesNotMatch(source, /connector_gmail|require_approval/);
 });
+
 test('legacy Gmail send/reply/forward routes cannot call the provider directly', () => {
   const source = fs.readFileSync(path.join(root, 'src/routes/gmail.js'), 'utf8');
   assert.match(source, /rejectDirectGmailMutation\(req, res, 'email_send'\)/);

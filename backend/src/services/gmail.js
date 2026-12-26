@@ -11,6 +11,26 @@ function safeMailHeader(value, name = 'header') {
   return text;
 }
 
+const MOST_HTML = 200_000;
+
+/** The words of an email: its plain text wherever it is, or its HTML without the tags. */
+function bodyOf(payload) {
+  const parts = [payload];
+  let html = '';
+  for (const part of parts) {
+    parts.push(...(part?.parts || []));
+    if (part?.filename || !part?.body?.data) continue;
+    const text = Buffer.from(part.body.data, 'base64').toString();
+    if (part.mimeType === 'text/html') html ||= text;
+    else if (part.mimeType === 'text/plain' || part === payload) return text;
+  }
+  if (!html) return '';
+  const $ = require('cheerio').load(html.slice(0, MOST_HTML));
+  $('script, style, head').remove();
+  $('br, p, div, tr, li').after(' ');
+  return $.root().text().replace(/\s+/g, ' ').trim();
+}
+
 class GmailService {
   constructor({ oauth2Client = null } = {}) {
     this.oauth2Client = oauth2Client || new OAuth2Client(
@@ -191,46 +211,7 @@ class GmailService {
           const headers = messageResponse.data.payload.headers;
           const getHeader = (name) => headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || '';
 
-          // Extract body text
-          let body = '';
-          let isHtml = false;
-
-          if (messageResponse.data.payload.body?.data) {
-            body = Buffer.from(messageResponse.data.payload.body.data, 'base64').toString();
-            isHtml = messageResponse.data.payload.mimeType === 'text/html';
-          } else if (messageResponse.data.payload.parts) {
-            // Handle multipart messages - prefer plain text, fallback to HTML
-            let textPart = messageResponse.data.payload.parts.find(part => part.mimeType === 'text/plain');
-            if (!textPart) {
-              textPart = messageResponse.data.payload.parts.find(part => part.mimeType === 'text/html');
-              isHtml = true;
-            }
-
-            if (textPart?.body?.data) {
-              body = Buffer.from(textPart.body.data, 'base64').toString();
-            }
-          }
-
-          // Clean up HTML if necessary
-          if (isHtml && body) {
-            // Simple HTML to text conversion
-            body = body
-              // Remove script and style elements completely
-              .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-              .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-              // Remove HTML tags but keep content
-              .replace(/<[^>]*>/g, ' ')
-              // Decode HTML entities
-              .replace(/&nbsp;/g, ' ')
-              .replace(/&amp;/g, '&')
-              .replace(/&lt;/g, '<')
-              .replace(/&gt;/g, '>')
-              .replace(/&quot;/g, '"')
-              .replace(/&#39;/g, "'")
-              // Clean up whitespace
-              .replace(/\s+/g, ' ')
-              .trim();
-          }
+          const body = bodyOf(messageResponse.data.payload);
 
           return {
             id: message.id,
@@ -558,26 +539,13 @@ class GmailService {
         const headers = message.payload.headers;
         const getHeader = (name) => headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || '';
 
-        // Extract body text
-        let body = '';
-        if (message.payload.body?.data) {
-          body = Buffer.from(message.payload.body.data, 'base64').toString();
-        } else if (message.payload.parts) {
-          const textPart = message.payload.parts.find(
-            part => part.mimeType === 'text/plain' || part.mimeType === 'text/html'
-          );
-          if (textPart?.body?.data) {
-            body = Buffer.from(textPart.body.data, 'base64').toString();
-          }
-        }
-
         return {
           id: message.id,
           subject: getHeader('Subject'),
           from: getHeader('From'),
           to: getHeader('To'),
           date: getHeader('Date'),
-          body,
+          body: bodyOf(message.payload),
           snippet: message.snippet
         };
       });

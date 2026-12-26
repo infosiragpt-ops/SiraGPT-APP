@@ -15,7 +15,7 @@ describe("«Búsqueda web» chip routing", () => {
     assert.match(chatInterface, /const shouldUseAcademicSearch = researchCommand \|\| \(speaksOfArticles && publicSearchAllowed\)/)
     assert.match(chatInterface, /if \(researchCommand \|\| \(speaksOfArticles && namesItsTopic\(msg\)\)\) \{\s*const issue = publicSearchAllowed \? researchQueryIssue\(msg\)/)
     // Its question is on screen before the search is asked, as the task of its chat.
-    const academic = chatInterface.lastIndexOf("if (shouldUseAcademicSearch) {")
+    const academic = chatInterface.lastIndexOf("if (shouldUseAcademicSearch && !readAsWritten) {")
     const painted = chatInterface.indexOf("const assistantPlaceholder =")
     assert.ok(painted > 0 && academic > painted)
     // Read with its chat first: «dame los artículos en APA» is answered there.

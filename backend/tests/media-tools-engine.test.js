@@ -434,6 +434,58 @@ test('generate_video resolves a cataloged fal model and builds its payload', asy
   }
 });
 
+/** A maker of videos: what it was paid for, and the clip that it always gives. */
+function videoMaker(t) {
+  const clip = Buffer.from('the finished clip');
+  const inputs = [];
+  process.env.FAL_KEY = 'fal-test';
+  require.cache[require.resolve('@fal-ai/client')] = {
+    exports: { fal: { config: () => {}, subscribe: async (_endpoint, { input }) => { inputs.push(input); return { data: { video: { url: 'https://fal.example/clip.mp4' } } }; } } },
+  };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, arrayBuffer: async () => clip }));
+  t.after(() => { delete process.env.FAL_KEY; delete require.cache[require.resolve('@fal-ai/client')]; });
+  return { clip, inputs };
+}
+
+test('generate_video delivers an animated GIF when the person asked for one', async (t) => {
+  // The GIF itself is made for real in video-ends-in-chat.test.js.
+  const { clip, inputs } = videoMaker(t);
+  const toGif = t.mock.method(require('../src/services/media/video-gif'), 'gifOf', async () => ({ buffer: Buffer.from('GIF89a of the clip'), mimeType: 'image/gif' }));
+  const made = async (userQuery) => {
+    const ctx = fakeCtx({ userQuery });
+    const result = await tool('generate_video').execute({ prompt: 'a cat dances' }, ctx);
+    const { artifact } = ctx._events.find(({ type }) => type === 'file_artifact');
+    return [result.mime, artifact.format, path.extname(artifact.filename), inputs.at(-1).generate_audio];
+  };
+  // A GIF has no sound, so none is paid for.
+  assert.deepEqual(await made('un gif de un gato bailando'), ['image/gif', 'gif', '.gif', false]);
+  assert.deepEqual(toGif.mock.calls.map((call) => String(call.arguments[0])), [String(clip)]);
+  assert.deepEqual(await made('un video de un gato bailando'), ['video/mp4', 'mp4', '.mp4', true]);
+});
+
+test('generate_video makes the GIF of a video that the person sent from that video, and pays for none', async (t) => {
+  const { inputs } = videoMaker(t);
+  const videoGif = require('../src/services/media/video-gif');
+  t.mock.method(videoGif, 'gifOf', async () => ({ buffer: Buffer.from('GIF89a of a new one'), mimeType: 'image/gif' }));
+  let give = async () => ({ buffer: Buffer.from('GIF89a of theirs'), mimeType: 'image/gif' });
+  const own = t.mock.method(videoGif, 'gifOfFile', (...args) => give(...args));
+  const refuse = (code, forPerson) => { give = async () => { throw Object.assign(new Error('x'), { code, forPerson }); }; };
+  const ctx = fakeCtx({ fileIds: ['trip'] });
+  const ask = (userQuery) => tool('generate_video').execute({ prompt: 'a trip' }, Object.assign(ctx, { userQuery }));
+
+  const theirs = await ask('haz un gif de los primeros 3 segundos');
+  assert.deepEqual([theirs.ok, theirs.mime, path.extname(theirs.filename)], [true, 'image/gif', '.gif']);
+  assert.deepEqual(own.mock.calls[0].arguments, [{ prompt: 'haz un gif de los primeros 3 segundos' }, ctx]);
+  refuse('gif_part_missing', 'El video dura 3 s. Di qué parte quieres en GIF.');
+  assert.deepEqual(await ask('un gif del segundo 30 al 35'), { ok: false, error: 'El video dura 3 s. Di qué parte quieres en GIF.' });
+  assert.equal(inputs.length, 0);
+  // Beside something that is no video, or when a new one is asked for, it is made as always.
+  refuse('MEDIA_FILE_NOT_FOUND');
+  assert.equal((await ask('haz un gif de este video')).ok, true);
+  assert.equal((await ask('un gif de un gato bailando')).ok, true);
+  assert.deepEqual([inputs.length, own.mock.callCount()], [2, 3]);
+});
+
 test('image picker context overrides inferred tool model and survives artifact metadata', async () => {
   const ctx = fakeCtx({ imageModel: 'openai/gpt-image-2', imageProvider: 'openrouter', imageQuality: '4K', prisma: { chat: { findFirst: async () => ({ id: 'chat-1' }) }, message: { findMany: async () => [] } } });
   const generated = await tool('generate_image').execute({ prompt: 'beach', model: 'other-model', quality: 'standard' }, ctx);

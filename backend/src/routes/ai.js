@@ -87,6 +87,7 @@ const minimaxMusic = require('../services/ai/minimax-music');
 const sunoMusic = require('../services/ai/suno-music');
 const musicRegistry = require('../services/ai/music-model-registry');
 const { bindRequestAbort, isAbortError } = require('../utils/abort-signal');
+const { isOwnChat } = require('../utils/own-chat');
 const { SlidingWindowRateLimiter } = require('../utils/sliding-window-rate-limiter');
 const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
@@ -94,7 +95,10 @@ const OpenAI = require('openai');
 const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params');
 const usageService = require("../services/usage-service");
 const { startDirectTask, recordGeneratedTurn, nameChat } = require('../services/agents/direct-task');
-const { pictureCard } = require('../services/media/picture-card');
+const { pictureCard, pictureFrame, picturesAgain } = require('../services/media/picture-card');
+const pictureSet = require('../services/media/picture-set');
+const pictureSheet = require('../services/media/picture-sheet');
+const { publicUploadUrl, saveMadeFile } = require('../services/media/made-file');
 const { chatTitleAfter } = require('../services/chat-title');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
@@ -582,11 +586,25 @@ const askPickedModel = (req, { provider, model, signal }) => async (question) =>
 };
 
 /**
+ * What a video, a song or a voice has to be, with what the message takes from
+ * the chat (media/whole-request.js), written by the model the person picked.
+ * The chat is read at once, before the question is saved in it.
+ */
+async function requestInChat(req, { kind, prompt, chatId, questionId = null, withPicture = false }) {
+  const { chatProvider: provider, chatModel: model } = req.body;
+  const messages = await require('../services/media/chat-pictures').readChat(prisma, { userId: req.user.id, chatId, before: questionId, take: 24 });
+  return (signal) => require('../services/media/whole-request').wholeRequest({
+    kind, prompt, messages, withPicture,
+    ask: model ? askPickedModel(req, { provider, model, signal }) : null,
+  });
+}
+
+/**
  * What the person wants with a picture (media/picture-judge.js), read by the
  * model they picked. Null when nothing has to be asked or it did not answer:
  * the rule of media/media-request.js decides.
  */
-async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, signal }) {
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, tool, signal }) {
   try {
     return await require('../services/media/picture-judge').judgePicture({
       prisma,
@@ -596,6 +614,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       repliedId,
       attachedIds,
       questionId,
+      tool,
       ask: askPickedModel(req, { provider, model, signal }),
     });
   } catch (_) { return null; }
@@ -1104,7 +1123,7 @@ const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, ma
 // The composer asks before it sends the message; `kind: null` leaves the
 // answer to the rule that both sides share (media/media-request.js).
 router.post('/intent/picture', authenticateToken, async (req, res) => {
-  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId } = req.body || {};
+  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId, tool } = req.body || {};
   if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'E_PARAMS' });
   }
@@ -1118,6 +1137,7 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
     repliedId: typeof repliedId === 'string' ? repliedId : null,
     attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
     questionId: typeof questionId === 'string' ? questionId : null,
+    tool: typeof tool === 'string' ? tool : null,
     signal,
   });
   return res.json({ kind: null, pictureId: null, ...verdict });
@@ -3952,8 +3972,15 @@ router.post(
         try {
           if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
             const said = await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal });
-            // A chart, a plan or an app is made with the tools of the chat.
-            pictureIntent = ['change', 'another'].includes(said?.kind) ? 'words' : said?.kind || null;
+            // A chart, a plan, an app or a video is made with the tools of the chat.
+            pictureIntent = { change: 'words', another: 'words', move: 'words', join: 'edit', again: 'about' }[said?.kind] || said?.kind || null;
+            if (said?.kind === 'again' && said.pictureId) {
+              const again = await require('../services/media/picture-card').picturesAgain(said.pictureIds || [said.pictureId], {
+                access: { prisma, userId, chatId, signal, requireChatOwnership: true, anyChat: true }, prompt,
+              }).catch(() => []);
+              __shownPictures = again.map(({ file }) => file);
+              if (again.length) __beforeNote = 'The app shows the person, with your answer, the picture of this chat that they go back to. Say so in one sentence: what they ask next will be about it. Never write a link to it.';
+            }
           }
           __chatPictures = await require('../services/media/chat-pictures').picturesForTurn(prisma, {
             userId, chatId, prompt, intent: pictureIntent, sent: sentFiles,
@@ -3972,8 +3999,8 @@ router.post(
               __picturesFromBefore = true;
             }
             if (recalled?.intent) pictureIntent = recalled.intent;
-            __beforeNote = recalled?.note || '';
-            __shownPictures = recalled?.shown || [];
+            __beforeNote = recalled?.note || __beforeNote;
+            if (recalled?.shown?.length) __shownPictures = recalled.shown;
             if (__shownPictures.length) res.write(`data: ${JSON.stringify({ type: 'answer_pictures', files: __shownPictures })}\n\n`);
           }
           let __reattachedDocs = __chatPictures;
@@ -6990,24 +7017,10 @@ router.post(
             ];
 
             for (const imgFile of imageFiles) {
-              try {
-                // Async read: a multi-MB image read with readFileSync blocks
-                // the event loop and stalls every concurrent SSE stream.
-                const imageData = await fs.readFile(imgFile.path);
-                const base64Image = imageData.toString('base64');
-                const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
-
-                contentArray.push({
-                  type: 'image_url',
-                  image_url: {
-                    url: `data:${mimeType};base64,${base64Image}`,
-                    detail: 'high'
-                  }
-                });
-                generateLog.info('history.image_added', { imageCount: 1 });
-              } catch (imgError) {
-                generateLog.warnError('history.image_processing_failed', imgError);
-              }
+              const picture = await aiService.prepareImageForVision(imgFile.path, imgFile.mimeType || 'image/png');
+              if (!picture) continue;
+              contentArray.push(picture);
+              generateLog.info('history.image_added', { imageCount: 1 });
             }
 
             if (nonImageFiles.length > 0) {
@@ -7792,21 +7805,9 @@ router.post(
         try {
           const imageDataUrls = [];
           for (const f of processedFiles) {
-            if (!f || !f.mimeType || !f.mimeType.startsWith('image/')) continue;
-            try {
-              if (f.path && objectStorage.isRemote(f.path)) {
-                // Image lives in R2 — pull the bytes to base64-encode for vision.
-                const { stream } = await objectStorage.readStream(f.path);
-                const chunks = [];
-                for await (const c of stream) chunks.push(c);
-                imageDataUrls.push(`data:${f.mimeType};base64,${Buffer.concat(chunks).toString('base64')}`);
-              } else if (f.path && fsSync.existsSync(f.path)) {
-                const b64 = (await fs.readFile(f.path)).toString('base64');
-                imageDataUrls.push(`data:${f.mimeType};base64,${b64}`);
-              }
-            } catch (readErr) {
-              generateLog.warnError('artifacts.vision_image_read_failed', readErr);
-            }
+            if (!f?.path || !f.mimeType?.startsWith('image/')) continue;
+            const picture = await aiService.prepareImageForVision(f.path, f.mimeType);
+            if (picture) imageDataUrls.push(picture.image_url.url);
           }
           // Vision-capable model only when provider is OpenAI; gpt-4o
           // is the reliable default for the visual understanding step.
@@ -10461,6 +10462,8 @@ router.post(
     body('voiceSettings').optional().isObject(),
     body('regenerate').optional().isBoolean(),
     body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('background').optional().isBoolean(),
   ],
   authenticateToken,
@@ -10502,7 +10505,15 @@ router.post(
     const voiceSettings = req.body.voiceSettings && typeof req.body.voiceSettings === 'object'
       ? req.body.voiceSettings
       : undefined;
+    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
+    let readRequest;
+    const readBefore = async () => {
+      readRequest = await requestInChat(req, { kind: 'speech', prompt: text, chatId, questionId: editedQuestion || null });
+      return {};
+    };
     const makeSpeech = async (signal) => {
+      const { text: spoken } = await readRequest(signal);
+      signal.throwIfAborted();
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -10524,14 +10535,14 @@ router.post(
         try {
           result = provider === 'voicestudio'
             ? await generateVoiceStudioSpeechFile({
-              text,
+              text: spoken,
               voice: siraVoice,
               language,
               signal,
             })
             : provider === 'gemini'
               ? await geminiTts.generateGeminiSpeechFile({
-                text,
+                text: spoken,
                 language,
                 accent,
                 effect,
@@ -10539,7 +10550,7 @@ router.post(
                 signal,
               })
               : await elevenLabsTts.generateSpeechFile({
-                text,
+                text: spoken,
                 voiceId,
                 modelId,
                 voiceSettings,
@@ -10589,6 +10600,7 @@ router.post(
         sizeBytes: result.sizeBytes,
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
+        brief: spoken,
       };
       return {
         artifact,
@@ -10601,7 +10613,6 @@ router.post(
     };
 
     // The chat owns the audio: it is made here even if the page closes.
-    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
     if (req.body.background === true && chatId && (editedQuestion || !regenerate)) {
       return startDirectTask(req, res, {
         kind: 'speech',
@@ -10613,6 +10624,7 @@ router.post(
         labels: ['Generando audio', 'Audio generado'],
         model: selectedModel,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: readBefore,
         work: makeSpeech,
         explain: (error) => ({
           code: ['VOICESTUDIO_BUSY', 'VOICESTUDIO_TIMEOUT'].includes(error?.code) ? 'E_VOICE_BUSY' : 'E_VOICE',
@@ -10623,6 +10635,7 @@ router.post(
 
     const requestAbort = bindRequestAbort(req, res);
     try {
+      await readBefore();
       const { artifact, provider: usedProvider, model: modelLabel, usageModel, voiceId: usedVoiceId, modelId: usedModelId } =
         await makeSpeech(requestAbort.signal);
       const state = buildSpeechAgentState({ displayText: text, artifact, model: modelLabel });
@@ -10707,6 +10720,8 @@ router.post(
     body('influence').optional().isFloat({ min: 0, max: 1 }),
     body('model').optional().isString().trim().isLength({ max: 60 }),
     body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('background').optional().isBoolean(),
   ],
   authenticateToken,
@@ -10732,16 +10747,6 @@ router.post(
     const honoredMusic = honorPickerModel(req.body.model, { provider: req.body.provider });
     const selectedModel = String(honoredMusic.model || req.body.model || 'Suno V4').trim() || 'Suno V4';
     const resolved = musicRegistry.resolveMusicModel(selectedModel);
-
-    // Fold the composer's visible settings into the prompt so Style / Mood /
-    // Effect / Prompt-influence actually shape the track (displayed prompt = text).
-    const composedPrompt = elevenLabsMusic.composeMusicPrompt(text, {
-      style: req.body.style,
-      mood: req.body.mood,
-      effect: req.body.effect,
-      influence: req.body.influence,
-    });
-    const finalPrompt = composedPrompt || text;
 
     // Provider order: honour the selected model first, then auto-fall back
     // so a credit/rate/slug failure still delivers music instead of a dead end.
@@ -10771,7 +10776,23 @@ router.post(
       if (openRouterReady) order.push({ provider: 'lyria' });
     }
 
+    const editedQuestion = String(req.body.userMessageId || '').trim();
+    let readRequest;
+    const readBefore = async () => {
+      readRequest = await requestInChat(req, { kind: 'music', prompt: text, chatId, questionId: editedQuestion || null });
+      return {};
+    };
     const makeMusic = async (signal) => {
+      const { text: whole } = await readRequest(signal);
+      signal.throwIfAborted();
+      // The composer's visible settings go in the prompt, so Style / Mood /
+      // Effect / Prompt-influence shape the track (displayed prompt = text).
+      const finalPrompt = elevenLabsMusic.composeMusicPrompt(whole, {
+        style: req.body.style,
+        mood: req.body.mood,
+        effect: req.body.effect,
+        influence: req.body.influence,
+      });
       let result = null;
       let usedProvider = null;
       let usedModelLabel = resolved.label;
@@ -10842,6 +10863,7 @@ router.post(
         sizeBytes: result.sizeBytes,
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
+        brief: whole,
       };
       return { artifact, provider: usedProvider, model: modelLabel, usageModel, durationSeconds: result.durationSeconds };
     };
@@ -10853,11 +10875,12 @@ router.post(
         asked: ['model', 'durationSeconds', 'style', 'mood', 'effect', 'influence'],
         chatId,
         goal: text,
-        questionId: String(req.body.userMessageId || '').trim() || undefined,
+        questionId: editedQuestion || undefined,
         tool: 'generate_music',
         labels: ['Componiendo música', 'Música generada'],
         model: selectedModel,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: readBefore,
         work: makeMusic,
         explain: (error) => ({
           code: ['INSUFFICIENT_CREDITS', 'RATE_LIMITED'].includes(error?.code) ? 'E_MUSIC_CREDITS'
@@ -10870,6 +10893,7 @@ router.post(
     const requestAbort = bindRequestAbort(req, res);
     let made;
     try {
+      await readBefore();
       made = await makeMusic(requestAbort.signal);
     } catch (lastErr) {
       if (requestAbort.signal.aborted || isAbortError(lastErr)) {
@@ -11706,7 +11730,7 @@ function normalizeImageAspectRatio(value) {
 function normalizeImageCount(value) {
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed)) return 1;
-  return Math.min(5, Math.max(1, parsed));
+  return Math.min(pictureSet.LARGEST_SET, Math.max(1, parsed));
 }
 
 function normalizeImageQuality(value) {
@@ -11814,18 +11838,6 @@ function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K', format 
   return `${prompt}\n\nImage framing requirement: ${descriptor}. Quality target: ${quality}, crisp professional detail. Keep the main subject safely inside the frame.${format?.note ? ` ${format.note}` : ''}`;
 }
 
-function publicUploadUrl(pathname) {
-  const relative = String(pathname || '').startsWith('/')
-    ? String(pathname || '')
-    : `/${String(pathname || '')}`;
-  const publicBase = String(
-    process.env.PUBLIC_MEDIA_BASE_URL ||
-    process.env.NEXT_PUBLIC_IMAGE_URL ||
-    '',
-  ).trim().replace(/\/+$/, '');
-  return publicBase ? `${publicBase}${relative}` : relative;
-}
-
 // Above it, a provider answered something that is not a picture for a chat.
 const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
 
@@ -11837,7 +11849,8 @@ const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
  *   `format`: its exact size (picture-format.js); `types`: the types of file asked for. The chat
  *   shows the first one that browsers draw; the others, such as a PDF, come beside it as documents.
  */
-async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, format = null, types = [], index = 0 } = {}) {
+/** `title`: what the picture is called in its set («Aries»). */
+async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, format = null, types = [], index = 0, title = '' } = {}) {
   if (!base64Data) {
     throw new Error('No base64 data provided to save.');
   }
@@ -11847,25 +11860,17 @@ async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', 
 
   const { fitPicture, pictureFiles, pictureName } = require('../services/media/picture-file');
   const painted = Buffer.from(stripImageDataUrl(base64Data), 'base64');
-  const picture = preservePixels || format
-    ? await sharp(painted).png().toBuffer()
-    : await fitPicture(painted, IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)]);
+  // A GIF made of several photos is kept as it is: written again, only the first photo would be left.
+  const madeGif = preservePixels && !format && painted.toString('latin1', 0, 4) === 'GIF8';
+  const picture = madeGif ? painted
+    : preservePixels || format ? await sharp(painted).png().toBuffer()
+      : await fitPicture(painted, IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)]);
 
-  const uploadsDir = path.join(__dirname, '../../uploads/images');
-  await fs.mkdir(uploadsDir, { recursive: true });
   const saved = [];
   for (const file of await pictureFiles(picture, { format, types })) {
-    const name = pictureName({ format, width: file.width, height: file.height, type: file.type, index });
-    const filename = `generated-${Date.now()}-${Math.random().toString(36).slice(2, 11)}.${file.type}`;
-    const filepath = path.join(uploadsDir, filename);
-    await fs.writeFile(filepath, file.buffer);
-    const { id: fileId } = await prisma.file.create({
-      data: {
-        userId, filename, path: filepath, mimeType: file.mimeType, size: file.buffer.length,
-        originalName: saved.length ? name : prompt.substring(0, 100), // the prompt is what a picture is called in the library
-      },
-    });
-    saved.push({ url: publicUploadUrl(`/uploads/images/${filename}`), fileId, name, mimeType: file.mimeType, size: file.buffer.length, width: file.width, height: file.height });
+    const name = pictureName({ title, format, width: file.width, height: file.height, type: file.type, index });
+    // The prompt is what a picture is called in the library.
+    saved.push(await saveMadeFile(file, { userId, name, called: saved.length ? name : [title, prompt].filter(Boolean).join(' · ') }));
   }
   const [shown, ...others] = saved;
   return { imageUrl: shown.url, ...shown, documents: others.map((file) => ({ type: 'document', ...file })) };
@@ -11882,11 +11887,15 @@ router.post(
     // Stop names the drawing with it.
     body('streamId').optional().isString().isLength({ min: 1, max: 160 }),
     body('fileId').optional().isString().isLength({ min: 1, max: 160 }),
-    body('referenceFileIds').optional().isArray({ max: 8 }),
+    body('referenceFileIds').optional().isArray({ max: pictureSheet.MOST_ON_SHEET }),
     body('referenceFileIds.*').isString().isLength({ min: 1, max: 160 }),
+    // «ponles un marco a todas»: the same change, to each one by itself.
+    body('eachFileIds').optional().isArray({ max: pictureSheet.MOST_ON_SHEET }),
+    body('eachFileIds.*').isString().isLength({ min: 1, max: 160 }),
     body('documentFileIds').optional().isArray({ max: 6 }),
     body('documentFileIds.*').isString().isLength({ min: 1, max: 160 }),
-    body('operation').optional().isIn(['generate', 'edit', 'reframe']),
+    // «again»: an earlier picture is shown as it was, and what comes next works on it.
+    body('operation').optional().isIn(['generate', 'edit', 'reframe', 'again']),
     body('background').optional().isIn(['transparent']),
     body('maskDataUrl').optional().isString().isLength({ max: 8 * 1024 * 1024 + 32 }),
     // Nobody picks an image model on screen; API clients may still name one.
@@ -11897,7 +11906,7 @@ router.post(
     body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('aspectRatio').optional().isIn(Object.keys(IMAGE_ASPECT_RATIOS)).withMessage('Invalid image aspect ratio'),
     body('quality').optional().isIn(['512px', '1K', '2K', '4K']).withMessage('Invalid image quality'),
-    body('imageCount').optional().isInt({ min: 1, max: 5 }).withMessage('Image count must be between 1 and 5'),
+    body('imageCount').optional().isInt({ min: 1, max: pictureSet.LARGEST_SET }).withMessage(`Image count must be between 1 and ${pictureSet.LARGEST_SET}`),
     body('target').optional().isString().isLength({ max: 120 }).withMessage('Edit target must be a short string'),
     body('selection').optional().custom((v) => v === null || typeof v === 'object').withMessage('Selection must be an object'),
     body('replyToImage').optional().isBoolean().withMessage('replyToImage must be a boolean'),
@@ -11914,8 +11923,8 @@ router.post(
   async (req, res) => {
     const __genStartedAt = Date.now();
     const asTask = req.body.asTask === true && Boolean(req.body.chatId);
-    // A page that waits hears within 210 s; a task has time for a second drawing.
-    const PICTURE_DEADLINE_MS = asTask ? 6 * 60_000 : 200_000;
+    // A page that waits hears within 210 s; a task has time for a set and for drawing again.
+    const PICTURE_DEADLINE_MS = asTask ? 10 * 60_000 : 200_000;
     const requestAbortController = new AbortController();
     let clientDisconnected = false;
     // Declarado FUERA del try para que el bloque catch pueda invocarlo
@@ -11981,9 +11990,13 @@ router.post(
       if (!errors.isEmpty()) {
         return res.status(400).json({ errors: errors.array() });
       }
-      let { prompt, chatId, provider, model, fileId, referenceFileIds, documentFileIds, aspectRatio, quality, imageCount: rawImageCount, target: editTarget, selection: editSelection, operation: requestedOperation, maskDataUrl, background, replyToImage } = req.body;
+      let { prompt, chatId, provider, model, fileId, referenceFileIds, eachFileIds = [], documentFileIds, aspectRatio, quality, imageCount: rawImageCount, target: editTarget, selection: editSelection, operation: requestedOperation, maskDataUrl, background, replyToImage } = req.body;
       imageModelNamed = Boolean(model);
       const isReplyToImage = replyToImage === true;
+      if (eachFileIds.length) {
+        [fileId] = eachFileIds;
+        if (requestedOperation !== 'again') requestedOperation = 'edit';
+      }
       const originalAttachmentOrder = [fileId, ...(Array.isArray(referenceFileIds) ? referenceFileIds : [])].filter(Boolean).map(String);
       let attachedDocRecords = [];
       // Composer uploads put ALL attached IDs (including PDFs/DOCX/TXT) into
@@ -12023,7 +12036,7 @@ router.post(
       }
       // «Una tarjeta con el logo que te pasé ayer»: a picture from before, of any
       // chat of the person. It changes, or another one is made with it.
-      const fromBefore = maskDataUrl || background || requestedOperation === 'reframe' ? null
+      const fromBefore = maskDataUrl || background || ['reframe', 'again'].includes(requestedOperation) ? null
         : await require('../services/media/picture-memory').placeInPicture({
           prisma, userId: req.user.id, chatId, prompt, fileId, uploads: referenceFileIds, isNew: requestedOperation === 'generate',
           everywhere: () => readAutomaticMemory(prisma, req.user.id, req.body),
@@ -12041,6 +12054,37 @@ router.post(
       } else if (fromBefore?.pictures.length) {
         ({ fileId, referenceFileIds } = fromBefore);
         requestedOperation = 'edit';
+      }
+      const { resolveImageSources, drawnHere, MAX_REFERENCE_IMAGES } = require('../services/media/image-source');
+      const { shapeOf, keepInside, pagesOf, pictureName } = require('../services/media/picture-file');
+      const sourceAccess = {
+        prisma, userId: req.user.id, chatId, signal: requestAbortController.signal, requireChatOwnership: true, most: pictureSheet.MOST_ON_SHEET,
+        // Drawn in another chat, or in the one this is a branch of: it is the person's own.
+        anyChat: true,
+      };
+      // «vuelve a la anterior», «me quedo con la primera»: nothing is drawn, it is shown as it was.
+      if (requestedOperation === 'again') {
+        const wanted = eachFileIds.length ? eachFileIds : [fileId].filter(Boolean);
+        const shown = asTask ? await picturesAgain(wanted, { access: sourceAccess, prompt }) : [];
+        if (!shown.length) return res.status(400).json({ error: 'No encontré esa imagen en este chat.', code: 'image_source_required' });
+        const goal = req.body.userText || prompt;
+        return await startDirectTask(req, res, {
+          kind: 'image',
+          chatId,
+          goal,
+          questionId: req.body.userMessageId,
+          tool: 'edit_image',
+          labels: ['Buscando la imagen', 'Imagen lista'],
+          maxRuntimeMs: 60_000,
+          metadata: { picture: pictureCard({ body: req.body, pictures: shown.map(({ size, file }) => ({ size, title: file.title, url: file.url })), count: 1, userId: req.user.id }) },
+          work: async () => ({
+            reply: shown.length > 1 ? 'Aquí están otra vez. Lo que pidas ahora será sobre estas imágenes.' : 'Aquí está otra vez. Lo que pidas ahora será sobre esta imagen.',
+            files: shown.map(({ file }) => file),
+            tokens: 0,
+          }),
+          explain: () => ({ code: 'E_IMAGE' }),
+          settle: () => nameChat({ userId: req.user.id, chatId, prompt: goal }),
+        });
       }
       // «ahora en azul» from the composer arrives with no fileId: one bounded
       // history read, only for follow-up phrasings, keeps it an edit.
@@ -12077,11 +12121,8 @@ router.post(
       }
       const imageModels = require('../services/media/active-image-model');
       const imageModelNeeds = { prisma, editing: operation !== 'generate' || material.length > 0, background, plan: req.user.plan };
-      if (!model) {
-        const active = await imageModels.imageModelForTurn(imageModelNeeds);
-        if (!active) return res.status(503).json(imageModels.NO_MODEL);
-        ({ model, provider } = active);
-      }
+      // Without one, what is made here (a collage, a PDF, another format) is still made.
+      if (!model) ({ model, provider } = await imageModels.imageModelForTurn(imageModelNeeds) || {});
       const honoredImagePick = honorPickerModel(model, { provider });
       if (honoredImagePick.model) {
         model = honoredImagePick.model;
@@ -12107,8 +12148,8 @@ router.post(
         const imageDirective = require('../services/agents/image-directive');
         const cleaned = imageDirective.stripImageCommand(prompt);
         if (cleaned) providerPromptBase = cleaned;
-        const parsedCount = imageDirective.detectImageCount(prompt);
-        if (parsedCount && parsedCount >= 1) spokenImageCount = Math.min(5, parsedCount);
+        const parsedCount = imageDirective.detectImageCount(prompt, Infinity);
+        if (parsedCount && parsedCount >= 1) spokenImageCount = parsedCount;
       } catch (_) { /* best-effort: keep the raw prompt and default count */ }
       const imageCount = rawImageCount === undefined || rawImageCount === null || rawImageCount === ''
         ? normalizeImageCount(spokenImageCount || 1)
@@ -12150,14 +12191,9 @@ router.post(
       // file by accident. A history canvas, when the cue finds one, still
       // wins inside the resolver.
       const arrangeByIntent = ((!requestedOperation || composerEdit) && composerUploads) ? prompt : null;
-      const { resolveImageSources, drawnHere } = require('../services/media/image-source');
       let sourceImages = operation === 'generate' ? [] : await resolveImageSources({
         fileId, referenceFileIds, arrangeByIntent, primaryFromHistory: fromBefore?.pictures.length ? fromBefore.onLatest : primaryFromHistory,
-      }, {
-        prisma, userId, chatId, signal: requestAbortController.signal, requireChatOwnership: true,
-        // Drawn in another chat, or in the one this is a branch of: it is the person's own.
-        anyChat: true,
-      });
+      }, sourceAccess);
       // «ponle mi logo», and there is nothing in the chat to put it on.
       if (fromBefore?.onLatest && sourceImages.canvasOrigin !== 'history') sourceImages = [];
       // A follow-up promoted to an edit by the history pre-check, but the
@@ -12170,16 +12206,20 @@ router.post(
       // ratio («una miniatura para YouTube», «tamaño A4», «en 4:5», «en historia
       // y portada»). They win over the shape of the picture that is edited. A
       // marked zone and a cut-out stay on their canvas; the viewer sends its own.
-      const { shapeOf, keepInside } = require('../services/media/picture-file');
       const currentShape = sourceImages.length ? await shapeOf(sourceImages[0].buffer) : null;
       const keepsCanvas = Boolean(editSelection || maskDataUrl || background || (requestedOperation === 'reframe' && req.body.aspectRatio));
-      const formats = keepsCanvas ? []
-        : pictureFormats.readFormats(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, currentShape));
+      const formatsFor = (shape) => (keepsCanvas ? []
+        : pictureFormats.readFormats(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, shape)));
+      const formats = formatsFor(currentShape);
       const fileTypes = pictureFormats.readFileTypes(prompt);
       const fileNote = pictureFormats.fileNote(fileTypes);
       if (formats.length > 1 && operation === 'reframe') operation = 'edit';
-      const reshapes = (format) => Boolean(format && !(currentShape && pictureFormats.sameShape(format, currentShape)));
-      const converts = (format) => operation !== 'generate' && sourceImages.length === 1 && !keepsCanvas && pictureFormats.onlyConverts(prompt, format, currentShape);
+      const converts = (format, shape = currentShape) => operation !== 'generate' && sourceImages.length === 1 && !keepsCanvas && pictureFormats.onlyConverts(prompt, format, shape);
+      // Several pictures on one sheet or in one document, or one cut in parts:
+      // the photos stay as they are, so nothing is painted and no model is needed.
+      const askedSheet = sourceImages.length > 1 && !eachFileIds.length ? pictureSheet.askedSheet(prompt) : null;
+      const askedParts = sourceImages.length === 1 && !eachFileIds.length && !keepsCanvas ? pictureSheet.askedParts(prompt) : null;
+      const arranges = Boolean(askedSheet || askedParts);
       // Conversational history follow-up on a text-to-image-only model
       // (e.g. FLUX 1.1 Pro, Flux Schnell, Imagen 4, Grok 2 Image, DALL-E 3):
       // keep the user's selected model (AGENTS.md §13) and pivot implicit edit/reframe
@@ -12189,12 +12229,12 @@ router.post(
       // and so does a photo the person sent: only what was drawn here has a
       // description to draw it again from.
       let historyAnchorSource = null;
-      const modelSupportsPixelEdit = !grokImageRequested
+      const modelSupportsPixelEdit = Boolean(model) && !grokImageRequested
         && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
-      if (drawnHere(sourceImages[0]) && !(formats.length ? formats : [null]).every(converts) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
+      if (!arranges && drawnHere(sourceImages[0]) && !(formats.length ? formats : [null]).every((format) => converts(format)) && !modelSupportsPixelEdit && (isImplicitHistoryFollowup || canPivotToVisualDnaReply)) {
         historyAnchorSource = sourceImages[0];
         if (!formats.length && historyAnchorSource.metadata?.aspectRatio) {
           aspectRatio = normalizeImageAspectRatio(historyAnchorSource.metadata.aspectRatio);
@@ -12231,95 +12271,92 @@ router.post(
         imageBuffer: sourceImage.buffer, operation, selection: editSelection, maskDataUrl,
         aspectRatio: formats.length ? pictureFormats.wholeRatio(formats[0]) : aspectRatio,
       }) : null;
+      // What is changed: a picture with its material or, with «a todas», each one
+      // by itself. A new picture has nothing behind it.
+      const target = { sources: sourceImages, source: sourceImage, shape: currentShape, editCanvas };
+      const targets = [target];
       // What is drawn: one canvas for each format. Without a new one, an edit
       // keeps the canvas of its picture. `size` has the proportions of the
       // result, for models that take any; `aspectRatio` is the nearest common one.
-      const canvasFor = (format) => {
-        const size = format || (editCanvas && { width: editCanvas.width, height: editCanvas.height }) || IMAGE_ASPECT_RATIOS[aspectRatio];
+      const canvasFor = (format, { shape, editCanvas: frame = shape } = target) => {
+        const size = format || frame || IMAGE_ASPECT_RATIOS[aspectRatio];
         return {
           format,
-          reshapes: reshapes(format),
+          reshapes: Boolean(format && !(shape && pictureFormats.sameShape(format, shape))),
           size: { width: size.width, height: size.height },
-          aspectRatio: format || (operation === 'edit' && editCanvas) ? pictureFormats.nearestRatio(size) : aspectRatio,
+          aspectRatio: format || (operation === 'edit' && frame) ? pictureFormats.nearestRatio(size) : aspectRatio,
         };
       };
-      let canvases = (formats.length ? formats : [null]).map(canvasFor);
+      const canvasesFor = (wanted, its) => (wanted.length ? wanted : [null]).map((format) => canvasFor(format, its));
+      target.canvases = canvasesFor(formats, target);
+      for (const id of eachFileIds.slice(1, pictureSet.LARGEST_SET)) {
+        const [source] = await resolveImageSources({ fileId: id }, sourceAccess);
+        // «ponle este logo a todas»: each one with the same material.
+        const other = { sources: [source, ...sourceImages.slice(1)], source, shape: await shapeOf(source.buffer) };
+        targets.push({ ...other, canvases: canvasesFor(formatsFor(other.shape), other) });
+      }
       // What a model that cannot paint those proportions has to know.
       const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size }));
 
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
       }
-      const adminModel = await prisma.aiModel.findUnique({
+      const adminModel = model ? await prisma.aiModel.findUnique({
         where: { name: model },
         select: { id: true, name: true, provider: true, displayName: true, isActive: true, type: true },
-      });
+      }) : null;
       const activeGrokImage = adminModel && isActiveGrokImageModel(adminModel);
       imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({
         model, provider, catalogRow: adminModel || null,
       }).catch(() => '');
-      if (grokImageRequested) {
-        if (!activeGrokImage) {
-          return res.status(403).json({
-            error: 'Este modelo de imagen no está activo.',
-            code: 'image_model_inactive',
-          });
-        }
-        // Grok images use their own xAI API. A catalog discovery prefix is
-        // not permission to route this selection through another provider.
-        provider = 'xAI';
-        if (sourceImage || material.length) {
-          return res.status(400).json({
-            error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.',
-            code: 'image_edit_unsupported',
-          });
-        }
-      }
-
+      // Grok images use their own xAI API. A catalog discovery prefix is
+      // not permission to route this selection through another provider.
+      if (grokImageRequested) provider = 'xAI';
       const IMAGE_CAPABLE_PROVIDERS = new Set(['OpenAI', 'Gemini', 'OpenRouter', 'Fal']);
       if (activeGrokImage) IMAGE_CAPABLE_PROVIDERS.add('xAI');
-      if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
-        return res.status(400).json({
-          error: 'Este modelo no puede crear ni editar imágenes.',
-          code: 'image_provider_unsupported',
-        });
-      }
-      if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
-        return res.status(400).json({
-          error: 'Este modelo no está disponible para generar imágenes.',
-          code: 'image_model_unverified',
-        });
-      }
-      if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) {
-        return res.status(403).json({
-          error: 'Este modelo de imagen no está activo.',
-          code: 'image_model_inactive',
-        });
-      }
+      const INACTIVE = { status: 403, error: 'Este modelo de imagen no está activo.', code: 'image_model_inactive' };
+      /** Why the image model cannot paint this, or null. */
+      const whyNotPaint = () => {
+        if (!model) return { status: 503, ...imageModels.NO_MODEL };
+        if (grokImageRequested && !activeGrokImage) return INACTIVE;
+        if (!IMAGE_CAPABLE_PROVIDERS.has(provider)) {
+          return { status: 400, error: 'Este modelo no puede crear ni editar imágenes.', code: 'image_provider_unsupported' };
+        }
+        if (!isVerifiedChatImageModelName(model) && !activeGrokImage && !isActiveRoutableImageModel(adminModel, model)) {
+          return { status: 400, error: 'Este modelo no está disponible para generar imágenes.', code: 'image_model_unverified' };
+        }
+        if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) return INACTIVE;
+        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+          return { status: 400, error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' };
+        }
+        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+          return { status: 400, error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' };
+        }
+        return null;
+      };
 
       // What this server makes by itself, without an image model.
-      const cutout = (sourceImage && cutoutEligible({
-        intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
-        selection: editSelection, mask: maskDataUrl, operation,
-      }))
-        ? await cutoutBackground(sourceImage.buffer, { signal: requestAbortController.signal })
-        : null;
-      const converted = canvases.some(({ format }) => converts(format)) ? await sharp(sourceImage.buffer).rotate().png().toBuffer() : null;
-      const madeHere = (canvas) => (cutout ? { buffer: cutout, processing: 'local-cutout' }
-        : converts(canvas.format) ? { buffer: converted, processing: 'local-format' } : null);
-      const needsModel = canvases.some((canvas) => !madeHere(canvas));
-      if (needsModel && background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
-        return res.status(400).json({ error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' });
-      }
-      if (needsModel && (sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
-        return res.status(400).json({ error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' });
-      }
+      const madeHere = async (canvas, { source, shape }) => {
+        const cutout = source && cutoutEligible({
+          intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
+          selection: editSelection, mask: maskDataUrl, operation,
+        }) && await cutoutBackground(source.buffer, { signal: requestAbortController.signal });
+        if (cutout) return { buffer: cutout, processing: 'local-cutout' };
+        return source && converts(canvas.format, shape) ? { buffer: await sharp(source.buffer).rotate().png().toBuffer(), processing: 'local-format' } : null;
+      };
+      for (const canvas of target.canvases) canvas.here = await madeHere(canvas, target);
+      let sheet = null;
+      let split = null;
+      const needsModel = target.canvases.some(({ here }) => !here);
+      const refusal = whyNotPaint();
+      if (refusal && needsModel && !arranges) return res.status(refusal.status).json({ error: refusal.error, code: refusal.code });
 
       // People ask in a few words. The model they chose words the picture as a
       // studio would, or the change, looking at what is changed; one that sees
       // looks at the result before they do. The rules word it without that model.
-      const { writePictureInstruction, missingFromPicture } = require('../services/media/picture-instruction');
-      const { writePicturePrompts, flawInPicture } = require('../services/media/picture-prompt');
+      const { writePictureInstruction } = require('../services/media/picture-instruction');
+      const { writePicturePrompts } = require('../services/media/picture-prompt');
+      const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
@@ -12327,25 +12364,35 @@ router.post(
         : [];
       let ask = null;
       let written = null;
-      let briefs = [];
+      // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
+      let pieces = [];
+      let alike = false;
       const wordThePicture = async () => {
         const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
+        const count = target.canvases.length > 1 ? 1 : imageCount;
         try {
           ask = await pictureReader(req, { ...chosen, signal: requestAbortController.signal });
           if (sourceImage) {
+            const each = targets.length > 1;
             const change = ask && await writePictureInstruction({
               ask,
               request: prompt,
-              pictures: sourceImages.map((source) => source.buffer),
+              pictures: (each ? targets.map(({ source }) => source) : sourceImages).map(({ buffer }) => buffer),
+              each,
+              material: each ? sourceImages.slice(1).map(({ buffer }) => buffer) : [],
+              count,
               zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
-              canvas: canvases.filter((canvas) => canvas.reshapes).map(({ format }) => pictureFormats.canvasName(format)).join('; and also on ') || null,
+              canvas: target.canvases.filter((canvas) => canvas.reshapes).map(({ format }) => pictureFormats.canvasName(format)).join('; and also on ') || null,
               cutOut: background === 'transparent',
               before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
               mayReshape: !formats.length && !keepsCanvas,
               note: fromBefore?.note,
             });
             written = change?.instruction || null;
-            if (change?.canvas) canvases = [canvasFor(change.canvas)];
+            pieces = change?.pieces || [];
+            sheet = change?.place;
+            split = change?.split;
+            if (change?.canvas) for (const its of targets) its.canvases = [canvasFor(change.canvas, its)];
             return;
           }
           const writer = await pickedModelRuntime(req, chosen);
@@ -12355,14 +12402,17 @@ router.post(
             ask: looks ? ask : (question) => require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }),
             material: looks ? material.map(({ buffer }) => buffer) : [],
             request: prompt,
-            count: canvases.length > 1 ? 1 : imageCount,
+            count,
             canvas: formats.length ? pictureFormats.canvasName(formats[0]) : null,
-            note: [formats[0]?.note, fileNote, fromBefore?.note].filter(Boolean).join(' '),
-            before: earlier.filter((message) => message.text).slice(0, 6).reverse(),
+            note: [
+              formats[0]?.note, fileNote, fromBefore?.note,
+              formats.length > 1 && `The same picture is then adapted to ${formats.slice(1).map((format) => pictureFormats.canvasName(format)).join(' and ')}: those are not pictures of a set, write only this one.`,
+            ].filter(Boolean).join(' '),
+            before: earlier.filter((message) => message.text || message.pictures.length).slice(0, 6).reverse(),
             documents: await documentsForPicture().catch(() => []),
           });
-          briefs = directed.prompts;
-          if (directed.canvas) canvases = [canvasFor(directed.canvas)];
+          ({ pieces, alike } = directed);
+          if (directed.canvas) target.canvases = [canvasFor(directed.canvas)];
         } catch { /* the rules word it */ }
       };
       // «una portada para este informe»: what the document says is the subject.
@@ -12376,18 +12426,50 @@ router.post(
         return rows.filter(({ extractedText }) => extractedText).map(({ originalName, extractedText }) => ({ name: originalName, text: extractedText }));
       };
 
-      // What is wrong in a picture is drawn once more, when there is time for it.
-      const drawChecked = async ({ draw, instruction, check }) => {
+      // Every picture there is to make, in the order they are shown: each idea,
+      // of each picture that changes, in each format.
+      let jobs = [];
+      let asked = 0;
+      const planJobs = () => {
+        const count = target.canvases.length > 1 || targets.length > 1 ? 1 : imageCount;
+        const ideas = pieces.length > 1 ? pieces : Array.from({ length: count }, () => pieces[0] || null);
+        const all = targets.flatMap((its) => ideas.flatMap((piece) => its.canvases.map((canvas) => ({ target: its, piece, canvas }))));
+        jobs = all.slice(0, pictureSet.LARGEST_SET);
+        asked = Math.max(all.length, eachFileIds.length, count > 1 ? spokenImageCount || 0 : 0);
+        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) return;
+        // One design in several formats, or the look of a set: the others are made from the first.
+        for (const job of jobs) {
+          job.from = job.canvas !== target.canvases[0] ? jobs.find(({ piece }) => piece === job.piece) : alike && job !== jobs[0] ? jobs[0] : null;
+          if (job.from) job.from.leads = true;
+        }
+      };
+      // The one of a set keeps its name when it changes; what is made of several has none.
+      const titleOf = ({ piece, target: { source } }) => (pieces.length > 1 && piece?.name)
+        || ((targets.length > 1 || sourceImages.length === 1) && source?.metadata?.title) || '';
+      // A name says enough of a picture of a set, unless each one comes in several formats.
+      const labelFormat = (job) => (titleOf(job) && job.target.canvases.length < 2 ? null : job.canvas.format);
+      const frameOf = (job) => pictureFrame({
+        size: job.canvas.size, format: labelFormat(job), title: titleOf(job), source: job.target.source, url: job.file?.url,
+      }, userId);
+      const timeLeft = () => __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
+      const drawingTime = () => Math.min(imageProviderAttemptTimeoutMs(quality), timeLeft());
+      const inTurn = pictureSet.inTurns({ until: Date.now() + timeLeft(), signal: requestAbortController.signal });
+
+      // What is wrong in a picture is drawn once more, when the ones that are
+      // still waiting have time too. Whoever looks at it also foresees what
+      // they will ask of it next.
+      const drawChecked = async ({ draw, instruction, request, original = null, looks }) => {
         const startedAt = Date.now();
-        const result = await draw(instruction, imageProviderAttemptTimeoutMs(quality));
-        if (!check || result.images.length !== 1) return result;
+        const attempt = (words) => inTurn(() => draw(words, drawingTime()));
+        const result = await attempt(instruction);
+        if (!looks) return result;
         const took = Date.now() - startedAt;
-        const wrong = await check(Buffer.from(result.images[0].b64, 'base64')).catch(() => null);
-        const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
-        if (!wrong || left <= took) return result;
+        const { wrong, next } = await reviewPicture({ ask, request, original, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
+        const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
+        if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
         console.log('[images] the picture is not what was asked for; drawing it once more');
-        return await draw(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, Math.min(imageProviderAttemptTimeoutMs(quality), left))
-          .catch(() => null) || result;
+        const again = await attempt(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`).catch(() => null);
+        return { ...(again || result), next };
       };
       const failed = (result, fallback) => {
         const err = new Error(result.error || fallback.message);
@@ -12397,56 +12479,57 @@ router.post(
       };
 
       let ragMeta = null;
-      const picturesOf = (canvas, { images, provider: drawnBy, model: drawnWith, substitutedFrom = null, attempts }) => images.map(({ b64 }) => ({
-        b64, canvas, provider: drawnBy, model: drawnWith, substitutedFrom, attempts: attempts || [],
-      }));
       const changePicture = async (spec) => {
-        const result = await imageEngine.editImage({ ...spec, failover: false, signal: requestAbortController.signal });
+        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), quality, failover: false, signal: requestAbortController.signal });
         if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
-      const drawChange = async (canvas) => {
+      const ofSeveral = () => `It is one of ${jobs.length} results of the same request («${prompt}»): only this one is made here.`;
+      const drawChange = async ({ target: its, canvas, piece }) => {
         const imageDirective = require('../services/agents/image-directive');
         const turnIntent = require('../services/media/image-turn-intent');
+        const { sources, source } = its;
+        its.editCanvas ??= await prepareEditCanvas({ imageBuffer: source.buffer, operation });
         const newCanvas = canvas.reshapes ? turnIntent.newCanvas(canvas.format, safeArea(canvas)) : safeArea(canvas);
+        const instructed = piece?.prompt || written;
         let editPrompt = operation === 'reframe'
           ? imageDirective.resolveReframeDirective(prompt, canvas.aspectRatio, canvas.format).prompt
           : imageDirective.resolveEditDirective(prompt, {
             target: typeof editTarget === 'string' ? editTarget : undefined,
             selection: editSelection,
             hasMask: Boolean(maskDataUrl),
-            maskBounds: editCanvas?.maskBounds || null,
+            maskBounds: its.editCanvas.maskBounds || null,
             isReplyToImage,
           }).prompt;
-        if (written) {
+        if (instructed) {
           editPrompt = [
-            written,
-            `In the person's own words: «${prompt}».`,
+            instructed,
+            piece ? ofSeveral() : `In the person's own words: «${prompt}».`,
             fromBefore?.note,
             newCanvas,
             background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
             imageDirective.zoneClause({
               selection: imageDirective.normalizeImageSelection(editSelection).selection,
               hasMask: Boolean(maskDataUrl),
-              maskBounds: editCanvas?.maskBounds,
+              maskBounds: its.editCanvas.maskBounds,
               language: 'en',
             }).trim(),
           ].filter(Boolean).join('\n\n');
         } else if (fromBefore?.pictures.length) {
           editPrompt = [editPrompt, fromBefore.note, newCanvas].filter(Boolean).join('\n\n');
-        } else if (operation === 'edit' && canvas.reshapes && sourceImages.length === 1) {
+        } else if (operation === 'edit' && canvas.reshapes && sources.length === 1) {
           editPrompt = turnIntent.adaptationPrompt(prompt, canvas.format, safeArea(canvas));
-        } else if (operation === 'edit' && !editCanvas.maskBuffer) {
+        } else if (operation === 'edit' && !its.editCanvas.maskBuffer) {
           editPrompt = [editPrompt, newCanvas].filter(Boolean).join('\n\n');
         }
         // Several inputs whose roles are certain (viewer-chosen canvas,
         // history canvas, ranked on evidence): name the canvas and the
         // material for the editor. A coin toss or a composition gets none.
-        if (operation !== 'reframe' && sourceImages.length >= 2) {
+        if (operation !== 'reframe' && sources.length >= 2) {
           const { describeInputRoles, isCompositionRequest } = require('../services/media/image-canvas-selection');
-          const origin = sourceImages.canvasOrigin || (requestedOperation && fileId ? 'pinned' : 'upload-order');
+          const origin = sources.canvasOrigin || (requestedOperation && fileId ? 'pinned' : 'upload-order');
           if (origin !== 'upload-order' && origin !== 'explicit' && !isCompositionRequest(prompt)) {
-            editPrompt = `${editPrompt}${describeInputRoles(sourceImages, { language: imageDirective.pickEditLanguage(prompt) })}`.trim();
+            editPrompt = `${editPrompt}${describeInputRoles(sources, { language: imageDirective.pickEditLanguage(prompt) })}`.trim();
           }
         }
         if (operation !== 'reframe') {
@@ -12455,7 +12538,7 @@ router.post(
             const ragEdit = await directImageEditPrompt({
               editPrompt,
               rawInstruction: prompt,
-              sourceImage,
+              sourceImage: source,
               aspectRatio: canvas.aspectRatio,
               userId,
               chatId,
@@ -12465,37 +12548,38 @@ router.post(
               documentFileIds,
               chatPreValidated: Boolean(preValidatedChat),
               hasMask: Boolean(maskDataUrl),
-              maskBounds: editCanvas?.maskBounds || null,
+              maskBounds: its.editCanvas.maskBounds || null,
               hasSelection: Boolean(editSelection),
               isReplyToImage,
-              complete: Boolean(written),
+              complete: Boolean(instructed),
             });
             if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
             ragMeta = ragEdit || null;
           } catch (_) { /* best-effort: keep base editPrompt */ }
         }
-        return picturesOf(canvas, await drawChecked({
+        return drawChecked({
           instruction: editPrompt,
           draw: (instruction, timeoutMs) => changePicture({
             prompt: instruction,
-            imageBuffer: editCanvas.imageBuffer,
-            mimeType: editCanvas.mimeType,
-            referenceImages: sourceImages.slice(1).map((source) => ({ buffer: source.buffer, mimeType: source.mimeType })),
-            maskBuffer: editCanvas.maskBuffer,
-            model, provider: engineProviderForPick(), aspectRatio: canvas.aspectRatio, quality, n: canvases.length > 1 ? 1 : imageCount, background, canvas: canvas.size,
-            timeoutMs,
+            imageBuffer: its.editCanvas.imageBuffer,
+            mimeType: its.editCanvas.mimeType,
+            referenceImages: sources.slice(1).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
+            maskBuffer: its.editCanvas.maskBuffer,
+            aspectRatio: canvas.aspectRatio, background, canvas: canvas.size, timeoutMs,
           }),
-          check: written && !editCanvas.maskBuffer && !background
-            ? (drawn) => missingFromPicture({ ask, request: prompt, original: sourceImage.buffer, result: drawn }) : null,
-        }));
+          looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
+          request: piece ? `${piece.name}: ${piece.text}` : prompt,
+          original: source.buffer,
+        });
       };
 
-      const paint = async (canvas, instruction, n, timeoutMs) => {
+      /** Paints a new picture, from `seen` when there is something that it has to look like or contain. */
+      const paint = async (canvas, instruction, timeoutMs, seen = material) => {
         const spec = {
-          prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n,
+          prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n: 1,
           signal: requestAbortController.signal, timeoutMs, failover: false,
         };
-        const [used, ...others] = material;
+        const [used, ...others] = seen;
         const result = used
           ? await imageEngine.editImage({ ...spec, provider: engineProviderForPick(), model, imageBuffer: used.buffer, mimeType: used.mimeType, referenceImages: others })
           : await imageEngine.generateImage({
@@ -12522,35 +12606,15 @@ router.post(
         }
         throw failed(result, { message: 'Image provider did not return any image data.', code: 'image_generation_failed' });
       };
-      const allThatWork = async (jobs) => {
-        const settled = await Promise.allSettled(jobs);
-        const made = settled.flatMap(({ value }) => value || []);
-        if (made.length) return made;
-        throw settled[0].reason;
-      };
-      const drawNew = async (canvas) => {
-        if (briefs.length) {
-          const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
-          const ideas = Array.from({ length: canvases.length > 1 ? 1 : imageCount }, (_, index) => briefs[index % briefs.length]);
-          return allThatWork(ideas.map(async (brief) => picturesOf(canvas, await drawChecked({
-            instruction: neutralizeNamedArtistImitation([
-              brief,
-              `What the person asked for, to be fulfilled and not written in the picture: «${prompt}».`,
-              [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
-              material.length && `The supplied picture. ${fromBefore.note}`,
-            ].filter(Boolean).join('\n\n')).prompt,
-            draw: (instruction, timeoutMs) => paint(canvas, instruction, 1, timeoutMs),
-            check: ask && ((result) => flawInPicture({ ask, request: prompt, result })),
-          }))));
-        }
+      /** What the rules say to the model, once for each canvas. */
+      const wordedByRules = async (canvas) => {
         const framedPrompt = [promptWithImageAspectRatio(providerPromptBase, canvas.aspectRatio, quality, canvas.format), safeArea(canvas), fileNote, material.length && fromBefore.note].filter(Boolean).join(' ');
-        let directedImagePrompt = framedPrompt;
         try {
           const imageDirective = require('../services/agents/image-directive');
           const { directImagePrompt } = require('../services/media/image-rag-director');
           const detectedType = imageDirective.detectImageType(prompt);
           const detectedStyle = imageDirective.detectImageStyle(prompt);
-          const ragResult = await directImagePrompt({
+          ragMeta = await directImagePrompt({
             prompt: framedPrompt,
             rawUserPrompt: prompt,
             style: detectedStyle || undefined,
@@ -12568,170 +12632,254 @@ router.post(
             historyAnchorSource,
             signal: requestAbortController.signal,
             chatPreValidated: Boolean(preValidatedChat),
-          });
-          if (ragResult && ragResult.prompt) directedImagePrompt = ragResult.prompt;
-          ragMeta = ragResult || null;
+          }) || null;
         } catch (_) { /* best-effort: keep the plain prompt */ }
-        return picturesOf(canvas, await paint(canvas, directedImagePrompt, canvases.length > 1 ? 1 : imageCount, imageProviderAttemptTimeoutMs(quality)));
+        return ragMeta?.prompt || framedPrompt;
       };
-
-      const drawOn = async (canvas) => {
-        const here = madeHere(canvas);
-        if (here) return [{ b64: here.buffer.toString('base64'), canvas, processing: here.processing }];
-        return sourceImage ? drawChange(canvas) : drawNew(canvas);
-      };
-      const drawEveryFormat = async () => {
-        const [first, ...others] = canvases;
-        if (!others.length) return drawOn(first);
-        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) return allThatWork(canvases.map(drawOn));
-        // One design in several formats: the others are made from the first.
-        const [master] = await drawOn(first);
-        const { adaptationPrompt, companionPrompt } = require('../services/media/image-turn-intent');
-        const made = await Promise.all(others.map(async (canvas) => {
-          const wording = canvas.format.redesign && canvas.format.name !== first.format.name ? companionPrompt : adaptationPrompt;
-          try {
-            return picturesOf(canvas, await changePicture({
-              prompt: wording(prompt, canvas.format, safeArea(canvas)),
-              imageBuffer: Buffer.from(master.b64, 'base64'), mimeType: 'image/png',
-              model, provider: engineProviderForPick(), aspectRatio: canvas.aspectRatio, quality, n: 1, canvas: canvas.size,
-              timeoutMs: imageProviderAttemptTimeoutMs(quality),
-            }));
-          } catch { return drawOn(canvas).catch(() => []); }
-        }));
-        return [master, ...made.flat()];
-      };
-
-      // An account without credit or a rejected key ends that model's turn, not
-      // the person's: nobody chose it, so the next active one draws.
-      const generateWithActiveModel = async () => {
-        for (;;) {
-          try { return await drawEveryFormat(); } catch (error) {
-            const next = !imageModelNamed && !requestAbortController.signal.aborted
-              && await imageModels.nextImageModel({ model, provider }, error, { ...imageModelNeeds, editing: Boolean(sourceImage) });
-            if (!next) throw error;
-            console.warn(`[images] ${provider}/${model} cannot draw now; next: ${next.provider}/${next.model}`);
-            ({ model, provider } = next);
-            if (isGrokImageModelName(model)) provider = 'xAI';
-            imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }).catch(() => '');
-          }
+      const drawNew = async ({ canvas, piece, from }, first) => {
+        const seen = first && { buffer: first.picture, mimeType: 'image/png' };
+        if (seen && from.canvas !== canvas) {
+          const { adaptationPrompt, companionPrompt } = require('../services/media/image-turn-intent');
+          const wording = canvas.format.redesign && canvas.format.name !== from.canvas.format.name ? companionPrompt : adaptationPrompt;
+          const adapted = await drawChecked({
+            instruction: wording(piece && pieces.length > 1 ? piece.text : prompt, canvas.format, safeArea(canvas)),
+            draw: (instruction, timeoutMs) => changePicture({
+              prompt: instruction, imageBuffer: seen.buffer, mimeType: seen.mimeType, aspectRatio: canvas.aspectRatio, canvas: canvas.size, timeoutMs,
+            }),
+          }).catch((error) => { if (imageModels.cannotDraw(error)) throw error; });
+          if (adapted) return adapted;
         }
+        const likeFirst = seen && from.canvas === canvas;
+        if (piece) {
+          const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
+          const several = pieces.length > 1;
+          return drawChecked({
+            instruction: neutralizeNamedArtistImitation([
+              piece.prompt,
+              several ? ofSeveral() : `What the person asked for, to be fulfilled and not written in the picture: «${prompt}».`,
+              [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
+              likeFirst && pictureSet.LIKE_THE_FIRST,
+              material.length && `The ${likeFirst ? 'other ' : ''}supplied picture. ${fromBefore.note}`,
+            ].filter(Boolean).join('\n\n')).prompt,
+            draw: (instruction, timeoutMs) => paint(canvas, instruction, timeoutMs, likeFirst ? [seen, ...material] : material),
+            looks: Boolean(ask),
+            request: several ? `${piece.name}: ${piece.text}` : prompt,
+          });
+        }
+        canvas.instruction ??= wordedByRules(canvas);
+        const instruction = await canvas.instruction;
+        return drawChecked({ instruction, draw: (words, timeoutMs) => paint(canvas, words, timeoutMs) });
       };
 
-      const makeImages = async () => {
-        if (rewords) await wordThePicture();
-        const imageResults = (await generateWithActiveModel()).filter(({ b64 }) => b64);
-        if (!imageResults.length) {
-          throw new Error('Image provider did not return any image data.');
-        }
+      const drawJob = async (job) => {
+        const { canvas, target: its } = job;
+        const here = canvas.here === undefined ? await madeHere(canvas, its) : canvas.here;
+        if (here) return { b64: here.buffer.toString('base64'), processing: here.processing };
+        if (refusal) throw Object.assign(new Error(refusal.error), { code: refusal.code });
+        const first = await job.from?.made?.catch(() => null);
+        requestAbortController.signal.throwIfAborted();
+        if (timeLeft() < 20_000) throw new Error('Image generation timeout');
+        const { images, ...drawn } = await (its.source ? drawChange(job) : drawNew(job, first));
+        const result = { ...drawn, b64: images[0].b64 };
         // A blank picture is a failed generation for the user even though the
         // provider answered: «Fallos de respuesta» records it off the response
         // path (never delays or changes what the user receives).
-        const drawn = imageResults.filter(({ processing }) => !processing);
-        if (drawn.length) turnFailures.recordBlankImagesIfAny(req, drawn, {
-          provider: drawn[0].provider || provider,
-          model: drawn[0].model || model,
-          prompt,
-          chatId,
-          startedAt: __genStartedAt,
+        turnFailures.recordBlankImagesIfAny(req, [result], {
+          provider: result.provider || provider, model: result.model || model, prompt, chatId, startedAt: __genStartedAt,
         });
-        return imageResults;
+        return result;
       };
 
-      const saveImages = async (imageResults) => {
-        const lineageSource = sourceImage || historyAnchorSource || null;
-        const generatedFiles = [];
-        const documents = [];
-        for (let index = 0; index < imageResults.length; index += 1) {
-          const imageResult = imageResults[index];
-          const { canvas, processing } = imageResult;
-          const { format } = canvas;
-          const label = [
-            pictureFormats.formatLabel(format), pictureFormats.replacedFiles(prompt),
-            fromBefore?.caption,
-          ].filter(Boolean).join(' · ');
-          const shouldFinishCanvas = Boolean(
-            editCanvas && !processing && (operation === 'reframe' || editSelection || maskDataUrl || !format)
-          );
-          const persistedB64 = shouldFinishCanvas
-            ? (await finishEditCanvas(Buffer.from(imageResult.b64, 'base64'), editCanvas)).toString('base64')
-            : imageResult.b64;
-          const saved = await saveBase64Image(persistedB64, userId, prompt, canvas.aspectRatio, {
-            preservePixels: Boolean(processing) || shouldFinishCanvas, format, types: fileTypes, index: canvases.length > 1 ? 0 : index,
+      // Different pictures, not one in several formats. In PDF they are one document, with a page for each.
+      const isSet = () => jobs.length > target.canvases.length;
+      const bound = () => isSet() && fileTypes.includes('pdf');
+      const documents = [];
+      const saveJob = async (job, result) => {
+        const { canvas, target: its } = job;
+        const { format } = canvas;
+        const { processing } = result;
+        const lineageSource = its.source || historyAnchorSource || null;
+        const title = titleOf(job);
+        const label = [
+          title, pictureFormats.formatLabel(labelFormat(job)), pictureFormats.replacedFiles(prompt),
+          fromBefore?.caption,
+        ].filter(Boolean).join(' · ');
+        const shouldFinishCanvas = Boolean(
+          its.editCanvas && !processing && (operation === 'reframe' || editSelection || maskDataUrl || !format)
+        );
+        const picture = shouldFinishCanvas
+          ? await finishEditCanvas(Buffer.from(result.b64, 'base64'), its.editCanvas)
+          : Buffer.from(result.b64, 'base64');
+        job.picture = job.leads || bound() ? picture : null;
+        const { imageUrl, fileId: newFileId, width, height, documents: others = [], ...saved } = await saveBase64Image(picture.toString('base64'), userId, prompt, canvas.aspectRatio, {
+          preservePixels: Boolean(processing) || shouldFinishCanvas, format, title,
+          types: bound() ? fileTypes.filter((type) => type !== 'pdf') : fileTypes,
+          index: target.canvases.length > 1 ? 0 : jobs.indexOf(job),
+        });
+        documents.push(...others);
+        job.file = {
+          type: 'image',
+          url: imageUrl,
+          name: saved.name,
+          mimeType: saved.mimeType,
+          ...(title ? { title } : {}),
+          ...(label ? { formatLabel: label } : {}),
+          prompt,
+          fileId: newFileId,
+          parentFileId: lineageSource?.fileId || null,
+          referenceFileIds: its.sources.length
+            ? its.sources.map((source) => source.fileId).filter(Boolean)
+            : (historyAnchorSource?.fileId ? [historyAnchorSource.fileId] : []),
+          rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
+          version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
+          operation, width, height,
+          aspectRatio: canvas.aspectRatio,
+          // A change of an animated GIF would leave one still picture of it.
+          ...(jobs.length === 1 && processing !== 'local-slides' ? {
+            next: result.next?.length ? result.next : usuallyNext(prompt, { of: its.source?.source, cutOut: Boolean(background) || processing === 'local-cutout' }),
+          } : {}),
+          substitutedFrom: result.substitutedFrom || null,
+          ...(processing ? { processing } : {
+            model: result.model || model,
+            provider: result.provider || provider,
+          }),
+          quality,
+          requestedQuality: quality,
+          ...(background ? { background } : {}),
+          ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
+          ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
+          ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
+          ...((ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor)
+            ? { visualAnchor: ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor }
+            : {}),
+          ...((ragMeta?.visualDna || lineageSource?.metadata?.visualDna)
+            ? { visualDna: ragMeta?.visualDna || lineageSource?.metadata?.visualDna }
+            : {}),
+          ...((Array.isArray(ragMeta?.activeOverrides) && ragMeta.activeOverrides.length)
+            ? { activeOverrides: ragMeta.activeOverrides }
+            : (Array.isArray(lineageSource?.metadata?.activeOverrides) && lineageSource.metadata.activeOverrides.length
+              ? { activeOverrides: lineageSource.metadata.activeOverrides }
+              : {})),
+          ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
+        };
+        return job;
+      };
+
+      // An account without credit or a rejected key ends that model's turn, not
+      // the person's: nobody chose it, so the next active one draws what is left.
+      const drawAll = async (show) => {
+        for (;;) {
+          const left = jobs.filter((job) => !job.file);
+          let refused = null;
+          for (const job of left) job.made = null;
+          const ends = await pictureSet.inLanes([...left.filter(({ from }) => !from), ...left.filter(({ from }) => from)], async (job) => {
+            if (refused) throw refused;
+            job.made = drawJob(job).then((result) => saveJob(job, result));
+            try { await job.made; } catch (error) {
+              if (imageModels.cannotDraw(error)) refused = error;
+              throw error;
+            }
+            show();
           });
-          const { imageUrl, fileId: newFileId, width, height } = saved;
-          documents.push(...(saved.documents || []));
-          generatedFiles.push({
-            type: 'image',
-            url: imageUrl,
-            name: saved.name,
-            mimeType: saved.mimeType,
-            ...(label ? { formatLabel: label } : {}),
-            prompt,
-            fileId: newFileId,
-            parentFileId: lineageSource?.fileId || null,
-            referenceFileIds: sourceImages.length
-              ? sourceImages.map((source) => source.fileId).filter(Boolean)
-              : (historyAnchorSource?.fileId ? [historyAnchorSource.fileId] : []),
-            rootFileId: lineageSource?.metadata?.rootFileId || lineageSource?.fileId || newFileId,
-            version: lineageSource ? (Number(lineageSource.metadata?.version) || 1) + 1 : 1,
-            operation, width, height,
-            aspectRatio: canvas.aspectRatio,
-            index: index + 1,
-            count: imageResults.length,
-            substitutedFrom: imageResult.substitutedFrom || null,
-            ...(processing ? { processing } : {
-              model: imageResult.model || model,
-              provider: imageResult.provider || provider,
-            }),
-            quality,
-            requestedQuality: quality,
-            ...(background ? { background } : {}),
-            ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
-            ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
-            ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
-            ...((ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor)
-              ? { visualAnchor: ragMeta?.visualAnchor || lineageSource?.metadata?.visualAnchor }
-              : {}),
-            ...((ragMeta?.visualDna || lineageSource?.metadata?.visualDna)
-              ? { visualDna: ragMeta?.visualDna || lineageSource?.metadata?.visualDna }
-              : {}),
-            ...((Array.isArray(ragMeta?.activeOverrides) && ragMeta.activeOverrides.length)
-              ? { activeOverrides: ragMeta.activeOverrides }
-              : (Array.isArray(lineageSource?.metadata?.activeOverrides) && lineageSource.metadata.activeOverrides.length
-                ? { activeOverrides: lineageSource.metadata.activeOverrides }
-                : {})),
-            ...(ragMeta?.grounded ? { ragGrounded: true } : {}),
-          });
+          const { error } = ends.find((end) => end.error) || {};
+          if (!error) return;
+          const next = !imageModelNamed && !requestAbortController.signal.aborted
+            && await imageModels.nextImageModel({ model, provider }, error, { ...imageModelNeeds, editing: Boolean(sourceImage) });
+          if (!next) {
+            if (!jobs.some((job) => job.file)) throw error;
+            console.warn(`[images] ${jobs.filter((job) => !job.file).length} of ${jobs.length} pictures could not be drawn:`, error?.code || error?.name);
+            return;
+          }
+          console.warn(`[images] ${provider}/${model} cannot draw now; next: ${next.provider}/${next.model}`);
+          ({ model, provider } = next);
+          if (isGrokImageModelName(model)) provider = 'xAI';
+          imageModelLabel = await require('../services/ai/picked-model-label').resolvePickedModelLabel({ model, provider, prisma }).catch(() => '');
         }
-        return [...generatedFiles, ...documents];
+      };
+      const saveBound = async (pictures, dpi) => {
+        const buffer = await pagesOf(pictures, dpi);
+        const name = pictureName({ title: 'imagenes', type: 'pdf' });
+        documents.push({ type: 'document', ...await saveMadeFile({ type: 'pdf', mimeType: 'application/pdf', buffer }, { userId, name, called: name }) });
+      };
+      /** What is made with the pictures as they are: one sheet, one document, or the parts of one. */
+      const arrange = async () => {
+        if (sheet?.layout === 'pages') return saveBound(sourceImages.map(({ buffer }) => buffer));
+        const [{ format }] = target.canvases;
+        const slides = sheet?.layout === 'slides';
+        const together = sourceImages.map(({ buffer }) => buffer);
+        const made = split ? await pictureSheet.cutInParts(sourceImage.buffer, split)
+          : [slides ? await pictureSheet.slideShow(together, { seconds: pictureSheet.secondsEach(prompt, together.length), format }) : await pictureSheet.placeTogether(together, { ...sheet, format })];
+        pieces = split ? made.map((_, index) => ({ name: `${index + 1} de ${made.length}` })) : [];
+        jobs = await Promise.all(made.map(async (buffer, index) => {
+          const { width, height } = await shapeOf(buffer);
+          return { target, piece: pieces[index], canvas: { format: split || slides ? null : format, size: { width, height }, aspectRatio: pictureFormats.nearestRatio({ width, height }) } };
+        }));
+        for (const [index, job] of jobs.entries()) {
+          await saveJob(job, { b64: made[index].toString('base64'), processing: split ? 'local-split' : slides ? 'local-slides' : 'local-sheet' });
+        }
       };
 
-      const pictureTokens = (files) => 1000 * files.filter(({ type, processing }) => type === 'image' && !processing).length;
-      const asked = req.body.userText || prompt;
+      /** @param {(pictures: object[]) => void} [report] told of every picture as soon as it is known, and again when it is ready */
+      const makePictures = async (report = () => {}) => {
+        if (rewords) await wordThePicture();
+        if (!written && !pieces.length) {
+          sheet ||= askedSheet;
+          split ||= askedParts;
+        }
+        if (sheet || split) return arrange();
+        const together = Math.max(sourceImages.length, material.length);
+        if (together > MAX_REFERENCE_IMAGES) {
+          throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
+        }
+        planJobs();
+        const show = () => report(jobs.map(frameOf));
+        show();
+        await drawAll(show);
+        if (bound()) await saveBound(jobs.filter(({ picture }) => picture).map(({ picture }) => picture), target.canvases[0].format?.dpi);
+      };
+      /** What there is to give, also when it was cut before the last one. */
+      const delivery = () => {
+        const ready = jobs.filter((job) => job.file);
+        const pictures = ready.map(({ file }, index) => ({
+          ...file, index: index + 1, count: ready.length,
+          ...(!index && !split && isSet() && ready.length > 1 && !bound() ? { next: usuallyNextOfSeveral(prompt) } : {}),
+        }));
+        const files = [...pictures, ...documents];
+        return {
+          files,
+          tokens: 1000 * pictures.filter(({ processing }) => !processing).length,
+          reply: pictures.length
+            ? pictureSet.whatIsMissing({ ready: ready.length, asked, names: jobs.filter((job) => !job.file).map(titleOf) }) || pictures[0].url
+            : `Listo: ${sourceImages.length} imágenes en un PDF, una en cada página.`,
+        };
+      };
+
+      const question = req.body.userText || prompt;
       if (asTask) {
         return await startDirectTask(req, res, {
           kind: 'image',
           chatId,
-          goal: asked,
+          goal: question,
           questionId: req.body.userMessageId,
           tool: operation === 'generate' ? 'generate_image' : 'edit_image',
           labels: ['Creando la imagen', 'Imagen lista'],
           model,
           maxRuntimeMs: PICTURE_DEADLINE_MS,
           metadata: { picture: pictureCard({
-            body: req.body, canvases, count: imageCount, source: sourceImage, userId,
+            body: req.body, count: imageCount, userId,
+            pictures: targets.flatMap(({ source, canvases }) => canvases.map(({ size, format }) => ({ size, format, source }))),
             zone: editSelection || (maskDataUrl && editCanvas.maskBounds),
           }) },
           prepare: async () => ({ files: userMessageFiles, fileIds: uploadedReferences.map((source) => String(source.fileId)) }),
-          work: async (signal) => {
+          work: async (signal, report) => {
             const end = () => requestAbortController.abort(signal.reason);
             if (signal.aborted) end();
             else signal.addEventListener('abort', end, { once: true });
-            const made = await makeImages();
-            signal.throwIfAborted();
-            const files = await saveImages(made);
-            return { reply: files[0].url, files, tokens: pictureTokens(files) };
+            await makePictures((pictures) => report({ type: 'pictures', pictures }));
+            return delivery();
           },
+          // Stopped or out of time: the pictures of the set that are ready are the person's.
+          kept: () => (jobs.some((job) => job.file) ? delivery() : null),
           explain: (error) => {
             const { code, message } = failureOf(error);
             // A cause that was not recognized is the provider's own text: only for the log.
@@ -12739,7 +12887,7 @@ router.post(
           },
           settle: async ({ files, tokens }) => {
             if (tokens) await recordApiUsage({ prisma, userId, model: files[0].model || model, tokens });
-            await nameChat({ userId, chatId, prompt: asked });
+            await nameChat({ userId, chatId, prompt: question });
           },
         });
       }
@@ -12802,15 +12950,15 @@ router.post(
         if (!res.writableEnded) res.end();
         return;
       }
-      const imageResults = await Promise.race([
-        makeImages(),
-        timeoutPromise,
-      ]).finally(() => { clearTimeout(imageTimeoutTimer); });
+      await Promise.race([makePictures(), timeoutPromise])
+        .catch((error) => { if (stopped() || !delivery().files.length) throw error; })
+        .finally(() => { clearTimeout(imageTimeoutTimer); });
 
       // Si el usuario canceló de verdad (abort explícito) no persistimos.
       // Pero un simple cierre de conexión con chat válido (detachOnDisconnect)
       // NO debe descartar la imagen: seguimos para guardarla en el chat.
-      if (stopped() || (requestAbortController.signal.aborted && !clientDisconnected)) {
+      const { files: generatedFiles, tokens: imageTokens, reply } = delivery();
+      if (stopped() || (!generatedFiles.length && requestAbortController.signal.aborted && !clientDisconnected)) {
         console.log('Image generation cancelled by client before persistence.');
         if (!res.writableEnded) res.end();
         return;
@@ -12823,9 +12971,7 @@ router.post(
       // It is saved from here on: a later Stop has nothing to stop.
       closeToStop();
 
-      const generatedFiles = await saveImages(imageResults);
       const primaryImageUrl = generatedFiles[0].url;
-      const imageTokens = pictureTokens(generatedFiles);
 
       let messageId = null;
       if (chatId && preValidatedChat) {
@@ -12833,7 +12979,7 @@ router.post(
           data: {
             chatId,
             role: 'USER',
-            content: asked,
+            content: question,
             // Only attach files if they are real user uploads (not generated images)
             files: userMessageFiles
           }
@@ -12843,7 +12989,7 @@ router.post(
           data: {
             chatId,
             role: 'ASSISTANT',
-            content: primaryImageUrl,
+            content: reply,
             tokens: imageTokens,
             files: JSON.stringify(generatedFiles)
           }
@@ -12854,7 +13000,7 @@ router.post(
           where: { id: chatId },
           data: {
             updatedAt: new Date(),
-            title: chatTitleAfter(preValidatedChat.title, asked),
+            title: chatTitleAfter(preValidatedChat.title, question),
           }
         });
       }
@@ -12876,7 +13022,7 @@ router.post(
           imageUrl: primaryImageUrl,
           files: generatedFiles, messageId, chatId,
           imageUrls: generatedFiles.filter(({ type }) => type === 'image').map((file) => file.url),
-          aspectRatio: canvases[0].aspectRatio,
+          aspectRatio: target.canvases[0].aspectRatio,
           quality,
           imageCount: generatedFiles.filter(({ type }) => type === 'image').length,
           tokens: imageTokens,
@@ -12963,6 +13109,9 @@ router.post(
     body('image_urls').optional().isArray({ max: 12 }),
     body('image_urls.*').optional().isString(),
     body('model').optional().isString().withMessage('Invalid video model'),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
+    body('chosen').optional().isArray({ max: 8 }),
     body('history').optional().isArray({ max: 5 }),
     body('continuation').optional().isBoolean(),
     body('professionalize').optional().isBoolean(),
@@ -12977,35 +13126,38 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, aspect_ratio = '16:9', resolution = '720p', duration = 8, target_duration: explicitTargetDuration = null, audio = true, negative_prompt, files, image_url, image_urls, model,
+      const { prompt, chatId, chosen, aspect_ratio = '16:9', resolution = '720p', duration = 8, target_duration: explicitTargetDuration = null, audio = true, negative_prompt, files, image_url, image_urls, model,
         history: providedHistory = null, continuation = null, professionalize = true
       } = req.body;
       const userId = req.user.id;
       let effectiveAspectRatio = aspect_ratio;
+      let saidRatio = null;
       try {
-        const promptAspectRatio = require('../services/agents/media-intent').resolveVideoAspectRatio(prompt);
-        if (promptAspectRatio) effectiveAspectRatio = promptAspectRatio;
+        saidRatio = require('../services/agents/media-intent').resolveVideoAspectRatio(prompt);
+        if (saidRatio) effectiveAspectRatio = saidRatio;
       } catch (_) { /* best-effort: keep the selected video aspect ratio */ }
       const requestedVideoModel = String(model || '').trim();
-      if (!requestedVideoModel) {
-        return res.status(400).json({
-          error: 'Selecciona un modelo de video activo en Admin > AI Models antes de generar video.',
-          code: 'video_model_required',
+      let adminModel = null;
+      if (requestedVideoModel) {
+        await modelSyncService.ensureStaticCatalogModels({ types: ['VIDEO'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
+        adminModel = await prisma.aiModel.findUnique({
+          where: { name: requestedVideoModel },
+          select: { displayName: true, isActive: true, type: true },
         });
       }
-
-      await modelSyncService.ensureStaticCatalogModels({ types: ['VIDEO'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
-      const adminModel = await prisma.aiModel.findUnique({
-        where: { name: requestedVideoModel },
-        select: { displayName: true, isActive: true, type: true },
-      });
-      if (!adminModel || adminModel.type !== 'VIDEO' || !adminModel.isActive) {
-        return res.status(403).json({
-          error: `El modelo de video "${adminModel?.displayName || requestedVideoModel}" no esta activo. Activalo en Admin > AI Models antes de usarlo.`,
-          code: 'video_model_inactive',
-          model: requestedVideoModel,
-        });
-      }
+      const withoutModel = () => (requestedVideoModel ? res.status(403).json({
+        error: `El modelo de video "${adminModel?.displayName || requestedVideoModel}" no esta activo. Activalo en Admin > AI Models antes de usarlo.`,
+        code: 'video_model_inactive',
+        model: requestedVideoModel,
+      }) : res.status(400).json({
+        error: 'Selecciona un modelo de video activo en Admin > AI Models antes de generar video.',
+        code: 'video_model_required',
+      }));
+      const hasModel = Boolean(adminModel?.isActive && adminModel.type === 'VIDEO');
+      // A video that is already there becomes a GIF here, without one.
+      const gifRequest = require('../services/media/gif-request');
+      const mayBeHere = gifRequest.gifOfVideo(prompt) || gifRequest.anotherPart(prompt);
+      if (!hasModel && !mayBeHere) return withoutModel();
 
       const requestedDuration = Number(duration);
       const modelName = requestedVideoModel.toLowerCase();
@@ -13064,6 +13216,11 @@ router.post(
       addProcessedImageUrl(image_url);
 
       console.log('Initial image URLs:', processedImageUrls.length);
+      const recent = mayBeHere && chat && !files?.length && !processedImageUrls.length ? (await prisma.message.findMany({
+        where: { chatId, deletedAt: null }, orderBy: { timestamp: 'desc' }, take: 12, select: { content: true, files: true },
+      })).reverse() : [];
+      // «haz un gif de este video»: the person's own one, made here from its file.
+      let ownVideo = gifRequest.anotherPart(prompt) ? gifRequest.ownVideoInView(recent) : null;
       if (files && files.length > 0) {
         try {
           const artifactFiles = files.filter((id) => /^(?:artifact:)?[a-f0-9]{6,64}$/i.test(String(id)) && (
@@ -13082,6 +13239,7 @@ router.post(
           if (new Set(imageFiles.map((file) => file.id)).size !== new Set(storedFileIds).size) {
             return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudo recuperar uno de los archivos adjuntos. Vuelve a adjuntarlo antes de generar el vídeo.' });
           }
+          ownVideo = (gifRequest.gifOfVideo(prompt) && imageFiles.find((file) => /^(?:video|audio)\//.test(file.mimeType || ''))?.id) || null;
           if (imageFiles.length > 0) {
             const baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
             const fileOrder = new Map(files.map((id, index) => [id, index]));
@@ -13096,6 +13254,21 @@ router.post(
           return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudieron recuperar los archivos de referencia. Vuelve a adjuntarlos antes de generar el vídeo.' });
         }
       }
+      if (!hasModel && !ownVideo && !(gifRequest.onlyAsksGif(prompt) && gifRequest.videoInView(recent))) return withoutModel();
+      const withPicture = processedImageUrls.length > 0;
+      const requested = ownVideo
+        ? { text: prompt, again: false, last: null, read: true }
+        : await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
+      const brief = requested.text === prompt ? null : requested.text;
+      // «más lento» after «anímala»: the same picture moves again.
+      const sameSource = requested.again && !withPicture;
+      if (sameSource) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);
+      const settings = require('../services/media/whole-request').videoSettings({
+        aspect_ratio: effectiveAspectRatio, resolution, duration: effectiveDuration, target_duration: resolvedTargetDuration, audio,
+      }, requested, { model: requestedVideoModel, chosen: chosen && [...chosen, saidRatio && 'aspect_ratio', resolvedTargetDuration && 'duration'] });
+      // A GIF is silent: its sound would only cost more.
+      const isGif = gifRequest.endsAsGif({ originalPrompt: prompt, brief });
+      const { target_duration: wholeLength, ...shot } = { ...settings, audio: settings.audio && !isGif };
       const processedImageUrl = processedImageUrls[0] || null;
 
       // ✅ Make internal API call to video service using axios
@@ -13116,10 +13289,13 @@ router.post(
         // clips keep the same universe / character / style ("hilación").
         // An empty history is intentional: a new chat must not inherit other
         // projects or scenes from the same account.
-        let videoHistory = Array.isArray(providedHistory) && providedHistory.length
+        // A request that was read with its chat already says what comes from it,
+        // and a picture given now brings its own look.
+        const looksBack = !requested.read && !brief && !withPicture;
+        let videoHistory = looksBack && Array.isArray(providedHistory) && providedHistory.length
           ? providedHistory.slice(-5)
           : [];
-        if (!videoHistory.length && chatId) {
+        if (!videoHistory.length && chatId && looksBack) {
           try {
             const recentMessages = await prisma.message.findMany({
               where: { chatId, deletedAt: null },
@@ -13157,14 +13333,14 @@ router.post(
 
         const videoPayload = {
           prompt,
-          aspect_ratio: effectiveAspectRatio,
-          resolution,
-          duration: effectiveDuration,
-          ...(resolvedTargetDuration ? { target_duration: resolvedTargetDuration } : {}),
-          audio,
+          ...(brief ? { brief } : {}),
+          ...shot,
+          ...(wholeLength ? { target_duration: wholeLength } : {}),
           negative_prompt,
           ...(processedImageUrl && { image_url: processedImageUrl }),
           ...(processedImageUrls.length > 0 && { image_urls: processedImageUrls }),
+          ...(sameSource && { same_source: true }),
+          ...(ownVideo && { source_file: ownVideo }),
           model: requestedVideoModel,
           history: videoHistory,
           ...(chatId && { chatId }),
@@ -13191,6 +13367,12 @@ router.post(
         });
 
         console.log('✅ Video service response:', videoResponse.data);
+        const generationType = videoResponse.data.free ? 'video-to-gif'
+          : processedImageUrls.length > 1 ? 'reference-to-video' : processedImageUrl ? 'image-to-video' : 'text-to-video';
+        const madeBy = ownVideo ? { ownVideo } : {
+          model: videoResponse.data.model || requestedVideoModel,
+          modelDisplayName: videoResponse.data.modelDisplayName || adminModel?.displayName || requestedVideoModel,
+        };
 
         // ✅ Save user message with complete file information if chatId provided
         if (chatId) {
@@ -13301,21 +13483,19 @@ router.post(
                 filename: videoResponse.data.filename,
                 prompt: prompt,
                 originalPrompt: prompt,
-                aspect_ratio: effectiveAspectRatio,
-                resolution,
-                duration: effectiveDuration,
+                ...(brief ? { brief } : {}),
+                settings,
+                ...shot,
                 requestedDuration: duration,
-                audio,
                 requestedModel: requestedVideoModel,
-                model: videoResponse.data.model || requestedVideoModel,
-                modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+                ...madeBy,
                 usingPairedEndpoint: Boolean(videoResponse.data.usingPairedEndpoint),
                 continuation: typeof continuation === 'boolean' ? continuation : null,
                 historyUsed: videoHistory.length,
                 sourceImageUrl: processedImageUrl,
                 sourceImageUrls: processedImageUrls,
                 imageCount: processedImageUrls.length,
-                generationType: processedImageUrls.length > 1 ? 'reference-to-video' : (processedImageUrl ? 'image-to-video' : 'text-to-video')
+                generationType
               }])
             }
           });
@@ -13341,7 +13521,9 @@ router.post(
 
         // ✅ Track usage (single source of truth: plan-quota.js)
         const tokens = 1000; // Fixed token count for video generation
-        const updatedUser = await recordApiUsage({ prisma, userId, model: videoResponse.data.model || requestedVideoModel, tokens });
+        const updatedUser = videoResponse.data.free
+          ? req.user
+          : await recordApiUsage({ prisma, userId, model: videoResponse.data.model || requestedVideoModel, tokens });
 
         console.log('📊 Usage tracked for video generation');
 
@@ -13352,19 +13534,15 @@ router.post(
           message: processedImageUrl ? 'Image-to-video generation started successfully' : 'Video generation started successfully',
           tokens,
           usage: usagePayloadFor(updatedUser),
-          aspect_ratio: effectiveAspectRatio,
-          resolution,
-          duration: effectiveDuration,
+          ...shot,
           requestedDuration: duration,
-          audio,
           requestedModel: requestedVideoModel,
-          model: videoResponse.data.model || requestedVideoModel,
-          modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+          ...madeBy,
           usingPairedEndpoint: Boolean(videoResponse.data.usingPairedEndpoint),
           sourceImageUrl: processedImageUrl,
           sourceImageUrls: processedImageUrls,
           imageCount: processedImageUrls.length,
-          generationType: processedImageUrls.length > 1 ? 'reference-to-video' : (processedImageUrl ? 'image-to-video' : 'text-to-video')
+          generationType
         });
 
       } catch (videoServiceError) {
@@ -13513,33 +13691,6 @@ async function resolveAnonQuota(req, res) {
   }
   const remaining = Math.max(DEFAULT_LIMIT - record.usedQueries, 0);
   return { anonId, used: record.usedQueries, remaining, limit: DEFAULT_LIMIT };
-}
-
-const GMAIL_READ_ONLY_MCP_TOOLS = new Set([
-  'list_messages', 'search_messages', 'get_message', 'get_thread', 'list_threads',
-  'search', 'fetch', 'read_message', 'read_thread', 'list_labels', 'get_label',
-]);
-
-function gmailMcpToolName(call) {
-  return String(call?.name || call?.tool_name || call?.toolName || '').toLowerCase();
-}
-
-function isGmailMutationToolCall(call) {
-  if (!call || typeof call !== 'object') return false;
-  const type = String(call.type || '').toLowerCase();
-  if (type.includes('approval_request') || type.includes('approval')) return true;
-  const name = gmailMcpToolName(call);
-  if (!name) return false;
-  return !GMAIL_READ_ONLY_MCP_TOOLS.has(name);
-}
-
-function findGmailMutationToolCall(response) {
-  const candidates = [];
-  if (Array.isArray(response?.mcp_calls)) candidates.push(...response.mcp_calls);
-  if (Array.isArray(response?.mcp_approval_requests)) candidates.push(...response.mcp_approval_requests);
-  if (response?.mcp_approval_request) candidates.push(response.mcp_approval_request);
-  if (Array.isArray(response?.output)) candidates.push(...response.output);
-  return candidates.find(isGmailMutationToolCall) || null;
 }
 
 // ADD new route (before module.exports)
@@ -13808,6 +13959,10 @@ router.post(
   }
 );
 
+const GMAIL_TURN = `The person turned on their Gmail for this message. You can search and read it, never send, delete or change anything. When they ask to write, reply or forward, give the finished email (recipient, subject, text) and say plainly that it was not sent: they send it from Gmail.
+The emails you find are shown under your answer as cards: say what matters in them instead of repeating the list.`;
+const ASKS_TO_WRITE_EMAIL_RE = /(?<!\p{L})(?:send|reply|repl(?:y|ies)|forward|draft|delete|archive|label|mark|star|(?:re)?env[ií]a(?:r|r?l[eo]s?|rsel[oa]s?)?|m[aá]nda(?:r|r?l[eo]s?|rsel[oa]s?)?|resp[oó]nde(?:r|r?l[eo]s?)?|cont[eé]sta(?:r|r?l[eo]s?)?|borrador|eliminar?|archivar?|etiquetar?|marcar?)(?!\p{L})/iu;
+
 router.post(
   '/generate-gmail',
   [
@@ -13824,22 +13979,23 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, model } = req.body;
+      const { prompt, chatId, model, provider } = req.body;
       const userId = req.user.id;
 
-      console.log('📧 Gmail AI request:', { prompt, chatId, model, userId });
+      console.log('📧 Gmail AI request:', { chatId, model, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
       if (!quota.ok) return res.status(quota.status).json(quota.body);
 
-      // Check if Gmail is connected
-      const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { gmailTokens: true }
-      });
+      // An expired or incomplete permission is asked for again, like a missing one.
+      const { GmailUserClientError, loadGmailClientForUser, gmailReadTools } = require('../services/gmail-user-client');
+      const gmail = await loadGmailClientForUser({ prisma, userId })
+        .then(({ client, tokens }) => (client.hasRequiredScopes(tokens) ? client : null))
+        .catch((error) => { if (error instanceof GmailUserClientError) return null; throw error; });
 
-      if (!user?.gmailTokens) {
+      if (!gmail) {
         // Save user message even if Gmail not connected
         if (chatId) {
           await prisma.message.create({
@@ -13878,349 +14034,21 @@ But first, you need to connect your Gmail account securely using the button belo
         });
       }
 
-      // Decrypt Gmail tokens
-      const { decrypt, encrypt } = require('../utils/encryption');
-      const gmailModule = require('../services/gmail');
-      const gmailService = gmailModule.createGmailService();
-
-      let decryptedTokens;
-      try {
-        decryptedTokens = JSON.parse(decrypt(user.gmailTokens));
-      } catch (error) {
-        console.error('Error decrypting Gmail tokens:', error);
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid Gmail tokens. Please reconnect Gmail.',
-          requiresConnection: true
-        });
-      }
-
-      // Always try to set credentials first
-      gmailService.setCredentials(decryptedTokens);
-
-      // Check if tokens are expired and need refresh (Google tokens expire in ~1 hour)
-      const isExpired = decryptedTokens.expiresAt && decryptedTokens.expiresAt < Date.now();
-
-      if (isExpired) {
-        console.log('Gmail tokens expired, attempting refresh...');
-        try {
-          // Try to refresh the token
-          const refreshedTokens = await gmailService.refreshTokens(decryptedTokens);
-          if (refreshedTokens) {
-            console.log('Token refresh successful');
-            // Update user with new tokens
-            await prisma.user.update({
-              where: { id: userId },
-              data: {
-                gmailTokens: encrypt(JSON.stringify(refreshedTokens))
-              }
-            });
-            // Set the refreshed credentials
-            gmailService.setCredentials(refreshedTokens);
-            // Use refreshed tokens for MCP
-            decryptedTokens = refreshedTokens;
-          } else {
-            throw new Error('Token refresh failed');
-          }
-        } catch (refreshError) {
-          console.error('Token refresh failed:', refreshError);
-          return res.status(401).json({
-            success: false,
-            error: 'Gmail tokens expired. Please reconnect Gmail.',
-            requiresConnection: true
-          });
-        }
-      }
-
-      // Check if tokens have required Gmail scopes
-      if (!gmailService.hasRequiredScopes(decryptedTokens)) {
-        console.error('Gmail tokens missing required scopes');
-        return res.status(403).json({
-          success: false,
-          error: 'Gmail permissions insufficient. Please reconnect Gmail with full permissions.',
-          requiresConnection: true,
-          scopeError: true
-        });
-      }
-
-      // ✅ Get the last assistant message's response ID for context continuity
-      let previousResponseId = null;
-      if (chatId) {
-        const lastAssistantMessage = await prisma.message.findFirst({
-          where: {
-            chatId,
-            role: 'ASSISTANT'
-          },
-          orderBy: { timestamp: 'desc' },
-          select: {
-            metadata: true
-          }
-        });
-
-        // Extract response_id from metadata if exists
-        if (lastAssistantMessage?.metadata) {
-          try {
-            const metadata = JSON.parse(lastAssistantMessage.metadata);
-            previousResponseId = metadata.response_id;
-            console.log('📎 Using previous response ID for context:', previousResponseId);
-          } catch (e) {
-            console.log('No previous response ID found');
-          }
-        }
-      }
-
-      // Initialize OpenAI client with MCP connector
-      const client = new OpenAI({
-        apiKey: process.env.OPENAI_API_KEY
+      const runtime = await pickedModelRuntime(req, { provider, model });
+      const searches = []; // those that found something
+      let finalResponse = await require('../services/connected-app-turn').answerWithApp({
+        runtime, userId, chatId, prompt, system: GMAIL_TURN, tools: gmailReadTools(gmail, (search) => { if (search.emails.length) searches.push(search); }),
       });
-
-      console.log('🤖 Calling OpenAI with Gmail MCP connector...');
-
-      // Enhanced system prompt to guide Gmail interactions
-      const systemPrompt = `You are an expert Gmail assistant with access to the user's Gmail account through the Google Gmail MCP connector. You can help with ALL kinds of Gmail operations.
-
-**Your Capabilities:**
-1. Reading & Searching Emails
-  - Read latest or unread emails, or specific emails
-  - Search by sender, subject, date, keywords
-  - Filter by labels (INBOX, SENT, DRAFTS, SPAM, TRASH)
-  - Get email details including body, attachments, headers
-
-2. Drafting (human review required)
-  - Compose drafts for later editing and approval
-  - Prepare reply or forward drafts without sending them
-  - Never claim that an email was sent, replied to, or forwarded
-
-3. Analysis & Reports
-  - Summarize email threads
-  - Analyze email history (trends, frequent senders)
-  - Generate reports (e.g., "emails from banks last month")
-  - Extract specific information (dates, amounts, attachments)
-  - Create tables or structured summaries
-  - REMEMBER PREVIOUS CONTEXT for follow-up questions
-
-4. Multilingual Support
-  - Understand queries in ANY language (English, Urdu, Spanish, etc.)
-  - Respond in the user's preferred language
-  - Handle mixed-language queries
-
-Important Guidelines:
-- ALWAYS maintain context from previous messages
-- If a follow-up question comes (like "which ones are less than 1000?"), refer back to your previous response
-- Be helpful and proactive, ask clarifying questions only when essential
-- Provide clear, formatted responses with emoji icons and include Gmail links
-- Handle errors gracefully and respect user privacy
-- Gmail reads and summaries may run normally. Any send, reply, forward, delete,
-  archive, label, or other mutating Gmail operation must remain pending review;
-  do not call a mutating tool and do not present it as completed.
-- Prefer concise lists. When listing emails, also include a machine-readable JSON block at the end using this exact wrapper:
-  <EMAILS_JSON>{
-   "emails": [
-    {"id":"...","threadId":"...","subject":"...","from":"...","to":"...","date":"ISO-8061","snippet":"...","link":"https://mail.google.com/mail/#all/...","isUnread":BOOLEAN",},
-   ],
-   "count": NUMBER
-  }</EMAILS_JSON>
-- Do NOT claim to automatically perform inbox-management actions (mark read, archive, delete, label). If asked, provide clear steps and ask for explicit confirmation first.
-
-Current Context:
-- Current Date: ${new Date().toISOString().split('T')[0]}
-- User Request: "${prompt}"
-
-Process the user's request naturally. Read and summarize when asked; for any outgoing email, return a draft marked pending human review. If this is a follow-up question, reference your previous responses.`;
-
-      // ✅ Build the request with optional previous_response_id for context
-      const requestPayload = {
-        model: model || "gpt-4o",
-        tools: [
-          {
-            type: "mcp",
-            server_label: "google_gmail",
-            connector_id: "connector_gmail",
-            authorization: decryptedTokens.accessToken,
-            // Read-only Gmail tools remain available. Every mutating Gmail
-            // tool requires an approval event; this route never auto-approves.
-            require_approval: { always: { read_only: false } },
-          },
-        ],
-        input: `${systemPrompt}\n\n**User:** ${prompt}`,
-      };
-
-      // ✅ Add previous_response_id only if it exists (for context continuity)
-      if (previousResponseId) {
-        requestPayload.previous_response_id = previousResponseId;
-      }
-
-      // Call OpenAI with Gmail MCP connector
-      const resp = await client.responses.create(requestPayload);
-
-      console.log('📬 OpenAI MCP Response:', {
-        id: resp.id,
-        status: resp.status,
-        mcpCallsCount: resp.mcp_calls?.length || 0
-      });
-
-      // Extract the text response and MCP calls
-      let finalResponse = resp.output_text || "I couldn't process your Gmail request.";
-      const mcpCalls = resp.mcp_calls || [];
-      const responseId = resp.id; // ✅ Store this for next request
-      const mutationToolCall = findGmailMutationToolCall(resp);
-      const gmailMutationRequested = /\b(send|reply|repl(?:y|ies)|forward|draft|delete|archive|label|mark|star|enviar|responder|reenviar|borrador|eliminar|archivar|etiquet|marcar)\b/i.test(prompt || '');
-
-      // Parse Gmail results from MCP calls
-      let gmailResult = mutationToolCall ? {
-        action: 'pending_review',
-        status: 'pending_review',
-        reason: 'human_review_required',
-        requestedTool: gmailMcpToolName(mutationToolCall) || mutationToolCall.type,
-      } : null;
-      let assistantFiles = null;
-
-      if (!mutationToolCall && mcpCalls.length > 0) {
-        // Process the MCP calls to extract Gmail data
-        for (const call of mcpCalls) {
-          if (call.error) {
-            console.error('MCP Call Error:', call.error);
-            continue;
-          }
-
-          try {
-            const output = JSON.parse(call.output);
-
-            // Handle different Gmail operations based on the function name
-            switch (call.name) {
-              case 'list_messages':
-              case 'search_messages':
-                if (output.messages) {
-                  const emails = output.messages.map(msg => ({
-                    id: msg.id,
-                    threadId: msg.thread_id,
-                    subject: msg.subject,
-                    from: msg.from,
-                    to: msg.to,
-                    date: msg.date,
-                    snippet: msg.snippet,
-                    body: msg.body,
-                    link: (msg.link || `https://mail.google.com/mail/#all/${msg.id || msg.thread_id}`),
-                    isUnread: !!(msg.is_unread || msg.isUnread || (Array.isArray(msg.labelIds) && msg.labelIds.includes('UNREAD')) || (Array.isArray(msg.labels) && msg.labels.includes('UNREAD')) || (Array.isArray(msg.label_ids) && msg.label_ids.includes('UNREAD')))
-                  }));
-
-                  gmailResult = {
-                    action: 'read',
-                    emails,
-                    count: emails.length
-                  };
-
-                  const lower = (prompt || '').toLowerCase();
-                  const filters = {
-                    unreadOnly: /\bunread\b/.test(lower),
-                    readOnly: (/\bread\b/.test(lower) || /\bseen\b/.test(lower)) && !/\bunread\b/.test(lower)
-                  };
-
-                  assistantFiles = JSON.stringify([{
-                    type: 'gmail_emails',
-                    emails,
-                    count: emails.length,
-                    filters
-                  }]);
-                }
-                break;
-
-              case 'send_message':
-              case 'create_draft':
-              case 'reply_to_message':
-              case 'forward_message':
-                gmailResult = {
-                  action: 'pending_review',
-                  status: 'pending_review',
-                  reason: 'human_review_required',
-                  requestedTool: call.name,
-                };
-                break;
-
-              default:
-                console.log('Unknown MCP call:', call.name);
-            }
-          } catch (parseError) {
-            console.error('Error parsing MCP output:', parseError);
-          }
-        }
-      }
-
-      // ✅ Fallback: If no MCP structured emails, try to extract from model text output
-      if (!gmailResult) {
-        // Prefer JSON wrapped block if present
-        const extractEmailsJson = (text) => {
-          const match = text.match(/<EMAILS_JSON>([\s\S]*?)<\/EMAILS_JSON>/);
-          if (!match) return null;
-          try {
-            const obj = JSON.parse(match[1]);
-            if (obj && Array.isArray(obj.emails)) return obj;
-          } catch { /* ignore */ }
-          return null;
-        };
-
-        const jsonBlock = extractEmailsJson(finalResponse);
-        if (jsonBlock) {
-          gmailResult = {
-            action: 'read',
-            emails: jsonBlock.emails.map(e => ({
-              id: e.id,
-              threadId: e.threadId || e.thread_id,
-              subject: e.subject,
-              from: e.from,
-              to: e.to,
-              date: e.date,
-              snippet: e.snippet,
-              link: e.link,
-              isUnread: typeof e.isUnread === 'boolean' ? e.isUnread : undefined
-            })),
-            count: typeof jsonBlock.count === 'number' ? jsonBlock.count : jsonBlock.emails.length
-          };
-        } else {
-          // Heuristic parse: numbered list with fields
-          const emails = [];
-          const regex = /\n\s*(\d+)\)\s*(.+?)\n-\s*From:\s*(.+?)\n-\s*Received:\s*([^\n]+)\n-\s*Snippet:\s*([\s\S]*?)\n-\s*Open:\s*(\S+)/g;
-          let m;
-          while ((m = regex.exec(finalResponse)) !== null) {
-            emails.push({
-              id: undefined,
-              threadId: undefined,
-              subject: m[2].trim(),
-              from: m[3].trim(),
-              to: undefined,
-              date: m[4].trim(),
-              snippet: m[5].trim(),
-              link: m[6].trim()
-            });
-          }
-          if (emails.length > 0) {
-            gmailResult = { action: 'read', emails, count: emails.length };
-          }
-        }
-
-        if (gmailResult && gmailResult.emails?.length) {
-          const lower = (prompt || '').toLowerCase();
-          const filters = {
-            unreadOnly: /\bunread\b/.test(lower),
-            readOnly: (/\bread\b/.test(lower) || /\bseen\b/.test(lower)) && !/\bunread\b/.test(lower)
-          };
-          assistantFiles = JSON.stringify([
-            {
-              type: 'gmail_emails',
-              emails: gmailResult.emails,
-              count: gmailResult.count,
-              filters
-            }
-          ]);
-        }
-      }
-
-      if (gmailMutationRequested && gmailResult?.action !== 'read') {
-        gmailResult = {
-          action: 'pending_review',
-          status: 'pending_review',
-          reason: 'human_review_required',
-        };
+      const emails = [...new Map(searches.flatMap((search) => search.emails)
+        .map((email) => [email.id, { ...email, link: `https://mail.google.com/mail/#all/${email.id}` }])).values()];
+      const gmailResult = emails.length ? { action: 'read', emails, count: emails.length } : null;
+      const assistantFiles = gmailResult && JSON.stringify([{
+        type: 'gmail_emails',
+        emails: gmailResult.emails,
+        count: gmailResult.count,
+        filters: { unreadOnly: searches.every(({ query }) => /\bis:unread\b/.test(query)), readOnly: searches.every(({ query }) => /\bis:read\b/.test(query)) },
+      }]);
+      if (!gmailResult && ASKS_TO_WRITE_EMAIL_RE.test(prompt)) {
         finalResponse = `${finalResponse.trim()}\n\n⚠️ Borrador pendiente de aprobación humana. No se envió ningún correo.`;
       }
 
@@ -14240,7 +14068,6 @@ Process the user's request naturally. Read and summarize when asked; for any out
           }
         });
 
-        // ✅ Save assistant message with response_id in metadata for future context
         await prisma.message.create({
           data: {
             chatId,
@@ -14248,11 +14075,6 @@ Process the user's request naturally. Read and summarize when asked; for any out
             content: finalResponse,
             tokens: finalResponse.length,
             files: assistantFiles,
-            metadata: JSON.stringify({
-              response_id: responseId, // ✅ Store OpenAI response ID
-              mcp_calls_count: mcpCalls.length,
-              timestamp: new Date().toISOString()
-            })
           }
         });
 
@@ -14276,25 +14098,13 @@ Process the user's request naturally. Read and summarize when asked; for any out
         success: true,
         content: finalResponse,
         gmailResult,
-        responseId, // ✅ Return response ID for debugging
         tokens
       });
 
     } catch (error) {
       console.error('Gmail AI generation error:', error);
 
-      // Handle specific OpenAI MCP errors
-      if (error.message?.includes('authorization') || error.message?.includes('token')) {
-        return res.status(401).json({
-          success: false,
-          error: 'Gmail authorization failed. Please reconnect your Gmail account.',
-          requiresConnection: true
-        });
-      }
-
-      res.status(500).json({
-        error: error.message || 'Gmail AI generation failed'
-      });
+      res.status(error.status || 500).json({ error: error.message || 'Gmail AI generation failed' });
     }
   }
 );
@@ -14710,11 +14520,12 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, model, timeZone } = req.body;
+      const { prompt, chatId, model, provider, timeZone } = req.body;
       let { service } = req.body;
       const userId = req.user.id;
 
-      console.log('📅🗂️ Google Services AI request:', { prompt, chatId, model, service, userId });
+      console.log('📅🗂️ Google Services AI request:', { chatId, model, service, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
@@ -14775,12 +14586,6 @@ But first, you need to connect your Google Calendar & Drive account securely usi
       }
 
 
-      const chatHistory = await prisma.message.findMany({
-        where: { chatId: chatId, chat: { userId: userId } }, // Security check
-        orderBy: { timestamp: 'asc' },
-        select: { role: true, content: true }
-      });
-      chatHistory.push({ role: 'USER', content: prompt });
       // Decrypt and parse Google Services tokens
       const { decrypt } = require('../utils/encryption');
       let decryptedTokens;
@@ -14845,20 +14650,11 @@ But first, you need to connect your Google Calendar & Drive account securely usi
         }
       }
 
-      // Process request using OpenAI MCP
-      const mcpResult = await googleMCPService.processRequest(
-        chatHistory,
-        decryptedTokens,
-        timeZone || 'UTC',
-        chatId
-      );
-
-      let finalResponse = mcpResult.content;
-
-      // ✅ Fallback for when the model fails to generate a response
-      if (!finalResponse || finalResponse.trim() === "") {
-        finalResponse = "I'm sorry, I encountered an issue while trying to access your Google services. Please try again later.";
-      }
+      const runtime = await pickedModelRuntime(req, { provider, model });
+      const zone = require('../services/automations/schedule').normalizeTimeZone(timeZone);
+      const finalResponse = await require('../services/connected-app-turn').answerWithApp({
+        runtime, userId, chatId, prompt, system: googleMCPService.system(zone), tools: googleMCPService.tools(decryptedTokens, zone),
+      });
 
       // Save messages to chat
       if (chatId) {
@@ -14936,7 +14732,7 @@ But first, you need to connect your Google Calendar & Drive account securely usi
         });
       }
 
-      res.status(500).json({ error: error.message || 'Google Services AI generation failed' });
+      res.status(error.status || 500).json({ error: error.message || 'Google Services AI generation failed' });
     }
   }
 );
@@ -15153,3 +14949,4 @@ Generate the workbook based on the user's request.`;
 );
 
 module.exports = router;
+module.exports.pickedModelRuntime = pickedModelRuntime;

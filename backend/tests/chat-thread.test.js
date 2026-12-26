@@ -23,6 +23,9 @@ test('what an answer made is known, whoever made it and however it was stored', 
   assert.deepEqual(deliveriesOf(answer(state([{ id: 'abc123abc123', filename: 'Ventas.pptx', format: 'pptx' }]), [{ type: 'doc', ...deck }])).length, 1);
   assert.deepEqual(deliveriesOf(answer('/uploads/images/gato.png', [{ type: 'image', url: '/uploads/images/gato.png', prompt: 'un gato' }])).map(describe), ['la imagen, para «un gato»']);
   assert.deepEqual(deliveriesOf(answer('Va.', [{ type: 'video', url: '/v.mp4', status: 'processing' }])), []);
+  // «más lento» says nothing of a video: what it was asked to be does. «¿De qué trataba la canción?» is asked in the chat.
+  assert.deepEqual(deliveriesOf(answer('Video terminado', [{ type: 'video', status: 'completed', filename: 'v.mp4', prompt: 'más lento', brief: 'Un gato que camina despacio' }])).map(describe), ['el video «v.mp4», para «Un gato que camina despacio»']);
+  assert.deepEqual(deliveriesOf(answer(state([{ id: 'abc123abc124', filename: 'cancion.mp3', format: 'mp3', kind: 'music', brief: 'Una canción triste sobre el mar' }]))).map(describe), ['el audio «cancion.mp3», para «Una canción triste sobre el mar»']);
   assert.deepEqual(deliveriesOf(person('mira', [{ type: 'doc', ...deck }])), []);
 });
 

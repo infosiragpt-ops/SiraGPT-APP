@@ -2999,6 +2999,34 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   una vez por turno y solo con plan de pago. Dibuja una NUEVA salvo que el mensaje parta de la que hay a la vista
   (`startsFromPicture`). Si no sale, el texto se entrega con el motivo en palabras (`pictureFailure`; el error del
   proveedor queda en el log). Un gráfico hecho con código se puede preguntar, no editar con la IA.
+- **Todas las formas de pedir** (2026-12-26): el juez dice además `join`, `again` y `move`, y cuáles («EDIT ALL», «JOIN 2 1»).
+  `media/picture-which.js` (pura, la usa también el navegador) lo lee de las palabras cuando ningún modelo respondió.
+  - **Series**: «los 12 signos del zodiaco» son doce imágenes con su nombre (`media/picture-set.js`, 12 por mensaje, 4 a la
+    vez). La tarjeta las muestra según salen (`state.pictures` de la tarea) y «Detener» conserva las listas. «todas en
+    blanco y negro» cambia cada una (`eachFileIds`).
+  - **Juntar y partir** (`media/picture-sheet.js`): lado a lado, collage, antes y después y PDF se componen aquí, sin
+    modelo ni costo; también cortar una imagen en partes. Se hacen aunque no haya un modelo de imagen activo o solo haya
+    uno que crea: `whyNotPaint` (`routes/ai.js`) se dice únicamente cuando hay que pintar.
+  - **Volver a una anterior** (`operation: 'again'`): se muestra tal cual, sin dibujar ni cobrar.
+  - **«anímala»**: un video desde esa imagen, con su forma, y su tarjeta en el chat desde el envío. Si no puede empezar,
+    el mensaje y su foto vuelven al compositor. La herramienta de video queda como estaba: lo que se pide después se lee
+    otra vez. «Detener» antes de que el servidor responda no corta la petición: espera su respuesta aparte y cancela allí
+    el video que empezó (`addVideoMessage`, `onSent`).
+  - **GIF** (`media/gif-request.js` pura, `media/video-gif.js`): «conviértela en gif» termina como un GIF animado de verdad, una
+    imagen más del chat; si no se puede hacer, queda el video pagado. «pásalo a gif» tras un video sale de ese mismo, sin
+    render ni costo. Hasta 15 s y 480 px por lado. «haz un gif de los primeros 3 segundos» con un
+    video adjunto sale del archivo de la persona (`gifOfFile`, sin modelo ni costo), y «mejor del 5 al 8» es otra parte del
+    mismo (`ownVideo`). «crea un gif de un perro corriendo», desde cero, es un video que termina
+    en GIF (`media-request.videoRequest`, también en la herramienta `generate_video`). «haz un gif con estas fotos» las pone
+    una tras otra, gratis (`picture-sheet.slideShow`): `picture-which.oneByOne` gana aunque el modelo diga MOVE.
+- **Con Video, Música o Voz encendidos deciden las palabras** (`picture-intent.readToolTurn`, `judgePicture({ tool })`): cada
+  uno se paga, y «gracias» o «¿qué raza es?» tras un video pedían otro. Lo que es claro no se pregunta («crea un video…»,
+  una foto adjunta; «gracias», «crea un Word…» se responden); lo dudoso («más lento», «hazme un chiste») lo lee el modelo
+  elegido. Con Voz encendida a mano, el texto escrito es lo que se lee. La conversación conserva SU modelo mientras el modo
+  está encendido (`catalogType` en `chat-context-integrated`): el video tiene el suyo. Adjuntar un documento apaga Video.
+- **Cualquier tipo de foto** (`media/picture-for-model.js`): los modelos leen PNG, JPEG y WebP. Un GIF, AVIF, HEIC, BMP,
+  TIFF o SVG les llega como copia en uno de ellos (una animación, como su primer cuadro), tanto para mirarla
+  (`ai-service.prepareImageForVision`) como para editarla o usarla de referencia (`image-source.js`).
 - **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
   conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
   proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.
@@ -3007,8 +3035,8 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   palabra bien usada no se toca. La cantidad («3 logos») se lee en un solo sitio (`pictureCount`).
 - **Matrices con fracciones** (`lib/markdown/roomy-matrices.ts`): KaTeX no deja espacio entre filas; esas matrices
   usan filas más altas, y más aún con `\dfrac`.
-- Tests: `backend/tests/{media-request,picture-judge,short-answer,chat-pictures,chat-picture-tools,active-image-model,
-  chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
+- Tests: `backend/tests/{media-request,picture-judge,picture-which,picture-set,picture-sheet,short-answer,chat-pictures,
+  chat-picture-tools,active-image-model,chat-earlier-picture-http,chat-picture-in-answer-http,react-agent-turn-pictures,meant-words}.test.js`, casos en
   `image-generation-workflow` e `image-chat-routing`, `tests/lib/{picture-intent,image-followup}.test.ts`,
   `tests/{direct-image-and-clarify,document-sandbox-client}.test.ts`.
 
@@ -3082,7 +3110,7 @@ las instrucciones nada más podamos generar imágenes muy buenas».
   (`onlyConverts`) se hace aquí, sin modelo ni cobro.
 - **Dirección de arte** (`media/picture-prompt.js`): el modelo que eligió la persona escribe el encargo como lo haría un
   estudio (tema, luz, cámara, materiales, textos), con la conversación y el documento de los que habla. Varias imágenes son
-  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`flawInPicture`)
+  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`reviewPicture`)
   y dibuja otra vez lo que salió mal, si queda tiempo. Sin respuesta, lo redactan las reglas de siempre.
 - **En el chat**: la tarjeta de carga ya tiene la forma y el nombre de cada formato, y la imagen ocupa ese mismo lugar.
 - Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
@@ -3108,6 +3136,20 @@ presentación con mi logo».
   comprueba.
 - Tests: `backend/tests/{picture-recall,picture-memory,picture-memory-http}.test.js`, casos en `image-generation-workflow`,
   `media-request`, `picture-judge` y `document-chat-http`, y `e2e/chat-picture-editor.spec.ts`.
+
+### Lo siguiente que se va a pedir, y la imagen en el teléfono (added 2026-12-26)
+
+Luis: «debemos predecir todo lo que el usuario le pedirá» y, con el menú abierto en su iPhone, «se sobrepone en la imagen».
+- **Siguientes pedidos** (`media/picture-review.js`): quien mira la imagen antes de entregarla dice, en la misma respuesta,
+  si está bien y los tres pedidos que vendrán («Quita el texto», «Hazla para estado de WhatsApp»). Sin nadie que la mire,
+  los habituales de su tipo (`usuallyNext`). Van en `files[0].next` y salen bajo la última imagen; un toque los envía como
+  un cambio de esa imagen, por el mismo camino que el visor (`drawEdit`), sin tocar lo que se está escribiendo. Los de una
+  serie («Júntalas en una sola imagen», `usuallyNextOfSeveral`) van a todas.
+- **Teléfono**: la imagen creada llega a 440 px de alto y las de un conjunto van de dos en dos (`imageFrame`). Nada la tapa
+  salvo su flecha: «Descargar» está en la fila de acciones, donde una respuesta que es solo imagen no ofrece copiar, leer
+  ni crear documento.
+- Tests: `backend/tests/picture-review.test.js`, `tests/components/{picture-answer-actions,image-generation-effect}.test.tsx`,
+  casos en `image-generation-workflow` y `e2e/chat-picture-editor.spec.ts`.
 
 ### Acabado del chat: menú de la imagen, tablas, título y apertura (added 2026-12-25)
 
@@ -4318,10 +4360,18 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   conversación como mensajes, hasta donde cabe en su modelo; el resumen de un chat largo anota los archivos hechos.
 - **Navegador**: tras una respuesta, solo un pedido con tema propio va al creador de documentos (`classifyIntent`); lo
   demás va al chat. Un cambio nunca se contesta con un texto fijo.
+- **Videos, canciones y voces** (`media/whole-request.js`): quien los genera recibe un solo texto y no sabe nada del chat,
+  así que «más alegre» hacía una canción sobre nada y «crea un audio que diga hola» leía la orden entera. El modelo elegido
+  escribe el pedido COMPLETO: `AGAIN` (el último, con todo lo que se le pidió y este cambio), `NEW`, `SAME`, o `LAST` (leer en
+  voz alta la última respuesta). Sin su respuesta, el último pedido va junto con las palabras nuevas (`leansOnTheLast`). Lo
+  que se pidió queda en la tarjeta (`brief`), y así lo ven también el chat («¿de qué trataba la canción?») y el siguiente
+  cambio. Otro video «más lento» conserva forma, duración, calidad y sonido del anterior (`videoSettings`), salvo lo que se
+  eligió ahora en el menú (`chosen`), y un GIF sigue siendo un GIF (`endsAsGif`).
 - Invariante **I18** de AGENTS.md. Tests: `backend/tests/{document-request,document-judge,document-judge-engine,
-  chat-thread,chat-thread-http,search-in-chat}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
-  `direct-task-http`, `research-query-english`, `tests/{ai-service-intent,academic-search-intent}.test.ts` y
-  `tests/lib/turn-request.test.ts`; `e2e/chat-articles-in-chat.spec.ts`.
+  chat-thread,chat-thread-http,search-in-chat,whole-request}.test.js`, casos en `document-creation-cloud`,
+  `agent-runner-f2-routing`, `direct-task-http`, `video-ends-in-chat`, `research-query-english`,
+  `tests/{ai-service-intent,academic-search-intent}.test.ts` y `tests/lib/turn-request.test.ts`;
+  `e2e/{chat-articles-in-chat,chat-picture-editor}.spec.ts`.
 
 ## Un texto largo o repetitivo se lee al instante (added 2026-12-26)
 
@@ -4340,3 +4390,18 @@ Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerl
   largo, el servidor atiende a los demás cada 40 ms (`document-professional-analyzer.js`).
 - **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
 - Test: `backend/tests/long-texts-are-read-at-once.test.js`.
+
+## Apps del chat: Gmail, Calendar, Drive y Spotify (added 2026-12-26)
+
+Un mensaje con una app encendida («+ → Apps») tenía un camino aparte en cada una: Gmail solo recordaba sus propias
+respuestas y solo funcionaba con un modelo de OpenAI, Spotify leía el último mensaje con `gpt-3.5-turbo` y Calendar con
+Drive usaban `gpt-4o`. Ahora las cuatro son un solo turno (`backend/src/services/connected-app-turn.js`): el modelo que la
+persona eligió (`pickedModelRuntime`), la conversación completa (`chat-thread.js`) y las herramientas de esa app, en el
+mismo bucle del chat (`react-agent.js`).
+- **Herramientas**: `gmailReadTools` (buscar y leer; en Gmail nada se envía ni se borra desde el chat), `google-mcp.tools`
+  y `spotify-mcp.tools`. Un evento se cambia o se borra solo por el id de la lista, nunca «el primero».
+- Las tarjetas (correos y canciones, de todas las búsquedas del mensaje) las cuenta `deliveriesOf` con su orden: «resume el
+  segundo» o «más de la segunda» saben cuál es.
+- La página envía estos pedidos una sola vez (`appTurn` en `lib/api.ts`): repetidos crearían el evento dos veces.
+- Un modelo que no se puede usar: 503 con el motivo en palabras. Permiso ausente, vencido o incompleto: la tarjeta para conectar.
+- Tests: `backend/tests/connected-apps-turn.test.js`, `tests/lib/connected-app-turn.test.ts`.

@@ -40,6 +40,7 @@ const database = () => require('../../config/database');
  * @param {(signal: AbortSignal, report: (event: object) => void) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply;
  *        report tells how it goes, for a card that draws more than its single step
+ * @param {() => object|null} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would return it
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
@@ -150,7 +151,11 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   const limit = setTimeout(() => controller.abort(interruption('E_TIMEOUT')), spec.maxRuntimeMs);
   pulse.unref();
   limit.unref();
-  const report = (event) => { if (!signal.aborted) tasks.appendTaskEvent(task, event, state); };
+  const report = (event) => {
+    if (signal.aborted) return;
+    state = tasks.reduceAgentState(state, event);
+    tasks.appendTaskEvent(task, event, state);
+  };
   let made = null;
   let failure = null;
   try {
@@ -166,6 +171,12 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
     clearTimeout(limit);
   }
 
+  const cut = failure && signal.aborted && CUTS.has(signal.reason?.code) ? signal.reason.code : null;
+  const kept = failure && signal.aborted ? spec.kept?.() : null;
+  if (cut && kept) {
+    made = kept;
+    failure = null;
+  }
   if (!failure) {
     const content = await finish('completed', [
       { type: 'step.updated', id: STEP, label: spec.labels[1] },
@@ -177,11 +188,11 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
     if (made.artifact) return undefined;
     failure = interruption('E_MESSAGE_PERSISTENCE');
   }
-  const cut = signal.aborted && CUTS.has(signal.reason?.code) ? signal.reason.code : null;
   if (signal.aborted && !cut) {
     // Stop has already written the end of the task; its chat still says «working».
     task.status = 'cancelled';
-    return save('cancelled', taskStore.getTaskSnapshotForUser(taskId, userId)?.streamState || task.streamState);
+    const content = await save('cancelled', taskStore.getTaskSnapshotForUser(taskId, userId)?.streamState || task.streamState, kept || {});
+    return kept && content !== null ? spec.settle?.(kept, content) : undefined;
   }
   const { code, reply } = cut ? { code: cut } : failure.code === 'E_MESSAGE_PERSISTENCE' ? failure : spec.explain(failure);
   const cause = String(failure.message || failure).slice(0, 300);

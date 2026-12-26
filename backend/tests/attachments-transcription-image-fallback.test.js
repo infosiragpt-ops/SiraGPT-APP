@@ -72,7 +72,7 @@ test("source pins: image auth fallback in the route, OCR budget, vision auth mem
   // opts in (SIRAGPT_IMAGE_AUTH_FALLBACK=1); the default is off.
   const gate = ai.slice(ai.indexOf("function imageAuthFallbackEnabled("), ai.indexOf("function isImageAuthFailure("));
   assert.match(gate, /return v === '1' \|\| v === 'true' \|\| v === 'on';/);
-  assert.match(ai, /substitutedFrom: imageResult\.substitutedFrom \|\| null/);
+  assert.match(ai, /substitutedFrom: result\.substitutedFrom \|\| null/);
   const ocr = read("src/services/ocr-engine.js");
   assert.match(ocr, /SIRAGPT_OCR_IMAGE_BUDGET_MS/);
   assert.match(ocr, /if \(Date\.now\(\) - startedAt > budgetMs\) break;/);

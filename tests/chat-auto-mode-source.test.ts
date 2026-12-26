@@ -14,7 +14,7 @@ const modelsRoute = fs.readFileSync(
 
 describe("composer auto mode wiring (source contract)", () => {
   it("runs the deterministic media classifier on drafts and decides public search at send time", () => {
-    assert.match(chatInterface, /import \{ detectComposerAutoMode, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
+    assert.match(chatInterface, /import \{ detectComposerAutoMode, toolForMessage, type ComposerAutoMode \} from "@\/lib\/chat\/composer-auto-mode"/)
     assert.match(chatInterface, /const decision = detectComposerAutoMode\(draft, \{ attachments: uploadedFiles as any \}\)/)
     assert.match(
       chatInterface,
@@ -33,9 +33,13 @@ describe("composer auto mode wiring (source contract)", () => {
   })
 
   it("never overrides a tool the user already chose and flips once per draft", () => {
-    assert.match(chatInterface, /const autoModeActivationRef = React\.useRef<\{ mode: ComposerAutoMode; input: string \} \| null>\(null\);/)
+    assert.match(chatInterface, /const autoModeActivationRef = React\.useRef<\{ mode: ComposerAutoMode; input: string; sent\?: boolean \} \| null>\(null\);/)
     assert.match(chatInterface, /const alreadyFlipped = autoModeActivationRef\.current\?\.input === draft;/)
     assert.match(chatInterface, /if \(anyToolActive \|\| alreadyFlipped\) return;/)
+  })
+
+  it("turns off with the words that turned it on, unless they were sent", () => {
+    assert.match(chatInterface, /if \(auto && !auto\.sent && draft && !draft\.startsWith\(auto\.input\) && detectComposerAutoMode\(draft\)\?\.mode !== auto\.mode\) \{\s+autoModeActivationRef\.current = null;\s+setIsVoiceGenerationActive\(false\);\s+setIsMusicGenerationActive\(false\);/)
   })
 
   it("creates new Word/PPT/Excel files through the in-process pipeline when nothing is attached", () => {

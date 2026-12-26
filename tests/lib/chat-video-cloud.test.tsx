@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   getChat: vi.fn(),
   getVideoStatus: vi.fn(),
   generateVideo: vi.fn(),
+  cancelVideoGeneration: vi.fn(),
   isGenerateTurnInFlight: vi.fn(() => false),
 }))
 vi.mock("@/lib/auth-context-integrated", () => ({
@@ -153,6 +154,44 @@ describe("a video goes on in the cloud", () => {
     await wait(30_000)
     expect(api.getVideoStatus).not.toHaveBeenCalled()
   })
+
+  it("Stop before the server answers frees the composer and stops the video it started", async () => {
+    await open(chatWith())
+    let answer!: (started: { operationId: string }) => void
+    api.generateVideo.mockReturnValue(new Promise(resolve => { answer = resolve }))
+    api.cancelVideoGeneration.mockResolvedValue({ success: true })
+    api.getChat.mockResolvedValue({ chat: chatWith(line("cancelled", {}, "Video detenido: «un gato»")) })
+    const stop = new AbortController(); const sent = vi.fn(); const started = vi.fn(); const ended = vi.fn()
+    let making!: Promise<unknown>
+    await act(async () => {
+      making = ctx.addVideoMessage("un gato", [], undefined, { signal: stop.signal, onSent: sent, onOperationStarted: started } as any).catch(ended)
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(sent).toHaveBeenCalledTimes(1)
+    expect(ctx.isLoading).toBe(true)
+    await act(async () => { stop.abort(); await making })
+    expect(ended.mock.calls[0][0].name).toBe("AbortError")
+    expect(ctx.isLoading).toBe(false)
+    expect(api.cancelVideoGeneration).not.toHaveBeenCalled()
+
+    await act(async () => { answer({ operationId: "op-1" }); await vi.advanceTimersByTimeAsync(0) })
+    expect(api.cancelVideoGeneration.mock.calls).toEqual([["op-1", "chat-a"]])
+    expect(card().status).toBe("cancelled")
+    await wait(30_000)
+    expect(started).not.toHaveBeenCalled()
+    expect(api.getVideoStatus).not.toHaveBeenCalled()
+  })
+
+  it("Stop before anything is sent asks for no video", async () => {
+    await open(chatWith())
+    const stop = new AbortController(); const sent = vi.fn()
+    stop.abort()
+    await act(async () => {
+      await expect(ctx.addVideoMessage("un gato", [], undefined, { signal: stop.signal, onSent: sent } as any)).rejects.toThrow("Stopped")
+    })
+    expect(api.generateVideo).not.toHaveBeenCalled()
+    expect(sent).not.toHaveBeenCalled()
+  })
 })
 
 describe("the videos of a chat", () => {
@@ -165,5 +204,16 @@ describe("the videos of a chat", () => {
     expect(JSON.parse(stopped.files as string)[0]).toMatchObject({ status: "cancelled", error: "Detenido" })
     expect(withVideoEnd(stopped, "op-1", { status: "completed", filename: "tarde.mp4" })).toBe(stopped)
     expect(withVideoEnd(messages[1], "op-1", { status: "completed" })).toBe(messages[1])
+  })
+
+  it("one asked for as a GIF ends as a picture, also after the server restarted", () => {
+    const picture = { type: "image", url: "/uploads/images/generated-1.gif", fileId: "gif-1", mimeType: "image/gif", name: "animacion.gif", width: 270, height: 480 }
+    const ends = [{ status: "completed", filename: "gato.mp4", result: { picture } }, { status: "completed", operationId: "op-1", ...picture }]
+    for (const end of ends) {
+      const shown = withVideoEnd(line() as any, "op-1", end)
+      expect(shown.content).toBe(picture.url)
+      expect(JSON.parse(shown.files)[0]).toMatchObject({ ...picture, status: "completed", operationId: "op-1" })
+      expect(runningVideos([shown])).toEqual([])
+    }
   })
 })

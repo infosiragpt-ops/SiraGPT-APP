@@ -47,7 +47,6 @@ import {
 export interface ImageActionMenuProps {
   image: ChatImageActionPayload
   onOpen?: () => void
-  onDownload?: () => void | Promise<void>
   className?: string
 }
 
@@ -95,7 +94,7 @@ async function sharePicture(image: ChatImageActionPayload) {
   }
 }
 
-async function downloadPicture(image: ChatImageActionPayload) {
+export async function downloadPicture(image: Pick<ChatImageActionPayload, "url" | "name">) {
   try {
     downloadBlob(await readPicture(image.url), image.name || "imagen.png")
   } catch {
@@ -197,7 +196,7 @@ function moveBetweenActions(event: React.KeyboardEvent<HTMLElement>) {
 }
 
 /** The arrow over a picture: a menu beside it, or a sheet at the bottom of a phone. */
-export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageActionMenuProps) {
+export function ImageActionMenu({ image, onOpen, className }: ImageActionMenuProps) {
   const pinKey = image.fileId || image.id
   const [open, setOpen] = React.useState(false)
   const [onPhone, setOnPhone] = React.useState(false)
@@ -272,7 +271,7 @@ export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageA
           <MenuAction icon={pinned ? PinOff : Pin} label={pinned ? "Desfijar imagen" : "Fijar imagen"} onSelect={act(togglePin)} />
           <div role="separator" className="my-1 border-t" />
           {onOpen && <MenuAction icon={Maximize2} label="Ampliar" onSelect={act(onOpen)} />}
-          <MenuAction icon={Download} label="Descargar" onSelect={act(onDownload || (() => downloadPicture(image)))} />
+          <MenuAction icon={Download} label="Descargar" onSelect={act(() => downloadPicture(image))} />
         </div>
       )}
       {panel === "video" && (
@@ -347,7 +346,7 @@ export function ImageActionMenu({ image, onOpen, onDownload, className }: ImageA
             side="bottom"
             closeLabel="Cerrar"
             aria-describedby={undefined}
-            className="max-h-[85dvh] overflow-y-auto rounded-t-2xl p-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] data-[state=closed]:duration-200 data-[state=open]:duration-300"
+            className="max-h-[85dvh] overflow-y-auto rounded-t-2xl p-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] data-[state=closed]:duration-200 data-[state=open]:duration-300 [&>button:last-child]:right-1.5 [&>button:last-child]:bg-transparent"
           >
             <div className="mb-1 flex items-center gap-3 border-b p-2 pb-3 pr-12">
               <img src={image.url} alt="" className="h-11 w-11 shrink-0 rounded-lg border object-cover" />

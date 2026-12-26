@@ -28,6 +28,7 @@ const { saveArtifact, EXTENSION_TO_MIME, INTERNAL, ARTIFACT_DIR } = require('./t
 const { previewText, validateAgentArtifactBuffer } = INTERNAL;
 
 const imageDirective = require('./image-directive');
+const { gifOfVideo, wantsGif } = require('../media/gif-request');
 
 // ── Lazy imports (avoid circular deps / unnecessary loads) ─────────────
 
@@ -2361,9 +2362,36 @@ ${chartHtml ? `<div class="charts-grid">${chartHtml}</div>` : ''}
 // Tool 7: generate_video
 // ─────────────────────────────────────────────────────────────────────────
 
+/** «haz un gif de este video»: the one that the person sent, made here and never paid as another. Null without one. */
+async function gifOfTheirs(ctx) {
+  if (!gifOfVideo(ctx.userQuery) || !ctx.fileIds?.length) return null;
+  try {
+    return await deliverClip(null, ctx, await require('../media/video-gif').gifOfFile({ prompt: ctx.userQuery }, ctx));
+  } catch (error) {
+    if (error.code === 'MEDIA_FILE_NOT_FOUND') return null;
+    console.warn('[generate_video] own_gif_failed:', error.code || error.name);
+    const why = error.forPerson || 'No se pudo convertir el video en GIF. Inténtalo de nuevo.';
+    emitEvent(ctx, 'tool_output', { tool: 'generate_video', ok: false, preview: why });
+    return { ok: false, error: why };
+  }
+}
+
+/** The finished clip as a file of the chat: an MP4, or an animated GIF when that is what the person asked for. */
+async function deliverClip(video, ctx, made = null) {
+  const gif = made || !wantsGif(ctx.userQuery) ? made : await require('../media/video-gif').gifOf(video).catch((error) => {
+    console.warn('[generate_video] gif_failed:', error.code || error.name);
+    return null;
+  });
+  const [format, mime] = gif ? ['gif', gif.mimeType] : ['mp4', 'video/mp4'];
+  const { id, filename, sizeBytes, downloadUrl } = finalizeArtifact({ filename: `video_${crypto.randomBytes(4).toString('hex')}.${format}`, buffer: gif?.buffer || video, mime, ctx });
+  emitEvent(ctx, 'file_artifact', { artifact: { id, filename, format, mime, sizeBytes, downloadUrl } });
+  emitEvent(ctx, 'tool_output', { tool: 'generate_video', ok: true, preview: `${gif ? 'GIF' : 'Video'} listo: ${filename} (${Math.round(sizeBytes / 1024 / 1024 * 10) / 10} MB)` });
+  return { ok: true, id, filename, sizeBytes, downloadUrl, mime };
+}
+
 const generateVideo = {
   name: 'generate_video',
-  description: 'Generate a professional video from a text prompt using an AI video model (Veo, Kling, Sora via fal.ai or a similar provider). The prompt is automatically directed with cinematic camera, pacing, lighting and audio cues plus a negative prompt that suppresses morphing/flicker. Pass continuation:true with previousPrompt when this clip must continue the previous shot — same character, wardrobe, location, style and locked capture settings — so consecutive videos keep visual continuity.',
+  description: 'Generate a professional video, or an animated GIF when the person asks for one, from a text prompt using an AI video model (Veo, Kling, Sora via fal.ai or a similar provider). The prompt is automatically directed with cinematic camera, pacing, lighting and audio cues plus a negative prompt that suppresses morphing/flicker. Pass continuation:true with previousPrompt when this clip must continue the previous shot — same character, wardrobe, location, style and locked capture settings — so consecutive videos keep visual continuity.',
   parameters: {
     type: 'object',
     properties: {
@@ -2381,6 +2409,8 @@ const generateVideo = {
   },
   async execute({ prompt, title, duration = 8, aspectRatio = '16:9', style, model, imageUrl, continuation = null, previousPrompt = null }, ctx = {}) {
     emitEvent(ctx, 'tool_call', { tool: 'generate_video', preview: prompt });
+    const theirs = await gifOfTheirs(ctx);
+    if (theirs) return theirs;
 
     try {
       // Build enhanced prompt
@@ -2479,34 +2509,8 @@ const generateVideo = {
 
           const videoResp = await fetch(videoUrl, { signal: ctx.signal });
           if (videoResp.ok) {
-            const videoBuf = Buffer.from(await videoResp.arrayBuffer());
-            const filename = `video_${crypto.randomBytes(4).toString('hex')}.mp4`;
-            const artifact = finalizeArtifact({ filename, buffer: videoBuf, mime: 'video/mp4', ctx });
-
-            emitEvent(ctx, 'file_artifact', {
-              artifact: {
-                id: artifact.id,
-                filename: artifact.filename,
-                format: 'mp4',
-                mime: 'video/mp4',
-                sizeBytes: artifact.sizeBytes,
-                downloadUrl: artifact.downloadUrl,
-              },
-            });
-
-            emitEvent(ctx, 'tool_output', {
-              tool: 'generate_video',
-              ok: true,
-              preview: `Video listo: ${artifact.filename} (${Math.round(artifact.sizeBytes / 1024 / 1024)} MB)`,
-            });
-
             return {
-              ok: true,
-              id: artifact.id,
-              filename: artifact.filename,
-              sizeBytes: artifact.sizeBytes,
-              downloadUrl: artifact.downloadUrl,
-              mime: 'video/mp4',
+              ...await deliverClip(Buffer.from(await videoResp.arrayBuffer()), ctx),
               prompt: enhancedPrompt,
               originalPrompt: prompt,
               continuityMode,
@@ -2602,7 +2606,7 @@ const generateVideo = {
             negativePrompt: directedNegativePrompt,
             imageUrl: sourceImageUrl,
             resolution: '720p',
-            audio: true,
+            audio: !wantsGif(ctx.userQuery),
           });
           emitEvent(ctx, 'tool_output', { tool: 'generate_video', preview: `Generando video real con ${endpoint} (${secs}s)…`, partial: true });
           const falResult = await fal.subscribe(endpoint, { input: falInput, logs: false });
@@ -2611,31 +2615,8 @@ const generateVideo = {
           if (veoUrl) {
             const dl = await fetch(veoUrl, { signal: ctx.signal });
             if (dl && dl.ok) {
-              const videoBuf = Buffer.from(await dl.arrayBuffer());
-              const filename = `video_${crypto.randomBytes(4).toString('hex')}.mp4`;
-              const artifact = finalizeArtifact({ filename, buffer: videoBuf, mime: 'video/mp4', ctx });
-              emitEvent(ctx, 'file_artifact', {
-                artifact: {
-                  id: artifact.id,
-                  filename: artifact.filename,
-                  format: 'mp4',
-                  mime: 'video/mp4',
-                  sizeBytes: artifact.sizeBytes,
-                  downloadUrl: artifact.downloadUrl,
-                },
-              });
-              emitEvent(ctx, 'tool_output', {
-                tool: 'generate_video',
-                ok: true,
-                preview: `Video listo: ${artifact.filename} (${Math.round(artifact.sizeBytes / 1024 / 1024 * 10) / 10} MB)`,
-              });
               return {
-                ok: true,
-                id: artifact.id,
-                filename: artifact.filename,
-                sizeBytes: artifact.sizeBytes,
-                downloadUrl: artifact.downloadUrl,
-                mime: 'video/mp4',
+                ...await deliverClip(Buffer.from(await dl.arrayBuffer()), ctx),
                 provider: `fal/${endpoint.replace(/^fal-ai\//, '')}`,
                 model: endpoint,
                 generationType: sourceImageUrl ? 'image-to-video' : 'text-to-video',

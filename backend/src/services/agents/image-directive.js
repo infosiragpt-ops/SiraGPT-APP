@@ -442,9 +442,9 @@ function toolQualityFor(appQuality) {
 // ── Count ─────────────────────────────────────────────────────────────────
 
 /** How many images the user asked for (2..5), or null when unspecified or singular. */
-function detectImageCount(text) {
+function detectImageCount(text, most = 5) {
   const count = pictureCount(fixKnownTypos(text));
-  return count && Math.min(5, count);
+  return count && Math.min(most, count);
 }
 
 // ── Style + image type ────────────────────────────────────────────────────

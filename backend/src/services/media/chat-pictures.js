@@ -10,7 +10,7 @@
 
 const { _internal: { isImageEntry } } = require('./image-followup-context');
 const { askedPicture, namesExercise, linkedPictures, PICTURE_IN_VIEW } = require('./media-request');
-const { fileList, lastPiece } = require('../chat-pieces');
+const { fileList, lastPiece, clipOf } = require('../chat-pieces');
 
 const LONGEST_READ = 60;
 const MOST_PICTURES = 8;
@@ -45,7 +45,8 @@ function picturesOf(message, files) {
     return {
       id: fileIdOf(file),
       drawn,
-      about: oneLine(drawn ? file.prompt : file.name || file.originalName),
+      // «Aries», of the twelve signs that were asked for at once.
+      about: oneLine(drawn ? [file.title, file.prompt].filter(Boolean).join(' · ') : file.name || file.originalName),
       text: drawn ? '' : oneLine(file.extractedText),
     };
   });
@@ -60,11 +61,11 @@ function picturesOf(message, files) {
 
 /**
  * The latest messages of the person's own chat, newest first, each with its
- * files and pictures, and the chart, plan or app it shows (chat-pieces.js);
+ * files and pictures, and the chart, plan, app, video or song it shows (chat-pieces.js);
  * those `before` a question, when that question is answered again. An unknown
  * chat, one of somebody else or a failed read is empty.
  *
- * @returns {Promise<Array<{ role: string, content: string, text: string, piece: object|null, pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
+ * @returns {Promise<Array<{ role: string, content: string, text: string, piece: object|null, clip: object|null, pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
  */
 async function readChat(prisma, { userId, chatId, before = null, take = LONGEST_READ } = {}) {
   if (!userId || !chatId || !prisma?.chat?.findFirst || !prisma.message?.findMany) return [];
@@ -85,6 +86,7 @@ async function readChat(prisma, { userId, chatId, before = null, take = LONGEST_
         content: message.content,
         text: readableText(message.content),
         piece: lastPiece(message),
+        clip: clipOf(message),
         pictures: picturesOf(message, files),
         fileIds: files.map(fileIdOf).filter(Boolean),
         fileNames: files.filter((file) => !isImageEntry(file)).map((file) => oneLine(file?.name || file?.originalName || file?.filename)).filter(Boolean),

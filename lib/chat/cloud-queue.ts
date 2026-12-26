@@ -9,6 +9,7 @@ import { parseSlashPrefix, researchQueryIssue } from "./composer-command"
 import { isMediaFollowupPrompt, isMediaUnderstandingTurn, mayReachMediaBatch } from "./composer-files"
 import { isUnboundComposerQueueChatId, type PersistedComposerQueueItem as Row } from "./composer-queue"
 import { sameComposerRevision, subscribeComposerSession } from "./composer-session"
+import { ownVideoForGif } from "./video-references"
 import type { WaitingTurn } from "./turn-request"
 
 const HOLDER = "sira:cloud-queue-holder"
@@ -42,7 +43,7 @@ export function leavesOnItsOwn(item: Row): boolean {
   // with no recordings. The background never has that chat's whole
   // history (a chat-list row keeps one message): any that could wait.
   if (!(item.files || []).length && mayReachMediaBatch(item.msg)) return false
-  return !isMediaUnderstandingTurn(item.msg, item.files || [])
+  return !isMediaUnderstandingTurn(item.msg, item.files || []) && !ownVideoForGif(item.msg, item.files || [], [])
 }
 
 /** Names this browser to the cloud, so a reload finds its own messages there. */

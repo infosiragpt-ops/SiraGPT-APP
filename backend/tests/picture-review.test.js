@@ -1,0 +1,52 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const sharp = require('sharp');
+const { reviewPicture, usuallyNext } = require('../src/services/media/picture-review');
+
+const picture = (width = 1600, height = 800, background = '#335577') => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
+const review = async (reply, { request = 'una tarjeta de Navidad de una niña en bicicleta', original } = {}) => {
+  let question;
+  const said = await reviewPicture({ ask: async (asked) => { question = asked; return reply; }, request, result: await picture(500, 500), original });
+  return { ...said, question };
+};
+const sizes = ({ user }) => Promise.all(user.filter(({ type }) => type === 'image_url')
+  .map(async ({ image_url: { url } }) => { const { width, height } = await sharp(Buffer.from(url.split(',')[1], 'base64')).metadata(); return [width, height]; }));
+
+test('a picture is looked at once: what is wrong in it, and what will be asked of it', async () => {
+  const { wrong, next, question } = await review('NO: the word «Mañana» is cut off at the left.\n- «Quita el texto».\n- hazla para estado de WhatsApp\n- que la niña salude con la mano\n- y otra más');
+  assert.equal(wrong, 'the word «Mañana» is cut off at the left.');
+  assert.deepEqual(next, ['Quita el texto', 'Hazla para estado de WhatsApp', 'Que la niña salude con la mano']);
+  assert.match(question.user[0].text, /<request>\nuna tarjeta de Navidad/);
+  assert.deepEqual(await sizes(question), [[500, 500]]);
+});
+
+test('a change is compared with the picture that it changes', async () => {
+  const { wrong, question } = await review('NO: the sneakers still look like the same photograph.', { request: 'en 3d', original: await picture() });
+  assert.equal(wrong, 'the sneakers still look like the same photograph.');
+  assert.match(question.system, /^The first image is a picture and the second/);
+  assert.deepEqual(await sizes(question), [[1024, 512], [500, 500]]);
+});
+
+test('only a plain «no, this is wrong» asks for another picture', async () => {
+  for (const reply of ['YES', 'Yes, the render is there.', 'NO', null, 'Not sure', 'Not bad at all.', 'Nothing is missing: it is a render.', '<think>NO: the hand is wrong</think>YES']) {
+    assert.equal((await review(reply)).wrong, null, String(reply));
+  }
+});
+
+test('what is foreseen is an order that fits in a button', async () => {
+  const long = '- hazla en un formato que se pueda imprimir en una hoja de tamaño grande para la pared';
+  assert.deepEqual((await review(`YES\n\n1. **Ponle nieve**\n${long}\n• ponle nieve.\n• Ponle nieve\n- hazla de noche`)).next, ['Ponle nieve', 'Hazla de noche']);
+  assert.deepEqual((await review('YES')).next, []);
+});
+
+test('a picture that nobody looked at gets what is usually asked of its kind', () => {
+  assert.deepEqual(usuallyNext('un logo para mi cafetería'), ['Dámelo sin fondo', 'Muéstralo en una tarjeta de presentación', 'Prueba con otros colores']);
+  assert.deepEqual(usuallyNext('a logo for my bakery')[0], 'Remove the background');
+  // Not what the request already has.
+  assert.deepEqual(usuallyNext('afiche de la pollada para historia de Instagram, en PDF'), ['Prueba con otros colores', 'Hazlo más llamativo']);
+  // A change goes by what is changed.
+  assert.deepEqual(usuallyNext('ahora en azul', { of: 'un logo para mi cafetería' })[0], 'Dámelo sin fondo');
+  assert.deepEqual(usuallyNext('quítale el fondo', { cutOut: true })[0], 'Ponle un fondo blanco');
+});

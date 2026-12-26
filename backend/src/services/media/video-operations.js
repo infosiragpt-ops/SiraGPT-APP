@@ -70,6 +70,8 @@ function finished(entry, operation) {
     sourceImageUrls: result.sourceImageUrls || entry.sourceImageUrls,
     imageCount: result.imageCount || entry.imageCount,
     generationType: result.generationType || entry.generationType,
+    // Asked for as a GIF, it is a picture of the chat from here on.
+    ...(result.picture ? { ...result.picture, download_url: undefined } : {}),
   };
 }
 
@@ -86,7 +88,7 @@ function lineOf(operation, entry) {
   const asked = `«${entry.originalPrompt || entry.prompt || ''}»`;
   switch (operation.status) {
     case 'completed':
-      return { content: `Video terminado: ${asked}`, changes: finished(entry, operation) };
+      return { content: operation.result?.picture?.url || `Video terminado: ${asked}`, changes: finished(entry, operation) };
     case 'cancelled':
       return {
         content: `Video detenido: ${asked}`,

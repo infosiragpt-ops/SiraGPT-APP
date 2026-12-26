@@ -6,6 +6,7 @@ import path from "node:path"
 const aiRoutePath = path.join(process.cwd(), "backend", "src", "routes", "ai.js")
 
 const aiRoute = fs.readFileSync(aiRoutePath, "utf8")
+const madeFile = fs.readFileSync(path.join(process.cwd(), "backend", "src", "services", "media", "made-file.js"), "utf8")
 
 describe("chat image generation resilience source contract", () => {
   it("keeps image generation alive after mobile/proxy socket close when a chat can persist the result", () => {
@@ -23,12 +24,12 @@ describe("chat image generation resilience source contract", () => {
 
   it("stores generated upload URLs as public-safe relative paths unless a public media base is configured", () => {
     assert.match(
-      aiRoute,
+      madeFile,
       /function\s+publicUploadUrl\(/,
       "server should centralize upload URL construction"
     )
     assert.match(
-      aiRoute,
+      madeFile,
       /url:\s*publicUploadUrl\(`\/uploads\/images\/\$\{filename\}`\)/,
       "generated image messages should not bake stale localhost BASE_URL values into chat files"
     )

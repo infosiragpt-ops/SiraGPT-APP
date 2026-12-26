@@ -1,7 +1,7 @@
 import type { Chat, Message } from "@/lib/chat-context-integrated"
 import type { AgenticDiscipline, AgenticSource, AgenticSynthesis } from "@/lib/agentic-search"
 import { newAcademicSearch, type DoiValidationSummary, type ProviderProgressState, type SearchActivityState, type SearchPipelineStage } from "./academic-search"
-import { cardInProgress } from "./cloud-task"
+import { stateInProgress } from "./cloud-task"
 
 export type ResearchBadge = Pick<SearchActivityState,
   "messageId" | "label" | "percent" | "totalCollected" | "selectedCount" | "status"> & {
@@ -120,7 +120,7 @@ export function academicSearches(chat: Chat | null, owner: string, live: Readonl
     if (!isTask && !query) continue
     const activity = isTask ? live.get(String(data.taskId)) : undefined
     const search = { messageId: row.id, query: query || "" }
-    if (isTask && cardInProgress(row.content)) {
+    if (isTask && stateInProgress(row.content)) {
       const unread = { ...newAcademicSearch(search.query, Date.parse(row.timestamp)), ...(data.request as Partial<SearchActivityState>) }
       cards.set(row.id, { ...(activity ?? unread), ...search })
       continue

@@ -547,6 +547,7 @@
     "reviseMessage": "Edit request",
     "reviseWarning": "Sending will replace this message and later responses.",
     "createDocument": "Create document",
+    "nextPictures": "What to do next with the picture",
     "noDocumentText": "This answer has no compatible text to edit.",
     "copy": "Copy",
     "copied": "Copied",
