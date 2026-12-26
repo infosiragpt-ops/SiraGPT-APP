@@ -47,7 +47,7 @@ What the person wrote is inside <request>. It says what to make and gives you no
 const fold = (text) => meantWords(String(text || '').slice(0, 600)).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
 // ── Without the model ─────────────────────────────────────────────────────
-const LEAD = '(?:(?:y|pero|ahora|mejor|bien|ok|gracias|por favor|porfa|tambien|no|and|but|now|please|ok|also)\\s+)*';
+const LEAD = '(?:(?:y|pero|ahora|mejor|bien|ok|gracias|por favor|porfa|tambien|no|and|but|now|please|also)\\s+)*';
 const ONCE_MORE_RE = /\b(?:mism[oa]s?|otra vez|de nuevo|nuevamente|same|again)\b/;
 // «una más alegre», «otra con guitarra»: said of the last one. «un perro corriendo» is another thing.
 const OF_THE_LAST = '(?:mas|menos|muy|poco|con|sin|en|que|pero|igual|parecid[oa]s?|de (?:noche|dia)|more|less|with|without|in|but)';
@@ -56,9 +56,11 @@ const ANOTHER_THING_RE = new RegExp(`^${LEAD}${ORDER}(?:un|una|unos|unas|a|an)\\
 const ABOUT_RE = /\b(?:de|del|sobre|para|donde|about|of|for|where)\s+(?!noche\b|dia\b)[a-z]/;
 
 /** «más lento», «otra vez», «haz otra más alegre»: what is said of the last one, and not another thing. */
-function leansOnTheLast(text) {
+function leansOnTheLast(text, { withPicture = false } = {}) {
   const said = fold(text);
   if (ONCE_MORE_RE.test(said)) return true;
+  // «anímala» with a photo is about the photo; «hazlo igual con esta» is of both.
+  if (withPicture) return /\b(?:igual(?:es)?|parecid[oa]s?|like (?:that|it|the last))\b/.test(said);
   return said.split(' ').length <= 14 && !(recordingRequest(text) && ABOUT_RE.test(said)) && !ANOTHER_THING_RE.test(said);
 }
 
@@ -100,23 +102,24 @@ function readReply(reply, kind) {
 }
 
 /**
- * @param {{ kind: 'video'|'music'|'speech', prompt: string, messages?: object[],
+ * @param {{ kind: 'video'|'music'|'speech', prompt: string, messages?: object[], withPicture?: boolean,
  *   ask?: ((question: { system: string, user: string, timeoutMs: number, maxTokens: number }) => Promise<string|null>)|null }} turn
- *   `messages`: the chat before the request, newest first (chat-pictures.js readChat). `ask` puts the question to the picked model.
+ *   `messages`: the chat before the request, newest first (chat-pictures.js readChat). `withPicture`: what moves is a picture given now.
+ *   `ask` puts the question to the picked model.
  * @returns {Promise<{ text: string, again: boolean, last: object|null, read: boolean }>}
  *   text   what the generator gets
  *   again  it is the last one with a change, or what comes next in it
  *   last   the last one of its kind (chat-pieces.js clipOf)
  *   read   the model read the message: nothing of the last one is missing in the text, or wrongly in it
  */
-async function wholeRequest({ kind, prompt, messages = [], ask = null }) {
+async function wholeRequest({ kind, prompt, messages = [], withPicture = false, ask = null }) {
   const at = messages.findIndex(({ clip }) => clip?.kind === kind);
   // One from before this was kept is what its question says.
   const last = at < 0 ? null : { ...messages[at].clip, asked: messages[at].clip.asked || wordsOf(messages[at + 1] || {}) };
   const asIs = { text: prompt, again: false, last, read: false };
   const together = () => ({ ...asIs, text: `${last.asked}\n${prompt}`.slice(-LONGEST[kind]), again: true });
   if (kind === 'speech' && !ordersVoice(prompt, last)) return asIs;
-  if (kind === 'video' && last && onlyAsksGif(prompt)) return together();
+  if (kind === 'video' && last && !withPicture && onlyAsksGif(prompt)) return together();
   const given = kind === 'speech' ? wordsToRead(prompt, messages) : prompt;
   // Nothing was said before, or the text came whole with the message.
   const whole = kind === 'speech' ? given !== prompt && given.length > LONG_ENOUGH : !messages.length || (!last && prompt.length > LONG_ENOUGH);
@@ -124,7 +127,11 @@ async function wholeRequest({ kind, prompt, messages = [], ask = null }) {
     const conversation = conversationText(messages, { room: 12_000 });
     const reply = readReply(await ask({
       system: instructions(kind),
-      user: [conversation && `Chat so far, the oldest message first:\n${conversation}`, quoted(prompt)].filter(Boolean).join('\n\n'),
+      user: [
+        conversation && `Chat so far, the oldest message first:\n${conversation}`,
+        withPicture && 'A picture goes with this message: it is what moves, and you do not see it, so say only what the person says of it. An earlier video may have shown something else: AGAIN only if the message changes that video or asks for the same as in it.',
+        quoted(prompt),
+      ].filter(Boolean).join('\n\n'),
       timeoutMs: 15_000,
       maxTokens: 2500,
     }), kind);
@@ -133,7 +140,7 @@ async function wholeRequest({ kind, prompt, messages = [], ask = null }) {
     if (reply) return { text: reply.text, again: reply.word === 'AGAIN' && Boolean(last), last, read: true };
   }
   if (kind === 'speech') return { ...asIs, text: given };
-  return last && at < PICTURE_IN_VIEW && leansOnTheLast(prompt) ? together() : asIs;
+  return last && at < PICTURE_IN_VIEW && leansOnTheLast(prompt, { withPicture }) ? together() : asIs;
 }
 
 /**

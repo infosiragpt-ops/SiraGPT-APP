@@ -589,11 +589,11 @@ const askPickedModel = (req, { provider, model, signal }) => async (question) =>
  * the chat (media/whole-request.js), written by the model the person picked.
  * The chat is read at once, before the question is saved in it.
  */
-async function requestInChat(req, { kind, prompt, chatId, questionId = null }) {
+async function requestInChat(req, { kind, prompt, chatId, questionId = null, withPicture = false }) {
   const { chatProvider: provider, chatModel: model } = req.body;
   const messages = await require('../services/media/chat-pictures').readChat(prisma, { userId: req.user.id, chatId, before: questionId, take: 24 });
   return (signal) => require('../services/media/whole-request').wholeRequest({
-    kind, prompt, messages,
+    kind, prompt, messages, withPicture,
     ask: model ? askPickedModel(req, { provider, model, signal }) : null,
   });
 }
@@ -11859,9 +11859,11 @@ async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', 
 
   const { fitPicture, pictureFiles, pictureName } = require('../services/media/picture-file');
   const painted = Buffer.from(stripImageDataUrl(base64Data), 'base64');
-  const picture = preservePixels || format
-    ? await sharp(painted).png().toBuffer()
-    : await fitPicture(painted, IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)]);
+  // A GIF made of several photos is kept as it is: written again, only the first photo would be left.
+  const madeGif = preservePixels && !format && painted.toString('latin1', 0, 4) === 'GIF8';
+  const picture = madeGif ? painted
+    : preservePixels || format ? await sharp(painted).png().toBuffer()
+      : await fitPicture(painted, IMAGE_ASPECT_RATIOS[normalizeImageAspectRatio(aspectRatio)]);
 
   const saved = [];
   for (const file of await pictureFiles(picture, { format, types })) {
@@ -13255,10 +13257,12 @@ router.post(
           return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudieron recuperar los archivos de referencia. Vuelve a adjuntarlos antes de generar el vídeo.' });
         }
       }
-      const requested = await (await requestInChat(req, { kind: 'video', prompt, chatId }))();
+      const withPicture = processedImageUrls.length > 0;
+      const requested = await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
       const brief = requested.text === prompt ? null : requested.text;
       // «más lento» after «anímala»: the same picture moves again.
-      if (requested.again && !processedImageUrls.length) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);
+      const sameSource = requested.again && !withPicture;
+      if (sameSource) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);
       const settings = require('../services/media/whole-request').videoSettings({
         aspect_ratio: effectiveAspectRatio, resolution, duration: effectiveDuration, target_duration: resolvedTargetDuration, audio,
       }, requested, { model: requestedVideoModel, chosen: chosen && [...chosen, saidRatio && 'aspect_ratio', resolvedTargetDuration && 'duration'] });
@@ -13285,11 +13289,13 @@ router.post(
         // clips keep the same universe / character / style ("hilación").
         // An empty history is intentional: a new chat must not inherit other
         // projects or scenes from the same account.
-        // A request that was read with its chat already says what comes from it.
-        let videoHistory = !requested.read && !brief && Array.isArray(providedHistory) && providedHistory.length
+        // A request that was read with its chat already says what comes from it,
+        // and a picture given now brings its own look.
+        const looksBack = !requested.read && !brief && !withPicture;
+        let videoHistory = looksBack && Array.isArray(providedHistory) && providedHistory.length
           ? providedHistory.slice(-5)
           : [];
-        if (!videoHistory.length && chatId && !requested.read && !brief) {
+        if (!videoHistory.length && chatId && looksBack) {
           try {
             const recentMessages = await prisma.message.findMany({
               where: { chatId, deletedAt: null },
@@ -13333,6 +13339,7 @@ router.post(
           negative_prompt,
           ...(processedImageUrl && { image_url: processedImageUrl }),
           ...(processedImageUrls.length > 0 && { image_urls: processedImageUrls }),
+          ...(sameSource && { same_source: true }),
           model: requestedVideoModel,
           history: videoHistory,
           ...(chatId && { chatId }),

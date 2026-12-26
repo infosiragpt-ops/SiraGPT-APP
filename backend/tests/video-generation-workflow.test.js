@@ -103,7 +103,7 @@ function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = n
     modelSyncService: { ensureStaticCatalogModels: async () => {} }, prisma, checkPaidTokenCap,
     videoOperations: require('../src/services/media/video-operations'),
     recordApiUsage: async (args) => { calls.usage.push(args); return {}; }, usagePayloadFor: () => ({}),
-    requestInChat: async (_req, { kind, prompt }) => () => wholeRequest({ kind, prompt, messages: said, ask: async () => reply }),
+    requestInChat: async (_req, { kind, prompt, withPicture }) => () => wholeRequest({ kind, prompt, withPicture, messages: said, ask: async () => reply }),
     turnFailures: { recordGenerationFailure: async (_req, failure) => { calls.failures.push(failure); } },
   }, { filename: aiFile });
   return {
@@ -165,6 +165,7 @@ test('a change of the last video keeps its subject, its picture and how it was m
   assert.equal((await request('POST /generate-video', { body: page })).statusCode, 200);
   const sent = plain(calls.http[0].body);
   assert.deepEqual([sent.prompt, sent.brief, sent.image_urls, sent.history], ['más lento', 'Un perro corre despacio por la playa.', ['/uploads/owner/perro.png'], []]);
+  assert.equal(sent.same_source, true);
   assert.deepEqual([sent.aspect_ratio, sent.resolution, sent.duration, sent.audio], ['16:9', '1080p', 10, false]);
   // The next change starts from this one.
   const [saved] = JSON.parse(calls.saved.at(-1).files);
@@ -175,6 +176,13 @@ test('a change of the last video keeps its subject, its picture and how it was m
   await other.request('POST /generate-video', { body: { ...page, prompt: 'más lento y en vertical', image_urls: ['/uploads/owner/gato.png'], chosen: ['resolution'] } });
   const changed = plain(other.calls.http[0].body);
   assert.deepEqual([changed.aspect_ratio, changed.resolution, changed.duration, changed.image_urls], ['9:16', '720p', 10, ['/uploads/owner/gato.png']]);
+  assert.equal(changed.same_source, undefined);
+
+  // «conviértela en gif» with another photo says nothing of the dog.
+  const gif = aiHarness({ said, reply: 'SAME' });
+  await gif.request('POST /generate-video', { body: { ...page, prompt: 'conviértela en gif', image_urls: ['/uploads/owner/gato.png'] } });
+  const moving = plain(gif.calls.http[0].body);
+  assert.deepEqual([moving.prompt, moving.brief, moving.image_urls, moving.same_source], ['conviértela en gif', undefined, ['/uploads/owner/gato.png'], undefined]);
 
   // Another video brings nothing of the last one.
   const fresh = aiHarness({ said, reply: 'NEW\nUn tren cruza los Andes.' });

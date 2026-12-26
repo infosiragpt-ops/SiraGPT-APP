@@ -12386,8 +12386,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const promptResolution = extractRequestedVideoResolution(prompt);
     // A GIF is silent: its sound would only cost more.
     const promptAudio = wantsGif(prompt) ? false : extractRequestedVideoAudio(prompt);
+    // «pásalo a gif» after a video: that same one, unless a picture goes with it.
+    const sameVideo = !files?.length && !explicitSourceImageUrls?.length && onlyAsksGif(prompt) && Boolean(videoInView(currentChat?.messages || []));
     const sourceImageUrls = explicitSourceImageUrls
-      ?? ((!files?.length && shouldUseLatestImageForVideo(prompt))
+      ?? ((!files?.length && !sameVideo && shouldUseLatestImageForVideo(prompt))
         ? collectLatestVideoReferenceUrls(currentChat?.messages || [])
         : []);
     const chosenModel = [...videoModels, ...(availableModels || [])].find((model: any) => model?.name === activeVideoModel);
@@ -12459,7 +12461,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       } else {
         await addVideoMessage(prompt, files, undefined, videoOptions as any)
       }
-      if (!videoController.signal.aborted) toast.success(onlyAsksGif(prompt) && videoInView(currentChat?.messages || [])
+      if (!videoController.signal.aborted) toast.success(sameVideo
         ? 'Estoy haciendo el GIF: aparecerá aquí en unos segundos.'
         : `Estoy creando el ${wantsGif(prompt) ? 'GIF' : 'video'}: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.`)
       return true;

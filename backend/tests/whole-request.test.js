@@ -17,9 +17,9 @@ const VOICE = { kind: 'speech', name: 'audio', asked: 'Buenos días a todos' };
 const afterSong = [answered('', SONG), said('crea una canción triste sobre el mar')];
 
 /** `reply` is what the picked model says; null when it does not answer. */
-async function read(kind, prompt, messages = [], reply = null) {
+async function read(kind, prompt, messages = [], reply = null, turn = {}) {
   const asked = [];
-  const made = await wholeRequest({ kind, prompt, messages, ask: async (question) => { asked.push(question); return reply; } });
+  const made = await wholeRequest({ kind, prompt, messages, ...turn, ask: async (question) => { asked.push(question); return reply; } });
   return { ...made, asked: asked[0] || null };
 }
 
@@ -95,6 +95,22 @@ test('a text given to be read is never put to a model, whatever it says', async 
 test('«pásalo a gif» is the last video: there is nothing to ask', async () => {
   const made = await read('video', 'pásalo a gif', [answered('Video terminado', CLIP)], 'NEW\nun GIF de un perro');
   assert.deepEqual([made.text, made.again, made.asked], ['un video de un gato en la playa\npásalo a gif', true, null]);
+});
+
+test('a photo sent with the message is what moves, and it is not the last video', async () => {
+  const [after, withPicture] = [[answered('Video terminado', CLIP)], { withPicture: true }];
+  for (const prompt of ['conviértela en gif', 'anímala', 'que se mueva despacio']) {
+    for (const reply of ['SAME', null]) {
+      const made = await read('video', prompt, after, reply, withPicture);
+      assert.deepEqual([made.text, made.again], [prompt, false], `${prompt} ${reply}`);
+      assert.match(made.asked.user, /A picture goes with this message/);
+    }
+  }
+  // «lo mismo con esta foto» is of both.
+  for (const prompt of ['haz lo mismo con esta foto', 'hazlo igual con esta']) {
+    assert.equal((await read('video', prompt, after, null, withPicture)).text, `${CLIP.asked}\n${prompt}`);
+  }
+  assert.doesNotMatch((await read('video', 'más lento', after)).asked.user, /A picture goes/);
 });
 
 test('a GIF that is changed stays a GIF, and one asked for as a video does not', () => {

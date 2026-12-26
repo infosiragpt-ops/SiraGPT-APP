@@ -707,6 +707,8 @@ router.post('/generate', [
   body('chatId').optional().isString(),
   body('history').optional().isArray({ max: 5 }).withMessage('History must be an array'),
   body('continuation').optional().isBoolean().withMessage('Continuation must be a boolean'),
+  // The pictures are those of the last video, not given with this message.
+  body('same_source').optional().isBoolean(),
   body('professionalize').optional().isBoolean().withMessage('Professionalize must be a boolean')
 ], authenticateToken, requirePaidPlan({ feature: 'video_generation' }), async (req, res) => {
   try {
@@ -1066,10 +1068,10 @@ async function completeVideo(operation, bytes, result) {
     : { status: 'completed', result: { ...result, ...(picture ? { picture } : {}) } });
 }
 
-/** «pásalo a gif» after a video: that same video, so nothing is rendered nor paid. Null for any other request. */
+/** «pásalo a gif» after a video: that same video, so nothing is rendered nor paid. Null for any other request, and with a picture given now, which is what moves. */
 async function sameVideoAsGif(req) {
-  const { prompt, chatId } = req.body;
-  if (!chatId || !onlyAsksGif(prompt)) return null;
+  const { prompt, chatId, image_url: picture, image_urls: pictures, same_source: sameSource } = req.body;
+  if (!chatId || !onlyAsksGif(prompt) || (!sameSource && (picture || pictures?.length))) return null;
   const rows = await prisma.message.findMany({
     where: { chatId, deletedAt: null, chat: { userId: req.user.id } },
     orderBy: { timestamp: 'desc' },

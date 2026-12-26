@@ -75,6 +75,7 @@ before(async () => {
     result: async (endpoint, { requestId }) => answer(requestId),
     cancel: async (endpoint, { requestId }) => { provider.dropped.push(requestId); },
   } });
+  Object.defineProperty(fal, 'storage', { value: { upload: async () => 'https://provider.test/photo.png' } });
 });
 after(async () => {
   await h.close();
@@ -330,6 +331,30 @@ test('«más lento» is the same video slower, and each change starts from the l
   assert.match(train.prompt, /^Un video de un tren que cruza los Andes\./);
   assert.doesNotMatch(train.prompt, /gato|playa|previous shot/);
   assert.equal(train.aspect_ratio, '9:16');
+});
+
+test('«conviértela en gif» with a photo makes the photo move, also after a video of something else', { skip: noFfmpeg }, async () => {
+  provider.clip = realClip();
+  await ask();
+  provider.render.done();
+  const clip = await lineIs('completed');
+  const photo = await sharp({ create: { width: 64, height: 64, channels: 3, background: 'red' } }).png().toBuffer();
+  provider.render = later();
+  provider.render.done();
+  await ask({ prompt: 'conviértela en gif', image_urls: [`data:image/png;base64,${photo.toString('base64')}`] });
+  const gif = await until(() => line().type === 'image' && line(), 'the GIF');
+  await drawn(gif);
+  assert.notEqual(gif.filename, clip.filename);
+  assert.equal(provider.paid, 2);
+  assert.match(JSON.stringify(provider.inputs.at(-1)), /provider\.test\/photo\.png/);
+  assert.doesNotMatch(provider.inputs.at(-1).prompt, /gato|playa/);
+
+  // Said again with nothing beside it, it is that GIF's own video.
+  provider.whole = null;
+  await ask({ prompt: 'pásalo a gif' });
+  await until(() => line().originalPrompt === 'pásalo a gif' && line().status !== 'processing', 'the same one');
+  if (line().type === 'image') await drawn(line());
+  assert.equal(provider.paid, 3);
 });
 
 test('a GIF that is changed is given as a GIF again', { skip: noFfmpeg }, async () => {

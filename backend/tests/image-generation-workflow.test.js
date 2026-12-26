@@ -28,6 +28,18 @@ const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
 const routeSource = fsSync.readFileSync(routeFile, 'utf8');
 const routeStart = routeSource.indexOf("router.post(\n  '/generate-image',");
 const routeEnd = routeSource.indexOf('// Add this route after the existing generate-image route', routeStart);
+const saverStart = routeSource.indexOf('async function saveBase64Image(');
+/** The files that the route keeps of one picture, by its own function. */
+async function filesKept(picture, options) {
+  const kept = [];
+  const save = vm.runInNewContext(`(${routeSource.slice(saverStart, routeSource.indexOf('\n}\n', saverStart) + 2)})`, {
+    Buffer, sharp, require: createRequire(routeFile), LARGEST_PICTURE_BASE64: Infinity, stripImageDataUrl: (data) => data,
+    normalizeImageAspectRatio: (ratio) => ratio, IMAGE_ASPECT_RATIOS: { '1:1': { width: 1, height: 1 } },
+    saveMadeFile: async (file) => { kept.push(file); return { url: '/uploads/images/kept' }; },
+  }, { filename: routeFile });
+  await save(picture.toString('base64'), 'owner', 'a picture', '1:1', options);
+  return kept;
+}
 const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
@@ -1320,10 +1332,13 @@ test('a collage, the parts of a picture and a document of several are made here,
   for (const [body, reader] of [[{ ...three, ...chatModel }, async () => 'PLACE SLIDES'], [three]]) {
     const { files: [gif, ...others], calls: { saves: [{ buffer, options }] } } = await made('haz un gif con estas fotos', body, reader);
     assert.deepEqual([gif.processing, gif.next, others.length], ['local-slides', undefined, 0]);
-    // It is saved as it is, still moving.
-    const [saved] = await require('../src/services/media/picture-file').pictureFiles(buffer, options);
-    assert.deepEqual([saved.type, saved.buffer === buffer], ['gif', true]);
+    const [saved, ...copies] = await filesKept(buffer, options);
+    assert.deepEqual([saved.type, saved.mimeType, saved.buffer.equals(buffer), copies.length], ['gif', 'image/gif', true, 0]);
   }
+  // Its file still moves: every photo is there.
+  const photos = await Promise.all(['red', 'green', 'blue'].map((background) => sharp({ create: { width: 40, height: 30, channels: 3, background } }).png().toBuffer()));
+  const [moving] = await filesKept(await pictureSheet.slideShow(photos), { preservePixels: true, types: ['gif'] });
+  assert.equal((await sharp(moving.buffer).metadata()).pages, 3);
   const pages = await made('ponlas todas en un pdf', three);
   assert.deepEqual([pages.files.map(({ type, name }) => [type, name]), pages.said], [[['document', 'imagenes.pdf']], 'Listo: 3 imágenes en un PDF, una en cada página.']);
 });
