@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { writePictureInstruction, takeCanvas } = require('../src/services/media/picture-instruction');
+const { writePictureInstruction, takeCanvas, takePart } = require('../src/services/media/picture-instruction');
 
 const picture = (width = 2000, height = 1000, color = '#111111') =>
   sharp({ create: { width, height, channels: 3, background: color } }).png().toBuffer();
@@ -16,7 +16,7 @@ const sizeOf = async ({ image_url }) => {
   const { width, height, format } = await sharp(Buffer.from(image_url.url.split(',')[1], 'base64')).metadata();
   return { width, height, format };
 };
-const NOTHING = { instruction: null, pieces: [], canvas: null, place: null, split: null };
+const NOTHING = { instruction: null, pieces: [], canvas: null, part: null, place: null, split: null };
 const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
 
 test('the change is worded by a model that sees the picture', async () => {
@@ -64,6 +64,36 @@ test('the model gives the size of a place that the rules do not know, only when 
 
   assert.deepEqual(takeCanvas('**CANVAS 3:2**\nA photo').canvas, { name: '', width: 3, height: 2, exact: false });
   for (const reply of ['A photo of a canvas on an easel', 'CANVAS 40x1', 'CANVAS 90000x90000', '', null]) assert.equal(takeCanvas(reply).canvas, null, String(reply));
+});
+
+test('it says what changes, or who stays when the rest does', async () => {
+  const pictures = [await picture(20, 20)];
+  const asked = (reply, more = {}) => writePictureInstruction({ request: 'ponle un gorro', pictures, ...more, ask: async () => reply });
+  const hat = await asked(`ONLY 38,2,20,15\n${RENDER}`);
+  assert.deepEqual(hat, { ...NOTHING, instruction: RENDER, part: { only: [{ x: 38, y: 2, width: 20, height: 15 }] } });
+  assert.deepEqual((await asked(`KEEP 4,2,60,97 | 70,20,20,50\n${RENDER}`)).part, { stays: [{ x: 4, y: 2, width: 60, height: 97 }, { x: 70, y: 20, width: 20, height: 50 }] });
+  // In a new canvas, a marked zone or a cut-out there is nothing to put back.
+  for (const more of [{ zone: { x: 1, y: 1, width: 9, height: 9 } }, { canvas: 'vertical 9:16' }, { cutOut: true }]) {
+    assert.deepEqual(await asked(`ONLY 38,2,20,15\n${RENDER}`, more), { ...NOTHING, instruction: RENDER }, JSON.stringify(more));
+  }
+  assert.equal((await asked(`CANVAS 1400x788\nONLY 38,2,20,15\n${RENDER}`, { mayReshape: true })).part, null);
+  assert.equal((await asked('ONLY 38,2,20,15\nFORMAT')).part, null, 'nothing was written');
+  // For several pictures the place is not the same: it is found in each one.
+  const each = await asked(`ONLY\n${RENDER}`, { pictures: [...pictures, ...pictures], each: true });
+  assert.deepEqual([each.part, each.instruction], [{ only: [] }, RENDER]);
+});
+
+test('a place is understood as each model says it', () => {
+  const part = (reply) => takePart(`${reply}\n${RENDER}`);
+  for (const said of ['ONLY 38,2,20,15', '**ONLY 38%, 2%, 20%, 15%**', '- ONLY (38, 2, 20, 15)', 'ONLY 380,20,200,150']) {
+    const { part: found, text } = part(said);
+    assert.deepEqual(found, { only: [{ x: 38, y: 2, width: 20, height: 15 }] }, said);
+    assert.equal(text.trim(), RENDER);
+  }
+  assert.deepEqual(part('ONLY [600, 500, 900, 950]').part, { only: [{ x: 60, y: 50, width: 30, height: 45 }] }, 'the opposite corner');
+  assert.deepEqual(part('ONLY 90,90,30,30').part, { only: [{ x: 90, y: 90, width: 10, height: 10 }] }, 'nothing ends outside');
+  assert.deepEqual(part('ONLY 10,20,30').part, { only: [] });
+  for (const reply of ['Only the hat changes: 3 stripes and 2 bows.', 'ONLY the hat', 'ONLY x=38 y=2 …', 'KEEP the cat', '']) assert.equal(takePart(reply).part, null, reply);
 });
 
 test('one photo in three styles is three changes of the same photo', async () => {

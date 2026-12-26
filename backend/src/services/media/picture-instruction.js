@@ -42,6 +42,10 @@ const SPLIT = 'When they want the picture cut into equal parts (a carousel that 
 const EACH = (count, seen, material) => `The same change is made to each of ${count} pictures, one at a time${count > seen ? `; you see the first ${seen}` : ''}. Write one instruction that serves for all of them: call each one «the picture», and say of its subject only what they have in common.${material ? ` The last ${material > 1 ? `${material} pictures are` : 'picture is'} what goes into each of the others: when one of them is changed it is the first image, and this comes right after it, from the second image on.` : ''}`;
 // «para la portada de mi Behance»: a place whose size only the model knows.
 const RESHAPE = 'The picture keeps its canvas. Only when the request names a place or a piece that needs another one, start with a line that says its size in pixels: CANVAS 1500x600.';
+// What nobody asked to change keeps every pixel: exact-edit.js puts the change on the original.
+const PART = `When only a part of the picture changes, start with a line that says where it will be seen: ONLY x,y,w,h, the box around it in percent of the first image from its top left corner, loose enough for all that appears, disappears or moves, with its shadow and its reflection. Several boxes are separated with |. When all of it changes except someone or something that stays as it is («cambia el fondo», «ponlo en la playa»), that line is KEEP x,y,w,h, with a box around each one that stays. A look, a style, the light or the quality of the whole picture, and a frame, a band or more scene around it, have no such line. The editing model may be shown only that part: name colours and shapes, never «like the one on the left».`;
+const PART_OF_EACH = 'When only a part of each picture changes, start with a line that says ONLY and nothing else; when all of it changes except who or what is in it, with a line that says KEEP. A look, a style, the light or the quality of the whole picture, and a frame or a band around it, have no such line.';
+const PART_RE = /^\W*(ONLY|KEEP)\b([\s\d.,;:|%x×()[\]=*-]*)$/;
 const CANVAS_RE = /^\W*canvas\W*\s*(\d+(?:\.\d+)?)\s*(:|x|×)\s*(\d+(?:\.\d+)?)[^\n]*$/im;
 
 /**
@@ -57,6 +61,32 @@ function takeCanvas(reply) {
   if (sane && sign === ':') return { canvas: { name: '', width, height, exact: false }, text };
   return sane && Math.min(width, height) >= 64 && Math.max(width, height) <= 8192
     ? { canvas: { name: '', width: Math.round(width), height: Math.round(height), exact: true }, text } : { canvas: null, text };
+}
+
+/** The boxes that a line of numbers says, in percent. Some models count up to a thousand, or say the opposite corner. */
+function readBoxes(line) {
+  const groups = line.split('|').map((group) => (group.match(/\d+(?:\.\d+)?/g) || []).map(Number));
+  const lists = groups.every((group) => group.length === 4) ? groups : [];
+  if (!lists.length && groups.flat().length % 4 === 0) for (let i = 0; i < groups.flat().length; i += 4) lists.push(groups.flat().slice(i, i + 4));
+  const scale = lists.flat().some((value) => value > 100) ? 10 : 1;
+  return lists.map((list) => {
+    let [x, y, width, height] = list.map((value) => value / scale);
+    if ((x + width > 102 || y + height > 102) && width > x && height > y) [width, height] = [width - x, height - y];
+    [x, y] = [Math.min(100, x), Math.min(100, y)];
+    return { x, y, width: Math.min(width, 100 - x), height: Math.min(height, 100 - y) };
+  }).filter(({ width, height }) => width >= 0.5 && height >= 0.5);
+}
+
+/**
+ * Where the change is, in a line of the reply of a model.
+ * @returns {{ part: { only: Box[] }|{ stays: Box[] }|null, text: string }}  no box when it did not say which one
+ */
+function takePart(reply) {
+  const line = reply.split('\n').find((said) => PART_RE.test(said));
+  if (!line) return { part: null, text: reply };
+  const [, word, numbers] = PART_RE.exec(line);
+  const boxes = readBoxes(numbers);
+  return { part: word === 'ONLY' ? { only: boxes } : { stays: boxes }, text: reply.replace(line, ' ') };
 }
 
 async function smallCopy(buffer) {
@@ -102,17 +132,19 @@ function readSplit(reply) {
  *   `count`: how many results the words ask for. `each`: every picture changes by itself, in the same way, with
  *   the same `material` («ponle este logo a todas»).
  * @returns {Promise<{ instruction: string|null, pieces: Array<{ name: string, text: string, prompt: string }>, canvas: object|null,
- *   place: object|null, split: object|null }>}
+ *   part: object|null, place: object|null, split: object|null }>}
  *   no instruction when only the format changes or nobody could write it: the rules do. `pieces`: one for each result when
- *   they want several. `place` and `split`: how the pictures are put together or cut, as they are (picture-sheet.js).
+ *   they want several. `part`: what changes or what stays, when the rest has to keep every pixel (exact-edit.js).
+ *   `place` and `split`: how the pictures are put together or cut, as they are (picture-sheet.js).
  */
 async function writePictureInstruction({ ask, request, pictures, zone = null, canvas = null, cutOut = false, before = [], mayReshape = false, note = '', count = 1, each = false, material = [] }) {
   const others = material.slice(0, MOST_PICTURES - 1);
   const seen = MOST_PICTURES - others.length;
   const images = await Promise.all([...pictures.slice(0, seen), ...others].map(smallCopy));
   const together = pictures.length > 1 && !each;
+  const exact = !zone && !canvas && !cutOut && count === 1;
   const reply = takeCanvas(withoutThoughts(await ask({
-    system: [WRITE, together && PLACE, pictures.length === 1 && !zone && SPLIT, mayReshape && !canvas && RESHAPE].filter(Boolean).join('\n\n'),
+    system: [WRITE, together && PLACE, pictures.length === 1 && !zone && SPLIT, mayReshape && !canvas && RESHAPE, exact && (each ? PART_OF_EACH : PART)].filter(Boolean).join('\n\n'),
     user: [{
       type: 'text',
       text: [
@@ -130,7 +162,9 @@ async function writePictureInstruction({ ask, request, pictures, zone = null, ca
     timeoutMs: 25_000,
     maxTokens: 3000,
   })));
-  const done = { instruction: null, pieces: [], canvas: mayReshape ? reply.canvas : null, place: together ? readPlace(reply.text) : null, split: null };
+  const { part, text } = takePart(reply.text);
+  reply.text = text;
+  const done = { instruction: null, pieces: [], canvas: mayReshape ? reply.canvas : null, part: null, place: together ? readPlace(text) : null, split: null };
   if (done.place) return done;
   if (pictures.length === 1 && !zone) done.split = readSplit(reply.text);
   if (done.split) return done;
@@ -138,7 +172,7 @@ async function writePictureInstruction({ ask, request, pictures, zone = null, ca
   if (pieces.length > 1) return { ...done, pieces };
   const instruction = said(pieces[0]?.prompt || reply.text).replace(/^(?:instruction|prompt)\s*:\s*/i, '');
   const written = !/^\W*(?:no|format)\b\W*$/i.test(instruction) && instruction.split(' ').length >= 8;
-  return { ...done, instruction: written ? instruction.slice(0, LONGEST_INSTRUCTION) : null };
+  return { ...done, instruction: written ? instruction.slice(0, LONGEST_INSTRUCTION) : null, part: exact && written && !done.canvas ? part : null };
 }
 
-module.exports = { writePictureInstruction, smallCopy, takeCanvas, withoutThoughts, said, quoted };
+module.exports = { writePictureInstruction, smallCopy, takeCanvas, takePart, withoutThoughts, said, quoted };

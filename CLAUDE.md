@@ -3286,6 +3286,28 @@ y las versiones de prueba de Gemini ya no existen.
 - Al salir otra versión: su nombre en `VERSIONS` y en `model-catalog-manifest.js`, y `areaFor` si cambian los tamaños.
 - Tests: `backend/tests/image-engine-versions.test.js`.
 
+## Edición exacta: solo cambia lo que se pide (added 2026-12-26)
+
+Pedido de Luis: «que edite exactamente las partes que el usuario le pide de esa imagen y que obviamente no se pierda la
+calidad». Un modelo de imagen pinta todo otra vez para cambiar una cosa: una cara, un texto o una textura que nadie
+nombró volvía distinta y más borrosa.
+- **Dónde está el cambio**: quien lee la imagen (`media/picture-instruction.js`) empieza su respuesta con `ONLY x,y,w,h`
+  (lo que cambia) o `KEEP x,y,w,h` (quien se queda cuando cambia lo demás, «cambia el fondo»). Un estilo, la luz o la
+  calidad de toda la imagen no llevan esa línea y salen como se pintaron. Si se equivoca de sitio, el cambio se toma de
+  donde está.
+- **Motor** (`media/exact-edit.js` + `workers/exact-edit.worker.js`: OpenCV en un hilo propio, 2 a 4 s): pone lo pintado
+  sobre el original, iguala la luz, encuentra lo que cambió y toma solo eso. El resto conserva cada píxel. Con un fondo
+  nuevo, la cara y los textos de quien se queda son los suyos, con la luz de la nueva escena.
+- **De cerca**: una zona pequeña se pinta sola, con lo que la rodea, a su resolución real, y vuelve a su sitio. Si no
+  encaja se pinta entera (tras tres seguidas que no encajan, una hora sin intentarlo: nadie paga por dos). Si tampoco
+  encaja se entrega como se pintó. El segundo intento, cuando quien revisa dice que falta algo, toma la zona como vino.
+- **Foto de teléfono** (`image-engine.js` `sentPicture`): 12 MP pesan 23 MB en PNG, más que los 20 MB de una imagen, y su
+  edición se rechazaba. Ahora viaja a la medida que el modelo aprovecha (3840 px; con zona marcada, 2560 px las dos).
+- Adaptado de ComfyUI-jvXimage-editor (MIT, `.agents/comfyui-jvximage-editor-upstream`). En OpenCV.js `Mat.clone()`
+  comparte memoria (copia con `matFromArray`) y el módulo tiene su propio `then`: nunca lo devuelvas en una promesa.
+- Pendiente: la herramienta `edit_image` del chat, la zona marcada en el visor y tomar una parte de cada una de varias.
+- Tests: `backend/tests/exact-edit.test.js`, casos en `picture-instruction` e `image-generation-workflow`.
+
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 
 Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro

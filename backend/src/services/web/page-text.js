@@ -5,32 +5,12 @@
  * it is done in a thread of its own, and the server goes on answering meanwhile.
  */
 
-const { Worker } = require('node:worker_threads');
 const { Semaphore } = require('../../utils/async-semaphore');
+const { inThread } = require('../../utils/in-thread');
 
+const WORKER = require.resolve('../../workers/page-text.worker.js');
 const LIMIT_MS = 10_000;
-const HEAP_MB = 768;
 const threads = new Semaphore(2);
-
-function inThread(page, signal, limitMs) {
-  return new Promise((resolve, reject) => {
-    signal?.throwIfAborted();
-    const thread = new Worker(require.resolve('../../workers/page-text.worker.js'), {
-      workerData: page, env: {}, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: HEAP_MB },
-    });
-    const end = (settle, value) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', stop);
-      settle(value);
-      void thread.terminate();
-    };
-    const stop = () => end(reject, signal.reason);
-    const timer = setTimeout(() => end(reject, new Error('it takes too long')), limitMs);
-    thread.once('message', (text) => end(resolve, text));
-    thread.once('error', (error) => end(reject, error));
-    signal?.addEventListener('abort', stop, { once: true });
-  });
-}
 
 /**
  * @param {'article'|'markdown'} reader  one of workers/page-text.worker.js
@@ -38,7 +18,7 @@ function inThread(page, signal, limitMs) {
  *   everything that the page says when its article cannot be read or takes too long
  */
 function pageText(reader, html, url, { signal, limitMs = LIMIT_MS } = {}) {
-  const read = (page) => inThread(page, signal, limitMs);
+  const read = (page) => inThread(WORKER, page, { signal, limitMs });
   return threads.run(() => read({ reader, html, url }).catch(() => read({ reader: 'everything', html })), { signal });
 }
 

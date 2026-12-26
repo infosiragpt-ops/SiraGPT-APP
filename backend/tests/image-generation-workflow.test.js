@@ -44,8 +44,8 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null, before = null, remembers = true } = {}) {
-  const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
+async function harness({ source = true, picture = null, painted = null, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null, before = null, remembers = true } = {}) {
+  const sourceBytes = picture || await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
   const calls = { generate: [], edit: [], saves: [], made: [], messages: [], reads: 0 };
@@ -133,7 +133,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
       editImage: async (spec) => {
         calls.edit.push(spec);
         if (refusal(spec)) return { ok: false, error: refusal(spec), code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refusal(spec) }] };
-        const bytes = await sizedBytesFor(spec.aspectRatio, '#38bdf8');
+        const bytes = painted ? await painted(spec) : await sizedBytesFor(spec.aspectRatio, '#38bdf8');
         return { ok: true, images: Array.from({ length: spec.n }, () => ({ b64: bytes.toString('base64') })), model: spec.model, provider: spec.provider || 'openai' };
       },
     },
@@ -948,6 +948,48 @@ test('a change that is not in the picture is drawn once more, saying what is mis
   const kept = await other.request({ operation: 'edit', prompt: 'en 3d', ...chatModel });
   assert.ok(!kept.body.error, kept.body.error);
   assert.deepEqual([other.calls.edit.length, other.calls.saves.length], [2, 1]);
+});
+
+test('in the picture that is delivered, only what was asked for is new', async () => {
+  const { photo, withHat, repainted, pixels, near, same, HAT } = require('./helpers/repainted-picture');
+  const { closeUp } = require('../src/services/media/exact-edit');
+  const picture = await photo;
+  const before = await pixels(picture);
+  const delivered = async (said, verdict, body = {}) => {
+    const { reader, asked } = sees(verdict, `${said}\nPut a blue party hat on the cat, standing on its head, in the same drawing style.`);
+    // It paints what it is given: the picture, or the part where the hat goes.
+    const painted = async ({ prompt }) => repainted(/seen close up/.test(prompt) ? await sharp(await withHat).extract(closeUp(HAT, before)).png().toBuffer() : await withHat);
+    const { request, calls } = await harness({ picture, painted, reader });
+    const res = await request({ operation: 'edit', prompt: 'ponle un gorro azul al gato', ...chatModel, ...body });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.saves.length, 1);
+    return { calls, asked, after: await pixels(calls.saves[0].buffer), options: calls.saves[0].options };
+  };
+
+  const { calls, asked, after, options } = await delivered('ONLY 40,8,22,22', 'YES');
+  assert.equal(calls.edit.length, 1);
+  assert.match(calls.edit[0].prompt, /^The first image is a part of a larger picture, seen close up/);
+  assert.match(calls.edit[0].prompt, /\n\nPut a blue party hat on the cat/);
+  assert.doesNotMatch(calls.edit[0].prompt, /ONLY 40/, 'the place is for the engine, not for the model that paints');
+  assert.deepEqual(calls.edit[0].canvas, { width: closeUp(HAT, before).width, height: closeUp(HAT, before).height });
+  assert.equal((await sharp(calls.edit[0].imageBuffer).metadata()).width, 1024, 'it sees it large');
+  assert.deepEqual([after.width, after.height, options.preservePixels], [before.width, before.height, true]);
+  assert.ok(near(after.at(450, 150), [31, 95, 208], 14), `the hat: ${after.at(450, 150)}`);
+  assert.deepEqual(after.at(800, 90), before.at(800, 90), 'the ball that the model painted green is red');
+  assert.ok(same(before, after) > 0.93);
+  assert.equal(asked.checks.length, 1, 'it is looked at as it is delivered');
+
+  // What is not right is painted again, and it is still the picture of the person.
+  const twice = await delivered('ONLY 40,8,22,22', 'NO: the hat is too small.');
+  assert.equal(twice.calls.edit.length, 2);
+  assert.match(twice.calls.edit[1].prompt, /^Put a blue party hat[^]*the hat is too small\./, 'this time, the whole picture');
+  assert.deepEqual(twice.after.at(380, 340), before.at(380, 340));
+  assert.ok(same(before, twice.after) > 0.85);
+
+  // Without a place, or with another format, it is delivered as it was painted.
+  const whole = await delivered('', 'YES');
+  assert.ok(same(before, whole.after) < 0.1);
+  assert.ok(near(whole.after.at(800, 90), [38, 161, 55], 12));
 });
 
 test('a picture arrives with what will be asked of it next', async () => {

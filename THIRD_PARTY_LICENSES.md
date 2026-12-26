@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1652**.
+Generated automatically by `scripts/generate-third-party-licenses.js`. Total third-party packages: **1653**.
 
 > Re-run with `npm run licenses:report` after every dependency change. CI enforces that no GPL/AGPL/LGPL/CDDL/EPL/MPL-1.1/NPOSL family appears via `npm run licenses:check`.
 
@@ -24,7 +24,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 |---|---|---|---|
 | `json-schema` | 0.4.0 | AFL-2.1 OR BSD-3-Clause | [link](https://github.com/kriszyp/json-schema) |
 
-## Apache-2.0 (226)
+## Apache-2.0 (227)
 
 | Package | Version(s) | License | Source |
 |---|---|---|---|
@@ -199,6 +199,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `@swc/counter` | 0.1.3 | Apache-2.0 | [link](https://github.com/swc-project/pkgs) |
 | `@swc/helpers` | 0.5.15, 0.5.17 | Apache-2.0 | [link](https://github.com/swc-project/swc) |
 | `@swc/types` | 0.1.26 | Apache-2.0 | [link](https://github.com/swc-project/swc) |
+| `@techstark/opencv-js` | 4.12.0-release.1 | Apache-2.0 | [link](https://github.com/TechStark/opencv-js) |
 | `@vercel/oidc` | 3.2.0 | Apache-2.0 | [link](https://github.com/vercel/vercel) |
 | `@workflow/serde` | 4.1.0 | Apache-2.0 | [link](https://github.com/vercel/workflow) |
 | `ai` | 6.0.168 | Apache-2.0 | [link](https://github.com/vercel/ai) |
