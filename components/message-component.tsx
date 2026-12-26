@@ -2479,10 +2479,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         const durationValue = String(videoEntry.requestedDuration || videoEntry.duration || '').replace(/s$/i, '')
         const durationLabel = durationValue ? `${durationValue}s` : null
         const requestedAspect = String(videoEntry.aspect_ratio || videoEntry.aspectRatio || 'auto').trim()
-        const previewAspect = ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(requestedAspect)
+        // Made from a video that is already here: no model, no render and no shape to choose.
+        const asGif = videoEntry.generationType === 'video-to-gif'
+        const previewAspect = !asGif && ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(requestedAspect)
             ? requestedAspect
             : '16:9'
-        const metaLine = [
+        const metaLine = asGif ? 'De video a GIF' : [
             videoEntry.generationType === 'reference-to-video'
                 ? 'Referencias'
                 : videoEntry.generationType === 'image-to-video'
@@ -2492,7 +2494,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
             durationLabel,
             requestedAspect,
         ].filter(Boolean).join(' / ')
-        const modelLabel = videoEntry.modelDisplayName || videoEntry.model || 'SiraGPT Video'
+        const modelLabel = asGif ? 'SiraGPT' : videoEntry.modelDisplayName || videoEntry.model || 'SiraGPT Video'
         const isProcessing = status === 'processing' || status === 'in_progress' || status === 'queued'
         const isCancelled = status === 'cancelled'
         const terminalError = typeof videoEntry.error === 'string' && videoEntry.error.trim()
@@ -2510,7 +2512,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                         </span>
                         <div className="min-w-0">
                             <div className="truncate text-[13px] font-semibold text-zinc-950 dark:text-zinc-50">
-                                {isProcessing ? 'Creando video' : status === 'completed' ? 'Video listo' : isCancelled ? 'Video detenido' : 'Video'}
+                                {isProcessing ? (asGif ? 'Creando GIF' : 'Creando video') : status === 'completed' ? 'Video listo' : isCancelled ? 'Video detenido' : 'Video'}
                             </div>
                             <div className="truncate text-[11px] font-medium text-zinc-600 dark:text-zinc-300/80">
                                 {modelLabel}
@@ -2542,9 +2544,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                         </div>
                         <div className="mt-3 flex items-center justify-between gap-3">
                             <div className="min-w-0">
-                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">Render en progreso</div>
+                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">{asGif ? 'Tarda unos segundos' : 'Render en progreso'}</div>
                                 <div className="mt-0.5 truncate text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                                    {sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Interpretando el prompt'}
+                                    {asGif ? 'Convirtiendo el video' : sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Interpretando el prompt'}
                                 </div>
                             </div>
                             <span className="video-liquid-pulse" aria-hidden="true" />

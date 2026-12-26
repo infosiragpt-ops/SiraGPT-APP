@@ -630,7 +630,7 @@ const {
   LOST,
 } = require('../services/media/video-operations');
 const { endsAsGif, onlyAsksGif, videoInView } = require('../services/media/gif-request');
-const { gifPicture } = require('../services/media/video-gif');
+const { asPicture, gifOfFile, gifPicture } = require('../services/media/video-gif');
 const router = express.Router();
 const prisma = require('../config/database');
 
@@ -709,6 +709,8 @@ router.post('/generate', [
   body('continuation').optional().isBoolean().withMessage('Continuation must be a boolean'),
   // The pictures are those of the last video, not given with this message.
   body('same_source').optional().isBoolean(),
+  // A video of the person, to be made a GIF.
+  body('source_file').optional().isString(),
   body('professionalize').optional().isBoolean().withMessage('Professionalize must be a boolean')
 ], authenticateToken, requirePaidPlan({ feature: 'video_generation' }), async (req, res) => {
   try {
@@ -1054,6 +1056,8 @@ async function endVideo(operation, end) {
   await keepLine(operation);
 }
 
+const NO_GIF = 'No se pudo convertir el video en GIF. Inténtalo de nuevo.';
+
 /** Its end, as it was asked for: «conviértela en gif» gives a GIF, and the video itself when one cannot be made. */
 async function completeVideo(operation, bytes, result) {
   let picture = null;
@@ -1064,13 +1068,22 @@ async function completeVideo(operation, bytes, result) {
     });
   }
   await endVideo(operation, operation.sameVideo && !picture
-    ? { status: 'failed', error: 'No se pudo convertir el video en GIF. Inténtalo de nuevo.', errorDetails: { code: 'gif_failed' } }
+    ? { status: 'failed', error: NO_GIF, errorDetails: { code: 'gif_failed' } }
     : { status: 'completed', result: { ...result, ...(picture ? { picture } : {}) } });
 }
 
 /** «pásalo a gif» after a video: that same video, so nothing is rendered nor paid. Null for any other request, and with a picture given now, which is what moves. */
 async function sameVideoAsGif(req) {
-  const { prompt, chatId, image_url: picture, image_urls: pictures, same_source: sameSource } = req.body;
+  const { prompt, chatId, image_url: picture, image_urls: pictures, same_source: sameSource, source_file: ownVideo } = req.body;
+  if (ownVideo) {
+    return gifHere(req, { ownVideo }, (operation) => gifOfFile({ fileId: ownVideo, prompt }, { userId: req.user.id, prisma }).then((made) => asPicture(made, { userId: req.user.id, prompt })).then(
+      (picture) => endVideo(operation, { status: 'completed', result: { picture } }),
+      (error) => {
+        console.error(`[video] gif_failed operation=${operation.operationId}: ${error?.message || error}`);
+        return endVideo(operation, { status: 'failed', error: error.forPerson || NO_GIF, errorDetails: { code: error.forPerson ? error.code : 'gif_failed' } });
+      },
+    ));
+  }
   if (!chatId || !onlyAsksGif(prompt) || (!sameSource && (picture || pictures?.length))) return null;
   const rows = await prisma.message.findMany({
     where: { chatId, deletedAt: null, chat: { userId: req.user.id } },
@@ -1080,16 +1093,21 @@ async function sameVideoAsGif(req) {
   });
   const shown = videoInView(rows.reverse());
   if (!shown || !(await videoExists(shown.filename))) return null;
+  return gifHere(req, shown, (operation) => readVideo(shown.filename).catch(() => null).then((bytes) => completeVideo(operation, bytes, {})));
+}
+
+/** Starts a GIF that is made in this server. */
+function gifHere(req, { filename, model, modelDisplayName, usingPairedEndpoint, ownVideo }, make) {
+  const { prompt, chatId } = req.body;
   const operation = {
-    operationId: generateOperationId(), filename: shown.filename, prompt, originalPrompt: prompt, sameVideo: true,
+    operationId: generateOperationId(), filename, prompt, originalPrompt: prompt, sameVideo: true,
     userId: req.user.id, chatId, status: 'processing', createdAt: now(), updatedAt: now(),
   };
   activeOperations.set(operation.operationId, operation);
-  void readVideo(shown.filename).catch(() => null).then((bytes) => completeVideo(operation, bytes, {}));
+  void make(operation);
   return {
-    success: true, free: true, operationId: operation.operationId, filename: shown.filename, status: 'processing', prompt,
-    model: shown.model, modelDisplayName: shown.modelDisplayName, usingPairedEndpoint: shown.usingPairedEndpoint,
-    checkUrl: `/video/status/${operation.operationId}`,
+    success: true, free: true, operationId: operation.operationId, filename, status: 'processing', prompt,
+    model, modelDisplayName, usingPairedEndpoint, ownVideo, checkUrl: `/video/status/${operation.operationId}`,
   };
 }
 

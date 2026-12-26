@@ -357,6 +357,60 @@ test('«conviértela en gif» with a photo makes the photo move, also after a vi
   assert.equal(provider.paid, 3);
 });
 
+test('the part of a video that is wanted as a GIF is read as it is said', () => {
+  const { partOf } = require('../src/services/media/video-gif');
+  const { anotherPart, gifOfVideo } = require('../src/services/media/gif-request');
+  const parts = {
+    'haz un gif de este video': [0, Infinity], 'un gif de los primeros cinco segundos': [0, 5], 'gif de los primeros 3s': [0, 3], 'un gif corto de 2 segundos': [0, 2],
+    'haz un gif del 5 al 8': [5, 3], 'un gif del segundo cinco al ocho': [5, 3], 'gif del 0:05 al 0:12': [5, 7], 'gif del minuto 1 al 1:10': [60, 10], 'gif del minuto 1': [60, Infinity],
+    'gif desde el segundo 10': [10, Infinity], 'gif de los últimos 4 segundos': [86, 4], 'gif de los últimos segundos': [85, 5], 'gif del final': [85, 5], 'gif del inicio': [0, 5],
+    'gif from second 5 to 8': [5, 3], 'gif of the last three seconds': [87, 3],
+  };
+  for (const [text, [start, seconds]] of Object.entries(parts)) {
+    assert.deepEqual([partOf(text, 90), gifOfVideo(text)], [{ start, seconds }, true], text);
+  }
+  for (const text of ['mejor del 5 al 8', 'desde el 10', 'que dure cuatro segundos', 'mejor el final', 'empieza en el segundo 20']) assert.equal(anotherPart(text), true, text);
+  for (const text of ['dame 3 más', 'mejor 5', 'resume el minuto 3', '¿qué dice en el segundo 5?', 'transcribe del minuto 1 al 3', 'más corto', 'gracias']) assert.equal(anotherPart(text), false, text);
+});
+
+test('«haz un gif de este video» is made from the file of the person, and then of another part of it', { skip: noFfmpeg }, async () => {
+  const clip = path.join(uploads, 'own.mp4');
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error',
+    ...['red', 'lime', 'blue'].flatMap((color) => ['-f', 'lavfi', '-i', `color=${color}:size=160x90:rate=12:duration=1`]),
+    '-filter_complex', '[0][1][2]concat=n=3:v=1', '-pix_fmt', 'yuv420p', clip]);
+  const files = [
+    { id: 'own-video', userId: 'owner', mimeType: 'video/mp4', originalName: 'Mi viaje.mp4', filename: 'own.mp4', path: clip },
+    { id: 'only-sound', userId: 'owner', mimeType: 'audio/ogg', originalName: 'Clase 3.audio.ogg', filename: 'sound.ogg', path: clip },
+    { id: 'of-another', userId: 'other', mimeType: 'video/mp4', originalName: 'Ajeno.mp4', filename: 'own.mp4', path: clip },
+  ];
+  const mine = ({ where }) => files.filter((file) => file.userId === where.userId && (where.id.in || [where.id]).includes(file.id));
+  h.prisma.file.findMany = async (query) => mine(query);
+  h.prisma.file.findFirst = async (query) => mine(query)[0] || null;
+  h.prisma.documentAnalysis.findMany = async ({ where }) => (where.fileId.in.includes('only-sound')
+    ? [{ metadata: { clientExtracted: { tier: 'opus', sourceName: 'Clase 3.mp4', sourceSize: 200e6, sourceType: 'video/mp4' } } }] : []);
+  const color = async ({ url }) => {
+    const file = path.join(__dirname, '../uploads/images', path.basename(url));
+    const { channels } = await sharp(file).stats();
+    fs.unlinkSync(file);
+    return ['red', 'lime', 'blue'][channels.slice(0, 3).findIndex(({ mean }) => mean > 200)];
+  };
+
+  await ask({ prompt: 'haz un gif del segundo 1 al 2 de este video', files: ['own-video'] });
+  const gif = await until(() => line().type === 'image' && line(), 'the GIF');
+  assert.deepEqual([await color(gif), gif.ownVideo, gif.width, gif.height, gif.modelDisplayName], ['lime', 'own-video', 160, 90, undefined]);
+  await ask({ prompt: 'mejor del segundo 2 al 3' });
+  assert.equal(await color(await until(() => line().originalPrompt?.startsWith('mejor') && line().type === 'image' && line(), 'the other part')), 'blue');
+  assert.equal(h.db.rows.filter(({ role }) => role === 'USER').at(-1).files, undefined, 'the video was not sent again');
+
+  await ask({ prompt: 'un gif del segundo 30 al 35', files: ['own-video'] });
+  assert.equal((await lineIs('failed')).error, 'El video dura 3 s. Di qué parte quieres en GIF.');
+  await ask({ prompt: 'pásalo a gif', files: ['only-sound'] });
+  assert.match((await until(() => line().originalPrompt === 'pásalo a gif' && line().status === 'failed' && line(), 'the reason')).error, /solo se subió el audio/);
+  assert.deepEqual([provider.paid, provider.questions], [0, []]);
+  assert.equal((await post('/api/ai/generate-video', { prompt: 'haz un gif de este video', model: 'veo-fast', chatId: 'chat-1', files: ['of-another'] })).status, 422);
+  Object.assign(h.prisma.file, { findMany: async () => [], findFirst: async () => null });
+});
+
 test('a GIF that is changed is given as a GIF again', { skip: noFfmpeg }, async () => {
   provider.clip = realClip();
   provider.render.done();

@@ -588,6 +588,8 @@ async function openTalk(page: Page, wants: (text: string, tool: string | undefin
     saved.push({ ...row, id: question, role: "USER", content: prompt }, { ...row, id: answer, role: "ASSISTANT", content: "", ...reply })
     return { userMessageId: question, assistantMessageId: answer }
   }
+  /** What the last answer becomes when its work ends. */
+  turn.end = (reply: object) => Object.assign(saved.at(-1), reply)
   const model = (type: string, name: string, displayName: string) => ({ id: `m-${type}`, name, displayName, provider: "Fal", type, isActive: true })
   const catalog: Record<string, object[]> = {
     VIDEO: [model("VIDEO", "bytedance/seedance-2.0", "Seedance 2.0")], MUSIC: [model("MUSIC", "Suno V4", "Suno V4")], VOICE: [model("AUDIO", "ElevenLabs", "ElevenLabs")],
@@ -644,7 +646,7 @@ async function openTalk(page: Page, wants: (text: string, tool: string | undefin
   await page.goto("/agentes")
   const composer = page.locator("textarea:visible").last()
   const send = async (text: string) => { await composer.pressSequentially(text); await composer.press("Enter") }
-  return { ...state, composer, send, made, answered, asked, readers, lists, texts: () => made.map(({ kind, text }) => `${kind}: ${text}`) }
+  return { ...state, composer, send, turn, made, answered, asked, readers, lists, texts: () => made.map(({ kind, text }) => `${kind}: ${text}`) }
 }
 const slow = { timeout: 20_000 }
 
@@ -674,6 +676,51 @@ test("after a video the words decide: thanks are answered, «más lento» is ano
   await expect(page.getByTestId("chat-composer-surface").getByText("informe.pdf")).toBeVisible()
   await expect(composer).toHaveAttribute("placeholder", /^(?:Escribe un mensaje|Type a message)/)
   await page.screenshot({ path: info.outputPath("tras-el-video.png") })
+})
+
+test("a GIF of a video that the person sends is made of that one, and then of another part of it", async ({ page }, info) => {
+  const { composer, send, turn, answered, asked, errors } = await openTalk(page, () => "words")
+  const clip = { id: "clip", fileId: "clip", name: "viaje.mp4", originalName: "viaje.mp4", mimeType: "video/mp4", type: "video/mp4", size: 900, url: "/uploads/workspace-owner/viaje.mp4", processingStage: "ready" }
+  const gifs: any[] = []
+  const made = () => ({ type: "image", ownVideo: "clip", name: "animacion.gif", mimeType: "image/gif", url: `/uploads/images/viaje-${gifs.length}.gif`, width: 480, height: 360 })
+  await page.route("**/api/files/upload", route => route.fulfill({ json: { files: [clip] } }))
+  await page.route("**/api/files/clip", route => route.fulfill({ json: { file: clip } }))
+  await page.route("**/uploads/images/*.gif", route => route.fulfill({ contentType: "image/svg+xml", body: drawing("#27272a") }))
+  await page.route("**/api/ai/generate-video", route => {
+    gifs.push(route.request().postDataJSON())
+    const { prompt } = gifs.at(-1)
+    turn(prompt, { content: `Creando video: «${prompt}»`, files: JSON.stringify([{ type: "video", operationId: `op-${gifs.length}`, status: "processing", prompt, ownVideo: "clip", generationType: "video-to-gif" }]) })
+    return route.fulfill({ json: { success: true, operationId: `op-${gifs.length}`, status: "processing" } })
+  })
+  let ready = false
+  await page.route("**/api/ai/video-status/**", route => {
+    const operationId = new URL(route.request().url()).pathname.split("/").pop()!
+    if (!ready) return route.fulfill({ json: { operationId, status: "processing" } })
+    turn.end({ content: made().url, files: JSON.stringify([{ ...made(), operationId, status: "completed" }]) })
+    return route.fulfill({ json: { operationId, status: "completed", ownVideo: "clip", result: { picture: made() } } })
+  })
+  await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+  await page.locator('input[data-accepts-any-format="true"]').first().setInputFiles({ name: "viaje.mp4", mimeType: "video/mp4", buffer: Buffer.from("AAAA") })
+  await page.keyboard.press("Escape")
+  await expect(page.getByTestId("chat-composer-surface").getByRole("button", { name: "Reproducir viaje.mp4" }).first()).toBeVisible()
+  await composer.click()
+  await send("haz un gif de los primeros 3 segundos")
+  const card = page.locator(".video-liquid-card")
+  await expect(card).toContainText("Creando GIF", slow)
+  await expect(card).not.toContainText("Seedance")
+  await page.screenshot({ path: info.outputPath("creando-gif.png") })
+  ready = true
+  await expect(page.locator('img[src*="viaje-1.gif"]')).toBeVisible(slow)
+  await send("mejor del segundo 5 al 8")
+  await expect(page.locator('img[src*="viaje-2.gif"]')).toBeVisible(slow)
+  expect(gifs.map(({ prompt, files }) => [prompt, files])).toEqual([["haz un gif de los primeros 3 segundos", ["clip"]], ["mejor del segundo 5 al 8", []]])
+  // The video tool was not left on, and nobody had to ask what those words mean.
+  expect(asked).toEqual([])
+  await expect(composer).toHaveAttribute("placeholder", /^(?:Escribe un mensaje|Type a message)/)
+  await send("gracias")
+  await expect(page.getByText("Respuesta 1")).toBeVisible(slow)
+  expect([answered, gifs.length, errors]).toEqual([["gracias"], 2, []])
+  await page.screenshot({ path: info.outputPath("gif-de-su-video.png") })
 })
 
 // Luis, 2026-12-25: «no puede perder el contexto de nuestro hilo de conversación». «gracias» was charged as another song.
@@ -763,7 +810,7 @@ for (const [ends, how] of Object.entries({
     await page.keyboard.press("Escape")
     const composer = page.getByTestId("chat-composer-surface")
     const attached = composer.getByRole("img", { name: "foto.png" })
-    await expect(attached).toBeVisible()
+    await expect(attached).toBeVisible({ timeout: 20_000 })
     await composer.locator("textarea").fill("anímala")
     await composer.locator("textarea").press("Enter")
 

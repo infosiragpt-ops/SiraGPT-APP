@@ -1,6 +1,6 @@
 "use client"
 
-import { collectLatestVideoReferenceUrls, pictureAddresses, sizeOfPicture, videoShapeOf } from "@/lib/chat/video-references"
+import { collectLatestVideoReferenceUrls, ownVideoForGif, pictureAddresses, sizeOfPicture, videoShapeOf } from "@/lib/chat/video-references"
 import { deriveSmartChatTitle } from "@/lib/chat/smart-chat-title"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { useChatGithubConnect } from "@/hooks/use-chat-github-connect"
@@ -10584,6 +10584,8 @@ But first, you need to connect your Spotify account securely using the button be
     // message never borrows the last recording.
     const connectorOwnsTurn = isGmailActive || isGoogleCalendarActive || isGoogleDriveActive
       || isSpotifyActive || isComputerUseActive || selectedReaderTurn;
+    const ownVideo = researchCommand || summarizing || codingWorkspace || connectorOwnsTurn
+      ? null : ownVideoForGif(msg, composerFiles, currentChat?.messages || []);
     const mediaFollowupFiles = !researchCommand && !summarizing && !codingWorkspace && composerFiles.length === 0
       ? resolveMediaFollowupFiles(msg, currentChat?.messages || []).filter(() => !connectorOwnsTurn)
       : [];
@@ -11275,7 +11277,7 @@ But first, you need to connect your Spotify account securely using the button be
         // straight into the agent-task pipeline and the chat froze on
         // "Analizando solicitud" whenever the worker/relay hiccupped.
         && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend));
-    const shouldStartAgenticLoopForCurrentMessage = !(turnWebSearch && !filesToSend.length) && allowTaskWorker && !githubConnectionRequest && !codingWorkspace && shouldStartAgenticLoopImmediately && !shouldUseAcademicSearch && (!summarizing || mediaUnderstandingTurn);
+    const shouldStartAgenticLoopForCurrentMessage = !(turnWebSearch && !filesToSend.length) && !ownVideo && allowTaskWorker && !githubConnectionRequest && !codingWorkspace && shouldStartAgenticLoopImmediately && !shouldUseAcademicSearch && (!summarizing || mediaUnderstandingTurn);
 
     if (shouldStartAgenticLoopForCurrentMessage) {
       sendInFlightChatsRef.current.add(sendLatchKey);
@@ -11478,7 +11480,9 @@ But first, you need to connect your Spotify account securely using the button be
         }, intentController.signal);
       };
       let picture: PictureVerdict | null = null;
-      if (markedImage) {
+      if (ownVideo) {
+        // Its file and the words say it all.
+      } else if (markedImage) {
         // A zone was marked on it: the text says the change.
         picture = { kind: asksAboutPicture(msg) ? 'about' : 'edit' };
       } else if (mediaTool && !imageEditTarget) {
@@ -11532,10 +11536,21 @@ But first, you need to connect your Spotify account securely using the button be
         takeBack();
         return;
       }
+      if (ownVideo) {
+        // What is said next is not about a video that can be made again.
+        isVideoGenerationActiveRef.current = false;
+        setIsVideoGenerationActive(false);
+        setChatType('text');
+        if (await handleVideoGeneration(msg, collectUploadFileIds(ownVideo.files), ownVideo.files)) markQueuedSendSucceeded();
+        else takeBack();
+        return;
+      }
+      // The video tool moves pictures: what else is asked of a recording goes to the media branch below.
+      if (videoTool && besideRecording) isGeneratingVideoRef.current = false;
       targetVideoDurationRef.current = targetVideoDurationSnapshot;
       // The video tool stays for what is said next about the video.
       if (videoTool) autoVideoActivationRef.current = false;
-      if (videoTool && !picture) {
+      if (videoTool && !picture && !besideRecording) {
         isGeneratingVideoRef.current = true;
         isVideoGenerationActiveRef.current = true;
         setIsVideoGenerationActive(true);
@@ -11709,7 +11724,7 @@ But first, you need to connect your Spotify account securely using the button be
       // Read above as one that the chat answers, about the articles it has or about what to look for.
       const articlesOfTheChat = classified === 'web_search' && shouldUseAcademicSearch;
       // Only what was read above draws or, with a tool on, makes a video; the chat has the tool for the rest.
-      const intent = besidePiece(articlesOfTheChat || (classified === 'image' && !drawsHere) || (classified === 'video' && mediaTool) ? 'text' : classified, picture);
+      const intent = besidePiece(articlesOfTheChat || (classified === 'image' && !drawsHere) || (classified === 'video' && mediaTool && !besideRecording) ? 'text' : classified, picture);
 
       if (turnSession.aborted) return
       if (intentController.signal.aborted) { takeBack(); return }
@@ -12387,7 +12402,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     // A GIF is silent: its sound would only cost more.
     const promptAudio = wantsGif(prompt) ? false : extractRequestedVideoAudio(prompt);
     // «pásalo a gif» after a video: that same one, unless a picture goes with it.
-    const sameVideo = !files?.length && !explicitSourceImageUrls?.length && onlyAsksGif(prompt) && Boolean(videoInView(currentChat?.messages || []));
+    const sameVideo = Boolean(ownVideoForGif(prompt, sourceFiles, currentChat?.messages || []))
+      || (!files?.length && !explicitSourceImageUrls?.length && onlyAsksGif(prompt) && Boolean(videoInView(currentChat?.messages || [])));
     const sourceImageUrls = explicitSourceImageUrls
       ?? ((!files?.length && !sameVideo && shouldUseLatestImageForVideo(prompt))
         ? collectLatestVideoReferenceUrls(currentChat?.messages || [])
@@ -12438,7 +12454,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         files: JSON.stringify([{
           type: 'video', status, prompt, model: activeVideoModel, modelDisplayName: chosenModel?.displayName,
           aspect_ratio: videoOptions.aspectRatio, resolution: videoOptions.resolution, duration: clampedClipDuration,
-          generationType: moving ? 'image-to-video' : 'text-to-video',
+          generationType: sameVideo ? 'video-to-gif' : moving ? 'image-to-video' : 'text-to-video',
         }]),
       } : row
     ));

@@ -3013,7 +3013,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
     el video que empezó (`addVideoMessage`, `onSent`).
   - **GIF** (`media/gif-request.js` pura, `media/video-gif.js`): «conviértela en gif» termina como un GIF animado de verdad, una
     imagen más del chat; si no se puede hacer, queda el video pagado. «pásalo a gif» tras un video sale de ese mismo, sin
-    render ni costo. Hasta 15 s y 480 px por lado. «crea un gif de un perro corriendo», desde cero, es un video que termina
+    render ni costo. Hasta 15 s y 480 px por lado. «haz un gif de los primeros 3 segundos» con un
+    video adjunto sale del archivo de la persona (`gifOfFile`, sin modelo ni costo), y «mejor del 5 al 8» es otra parte del
+    mismo (`ownVideo`). «crea un gif de un perro corriendo», desde cero, es un video que termina
     en GIF (`media-request.videoRequest`, también en la herramienta `generate_video`). «haz un gif con estas fotos» las pone
     una tras otra, gratis (`picture-sheet.slideShow`): `picture-which.oneByOne` gana aunque el modelo diga MOVE.
 - **Con Video, Música o Voz encendidos deciden las palabras** (`picture-intent.readToolTurn`, `judgePicture({ tool })`): cada

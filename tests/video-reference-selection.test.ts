@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { collectLatestVideoReferenceUrls, pictureAddresses, resolveVideoReferenceUrls, videoShapeOf } from '../lib/chat/video-references';
+import { isMediaUnderstandingTurn, resolveMediaFollowupFiles } from '../lib/chat/composer-files';
+import { collectLatestVideoReferenceUrls, ownVideoForGif, pictureAddresses, resolveVideoReferenceUrls, videoShapeOf } from '../lib/chat/video-references';
 const base = { backendBaseUrl: 'https://api.example.com', getFile: async () => { throw new Error('not found'); } };
 test('video references retain data images and reply artifact URLs', async () => {
   const data = 'data:image/png;base64,aGVsbG8=';
@@ -69,4 +70,30 @@ test('the pictures that have to move are read where they are: a file, or the lin
   assert.equal(story, '/api/agent/artifact/a1b2c3d4e5');
   // One that is not here has no address: nothing else moves in its place.
   assert.deepEqual(pictureAddresses(['lost'], messages), []);
+});
+test('a GIF of the video that the person sent, and then of another part of it', () => {
+  const clip = { id: 'v1', name: 'Mi viaje.mp4', type: 'video/mp4' };
+  const sound = { id: 's1', name: 'Clase 3.audio.ogg', type: 'audio/ogg' };
+  const photo = { id: 'p1', name: 'foto.png', type: 'image/png' };
+  const made = { role: 'ASSISTANT', files: JSON.stringify([{ type: 'image', operationId: 'op', ownVideo: 'v1', url: '/uploads/images/a.gif' }]) };
+  for (const text of ['haz un gif de este video', 'pásalo a gif', 'un gif de los primeros 3 segundos', 'quiero un gif del segundo 3 al 8']) {
+    assert.deepEqual(ownVideoForGif(text, [photo, clip], []), { files: [clip] }, text);
+  }
+  // Of a long video only the sound may be here: the server says so.
+  assert.deepEqual(ownVideoForGif('conviértelo en gif', [sound], []), { files: [sound] });
+  assert.deepEqual(ownVideoForGif('mejor del segundo 5 al 8', [], [made, { role: 'USER', content: 'gracias' }]), { files: [] });
+  assert.equal(ownVideoForGif('mejor del segundo 5 al 8', [], [made, { files: JSON.stringify([photo]) }]), null);
+  // What else is said with a video, or after its GIF.
+  for (const text of ['transcríbelo', 'haz un gif en blanco y negro', 'un gif de un gato bailando', 'del minuto 30 al 45', 'no quiero un gif']) {
+    assert.equal(ownVideoForGif(text, [clip], []), null, text);
+  }
+  assert.equal(ownVideoForGif('haz un gif de esta foto', [photo], []), null);
+  assert.equal(ownVideoForGif('más lento', [], [made]), null);
+
+  // None of it is a transcription, although it names a video and its seconds.
+  const sent = { role: 'USER', content: 'haz un gif de este video', files: JSON.stringify([clip]) };
+  assert.equal(isMediaUnderstandingTurn('quiero un gif del segundo 3 al 8', [clip]), false);
+  assert.deepEqual(resolveMediaFollowupFiles('mejor del segundo 5 al 8', [sent, made]), []);
+  assert.equal(isMediaUnderstandingTurn('transcribe del segundo 3 al 8', [clip]), true);
+  assert.equal(resolveMediaFollowupFiles('transcribe del segundo 5 al 8', [sent, made]).length, 1);
 });

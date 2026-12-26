@@ -13225,6 +13225,13 @@ router.post(
       addProcessedImageUrl(image_url);
 
       console.log('Initial image URLs:', processedImageUrls.length);
+      // «haz un gif de este video»: the person's own one, made here from its file.
+      const gifRequest = require('../services/media/gif-request');
+      let ownVideo = null;
+      if (!files?.length && !processedImageUrls.length && chat && gifRequest.anotherPart(prompt)) {
+        const recent = await prisma.message.findMany({ where: { chatId, deletedAt: null }, orderBy: { timestamp: 'desc' }, take: 12, select: { files: true } });
+        ownVideo = gifRequest.ownVideoInView(recent.reverse());
+      }
       if (files && files.length > 0) {
         try {
           const artifactFiles = files.filter((id) => /^(?:artifact:)?[a-f0-9]{6,64}$/i.test(String(id)) && (
@@ -13243,6 +13250,7 @@ router.post(
           if (new Set(imageFiles.map((file) => file.id)).size !== new Set(storedFileIds).size) {
             return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudo recuperar uno de los archivos adjuntos. Vuelve a adjuntarlo antes de generar el vídeo.' });
           }
+          ownVideo = (gifRequest.gifOfVideo(prompt) && imageFiles.find((file) => /^(?:video|audio)\//.test(file.mimeType || ''))?.id) || null;
           if (imageFiles.length > 0) {
             const baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
             const fileOrder = new Map(files.map((id, index) => [id, index]));
@@ -13258,7 +13266,9 @@ router.post(
         }
       }
       const withPicture = processedImageUrls.length > 0;
-      const requested = await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
+      const requested = ownVideo
+        ? { text: prompt, again: false, last: null, read: true }
+        : await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
       const brief = requested.text === prompt ? null : requested.text;
       // «más lento» after «anímala»: the same picture moves again.
       const sameSource = requested.again && !withPicture;
@@ -13267,7 +13277,7 @@ router.post(
         aspect_ratio: effectiveAspectRatio, resolution, duration: effectiveDuration, target_duration: resolvedTargetDuration, audio,
       }, requested, { model: requestedVideoModel, chosen: chosen && [...chosen, saidRatio && 'aspect_ratio', resolvedTargetDuration && 'duration'] });
       // A GIF is silent: its sound would only cost more.
-      const isGif = require('../services/media/gif-request').endsAsGif({ originalPrompt: prompt, brief });
+      const isGif = gifRequest.endsAsGif({ originalPrompt: prompt, brief });
       const { target_duration: wholeLength, ...shot } = { ...settings, audio: settings.audio && !isGif };
       const processedImageUrl = processedImageUrls[0] || null;
 
@@ -13340,6 +13350,7 @@ router.post(
           ...(processedImageUrl && { image_url: processedImageUrl }),
           ...(processedImageUrls.length > 0 && { image_urls: processedImageUrls }),
           ...(sameSource && { same_source: true }),
+          ...(ownVideo && { source_file: ownVideo }),
           model: requestedVideoModel,
           history: videoHistory,
           ...(chatId && { chatId }),
@@ -13366,6 +13377,12 @@ router.post(
         });
 
         console.log('✅ Video service response:', videoResponse.data);
+        const generationType = videoResponse.data.free ? 'video-to-gif'
+          : processedImageUrls.length > 1 ? 'reference-to-video' : processedImageUrl ? 'image-to-video' : 'text-to-video';
+        const madeBy = ownVideo ? { ownVideo } : {
+          model: videoResponse.data.model || requestedVideoModel,
+          modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+        };
 
         // ✅ Save user message with complete file information if chatId provided
         if (chatId) {
@@ -13481,15 +13498,14 @@ router.post(
                 ...shot,
                 requestedDuration: duration,
                 requestedModel: requestedVideoModel,
-                model: videoResponse.data.model || requestedVideoModel,
-                modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+                ...madeBy,
                 usingPairedEndpoint: Boolean(videoResponse.data.usingPairedEndpoint),
                 continuation: typeof continuation === 'boolean' ? continuation : null,
                 historyUsed: videoHistory.length,
                 sourceImageUrl: processedImageUrl,
                 sourceImageUrls: processedImageUrls,
                 imageCount: processedImageUrls.length,
-                generationType: processedImageUrls.length > 1 ? 'reference-to-video' : (processedImageUrl ? 'image-to-video' : 'text-to-video')
+                generationType
               }])
             }
           });
@@ -13531,13 +13547,12 @@ router.post(
           ...shot,
           requestedDuration: duration,
           requestedModel: requestedVideoModel,
-          model: videoResponse.data.model || requestedVideoModel,
-          modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
+          ...madeBy,
           usingPairedEndpoint: Boolean(videoResponse.data.usingPairedEndpoint),
           sourceImageUrl: processedImageUrl,
           sourceImageUrls: processedImageUrls,
           imageCount: processedImageUrls.length,
-          generationType: processedImageUrls.length > 1 ? 'reference-to-video' : (processedImageUrl ? 'image-to-video' : 'text-to-video')
+          generationType
         });
 
       } catch (videoServiceError) {

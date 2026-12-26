@@ -28,7 +28,7 @@ const { saveArtifact, EXTENSION_TO_MIME, INTERNAL, ARTIFACT_DIR } = require('./t
 const { previewText, validateAgentArtifactBuffer } = INTERNAL;
 
 const imageDirective = require('./image-directive');
-const { wantsGif } = require('../media/gif-request');
+const { gifOfVideo, wantsGif } = require('../media/gif-request');
 
 // ── Lazy imports (avoid circular deps / unnecessary loads) ─────────────
 
@@ -2362,9 +2362,23 @@ ${chartHtml ? `<div class="charts-grid">${chartHtml}</div>` : ''}
 // Tool 7: generate_video
 // ─────────────────────────────────────────────────────────────────────────
 
+/** «haz un gif de este video»: the one that the person sent, made here and never paid as another. Null without one. */
+async function gifOfTheirs(ctx) {
+  if (!gifOfVideo(ctx.userQuery) || !ctx.fileIds?.length) return null;
+  try {
+    return await deliverClip(null, ctx, await require('../media/video-gif').gifOfFile({ prompt: ctx.userQuery }, ctx));
+  } catch (error) {
+    if (error.code === 'MEDIA_FILE_NOT_FOUND') return null;
+    console.warn('[generate_video] own_gif_failed:', error.code || error.name);
+    const why = error.forPerson || 'No se pudo convertir el video en GIF. Inténtalo de nuevo.';
+    emitEvent(ctx, 'tool_output', { tool: 'generate_video', ok: false, preview: why });
+    return { ok: false, error: why };
+  }
+}
+
 /** The finished clip as a file of the chat: an MP4, or an animated GIF when that is what the person asked for. */
-async function deliverClip(video, ctx) {
-  const gif = !wantsGif(ctx.userQuery) ? null : await require('../media/video-gif').gifOf(video).catch((error) => {
+async function deliverClip(video, ctx, made = null) {
+  const gif = made || !wantsGif(ctx.userQuery) ? made : await require('../media/video-gif').gifOf(video).catch((error) => {
     console.warn('[generate_video] gif_failed:', error.code || error.name);
     return null;
   });
@@ -2395,6 +2409,8 @@ const generateVideo = {
   },
   async execute({ prompt, title, duration = 8, aspectRatio = '16:9', style, model, imageUrl, continuation = null, previousPrompt = null }, ctx = {}) {
     emitEvent(ctx, 'tool_call', { tool: 'generate_video', preview: prompt });
+    const theirs = await gifOfTheirs(ctx);
+    if (theirs) return theirs;
 
     try {
       // Build enhanced prompt

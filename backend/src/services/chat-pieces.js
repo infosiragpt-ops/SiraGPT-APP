@@ -52,7 +52,8 @@ const describePiece = ({ name, title }) => `${name}${title ? ` «${title}»` : '
 
 /** The video, GIF, song or voice that an answer gave, with all that it was asked to be. */
 function clipOf(message) {
-  const moving = fileList(message).find((file) => file?.operationId);
+  // A GIF of the person's own video has no request to go on with.
+  const moving = fileList(message).find((file) => file?.operationId && !file.ownVideo);
   if (moving) {
     const asked = String(moving.brief || moving.originalPrompt || moving.prompt || '');
     return { kind: 'video', name: moving.type === 'image' ? 'animated GIF' : 'video', asked, file: moving };

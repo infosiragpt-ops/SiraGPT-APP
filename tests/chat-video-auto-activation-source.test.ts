@@ -59,7 +59,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /const videoTool = mediaTool === 'video';[\s\S]*?if \(videoTool && !picture\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
+      /const videoTool = mediaTool === 'video';[\s\S]*?if \(videoTool && !picture && !besideRecording\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
       "explicit video mode sends must preserve original attachment objects for image-to-video context"
     )
     assert.match(
@@ -400,7 +400,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.doesNotMatch(
       source,
-      /if \((?:mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
+      /if \((?:mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture && !besideRecording)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
       "the explicit video send path must not clear videoMode",
     )
     assert.match(

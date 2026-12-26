@@ -1,5 +1,6 @@
 import { imageAssetFromFile, imageAssetsFromMessages } from "@/lib/image-workspace";
-import { parseMessageFiles } from "./composer-files";
+import { anotherPart, gifOfVideo, ownVideoInView } from "../../backend/src/services/media/gif-request";
+import { isAudioComposerFile, isVideoComposerFile, parseMessageFiles } from "./composer-files";
 import type { VideoAspectRatio } from "./media-composer-config";
 
 type ImageFile = { id?: string; fileId?: string; url?: string; imageUrl?: string; filename?: string; name?: string; userId?: string; mimeType?: string; type?: string };
@@ -69,6 +70,18 @@ export async function resolveVideoReferenceUrls(options: {
   // relative to references that already had persisted URLs.
   const orderedIds = selectedIds.size ? [...selectedIds] : candidates.map((file) => file.id || file.fileId || '');
   return [...new Set([...explicitUrls, ...orderedIds.map((id) => urlsById.get(id)).filter((url): url is string => Boolean(url)), ...urls])];
+}
+
+/**
+ * The person's own video that a message wants as a GIF: the one sent with it
+ * («haz un gif de los primeros 3 segundos») or, said after that GIF, the same
+ * one («mejor del segundo 5 al 8»). Of a long video only the sound may have
+ * been uploaded: the server says so.
+ */
+export function ownVideoForGif(text: string, files: any[], messages: any[]): { files: any[] } | null {
+  if (!files.length) return anotherPart(text) && ownVideoInView(messages) ? { files: [] } : null;
+  const file = gifOfVideo(text) && files.find((one) => isVideoComposerFile(one) || isAudioComposerFile(one));
+  return file ? { files: [file] } : null;
 }
 
 /** Where the server reads each of these pictures of a chat: one drawn inside an answer in words is known by its link. */
