@@ -24,6 +24,37 @@ test('how it looks, how long it is or in what language is a change of the docume
   all('change?', ['¿y en rosado?', '¿lo tienes en pdf?']);
 });
 
+test('spoken, with everything people say around it, it is still a change of what is there', () => {
+  all('change', [
+    'Hola, ¿qué tal? Quiero que me ayudes a cambiar la presentación a color rosado, por favor', 'ya, está bien, pero cámbialo a color rosado por favor', 'en teoría debería cambiar la PPT a color rosado',
+    'Oye Sira, mira, la presentación está bien, pero quiero que la cambies a color rosado y que las letras sean más grandes', 'mejor ponlo en rosado, digamos, un rosado bonito', 'se supone que te pedí que lo cambies a rosado',
+    'Ok, me gustó, pero ahora quiero que la pongas en color rosado porque la profesora pidió que sea de ese color', 'creo que se vería mejor en rosado', 'para mañana la necesito en rosado', 'tengo que exponer mañana, hazla más resumida', 'En lugar de blanco, el fondo rosado',
+    'que el fondo sea rosado y las letras negras', 'por favor necesito que el diseño sea más profesional porque es para mi jefe', 'es para una exposición de 10 minutos, hazla más corta', 'puedes hacerlo más corto, digamos de unas 5 diapositivas',
+    'en la segunda diapositiva pon una imagen', 'hazlo a todo color', 'dale más vida', 'Se puede cambiar a rosado?', 'Es posible que sea rosado?', 'Quiero que esa presentación me la des en PDF también',
+  ]);
+  assert.equal(read('quiero descargarla otra vez'), 'same');
+  all('change?', ['es para una exposición de ciencias, hazla más corta', 'Está bien, pero le falta la parte de control, agrégala después de dirección por favor']);
+});
+
+test('what is refused is not asked for', () => {
+  all('change', ['No me des otra presentación, solo cambia el color a rosado', 'No, no quiero otra PPT, quiero la misma PPT pero en color rosado', 'O sea, yo te pedí que cambies el color de la presentación a rosado, no que hagas otra presentación']);
+  for (const prompt of ['no lo cambies', 'no cambies nada']) assert.deepEqual([readDocumentRequest(prompt, deck).want, readDocumentRequest(prompt, deck).sure], [null, false], prompt);
+});
+
+test('spoken, with its own topic, it is one more', () => {
+  all('new', [
+    'Ok, me gustó. Ahora quiero que me hagas una PPT pero de otro tema, de contabilidad', 'Muy bien, gracias. Ahora necesito que me ayudes con otra presentación que trate sobre los tipos de empresas', 'Dame una PPT de color rosado sobre el Día de la Madre',
+    'Crea un documento en word sobre la importancia de cambiar los hábitos', 'Quiero una PPT que explique qué es la inteligencia emocional', 'Haz una presentación de cómo mejorar la comunicación en el equipo',
+  ]);
+  assert.equal(read('Ahora quiero que me hagas lo mismo pero de contabilidad'), 'new?');
+  for (const topic of ['la falta de agua', 'la teoría de la relatividad', 'la realidad', 'el perdón', 'el momento lineal', 'el inicio de la vida', 'la vida', 'cómo exponer bien', 'la no violencia']) assert.equal(read(`dame una ppt de ${topic}`), 'new', topic);
+});
+
+test('a text to translate is the one of the message, unless the document is named', () => {
+  for (const prompt of ['traduce hola al inglés', 'Traduce me gusta el fútbol al inglés']) assert.equal(readDocumentRequest(prompt, deck).about, false, prompt);
+  all('change', ['tradúcela al inglés', 'traduce la presentación al inglés', 'traduce el título al inglés']);
+});
+
 test('an order with its own topic is one more document', () => {
   all('new', [
     'dame una ppt de marketing digital', 'hazme otra presentación sobre la fotosíntesis', 'crea un word con la historia del Perú', 'necesito un excel de mis gastos',
@@ -89,6 +120,35 @@ test('what has nothing to do with a document is not about it', () => {
     'recuérdame mañana a las 9 pagar la luz', 'busca vuelos a cusco', 'háblame de la planificación', 'cuánto cuesta el plan pro', '¿y los costos?']) {
     assert.equal(readDocumentRequest(prompt, deck).about, false, prompt);
   }
+});
+
+test('a document that is talked about is not one that is asked for', () => {
+  for (const prompt of ['no puedo abrir un pdf', 'te voy a mandar un pdf', 'te mando un word ahora', 'quiero que leas un pdf', 'voy a subir un excel', 'quiero firmar un pdf', 'estoy haciendo una ppt y no sé qué poner',
+    'pasos para hacer una presentación', 'necesito pasar un pdf a word', 'tengo un pdf de la clase', 'me enviaron un excel de ventas', 'ya hice una ppt de la célula', 'quiero aprender excel financiero', 'enséñame a hacer una ppt']) {
+    for (const document of [undefined, deck]) {
+      const { want, another } = readDocumentRequest(prompt, document);
+      assert.ok(want !== 'new' && want !== 'change' && !another, `${prompt}: ${want}`);
+    }
+  }
+  for (const prompt of ['quiero hacer una ppt de la célula', 'tengo que hacer un informe de la célula en word', 'ayúdame a hacer una ppt de la célula', '¿me puedes mandar un pdf de la célula?', 'quiero que me hagas una ppt de la célula',
+    'de la célula una ppt por favor', 'lo que quiero es una ppt de la célula', 'necesito urgente un word de la célula', 'mi jefe quiere un informe de la célula en pdf', 'hazme ahora por favor un word de la célula']) {
+    assert.equal(read(prompt, {}), 'new', prompt);
+  }
+});
+
+test('what has nothing to do with the presentation that is there leaves it alone', () => {
+  for (const prompt of ['hazme una página web azul', 'crea una landing page', 'arregla mi código', 'cambia 100 euros a pesos', 'convierte 10 dólares a soles', 'corrige este texto: ola como estas', 'traduce lo siguiente: buenos días',
+    'la ppt le gustó a mi jefe', 'quedó muy bien', 'borra la presentación', 'elimínala', 'cambia el modelo', 'mi jefe pidió la ppt para hoy', 'ya te mando el pdf', 'ahora te paso el word', 'convierte pdf a word', 'quiero convertir un pdf a word',
+    'corrige un word', 'quiero editar un pdf', 'dame 5 títulos para mi tesis', 'dame más ejemplos', 'dame un color que combine con azul']) {
+    const { want } = readDocumentRequest(prompt, deck);
+    assert.ok(want === null || want === 'same', `${prompt}: ${want}`);
+  }
+  all('words', ['¿puedes generar archivos word?', '¿haces presentaciones?', '¿aceptas archivos pdf?', '¿qué es un pdf?', 'explícame qué es un excel', 'dame consejos para una ppt']);
+  assert.equal(read('hazme una hoja de cálculo con mis gastos'), 'new');
+  // And what sounds like it and is about the document.
+  all('change', ['me gusta, pero más corta', 'está bien pero más corta', 'me encantó, ahora pásala a word', 'mi jefe la quiere en rosado', 'hazla para mi jefe', 'que la entienda un niño', 'agrega más ejemplos', 'dame 10 diapositivas',
+    'edita el título', 'convierte la ppt a word', 'conviértela en un word', 'quita la imagen de la portada', 'dame más ejemplos en la lámina 3']);
+  assert.equal(yesOrNo('hazlo mejor'), null);
 });
 
 test('the name of the file and the format it has to become are not its topic', () => {

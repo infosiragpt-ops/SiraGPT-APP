@@ -14,7 +14,7 @@
 const { deliveriesOf, answerWords, messagesBefore, leavesSomethingOpen } = require('./chat-thread');
 const { fileList } = require('./chat-pieces');
 const { isImageAttachment } = require('./image-attachment-vision');
-const { readDocumentRequest, yesOrNo } = require('./document-request');
+const { readDocumentRequest, yesOrNo, namesSomething } = require('./document-request');
 const { worksOnFile } = require('./agent-runner/file-work');
 const { isTrivialPhrase } = require('./turn-router');
 
@@ -30,15 +30,29 @@ const KINDS = { pptx: 'presentation', docx: 'Word document', xlsx: 'Excel workbo
 const NAMES = { pptx: 'la presentación', docx: 'el documento Word', xlsx: 'el Excel', pdf: 'el PDF' };
 const ONE_MORE = { pptx: 'otra presentación', docx: 'otro documento Word', xlsx: 'otro Excel', pdf: 'otro PDF' };
 const FILE_NOUN = '(?:ppts?|pptx|power\\s?point|presentacion|diapositivas|word|docx?|documento|archivo|informe|excel|xlsx?|pdf|slides|presentation|deck|spreadsheet)';
-// «la primera ppt», «el word anterior», «la otra presentación».
-const WHICH_RE = new RegExp(`\\b(?:la|el|the)\\s+(primer|segund|tercer|ultim|otr|anterior|first|second|last|other|previous)[oa]?\\s+${FILE_NOUN}\\b|\\b(?:la|el)\\s+${FILE_NOUN}\\s+(anterior)\\b`);
-const MADE_AT = { primer: -1, first: -1, segund: -2, second: -2, tercer: -3 };
+const FILE_NOUN_RE = new RegExp(`\\b${FILE_NOUN}`);
+// «la primera ppt», «el word anterior», «la otra».
+const PLACE = `(?:la|el|the)\\s+(primer|segund|tercer|ultim|otr|anterior|first|second|third|last|other|previous)[oa]?\\b(?:\\s+${FILE_NOUN}\\b)?`;
+const PLACE_RE = new RegExp(`\\b${PLACE}|\\b(?:la|el)\\s+${FILE_NOUN}\\s+(anterior)\\b`);
+// «la primera no, la segunda en rosado».
+const NOT_THAT_ONE_RE = new RegExp(`\\bno\\s+(?:es\\s+|a\\s+|en\\s+)?${PLACE}\\s*(?:[,.;]\\s*|$)|\\b${PLACE}\\s+no\\s*(?:[,.;]\\s*|$)`);
+// «las dos», «ambas presentaciones», «todos los archivos».
+const FILE_NOUNS = `(?:archivos|documentos|presentaciones|informes|${FILE_NOUN})`;
+const SEVERAL_RE = new RegExp(`\\b(?:(?:amb[oa]s|both|l[oa]s\\s+(dos|tres|cuatro|[2-6]))\\b(?:\\s+${FILE_NOUNS}\\b)?|(tod)[oa]s\\s+l[oa]s\\s+${FILE_NOUNS}\\b)`);
+const HOW_MANY = { dos: 2, tres: 3, cuatro: 4, tod: Infinity };
+const MADE_AT = { primer: -1, first: -1, segund: -2, second: -2, tercer: -3, third: -3 };
 const TOUCHED_AT = { ultim: 0, last: 0, otr: 1, other: 1, anterior: 1, previous: 1 };
 // «agrégale estos datos a la ppt», with a workbook attached: the presentation is what changes.
 const ADDS_TO_RE = new RegExp(`\\b(?:agreg|anad|inclu|incorpor|insert|pon|met|coloc|actualiz|complet|add)\\w*\\b.*\\b(?:a|al|en|de|del|to)\\s*(?:la|el|mi|tu|esa|ese|the)?\\s+${FILE_NOUN}\\b`);
 // «¿Quieres que lo pase a Word?», «Puedo hacerte unas diapositivas.»
 const OFFERS_A_FILE_RE = new RegExp(`\\b${FILE_NOUN}\\b`);
 const YES_AND_MORE_RE = /^\W*(?:sii?|claro|dale|ok|okay|vale|perfecto|yes|sure)\b[\s,.;:!]+\w/;
+// «dale», after «No pude generar la presentación. Inténtalo de nuevo.»
+const TRY_AGAIN_RE = /\b(?:intent\w*|reintent\w*|de nuevo|otra vez|again|retry)\b/;
+// «¿y la ppt?», «sigo esperando la ppt», «no me diste la ppt».
+const WHERE_IS_IT_RE = new RegExp(`^\\W*(?:(?:hola|oye|pero|y|entonces|ok|bueno|aun|todavia|ya|donde|esta|lista|listo|que paso con|(?:sigo|estoy) esperando|espero|falta|faltaba|quiero|necesito|dame|pasame|mandame|enviame|me (?:das|pasas|mandas)|no (?:me )?(?:diste|has dado|dio|veo|aparece|tengo|llego|llega|sale)|and|where is|where s|i want|give me)\\W+)*(?:la|el|las|los|mi|mis|the|my)\\s+${FILE_NOUN}\\W*(?:por ?favor|porfa|please)?\\W*$`);
+// «no la quiero», «ya no necesito la ppt», «cancela la ppt».
+const GIVES_UP_RE = new RegExp(`\\b(?:no\\s+(?:l[oa]\\s+)?(?:quiero|necesito|hagas)|(?:cancel|olvid)\\w*|dejal[oa])(?:\\s+(?:mas|ya|asi))?(?:\\s+(?:la|el|una?|ningun[oa]?|es[ao])(?:\\s+${FILE_NOUN})?)?\\W*$`);
 const AGAIN_RE = /\b(?:otra vez|de nuevo|nuevamente|reintent\w*|intent\w*|vuelve a (?:hacer|intentar|generar|crear)\w*|continua|sigue|again|retry)\b/;
 // «otra igual pero de marketing»: one more, with the look of that one.
 const LIKE_THAT_ONE_RE = /\b(?:igual(?:es)?|mism[oa]s?|parecid[oa]s?|similar(?:es)?|same|like\s+(?:that|this|the))\b/;
@@ -63,13 +77,16 @@ function wholeRequest(rows, prompt) {
   const alone = { request: prompt, rows };
   if (!answer || !asked || !isAnswer(answer) || isAnswer(asked) || deliveriesOf(answer).length) return alone;
   const said = readDocumentRequest(prompt);
-  if (said.want === 'new' || oneLine(prompt).split(' ').length > LONGEST_REPLY) return alone;
+  if (said.want === 'new' || GIVES_UP_RE.test(fold(prompt)) || oneLine(prompt).split(' ').length > LONGEST_REPLY) return alone;
   const order = oneLine(asked.content);
   const offered = answer.metadata?.kind === 'clarification' ? answer.metadata.options || [] : null;
-  const again = !offered && !said.own.length && said.want !== 'words' && AGAIN_RE.test(fold(prompt));
+  const told = answerWords(answer);
+  const again = !offered && !said.own.length && ((said.want !== 'words' && AGAIN_RE.test(fold(prompt)))
+    || (yesOrNo(prompt) === 'yes' && TRY_AGAIN_RE.test(fold(told)))
+    || WHERE_IS_IT_RE.test(fold(prompt)));
   if (!offered) {
-    if (!['new', 'change'].includes(readDocumentRequest(order).want) || said.want === 'words' || yesOrNo(prompt) === 'no') return alone;
-    if (!again && !(said.want === 'change' && !said.own.length) && !leavesSomethingOpen(answerWords(answer))) return alone;
+    if (!['new', 'change'].includes(readDocumentRequest(order).want) || (said.want === 'words' && !again) || yesOrNo(prompt) === 'no') return alone;
+    if (!again && !(said.want === 'change' && !said.own.length) && !leavesSomethingOpen(told)) return alone;
   }
   const pending = wholeRequest(rows.slice(2), order);
   if (again) return pending;
@@ -143,24 +160,50 @@ function meant(documents, { formats }) {
   return documents.filter((file) => file.format !== 'pdf' || !documents.some((other) => other !== file && other.format !== 'pdf' && stem(other.name) === stem(file.name)));
 }
 
+/**
+ * Where «la primera» or «las dos» stand for files, and the order with their
+ * name there: whoever makes it would read the first slide. Not in «la primera
+ * lámina» or «la otra vez».
+ */
+function placeOf(pattern, request, near) {
+  let text = request.normalize('NFC');
+  const refused = NOT_THAT_ONE_RE.exec(fold(text));
+  if (refused) text = `${text.slice(0, refused.index)}${text.slice(refused.index + refused[0].length)}`;
+  const found = pattern.exec(fold(text));
+  if (!found) return null;
+  const end = found.index + found[0].length;
+  if (!FILE_NOUN_RE.test(found[0]) && !(near && !namesSomething(/^\s*([a-z0-9]*)/.exec(fold(text).slice(end))[1]))) return null;
+  return { which: found[1] || found[2], with: (name) => `${text.slice(0, found.index)}${name}${text.slice(end)}` };
+}
+
 /** The documents that the message is about: the ones it names, or what was made last. */
 function inView(found, works, said, request) {
   const [latest] = found;
   if (!latest) return null;
   const view = (chosen, named = true) => ({ ...chosen[0].made, documents: meant(chosen.map(newest), said), named });
-  const [, before, after] = works.length > 1 ? WHICH_RE.exec(fold(request)) || [] : [];
-  const which = before || after;
-  if (which) {
-    const chosen = which in MADE_AT ? [...works].sort((a, b) => a.first - b.first).at(MADE_AT[which]) : works[TOUCHED_AT[which]];
-    if (chosen) return view([chosen]);
+  // «la otra», after a picture or an answer with three ideas, is one of those.
+  const near = !latest.behind && (!latest.answers || said.looks);
+  const place = works.length > 1 ? placeOf(PLACE_RE, request, near) : null;
+  // «vuelve a la anterior» is how the last one was.
+  if (place && !/\b(?:a|como|de)\s+(?:la|el)\s+anterior\b/.test(fold(request))) {
+    const byAge = [...works].reverse().sort((a, b) => a.first - b.first);
+    const chosen = place.which in MADE_AT ? byAge.at(MADE_AT[place.which]) : works[TOUCHED_AT[place.which]];
+    if (chosen) return { ...view([chosen]), order: place.with(NAMES[newest(chosen).format] || 'el archivo') };
+  }
+  const several = works.length > 1 ? placeOf(SEVERAL_RE, request, near) : null;
+  if (several) {
+    const each = works.filter((work) => !said.formats.length || said.into.length || said.formats.includes(newest(work).format))
+      .slice(0, Math.min(MOST_FILES, HOW_MANY[several.which] || Number(several.which) || 2)).map(newest);
+    if (each.length > 1) return { ...latest, documents: each, named: true, all: true, order: several.with(each.every(({ format }) => format === 'pptx') ? 'las presentaciones' : 'los archivos') };
   }
   const called = said.another ? [] : works.filter((work) => said.called.some((word) => nameWords(newest(work).name).includes(word)));
   if (called.length) return view(called);
   // «la ppt en azul» after a picture is not the picture. «ahora en word» is the format that the last one takes.
   const pointed = said.another && !said.looks ? null : works.find((work) => said.formats.includes(newest(work).format) && !said.into.includes(newest(work).format))
-    || (latest.behind && said.of && works.find((work) => newest(work).format === said.of));
+    || (said.of && (latest.behind || !latest.documents.some(({ format }) => format === said.of)) && works.find((work) => newest(work).format === said.of));
   if (pointed) return view(works.filter(({ made }) => made === pointed.made).filter((work) => newest(work).format === newest(pointed).format));
-  return latest.behind ? null : { ...latest, documents: meant(latest.documents, said), named: false };
+  // «agrégale una lámina» names the presentation by its parts.
+  return latest.behind ? null : { ...latest, documents: meant(latest.documents, said), named: latest.documents.some(({ format }) => format === said.of) };
 }
 
 const MEANINGS = {
@@ -269,7 +312,8 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   const said = readDocumentRequest(request, { files: works.map(newest) });
   const sent = await sentWithIt(prisma, userId, attachedIds, chat.known);
   const view = inView(chat.found, works, said, request);
-  const verdict = (kind, extra) => ({ kind, prompt, request, documents: [], source: 'words', ...extra });
+  const order = view?.order || request;
+  const verdict = (kind, extra) => ({ kind, prompt, request: kind === 'change' ? order : request, documents: [], source: 'words', ...extra });
 
   if (sent.documents.length) {
     const theirs = new Set(sent.documents.map(({ originalName }) => formatOf(originalName)));
@@ -300,7 +344,8 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   if (said.want === 'new' && said.sure && !said.from) return view || said.formats.length ? verdict('new') : null;
   if (!view) {
     if ((accepts && OFFERS_A_FILE_RE.test(fold(offer))) || (listed.length && ['change', 'same'].includes(said.want))) return readWithTheChat();
-    if (!bringsNothing || sent.names.length) return null;
+    // «¿qué es un pdf?», «dame consejos para una ppt».
+    if (!bringsNothing || sent.names.length || said.want === 'words' || said.theirs) return null;
     // «pásalo a word», «haz un resumen en pdf», «crea la ppt»: what was said, as a file.
     if (!said.another && said.formats.length && said.want !== 'same' && (said.from || said.into.length || said.makes) && rows.some(saysSomething)) return ofWhatIsThere;
     if (attachedIds.length || !said.another) return null;
@@ -314,16 +359,18 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
 
   const isLatest = view.named || !view.answers;
   let { documents } = view;
-  const rule = readDocumentRequest(request, { latest: isLatest, files: documents });
+  const rule = readDocumentRequest(order, { latest: isLatest, files: documents });
   if (rule.before) {
     const versions = works.find((work) => work.versions.includes(documents[0]))?.versions || [];
     const earlier = (THE_FIRST_RE.test(fold(request)) ? versions.slice(1).at(-1) : versions[1]) || (works[1] && !view.named && newest(works[1]));
     if (earlier) return verdict(rule.want, { documents: [earlier] });
   }
+  // «explícame más», after an answer about something else, is about that answer.
+  if (rule.want === 'words' && !isLatest) return null;
   if (rule.from && rule.sure && isLatest) return verdict('new', { from: true, documents });
   // «cambia el título a Ventas 2026» orders a change of what is there.
   const sure = !rule.before && !rule.from && rule.want && (rule.sure || rule.want === 'same'
-    || (rule.want === 'change' && isLatest && worksOnFile(request, { format: documents[0]?.format })));
+    || (rule.want === 'change' && isLatest && worksOnFile(order, { format: documents[0]?.format })));
   let read = sure ? verdict(rule.want, { documents }) : null;
   if (!read && (accepts || view.named || rule.want || view.answers <= STILL_NEAR)) read = await readWithTheChat(rule.want === 'change' && rule.own.length > 0);
   if (!read && rule.lacks === 'colour' && isLatest) return verdict('ask', { question: '¿De qué color lo quieres?', options: ['Rosado', 'Azul', 'Verde', 'Negro'] });
@@ -340,7 +387,7 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   // Only something that is seen can be pink.
   if (!read && rule.want && (isLatest || rule.looks)) read = verdict(rule.want === 'same' ? 'change' : rule.want, { documents });
   ({ documents } = read || view);
-  if (read?.kind !== 'change' || documents.length < 2 || ALL_OF_THEM_RE.test(fold(request))) return read;
+  if (read?.kind !== 'change' || documents.length < 2 || view.all || ALL_OF_THEM_RE.test(fold(request))) return read;
   return verdict('ask', {
     question: '¿Cuál de los archivos cambio?',
     options: [...documents.slice(0, 3).map(({ name, format }) => name || NAMES[format] || 'El archivo'), documents.length === 2 ? 'Los dos' : 'Todos'],
