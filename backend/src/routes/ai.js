@@ -12854,6 +12854,7 @@ router.post(
         const files = [...pictures, ...documents];
         return {
           files,
+          partial: ready.length < jobs.length,
           tokens: 1000 * pictures.filter(({ processing }) => !processing).length,
           reply: pictures.length
             ? pictureSet.whatIsMissing({ ready: ready.length, asked, names: jobs.filter((job) => !job.file).map(titleOf) }) || pictures[0].url

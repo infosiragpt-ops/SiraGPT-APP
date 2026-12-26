@@ -315,8 +315,16 @@ test('the card says from the start when it began and how long the last ones like
   await ended(body.taskId);
   assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [3]);
 
-  // One that fails or is stopped teaches nothing.
+  // One that fails, is stopped or comes out in part teaches nothing.
   learned.mock.resetCalls();
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const half = await launch('image', { imageCount: 2 }, 'dos logos de una cafetería');
+  await until(() => provider.each.length === 2, 'both at work');
+  provider.each[0]();
+  provider.fail();
+  await ended(half.body.taskId);
+  assert.equal(JSON.parse(reply().files).length, 1);
   provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
   const failing = await launch('speech');
   await until(() => provider.fail, 'the engine at work');

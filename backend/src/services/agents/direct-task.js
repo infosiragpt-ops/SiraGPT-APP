@@ -198,8 +198,8 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }
       ...(made.artifact ? [{ type: 'file_artifact', artifact: made.artifact }] : []),
       { type: 'done', stoppedReason: 'finalized' },
     ], made);
-    // What was cut short says nothing of what a whole one takes.
-    if (spec.wait && made !== kept) waitTimes.measured([spec.kind, ...spec.wait.names], Date.now() - startedAt, spec.wait.units);
+    // What was cut short, or came out in part, says nothing of what a whole one takes.
+    if (spec.wait && made !== kept && !made.partial) waitTimes.measured([spec.kind, ...spec.wait.names], Date.now() - startedAt, spec.wait.units);
     if (content !== null) return spec.settle?.(made, content);
     if (made.artifact) return undefined;
     failure = interruption('E_MESSAGE_PERSISTENCE');
