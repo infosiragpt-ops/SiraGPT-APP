@@ -4278,8 +4278,17 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   (el último, el nombrado, «la primera», «la otra», la versión anterior) y el pedido COMPLETO. Lo que las palabras
   dejan en duda lo lee el modelo elegido con una pregunta corta (`ai/short-answer`). Si falta algo o hay dos archivos
   posibles, se pregunta con opciones, y la respuesta («rosado», «2») completa la orden. «otra vez» tras un fallo
-  repite el pedido; «sí» tras «¿la hago en rosado?» lo hace. «pásalo a word», «haz un resumen en pdf» o «crea la ppt»
+  repite el pedido, igual que «dale» o «¿y la ppt?»; «sí» tras «¿la hago en rosado?» lo hace. «pásalo a word», «haz un resumen en pdf» o «crea la ppt»
   hacen el archivo con lo último que hay, completo (`from`, `answerId`: esa respuesta, nunca el «de nada» de después).
+- **Como se habla y se dicta**: «o sea», «digamos», «se supone que» no cuentan (`SPOKEN`), salvo como tema («una ppt de la
+  falta de agua»). Lo que se niega no se pide («no me des otra, solo cambia el color», `isRefused`), y «es para una
+  exposición, hazla más corta» dice para qué es, no pide otra.
+- **Hablar de un archivo no es pedirlo** (`isAsked`): «no puedo abrir un pdf», «te mando un word», «estoy haciendo una ppt»,
+  «¿qué es un pdf?» o «¿puedes generar archivos word?» van al chat, sin «¿Sobre qué tema lo hago?». Tampoco tocan la
+  presentación que hay «hazme una página web», «arregla mi código», «corrige este texto: …», «la ppt le gustó a mi jefe».
+- **Varios archivos** (`placeOf`): «la primera», «la otra», «la segunda no, la primera», «las dos» y «agrega una lámina» (es de
+  la presentación aunque el Word sea lo último); no «la primera lámina» ni «la segunda» tras dos fotos o tres ideas. El motor
+  recibe el pedido con el archivo en ese lugar («la presentación ponla en azul») y «las dos en rosado» recolorea cada una.
 - **Las tres entradas leen igual**: `/api/ai/generate`, `/api/doc/generate` y las tareas de la nube; el motor recibe
   `documentTurn` (archivo exacto y pedido completo). `same` entrega el archivo guardado sin modelo. Si el motor falla en
   un cambio, el chat sigue con sus otras herramientas; un documento nuevo que no se pudo hacer termina en su aviso.

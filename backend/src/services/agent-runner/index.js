@@ -1765,7 +1765,11 @@ async function runAgentRunner({
     // user's actual topic — a "crea una ppt + color" stub with filler bullets
     // is exactly the quality failure Phase 1 removes.
     const color = inferColorFromText(task);
-    const pptxUpload = names.find((n) => /\.pptx$/i.test(n));
+    const decks = names.filter((n) => /\.pptx$/i.test(n));
+    const [pptxUpload] = decks;
+    // «las dos en rosado»: each of them. With a Word among them, the loop does it.
+    const asked = conversationContext?.asks === 'change' ? conversationContext.documents || [] : [];
+    const recoloured = asked.length > 1 ? decks : decks.slice(0, 1);
     let fastPathUsed = false;
     let fastPathTool = color ? 'set_slide_background' : 'execute_python';
     // Slides a color request names («solo en la 2», «la última»): null = the
@@ -1779,14 +1783,18 @@ async function runAgentRunner({
     // color locked instead of repainting backgrounds over every text run.
     // Never on a deck built from the user's template (its format is theirs)
     // and never when the request names specific slides.
-    const siraDeck = pptxUpload && !isCreateRequest && !templateFill ? await isSiraDesignedDeck(sandbox, `uploads/${pptxUpload}`) : false;
+    let siraDeck = Boolean(pptxUpload) && !isCreateRequest && !templateFill && asked.every(({ format }) => format === 'pptx');
+    for (const name of recoloured) siraDeck = siraDeck && await isSiraDesignedDeck(sandbox, `uploads/${name}`);
     // «en rosado y agrega una lámina de costos» is more than a colour.
     const onlyLooks = readDocumentRequest(task).looks;
     if (color && pptxUpload && siraDeck && !isCreateRequest && !designUpgrade && !templateFill && !slideScope && onlyLooks && isDeckColorRestyleRequest(task)) {
-      const restyled = await restyleSiraDeckWithColor({
-        sandbox: toolSandbox, executors, source: `uploads/${pptxUpload}`, colorHex: color, onEvent,
-      });
-      if (restyled.ok) {
+      let restyled = true;
+      for (const name of recoloured) {
+        restyled = restyled && (await restyleSiraDeckWithColor({
+          sandbox: toolSandbox, executors, source: `uploads/${name}`, colorHex: color, onEvent,
+        })).ok;
+      }
+      if (restyled) {
         fastPathUsed = true;
         fastPathTool = 'execute_python';
       }
@@ -1796,7 +1804,7 @@ async function runAgentRunner({
     // «pon el fondo azul SOLO en la 2»: one named slide takes the fast path
     // scoped to it; several slides or «la última» go to the loop (office_edit
     // set_slide_background{slides}) — never a whole-deck repaint.
-    if (!fastPathUsed && color && pptxUpload && !isCreateRequest && !designUpgrade && !templateFill && !scopeBlocksFastPath && isSlideBackgroundColorRequest(task)) {
+    if (!fastPathUsed && asked.length < 2 && color && pptxUpload && !isCreateRequest && !designUpgrade && !templateFill && !scopeBlocksFastPath && isSlideBackgroundColorRequest(task)) {
       onEvent({ type: 'tool_call', tool: 'set_slide_background', label: 'Ejecutando código', preview: scopedOne ? `${color} · lámina ${scopedOne}` : color });
       const painted = await executors.set_slide_background({ path: `uploads/${pptxUpload}`, color: `#${color}`, ...(scopedOne ? { slide_number: scopedOne } : {}) });
       onEvent({
@@ -1809,6 +1817,7 @@ async function runAgentRunner({
       fastPathUsed = !String(painted).startsWith('ERROR:');
     } else if (
       !fastPathUsed
+      && asked.length < 2
       && pptxUpload
       && !designUpgrade
       && !templateFill

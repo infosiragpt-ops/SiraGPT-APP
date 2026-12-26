@@ -87,6 +87,11 @@ test('«otra vez» or «en rosado» after a file that could not be made is that 
   assert.equal((await failed.read('otra vez')).request, 'dame una PPT de la gestión administrativa');
   assert.equal((await failed.read('en rosado')).request, 'dame una PPT de la gestión administrativa. en rosado');
   assert.equal(await failed.read('no'), null);
+  assert.equal(await failed.read('dale'), null);
+  for (const prompt of ['no quiero la ppt', 'ya no la necesito', 'cancela la ppt', '¿por qué no se pudo hacer la ppt?', '¿qué es una ppt?']) assert.equal(await failed.read(prompt), null, prompt);
+  for (const prompt of ['¿y la ppt?', 'sigo esperando la ppt', 'no me diste la presentación', '¿qué pasó con la ppt?']) assert.equal((await failed.read(prompt)).request, 'dame una PPT de la gestión administrativa', prompt);
+  const invited = chat([person('dame una PPT de la gestión administrativa'), app('No pude generar la presentación. Inténtalo de nuevo.')]);
+  for (const prompt of ['dale', 'hazlo', 'sí, por favor']) assert.equal((await invited.read(prompt)).request, 'dame una PPT de la gestión administrativa', prompt);
   const change = chat([...MADE, person('cámbialo a color rosado'), app('No pude cambiarla.')]);
   assert.equal(await change.says('inténtalo de nuevo'), 'change Gestion_administrativa.pptx');
 });
@@ -109,6 +114,15 @@ test('with several documents it is the one that is named, and otherwise the pers
   assert.equal(await talk.says('la de gestión en azul'), 'change Gestion_administrativa.pptx');
   assert.equal(await talk.says('la primera ppt en azul'), 'change Gestion_administrativa.pptx');
   assert.equal(await talk.says('la otra presentación en azul'), 'change Gestion_administrativa.pptx');
+  // By its place, by its name in the middle of a sentence, or all of them.
+  for (const prompt of ['la primera ponla en rosado', 'pon la primera en rosado', 'a la primera cámbiale el color a rosado', 'en la primera agrega una lámina de costos', 'quiero que la primera tenga más imágenes', 'la segunda no, la primera en rosado',
+    'la otra en azul', 'la anterior en rosado', 'la presentación de gestión hazla más corta']) assert.equal(await talk.says(prompt), 'change Gestion_administrativa.pptx', prompt);
+  // Whoever makes it would read the first slide.
+  assert.equal((await talk.read('la primera ponla en rosado')).request, 'la presentación ponla en rosado');
+  assert.equal((await talk.read('cambia las dos a rosado')).request, 'cambia las presentaciones a rosado');
+  assert.equal(await talk.says('¿de qué trata la primera?'), 'words Gestion_administrativa.pptx');
+  for (const prompt of ['las dos en rosado', 'las 2 en rosado', 'traduce las dos al inglés', 'todas las presentaciones en rosado', 'ambas a color rosado', 'junta las dos presentaciones en una sola']) assert.equal(await talk.says(prompt), 'change Marketing_digital.pptx Gestion_administrativa.pptx', prompt);
+  for (const prompt of ['las dos primeras diapositivas en rosado', 'la primera diapositiva en rosado', 'todas las letras en rosado']) assert.equal(await talk.says(prompt), 'change Marketing_digital.pptx', prompt);
   assert.equal(await chat(two, { says: 'CHANGE [2] agrega conclusiones' }).says('a la de administración le faltan conclusiones'), 'change Gestion_administrativa.pptx');
 
   const both = chat([person('dame la gestión en word y en ppt'), app('Listo.', [file('ccc333ccc333', 'Gestion.docx'), file('ddd444ddd444', 'Gestion.pptx')])]);
@@ -116,6 +130,10 @@ test('with several documents it is the one that is named, and otherwise the pers
   assert.deepEqual([which.kind, which.options], ['ask', ['Gestion.docx', 'Gestion.pptx', 'Los dos']]);
   assert.equal(await both.says('la ppt en rosado'), 'change Gestion.pptx');
   assert.equal(await both.says('ponlos en rosado'), 'change Gestion.docx Gestion.pptx');
+  // A slide is of the presentation, also when the Word came last.
+  const later = chat([...MADE, person('ahora en word'), app('Listo.', [file('ccc333ccc333', 'Gestion_administrativa.docx')])]);
+  assert.equal(await later.says('agrega una diapositiva de costos'), 'change Gestion_administrativa.pptx');
+  assert.equal(await later.says('ponle un índice'), 'change Gestion_administrativa.docx');
   const withPdf = chat([person('dame la gestión en word y pdf'), app('Listo.', [file('ccc333ccc333', 'Gestion.docx'), file('eee555eee555', 'Gestion.pdf')])]);
   assert.equal(await withPdf.says('cámbialo a color rosado'), 'change Gestion.docx');
 });
@@ -132,9 +150,16 @@ test('something else in between is what a short message is about, unless the doc
   const picture = [...MADE, person('dibuja un gato'), app('/uploads/images/gato.png', [{ type: 'image', url: '/uploads/images/gato.png', fileId: 'f1' }])];
   assert.equal(await chat(picture).read('ponla en azul'), null);
   assert.equal(await chat(picture).says('la ppt en azul'), 'change Gestion_administrativa.pptx');
+  // «la segunda», after two pictures or three ideas, is one of those.
+  const twoDecks = [...MADE, person('ahora una de marketing'), app('Listo.', [file('bbb222bbb222', 'Marketing.pptx')])];
+  const image = (id) => ({ type: 'image', url: `/uploads/images/${id}.png`, fileId: id });
+  assert.equal(await chat([...twoDecks, person('dibuja dos gatos'), app('Aquí están.', [image('g1'), image('g2')])]).read('la segunda en azul'), null);
+  assert.equal(await chat([...twoDecks, person('dame tres títulos'), app('1. Crecer. 2. Vender. 3. Innovar.')]).read('la segunda hazla más corta'), null);
   const talked = [...MADE, person('¿qué es un organigrama?'), app('Es la representación gráfica de una organización.')];
   assert.equal(await chat(talked).read('hazlo más corto'), null);
   assert.equal(await chat(talked, { says: 'ANSWER' }).says('hazlo más corto'), 'words');
+  assert.equal(await chat(talked).read('explícame más'), null);
+  assert.equal(await chat(talked).says('agrégale una lámina sobre organigramas'), 'change Gestion_administrativa.pptx');
   // Only something that is seen can be pink.
   assert.equal(await chat(talked).says('cámbialo a color rosado'), 'change Gestion_administrativa.pptx');
 });
@@ -202,6 +227,20 @@ test('an answer made again, or a message that was edited, is read with what came
 
 test('nobody reads the chat of another person', async () => {
   assert.equal(await chat(MADE).read('cámbialo a color rosado', { userId: 'someone' }), null);
+});
+
+test('a question about files is no order, in a new chat or after a talk', async () => {
+  const talked = [person('explícame la fotosíntesis'), app(`La fotosíntesis es el proceso por el que las plantas convierten la luz en energía química. ${'Usan agua y dióxido de carbono. '.repeat(5)}`)];
+  for (const rows of [[], talked]) {
+    for (const prompt of ['¿qué es un pdf?', 'qué es una ppt', '¿cómo hago una ppt?', 'para qué sirve un excel', 'cuántas diapositivas debe tener una ppt', 'dame consejos para una ppt', '¿cómo convierto un word a pdf?',
+      'no puedo abrir un pdf', 'te voy a mandar un pdf', 'sirve un pdf para el trámite']) {
+      const talk = chat(rows);
+      assert.equal(await talk.read(prompt), null, prompt);
+      assert.equal(talk.asked.length, 0, prompt);
+    }
+  }
+  const [topic] = [await chat([]).read('dame una ppt')];
+  assert.deepEqual([topic.kind, topic.question], ['ask', '¿Sobre qué tema lo hago?']);
 });
 
 test('what the model says is taken only when it says one of the words', () => {

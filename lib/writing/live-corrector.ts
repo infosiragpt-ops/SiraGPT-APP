@@ -26,6 +26,8 @@ export class LiveCorrector {
   /** A keyboard is still putting a word together (Android, Japanese): its text is not ours yet. */
   private composing = false
   private last: { changes: Applied[]; value: string; caret: number } | null = null
+  /** The words finished before the page had a moment, each with the text up to it. */
+  private waiting: { upTo: string }[] = []
   /** Words that this person writes so; and the ones they brought back in this message. */
   private kept: Set<string> | null = null
   private readonly here = new Set<string>()
@@ -74,9 +76,12 @@ export class LiveCorrector {
     if (!this.engine || !this.settings.enabled || grown !== 1 || caret !== box.selectionEnd) return
     if (!BOUNDARY.test(value[caret - 1] ?? "") || !/\p{L}/u.test(value[caret - 2] ?? "")) return
     // Once the page has taken the key; the person may have gone on writing after it.
-    const written = value.slice(0, caret)
+    const word = { upTo: value.slice(0, caret) }
+    this.waiting.push(word)
     setTimeout(() => {
-      if (!this.composing && box.selectionStart >= caret && box.selectionStart === box.selectionEnd && box.value.startsWith(written)) this.apply(box, this.review(value, caret), caret)
+      this.waiting = this.waiting.filter((one) => one !== word)
+      const end = word.upTo.length
+      if (!this.composing && box.selectionStart >= end && box.selectionStart === box.selectionEnd && box.value.startsWith(word.upTo)) this.apply(box, this.review(word.upTo + value.slice(caret), end), end)
     }, 0)
   }
 
@@ -122,6 +127,7 @@ export class LiveCorrector {
 
   private apply(box: HTMLTextAreaElement, found: Correction[], reviewed: number) {
     if (!found.length) return
+    const before = box.value
     let moved = 0
     const changes = found.map(({ start, end, from, to }) => {
       const change = { start: start + moved, from, to }
@@ -129,6 +135,8 @@ export class LiveCorrector {
       return change
     })
     for (const { start, end, to } of [...found].reverse()) this.replace(box, start, end, to)
+    // The next words are looked for in the text as it is now.
+    for (const word of this.waiting) if (word.upTo.length >= reviewed && before.startsWith(word.upTo)) word.upTo = box.value.slice(0, word.upTo.length + moved)
     this.last = { changes, value: box.value, caret: reviewed + moved }
     const { from, to } = found[found.length - 1]
     this.show({ from, to })
