@@ -4325,7 +4325,13 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   «más corto», «dame los artículos en APA»). Sale sola a otra empresa: nunca con datos privados. Si el modelo no dice, valen
   las palabras. «5 más» salta los artículos que ya se dieron (`given`). En la página (`academic-search-intent.ts`), el
   pedido que dice su tema se busca al instante; «mi tesis» es el trabajo de la persona, no una búsqueda; y un texto largo o
-  con enlaces va al chat. Los años se leen como se escriben («de 2020 a 2025») y «clima laboral» no es el cambio climático.
+  con enlaces va al chat. Los años se leen como se escriben («de 2020 a 2025») y «clima laboral» no es el cambio climático;
+  los del tema («la pandemia 2020-2021, publicados desde 2023») se quedan en él.
+- **Junto con palabras** (`changeWithWords`): «lee la presentación y cambia el fondo», «dime qué errores tiene y corrígelos»
+  cambian el archivo; «dime si el fondo cambia» no ordena nada. «revisa si hay errores» y «¿está bien?» son sobre el archivo.
+- **El atajo del color** (`recolours`) es solo para otro color y nada más: con teoría, animaciones, otro formato o dos
+  colores, el motor hace el pedido completo. El color es el nuevo («cambia el rosado por azul», `coloursAsked`), y
+  «gracias, ahora agrega costos» no añade una lámina de «Gracias».
 - **Como se habla y se dicta**: «o sea», «digamos», «se supone que» no cuentan (`SPOKEN`), salvo como tema («una ppt de la
   falta de agua»). Lo que se niega no se pide («no me des otra, solo cambia el color», `isRefused`), y «es para una
   exposición, hazla más corta» dice para qué es, no pide otra.

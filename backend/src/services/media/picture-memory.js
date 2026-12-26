@@ -86,6 +86,20 @@ async function readPictures(prisma, { userId, chatId, everywhere, words, days, n
   });
 }
 
+/**
+ * Each picture once, as it came to be. A logo that an answer showed again
+ * (asFiles) is still the one the person sent, with what they said of it then.
+ */
+function asTheyCame(pictures) {
+  const all = new Map();
+  for (const picture of pictures) {
+    const known = all.get(picture.id);
+    const [first, later] = !known || picture.when < known.when ? [picture, known] : [known, picture];
+    all.set(picture.id, { ...first, inTime: first.inTime || Boolean(later?.inTime), spokenOf: first.spokenOf || Boolean(later?.spokenOf) });
+  }
+  return [...all.values()];
+}
+
 const says = (text, word) => new RegExp(`(?:^|[^a-z0-9ñ])${word.slice(0, Math.max(4, word.length - 2))}`).test(text);
 /** How well what was said of a picture fits what the message says. */
 function points(picture, words) {
@@ -96,8 +110,8 @@ const bestFirst = (a, b) => (b.points + (b.inTime ? 4 : 0)) - (a.points + (a.inT
 
 async function candidates(prisma, { userId, chatId, recalled, everywhere, exclude, now, search }) {
   const { from, words, days, thing, sure } = recalled;
-  const seen = new Set(exclude.map(String));
-  const all = (await readPictures(prisma, { userId, chatId, everywhere, words, days, now, search })).filter(({ id }) => !seen.has(id) && seen.add(id));
+  const left = new Set(exclude.map(String));
+  const all = asTheyCame(await readPictures(prisma, { userId, chatId, everywhere, words, days, now, search })).filter(({ id }) => !left.has(id));
   const named = from ? all.filter(({ drawn }) => drawn === (from === 'ASSISTANT')) : all;
   const likely = (named.length ? named : all).map((picture) => ({ ...picture, points: points(picture, words) + (picture.spokenOf ? 2 : 0) })).sort(bestFirst).slice(0, MOST_CANDIDATES);
   // What the assistant said of a picture that was sent is often its only description.
@@ -212,7 +226,7 @@ const dayOf = ({ day }) => `${day.getUTCDate()} ${SHORT_MONTHS[day.getUTCMonth()
 
 /** The files that show them in an answer: «12 dic · Tienda». */
 const asFiles = (pictures) => pictures.map((picture) => ({
-  type: 'image', id: picture.id, fileId: picture.id, url: picture.url, name: picture.name || 'imagen', ...(picture.prompt ? { prompt: picture.prompt } : {}),
+  type: 'image', id: picture.id, fileId: picture.id, url: picture.url, name: picture.name || 'imagen', ...(picture.drawn ? {} : { sent: true }), ...(picture.prompt ? { prompt: picture.prompt } : {}),
   width: picture.width, height: picture.height, formatLabel: [dayOf(picture), short(picture.chatTitle, 40)].filter(Boolean).join(' · '),
 }));
 

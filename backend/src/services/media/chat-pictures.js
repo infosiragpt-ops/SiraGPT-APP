@@ -36,20 +36,24 @@ const fileIdOf = (file) => {
 };
 
 function picturesOf(message, files) {
-  const drawn = message.role !== 'USER';
+  const answers = message.role !== 'USER';
   // A drawn picture is known by what was asked for; a sent one, by its name and
-  // by the text read in it when it was uploaded.
-  const pictures = files.filter(isImageEntry).map((file) => ({
-    id: fileIdOf(file),
-    drawn,
-    // «Aries», of the twelve signs that were asked for at once.
-    about: oneLine(drawn ? [file.title, file.prompt].filter(Boolean).join(' · ') : file.name || file.originalName),
-    text: drawn ? '' : oneLine(file.extractedText),
-  }));
-  if (drawn) {
+  // by the text read in it when it was uploaded. An answer can show one that
+  // the person sent (picture-memory.js).
+  const pictures = files.filter(isImageEntry).map((file) => {
+    const drawn = answers && !file.sent;
+    return {
+      id: fileIdOf(file),
+      drawn,
+      // «Aries», of the twelve signs that were asked for at once.
+      about: oneLine(drawn ? [file.title, file.prompt].filter(Boolean).join(' · ') : file.name || file.originalName),
+      text: drawn ? '' : oneLine(file.extractedText),
+    };
+  });
+  if (answers) {
     for (const { id, name, figure } of linkedPictures(message.content)) {
       const about = figure ? oneLine(decoded(name).replace(/\.\w+$/, '').replace(/[-_]+/g, ' ')) : '';
-      pictures.push({ id, drawn, figure, about, text: '' });
+      pictures.push({ id, drawn: true, figure, about, text: '' });
     }
   }
   return pictures.filter(({ id }, index) => id && pictures.findIndex((other) => other.id === id) === index);
