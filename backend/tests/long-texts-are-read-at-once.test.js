@@ -27,6 +27,7 @@ const { parseStacktrace } = require('../src/services/agents/debug-agent');
 const { prepareDocumentTextForProfessionalSynthesis } = require('../src/services/message-attachments');
 const { sanitizeFinalAnswerDiagnostics } = require('../src/services/react-agent');
 const usage = require('../src/services/usage-service');
+const { encoding_for_model } = require('tiktoken');
 
 /** What it gives, and never in more than a moment. */
 async function atOnce(read, most = 1000) {
@@ -167,13 +168,15 @@ test('a change to a Word asked for among thousands of empty lines is read at onc
 
 test('the tokens of a table of empty cells are counted at once', async () => {
   const count = (text) => usage.calculateTextTokens(text, 'gpt-4');
-  assert.equal(count('hola mundo'.repeat(3)), 9);
-  for (const blank of ['\t', ' ', '\n', 'a', '─']) {
-    const [few, many] = [count(blank.repeat(2000)), await atOnce(() => count(blank.repeat(100_000)))];
-    assert.equal(many, few * 50, JSON.stringify(blank));
+  // The same tokens as when they are read in one piece.
+  const encoder = encoding_for_model('gpt-4');
+  const runs = ['\t', ' ', '\n', ' \n', '\t\t\t\n', 'a', 'gestión', 'ACGTTGCA', '─', '=', '😀', '行政管理需要', '\ufffd', '\ufeff'];
+  for (const run of runs) for (const [before, after] of [['', ''], ['Firma:', 'Fecha 12']]) {
+    const text = `${PROSE}${before}${run.repeat(Math.ceil(1700 / run.length))}${after}\n${PROSE}`;
+    assert.equal(count(text), encoder.encode(text).length, JSON.stringify(run));
   }
-  const text = `${PROSE}${'\t'.repeat(40)}\n${PROSE}`;
-  assert.equal(count(`${text}${text}`), count(text) * 2);
+  encoder.free();
+  for (const run of ['\t', ' ', '\n', 'a']) await atOnce(() => count(run.repeat(60_000)));
 });
 
 test('a document, or an answer, with thousands of lines of blanks loses only the blanks', async () => {

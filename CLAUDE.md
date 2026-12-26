@@ -4323,8 +4323,8 @@ Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerl
   (`\s*(?:,\s*)?`). Lo que mira el final de una línea la recibe ya recortada. Dos palabras en orden (`una.*otra`) se
   buscan con `inOrder`. Un tope de letras no es el arreglo: la función o la pregunta más larga dejaría de encontrarse.
   Unos espacios antes de un salto se buscan desde el primero (`(?<!\s)\s+\n`; en la página no, que Safari anterior a 16.4 no lee `(?<!`).
-- **Tokens** (`usage-service.js`): el contador lee por tramos de 200 los espacios, letras o signos seguidos; una tabla de
-  celdas vacías le tomaba diez segundos.
+- **Tokens** (`usage-service.js`): el contador lee por partes los espacios, letras o signos seguidos (una tabla de celdas
+  vacías le tomaba diez segundos). Cada parte termina donde termina un token: el número es el mismo que de una vez.
 - **Documentos** (`backend/src/utils/calm-text.js`): los analizadores buscan en una copia sin huecos de miles de
   espacios, líneas o celdas, y sin palabras sin fin (una imagen dentro del texto). La sangría de un código y las columnas
   de una tabla quedan iguales, porque algunos citan lo que encuentran. Lo que leen el modelo y la persona no cambia. De una palabra sin fin

@@ -8,14 +8,43 @@ const encoders = new Map();
 const MAX_ENCODERS = 2;
 const DEFAULT_TEXT_MODEL = "gpt-3.5-turbo";
 // The encoder reads a run of blanks, letters or signs again for each of its characters:
-// 40,000 empty cells took it ten seconds. In slices, they are counted at once.
-const LONG_RUN = /(\s{200}|\p{L}{200}|[^\s\p{L}\p{N}]{200})/u;
+// 40,000 empty cells took it ten seconds.
+const LONG_RUN = /\s{600}|\p{L}{600}|[^\s\p{L}\p{N}]{600}/u;
+const PART_OF_RUN = 512;
+const NOT_SETTLED_BYTES = 256;
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function releaseEncoder(name) {
     const encoder = encoders.get(name);
     encoders.delete(name);
     // A cleanup error must not mask the encoding error or poison the cache.
     try { encoder.free(); } catch { /* already unusable */ }
+}
+
+/**
+ * The same tokens as `encoder.encode(text)`, with each long run read in parts. A part
+ * ends where a token does: its last ones, that what follows could change, are read again.
+ */
+function countTokens(encoder, text) {
+    let total = 0;
+    let rest = text;
+    for (let at = rest.search(LONG_RUN); at >= 0; at = rest.search(LONG_RUN)) {
+        const part = rest.slice(0, at + PART_OF_RUN);
+        const tokens = encoder.encode(part);
+        let settled = tokens.length;
+        let bytes = 0;
+        let first = 0;
+        // 0x80: the token starts inside a letter.
+        while (bytes < NOT_SETTLED_BYTES || (first & 0xc0) === 0x80) {
+            settled -= 1;
+            const said = encoder.decode_single_token_bytes(tokens[settled]);
+            bytes += said.length;
+            first = said[0];
+        }
+        total += settled;
+        rest = rest.slice(part.length - utf8.decode(encoder.decode(tokens.subarray(settled))).length);
+    }
+    return total + encoder.encode(rest).length;
 }
 
 function countText(text, model) {
@@ -29,7 +58,7 @@ function countText(text, model) {
     }
     encoders.set(name, encoder);
     try {
-        return text.split(LONG_RUN).reduce((total, slice) => total + encoder.encode(slice).length, 0);
+        return countTokens(encoder, text);
     } catch (error) {
         releaseEncoder(name);
         throw error;
