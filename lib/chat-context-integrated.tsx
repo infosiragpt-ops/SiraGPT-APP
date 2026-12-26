@@ -610,9 +610,10 @@ type VideoGenerationOptions = {
   model?: string
   sourceImageUrls?: string[]
   sourceImageFiles?: any[]
-  // Optional cancel signal so the composer can abort the kickoff request,
-  // mirroring the dedicated AbortController image generation already uses.
+  // Stop. The request itself is never cut: what the server started has to be known to be stopped.
   signal?: AbortSignal
+  /** The request is on its way: from here on the message belongs to the chat. */
+  onSent?: () => void
   onOperationStarted?: (operationId: string) => void
   onGenerationSettled?: (status: VideoGenerationTerminalStatus, payload?: any) => void
 }
@@ -3977,7 +3978,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const targetDuration = options?.targetDuration && options.targetDuration > duration
         ? Math.min(300, Math.round(options.targetDuration))
         : undefined
-      const videoResponse = await apiClient.generateVideo({
+      if (options?.signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+      const stopped = new Promise<null>(resolve => options?.signal?.addEventListener('abort', () => resolve(null), { once: true }));
+      const sending = apiClient.generateVideo({
         prompt,
         aspect_ratio: aspectRatio,
         duration,
@@ -3989,7 +3992,18 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         ...(imageUrl && { image_url: imageUrl }),
         ...(imageUrls.length > 0 && { image_urls: imageUrls }),
         model
-      }, { signal: options?.signal });
+      });
+      options?.onSent?.();
+      const videoResponse = await Promise.race([sending, stopped]);
+      if (!videoResponse) {
+        // Stop came first: the video that the server says it started is stopped too.
+        void sending.then(async ({ operationId }) => {
+          await apiClient.cancelVideoGeneration(operationId, activeChat.id)
+            .catch(() => toast.error('No se pudo detener el video. Vuelve a intentarlo.'));
+          if (currentChatRef.current?.id === activeChat.id) await selectChat(activeChat.id);
+        }).catch(error => console.warn('No video was started:', error));
+        throw new DOMException('Stopped', 'AbortError');
+      }
 
       devLog(' Video generation response:', videoResponse);
 
@@ -4003,7 +4017,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (currentChatRef.current?.id === activeChat.id) await selectChat(activeChat.id);
 
     } catch (error) {
-      console.error("❌ Failed to generate video:", error);
+      if (!options?.signal?.aborted) console.error("❌ Failed to generate video:", error);
       throw error;
     } finally {
       setMediaLoading(false);

@@ -12318,6 +12318,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     // Dedicated abort handle (same mechanism as image) so stopActiveGeneration
     // can cancel the kickoff request and return the composer to idle.
     const videoController = new AbortController();
+    let sent = false;
     let pollingStarted = false;
     let operationIdForThisRun: string | null = null;
     let localStateSettled = false;
@@ -12371,6 +12372,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       signal: videoController.signal,
       sourceImageUrls,
       sourceImageFiles: sourceFiles,
+      onSent: () => { sent = true; },
       onOperationStarted: (operationId: string) => {
         pollingStarted = true;
         operationIdForThisRun = operationId;
@@ -12382,16 +12384,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       },
     };
     // Its card is in the chat from Send, as the server will save it.
-    const card = {
-      content: `Creando video: «${prompt}»`,
-      files: JSON.stringify([{
-        type: 'video', status: 'processing', prompt, model: activeVideoModel, modelDisplayName: chosenModel?.displayName,
-        aspect_ratio: videoOptions.aspectRatio, resolution: videoOptions.resolution, duration: clampedClipDuration,
-        generationType: moving ? 'image-to-video' : 'text-to-video',
-      }]),
-    };
-    const withCard = (rows: any[]) => rows.map((row, index) => (
-      index === rows.length - 1 && /^msg-assistant-processing-/.test(String(row.id)) ? { ...row, ...card } : row
+    const withCard = (rows: any[], status: 'processing' | 'cancelled' = 'processing') => rows.map((row, index) => (
+      index === rows.length - 1 && /^msg-assistant-processing-/.test(String(row.id)) ? {
+        ...row,
+        content: `${status === 'cancelled' ? 'Video detenido' : 'Creando video'}: «${prompt}»`,
+        files: JSON.stringify([{
+          type: 'video', status, prompt, model: activeVideoModel, modelDisplayName: chosenModel?.displayName,
+          aspect_ratio: videoOptions.aspectRatio, resolution: videoOptions.resolution, duration: clampedClipDuration,
+          generationType: moving ? 'image-to-video' : 'text-to-video',
+        }]),
+      } : row
     ));
     // The chat of a first message is still the one painted at Send.
     const sentIn = currentChatRef.current;
@@ -12412,9 +12414,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       } else {
         await addVideoMessage(prompt, files, undefined, videoOptions as any)
       }
-      toast.success('Estoy creando el video: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.')
+      if (!videoController.signal.aborted) toast.success('Estoy creando el video: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.')
       return true;
     } catch (error: any) {
+      if (videoController.signal.aborted) {
+        // Stop. What was sent stays in the chat, as stopped; what was not goes back to the composer.
+        if (sent) setCurrentChat(prev => (prev && prev.id === activeChatId ? { ...prev, messages: withCard(prev.messages || [], 'cancelled') } : prev));
+        return sent;
+      }
       console.error('Video generation failed:', error)
       const errorMessage = friendlyGenerateError(error) || 'No se pudo generar el video. Inténtalo de nuevo.';
       const errorData = error?.errorData;

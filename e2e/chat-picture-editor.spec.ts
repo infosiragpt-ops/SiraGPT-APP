@@ -444,7 +444,12 @@ async function openSet(page: Page) {
     asked.push(request)
     Object.assign(drawing, { id: `set-${asked.length}`, status: "running", pictures: [], files: [] })
     const stamp = new Date().toISOString()
-    const metadata = { source: "agent-task", kind: "image", taskId: drawing.id, picture: { aspectRatio: "1:1", imageCount: 1, ...(request.operation === "again" ? { url: `/uploads/images/${request.fileId}.png` } : {}), request } }
+    // Each one that changes is seen under its new version (media/picture-card.js).
+    const changed = (request.eachFileIds ?? []).map((id: string) => ({ aspectRatio: "4:5", sourceUrl: `/uploads/images/${id}.png` }))
+    const metadata = { source: "agent-task", kind: "image", taskId: drawing.id, picture: {
+      aspectRatio: "1:1", imageCount: changed.length || 1, ...(changed.length ? { ...changed[0], formats: changed } : {}),
+      ...(request.operation === "again" ? { url: `/uploads/images/${request.fileId}.png` } : {}), request,
+    } }
     messages.push({ id: `q-${drawing.id}`, role: "USER", chatId: CHAT, content: request.prompt, files: "[]", timestamp: stamp }, { id: `a-${drawing.id}`, role: "ASSISTANT", chatId: CHAT, files: "[]", timestamp: stamp, metadata })
     save()
     return route.fulfill({ status: 202, json: { ok: true, taskId: drawing.id, chatId: CHAT, userMessageId: `q-${drawing.id}`, assistantMessageId: `a-${drawing.id}`, content: messages.at(-1)!.content, metadata } })
@@ -544,12 +549,17 @@ test("a set on the phone: two in a row, and what was foreseen is asked of all of
 })
 
 const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-for (const starts of [true, false]) {
-  test(`a new photo that has to move, first message of a chat: ${starts ? "its video is there from Send" : "it cannot start, and nothing is lost"}`, async ({ page }) => {
+for (const [ends, how] of Object.entries({
+  starts: "its video is there from Send",
+  fails: "it cannot start, and nothing is lost",
+  stopped: "Stop before the server answers stops it there too",
+})) {
+  test(`a new photo that has to move, first message of a chat: ${how}`, async ({ page }) => {
     await fixture(page, "PRO", "workspace-owner", [])
     const chat = { id: "photo-chat", title: "Foto", userId: "workspace-owner" }
     const photo = { id: "photo", fileId: "photo", name: "foto.png", originalName: "foto.png", filename: "foto.png", mimeType: "image/png", type: "image/png", size: 900, url: "/uploads/workspace-owner/foto.png", userId: "workspace-owner" }
-    const saved: object[] = []
+    const saved: any[] = []
+    const stopped: string[] = []
     let answer!: () => void
     const answered = new Promise<void>(done => { answer = done })
     await page.route("**/uploads/**", route => route.fulfill({ contentType: "image/svg+xml", body: drawing("#5b34b0", [900, 1200]) }))
@@ -559,9 +569,14 @@ for (const starts of [true, false]) {
     await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat } }) : route.fallback())
     await page.route("**/api/chats/photo-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
     await page.route("**/api/ai/video-status/**", route => route.fulfill({ json: { operationId: "op", status: "processing" } }))
+    await page.route("**/api/ai/video-cancel/**", route => {
+      stopped.push(new URL(route.request().url()).pathname.split("/").pop()!)
+      saved[1] = { ...saved[1], content: "Video detenido: «anímala»", files: saved[1].files.replace('"processing"', '"cancelled"') }
+      return route.fulfill({ json: { success: true } })
+    })
     await page.route("**/api/ai/generate-video", async route => {
       await answered
-      if (!starts) return route.fulfill({ status: 422, json: { error: "El modelo de video no tomó la foto." } })
+      if (ends === "fails") return route.fulfill({ status: 422, json: { error: "El modelo de video no tomó la foto." } })
       const { prompt, files, aspect_ratio } = route.request().postDataJSON()
       expect({ prompt, files, aspect_ratio }).toEqual({ prompt: "anímala", files: ["photo"], aspect_ratio: "9:16" })
       const timestamp = new Date().toISOString()
@@ -585,8 +600,20 @@ for (const starts of [true, false]) {
     await expect(video).toBeVisible()
     await expect(question).toHaveCount(1)
     await expect(question.locator("img")).toHaveCount(1)
+    if (ends === "stopped") {
+      await composer.locator("button.composer-stop-button").click()
+      await expect(page.getByText("Video detenido", { exact: true })).toBeVisible()
+      await expect(video).toHaveCount(0)
+      await expect(composer.locator("button.composer-stop-button")).toHaveCount(0)
+      await expect(composer.locator("textarea")).toHaveValue("")
+    }
     answer()
-    if (starts) {
+    if (ends === "stopped") {
+      await expect.poll(() => stopped).toEqual(["op"])
+      await expect(page.getByText("Video detenido", { exact: true })).toHaveCount(1)
+      await expect(question).toHaveCount(1)
+      await expect(page.getByText(/Estoy creando el video|Generación de video detenida/)).toHaveCount(1)
+    } else if (ends === "starts") {
       await expect.poll(() => saved.length).toBe(2)
       await expect(page.getByText(/Estoy creando el video/)).toBeVisible()
       await expect(video).toHaveCount(1)
