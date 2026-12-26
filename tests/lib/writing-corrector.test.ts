@@ -196,19 +196,28 @@ describe("the message box", () => {
     area.focus()
     corrector.prepare(area)
     await new Promise((done) => setTimeout(done, 60))
+    const key = (piece: string, inputType = "insertText") => {
+      area.setRangeText(piece, area.selectionStart, area.selectionEnd, "end")
+      area.dispatchEvent(new InputEvent("input", { bubbles: true, inputType }))
+    }
+    const settled = () => new Promise((done) => setTimeout(done, 0))
     const type = async (text: string, inputType = "insertText") => {
       for (const piece of inputType === "insertText" ? text : [text]) {
-        area.setRangeText(piece, area.selectionStart, area.selectionEnd, "end")
-        area.dispatchEvent(new InputEvent("input", { bubbles: true, inputType }))
-        await new Promise((done) => setTimeout(done, 0))
+        key(piece, inputType)
+        await settled()
       }
+    }
+    /** Every key before the page has a moment, as on a slow phone. */
+    const typeAtOnce = async (text: string) => {
+      for (const piece of text) key(piece)
+      await settled()
     }
     const backspace = () => {
       const event = new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward" })
       area.dispatchEvent(event)
       return event.defaultPrevented
     }
-    return { corrector, area, type, backspace }
+    return { corrector, area, type, typeAtOnce, backspace }
   }
 
   it("corrects where the person writes, says it, and Backspace brings the word back for good", async () => {
@@ -224,6 +233,31 @@ describe("the message box", () => {
     await type("y la nuve ")
     expect(area.value).toBe("la kaesa de la nuve y la nuve ")
     expect(JSON.parse(localStorage.getItem("sira:writing:kept")!)).toEqual(["nuve"])
+  })
+
+  it("corrects every word of who writes faster than the page", async () => {
+    const { corrector, area, type, typeAtOnce, backspace } = await box()
+    await typeAtOnce("nesecito un logo para mi cafeteria ")
+    expect(area.value).toBe("necesito un logo para mi cafetería ")
+    expect(area.selectionStart).toBe(area.value.length)
+    expect(corrector.current()).toEqual({ from: "cafeteria", to: "cafetería" })
+    expect(backspace()).toBe(true)
+    expect(area.value).toBe("necesito un logo para mi cafeteria ")
+    // The text grows and shrinks with each correction, and the person goes on.
+    await typeAtOnce("porfabor en la nuve y cuabdo pue")
+    await type("das")
+    expect(area.value).toBe("necesito un logo para mi cafeteria por favor en la nube y cuando puedas")
+    // A word that was deleted in the meantime is not looked for.
+    area.value = ""
+    area.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }))
+    for (const piece of "la nuve ") {
+      area.setRangeText(piece, area.selectionStart, area.selectionEnd, "end")
+      area.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }))
+    }
+    area.setRangeText("", 3, 8, "end")
+    area.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }))
+    await type("mesa ")
+    expect(area.value).toBe("la mesa ")
   })
 
   it("waits for a keyboard that is still putting the word together", async () => {
