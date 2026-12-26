@@ -3358,7 +3358,8 @@ hay que hacerle caso». Todo está en `backend/src/services/media/picture-colors
   `COLOURS ONLY …` / `COLOURS NOT …`. El resultado se mide y quien lo revisa sabe qué color sobra: se pinta una vez
   más. La piel, la comida o una planta conservan los suyos. Sin nadie que lo vea solo cuenta un color prohibido y evidente.
 - **Exactos**: un color dado por su código («#E4002B») sale con ese código. `inExactColours` mueve el que quedó parecido
-  (`workers/exact-colours.worker.js`, en su propio hilo) solo en un diseño plano; una fotografía conserva su luz.
+  (`workers/exact-colours.worker.js`, en su propio hilo) solo en un diseño plano; una fotografía conserva su luz. Un código
+  descartado («sin #E4002B», «evita…», «en vez de…») nunca es la meta, y dos códigos parecidos siguen siendo dos colores.
 - Tests: `backend/tests/picture-colors.test.js`, casos en `image-generation-workflow`, `chat-picture-tools`,
   `picture-{instruction,prompt,review}`, `chat-earlier-picture-http` y `tests/components/message-markdown-render.test.tsx`.
 

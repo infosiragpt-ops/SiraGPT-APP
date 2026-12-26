@@ -85,6 +85,30 @@ test('a colour that was given by its code is that one, and what is far from it s
   assert.deepEqual([(await at(clear, 5, 5))[3], (await at(clear, 400, 250)).slice(0, 3)], [0, [228, 0, 43]], 'without a background it goes on without one');
 });
 
+test('a code that is ruled out is never the goal, however it is said', async () => {
+  const painted = await LOGO('#ffffff', '#D6202F');
+  const goes = async (words, options) => (await inExactColours(painted, words, options)) !== null;
+  for (const words of [
+    'a flat red logo, but do not use #E4002B', 'un logo rojo, sin el #E4002B', 'logo rojo. No uses #14234B ni #E4002B', 'no uses #14234B, #E4002B',
+    'evita el rojo #E4002B', 'a red logo, avoiding #E4002B', 'usa #C81E2D en vez de #E4002B y listo', 'any red instead of #E4002B',
+  ]) {
+    const exact = await inExactColours(painted, words);
+    assert.notDeepEqual(exact && (await at(exact, 400, 250)).slice(0, 3), [228, 0, 43], words);
+  }
+  // The writer says it in a line of its own.
+  assert.equal(await goes('the circle in a clean red #E4002B', { not: [{ family: 'red', hex: '#E4002B' }] }), false);
+  for (const words of ['no uses #14234B, usa #E4002B', 'sin sombras, el círculo en #E4002B', 'the text must not be #E4002B. The circle is #E4002B']) assert.equal(await goes(words), true, words);
+});
+
+test('two codes that are alike stay two colours', async () => {
+  const both = (one, other) => svg(`<rect width="800" height="600" fill="${one}"/><rect width="160" height="600" fill="${other}"/>`);
+  const words = 'the wall in #D6202F, the door in #E4002B';
+  assert.equal(await inExactColours(await both('#D6202F', '#E4002B'), words), null, 'they are right already');
+  // One is right and holds what is its own while the other moves.
+  const exact = await inExactColours(await both('#D6202F', '#E80A38'), words);
+  assert.deepEqual([(await at(exact, 600, 300)).slice(0, 3), (await at(exact, 60, 300)).slice(0, 3)], [[214, 32, 47], [228, 0, 43]]);
+});
+
 test('a photograph keeps its light, and without a code nothing is touched', async () => {
   assert.equal(await inExactColours(await PHOTO(), 'a red dress, #C8323F'), null);
   assert.equal(await inExactColours(await LOGO(), 'a red circle'), null);

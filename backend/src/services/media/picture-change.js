@@ -82,7 +82,7 @@ async function paintChange({
     const view = one(words);
     if (canvas?.operation === 'reframe') return paintSides({ canvas, shapeFor, paint: view, mayRepeat, signal });
     if (changes) return editExactly({ picture: canvas.imageBuffer, part: changes, mask: canvas.maskBuffer, trust: again, mayRepeat: !again && timeLeft() > ENOUGH_FOR_TWO, shapeFor, paint: view, signal });
-    return withExactColours(await view(canvas || {}), prompt, { signal });
+    return withExactColours(await view(canvas || {}), prompt, { not: change?.colours?.not, signal });
   };
   try {
     const result = await attempt(prompt);
