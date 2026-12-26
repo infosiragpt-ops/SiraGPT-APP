@@ -14,7 +14,7 @@ const { createRequire } = require('node:module');
 const { EventEmitter } = require('node:events');
 const sharp = require('sharp');
 const { resolveImageOperation } = require('../src/services/media/image-input-selection');
-const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
+const { prepareEditCanvas, finishEditCanvas, paintSides } = require('../src/services/media/image-edit-canvas');
 const { paintedShape, mostPictures } = require('../src/services/media/image-engine');
 const pictureFormats = require('../src/services/media/picture-format');
 const { pictureFrame } = require('../src/services/media/picture-card');
@@ -116,7 +116,7 @@ async function harness({ source = true, picture = null, painted = null, catalog 
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt,
     modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
-    checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas,
+    checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas, paintSides,
     ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: ({ name }) => /^grok-/.test(name),
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
     VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
@@ -1069,6 +1069,44 @@ test('in the picture that is delivered, only what was asked for is new', async (
   assert.ok(near(whole.after.at(800, 90), [38, 161, 55], 12));
 });
 
+test('a zone that the person marks changes alone, and meets the rest without a line', async () => {
+  const { photo, withHat, repainted, pixels, near, same } = require('./helpers/repainted-picture');
+  const before = await pixels(await photo);
+  const { request, calls } = await harness({ picture: await photo, painted: async () => repainted(await withHat) });
+  const res = await request({ operation: 'edit', prompt: 'ponle un gorro azul aquí', selection: { kind: 'box', x: 36, y: 4, width: 30, height: 40 } });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 1);
+  assert.ok(calls.edit[0].maskBuffer, 'the model receives the zone');
+  const after = await pixels(calls.saves[0].buffer);
+  assert.ok(near(after.at(450, 150), [31, 95, 208], 14), `the hat: ${after.at(450, 150)}`);
+  // Outside of the zone, every pixel is the one of the person.
+  for (const [x, y] of [[332, 250], [585, 300], [800, 90], [100, 500]]) assert.deepEqual(after.at(x, y), before.at(x, y));
+  assert.ok(same(before, after) > 0.9);
+});
+
+test('a photo in another format keeps the photo, and what is new goes on from it', async () => {
+  const { photo, repainted, pixels, clouds } = require('./helpers/repainted-picture');
+  const person = await sharp(await photo).extract({ left: 90, top: 0, width: 540, height: 560 }).png().toBuffer();
+  const before = await pixels(person);
+  const { request, calls } = await harness({
+    picture: person,
+    painted: async ({ imageBuffer }) => {
+      const { width, height } = await sharp(imageBuffer).metadata();
+      const scene = await sharp(await clouds(3, width, height).png().toBuffer()).composite([{ input: person, left: Math.floor((width - 540) / 2), top: Math.floor((height - 560) / 2) }]).removeAlpha().png().toBuffer();
+      return repainted(scene);
+    },
+  });
+  const res = await request({ operation: 'edit', prompt: 'ponla en horizontal' });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 1);
+  assert.ok(calls.edit[0].maskBuffer, 'it is told what to fill in');
+  const after = await pixels(calls.saves[0].buffer);
+  assert.ok(after.width > after.height, `${after.width} × ${after.height}`);
+  const at = ({ data, width }, x, y) => [...data.subarray(3 * (y * width + x), 3 * (y * width + x) + 3)];
+  const [left, top] = [Math.floor((after.width - 540) / 2), Math.floor((after.height - 560) / 2)];
+  for (const [x, y] of [[270, 280], [120, 200], [400, 420]]) assert.deepEqual(at(after, left + x, top + y), at(before, x, y));
+});
+
 test('a picture arrives with what will be asked of it next', async () => {
   const { reader, asked } = sees('YES\n- «quítale la sombra»\n- hazlas para historia de Instagram');
   const seen = await (await harness({ reader })).request({ operation: 'edit', prompt: 'en 3d', ...chatModel });
@@ -1088,6 +1126,8 @@ test('the marked zone reaches the model that writes and closes the instruction',
   await request({ operation: 'edit', prompt: 'ponle cordones blancos', selection: { kind: 'box', x: 10, y: 20, width: 30, height: 40 }, ...chatModel });
   assert.match(asked.writes[0].user[0].text, /starts at 10 % from the left and 20 % from the top/);
   assert.match(calls.edit[0].prompt, /ONLY inside the selected region at x=10, y=20, width=30, height=40/);
+  await request({ operation: 'edit', prompt: 'que sean blancos', target: 'los cordones', ...chatModel });
+  for (const text of [asked.writes[1].user[0].text, calls.edit[1].prompt]) assert.match(text, /los cordones: que sean blancos/, 'and so does the part that is said apart');
 });
 
 test('without an answer the rules say what a look is made of', async () => {

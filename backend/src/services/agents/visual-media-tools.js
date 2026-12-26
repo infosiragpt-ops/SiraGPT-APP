@@ -628,7 +628,7 @@ const editImage = {
       instruction: { type: 'string', description: 'The transformation to apply, in natural language (e.g. "quita el fondo y déjalo transparente", "make the sky sunset orange").' },
       imageUrl: { type: 'string', description: 'Optional URL of the source image (http(s), data: or an /uploads path from this chat).' },
       fileId: { type: 'string', description: 'Optional id of an uploaded file to edit. Defaults to the image attached to the message or the last image in the chat.' },
-      referenceFileIds: { type: 'array', maxItems: 8, items: { type: 'string' }, description: 'All image reference file IDs (up to 8 including the source). fileId remains the primary target; other images guide the requested style, layout or subjects. Without fileId the canvas is chosen from the pictures and the request (a logo, signature or sticker is material placed on the photo), not from upload order.' },
+      referenceFileIds: { type: 'array', maxItems: 20, items: { type: 'string' }, description: 'All image reference file IDs (up to 20 including the source). fileId remains the primary target; other images guide the requested style, layout or subjects. Without fileId the canvas is chosen from the pictures and the request (a logo, signature or sticker is material placed on the photo), not from upload order.' },
       model: { type: 'string', description: 'Image model id, only when the person names one (e.g. "gpt-image-2.6-sunburst"). Omit it otherwise.' },
       target: { type: 'string', description: 'Optional explicit edit target ("el cielo", "los ojos"). Wins over the spoken target; the rest of the image is preserved.' },
       selection: { type: 'object', description: 'Optional rectangular selection: { x, y, width, height } in 0..100 (fractions 0..1 also accepted). Pixels outside it are protected. Invalid selections return an error.' },
@@ -641,6 +641,7 @@ const editImage = {
   },
   async execute({ instruction, imageUrl, fileId, referenceFileIds, model, target, selection, aspectRatio, quality, count } = {}, ctx = {}) {
     emitEvent(ctx, 'tool_call', { tool: 'edit_image', preview: instruction });
+    const startedAt = Date.now();
 
     try {
       const cleanInstruction = String(instruction || '').trim();
@@ -676,8 +677,10 @@ const editImage = {
       // A history canvas, when the cue finds one, still wins inside the resolver.
       const arrangeByIntent = (!canvasId && !imageUrl) ? String(ctx.userQuery || cleanInstruction) : null;
       const { resolveImageSources, drawnHere } = require('../media/image-source');
-      const sources = await resolveImageSources({ imageUrl, fileId: canvasId, referenceFileIds, primaryFromHistory, arrangeByIntent }, { ...ctx, prisma, artifactDir: ARTIFACT_DIR, anyChat: aboutInView });
-      const [source] = sources;
+      const sources = await resolveImageSources({ imageUrl, fileId: canvasId, referenceFileIds, primaryFromHistory, arrangeByIntent }, {
+        ...ctx, prisma, artifactDir: ARTIFACT_DIR, anyChat: aboutInView, most: require('../media/picture-sheet').MOST_ON_SHEET,
+      });
+      let [source] = sources;
       if (!source) {
         const msg = 'No encontré la imagen que quieres editar. Selecciónala o adjúntala para continuar.';
         emitEvent(ctx, 'tool_output', { tool: 'edit_image', ok: false, preview: msg });
@@ -689,7 +692,7 @@ const editImage = {
       // Scope the provider instruction to the spoken/explicit target and
       // selection so "cambia esto" / "solo los ojos" edits one part and
       // preserves everything else.
-      const shape = await shapeOf(source.buffer);
+      let shape = await shapeOf(source.buffer);
       // The words of the person win: the model may paraphrase them. A canvas that
       // nobody named only counts as an exact size, for a place the rules do not know.
       const exactSize = /^\s*\d{2,5}\s*[x×]\s*\d{2,5}\s*$/i.test(String(aspectRatio || '')) ? aspectRatio : null;
@@ -728,8 +731,8 @@ const editImage = {
       // lends its logo or its subject is material for the new piece.
       const adapts = reshapes && !reframe && isImplicitHistoryContinuation;
       if (adapts) editDirective.prompt = require('../media/image-turn-intent').adaptationPrompt(cleanInstruction, format);
-      const size = sizeOf(format) || shape || undefined;
-      const ratio = size ? pictureFormats.nearestRatio(size) : null;
+      let size = sizeOf(format) || shape || undefined;
+      let ratio = size ? pictureFormats.nearestRatio(size) : null;
 
       const hasCanEditHook = Object.prototype.hasOwnProperty.call(engine, 'canEditImage')
         && typeof engine.canEditImage === 'function';
@@ -739,6 +742,8 @@ const editImage = {
 
       let ragEditMeta = null;
       let canvas = null;
+      let ask = null;
+      let change = null;
       const { prepareEditCanvas, finishEditCanvas } = require('../media/image-edit-canvas');
       const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground } = require('../media/image-cutout');
       const bgRequest = backgroundIntent(cleanInstruction);
@@ -787,8 +792,31 @@ const editImage = {
 
       // The words and the canvas are prepared once, whichever model edits.
       let prepared = false;
+      const pictureChange = require('../media/picture-change');
+      const timeLeft = () => startedAt + PICTURE_TIMEOUT_MS - 20_000 - Date.now();
+      const asked = imageDirective.askedOf(cleanInstruction, target);
       const prepare = async () => {
         prepared = true;
+        ask = reframe ? null : await Promise.resolve(ctx.pictureReader?.()).catch(() => null);
+        change = ask && await pictureChange.readChange({
+          ask, request: asked, sources, sentIds: ctx.fileIds,
+          sure: sources.length < 2 || Boolean(selection) || sources.canvasOrigin === 'history',
+          zone: selection && Number.isFinite(selection.width) ? selection : null,
+          canvas: reshapes ? pictureFormats.canvasName(format) : null, cutOut: background === 'transparent',
+          note: ctx.userQuery && ctx.userQuery !== cleanInstruction ? `It is one of the things that this message asks for: «${String(ctx.userQuery).slice(0, 1500)}».` : '',
+        }).catch(() => null);
+        if (change) {
+          if (change.source) source = change.source;
+          shape = sizeOf(change.canvas) || await shapeOf(source.buffer);
+          size = sizeOf(format) || shape || undefined;
+          ratio = size ? pictureFormats.nearestRatio(size) : null;
+          editDirective.prompt = [
+            change.instruction,
+            `What was asked for${change.given ? ', which may count the pictures in another order' : ''}: «${asked}».`,
+            background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
+            imageDirective.zoneClause({ selection: imageDirective.normalizeImageSelection(selection).selection, language: 'en' }).trim(),
+          ].filter(Boolean).join('\n\n');
+        }
         if (!reframe) {
           const { directImageEditPrompt } = require('../media/image-rag-director');
           const ragEdit = await directImageEditPrompt({
@@ -805,31 +833,47 @@ const editImage = {
             fileIds: ctx.fileIds,
             fileMetadata: ctx.fileMetadata,
             ragHits: ctx.ragHits,
+            complete: Boolean(change),
           });
           if (ragEdit.prompt) editDirective.prompt = ragEdit.prompt;
           ragEditMeta = ragEdit;
         }
-        canvas = (reframe || selection) ? await prepareEditCanvas({
+        canvas = (reframe || selection || change?.source) ? await prepareEditCanvas({
           imageBuffer: source.buffer, operation: reframe ? 'reframe' : 'edit',
           aspectRatio: format ? pictureFormats.wholeRatio(format) : ratio, selection,
         }) : null;
       };
       const edit = async (imageModel, pinned) => {
         if (!prepared) await prepare();
+        const route = { model: imageModel, provider: ctx.imageProvider || undefined, pinned };
+        const material = await pictureChange.materialOf(change, sources, engine.mostPictures?.(route) || 8);
+        const prompt = [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n');
+        if (canvas?.maskBuffer || change) {
+          const paintOne = () => pictureChange.paintChange({
+            canvas, change, ask, request: asked, prompt, material,
+            keepsShape: !reshapes, cutOut: Boolean(background), signal: ctx.callSignal || ctx.signal,
+            shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view,
+            timeLeft,
+            paint: ({ canvas: view, ...spec }) => engine.editImage({
+              ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || undefined, timeoutMs: Math.max(10_000, Math.min(120_000, timeLeft())),
+              canvas: view || (reframe ? { width: canvas.width, height: canvas.height } : size), aspectRatio: view ? pictureFormats.nearestRatio(view) : ratio, signal: ctx.callSignal || ctx.signal,
+            }),
+          });
+          const results = await Promise.all(Array.from({ length: Math.min(5, Math.max(1, count || 1)) }, paintOne));
+          const painted = results.filter((result) => result.ok && result.images?.length);
+          return painted.length ? { ...painted[0], images: painted.map(({ images, exact }) => ({ ...images[0], exact })) } : results[0];
+        }
         return engine.editImage({
-          prompt: [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
-          imageBuffer: canvas?.imageBuffer || source.buffer,
-          mimeType: canvas?.mimeType || source.mimeType,
-          referenceImages: sources.slice(1).map((image) => ({ buffer: image.buffer, mimeType: image.mimeType })),
-          maskBuffer: canvas?.maskBuffer,
-          model: imageModel,
-          provider: ctx.imageProvider || undefined,
+          prompt: [prompt, material.note].filter(Boolean).join('\n\n'),
+          imageBuffer: source.buffer,
+          mimeType: source.mimeType,
+          referenceImages: material.images,
+          ...route,
           quality: ctx.imageQuality || quality || undefined,
           background,
           n: count || 1,
-          pinned,
           aspectRatio: ratio,
-          canvas: format || !canvas ? size : { width: canvas.width, height: canvas.height },
+          canvas: size,
           signal: ctx.callSignal || ctx.signal,
         });
       };
@@ -860,7 +904,7 @@ const editImage = {
       for (const image of result.images) {
         const raw = Buffer.from(image.b64, 'base64');
         // Without a new format, an edit keeps the canvas of its picture.
-        const buffer = canvas ? await finishEditCanvas(raw, canvas)
+        const buffer = image.exact ? raw : canvas && (canvas.maskBuffer || !format) ? await finishEditCanvas(raw, canvas, { signal: ctx.callSignal || ctx.signal })
           : format || cutout || converts || !shape ? raw : await fitPicture(raw, { ...shape, exact: false });
         const lineage = {
           parentFileId: source.fileId || null,

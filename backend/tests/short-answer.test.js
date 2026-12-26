@@ -2,7 +2,7 @@
 
 const { test, beforeEach, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { shortAnswer, leastEffort, _resting } = require('../src/services/ai/short-answer');
+const { shortAnswer, leastEffort, pictureReaderOf, _resting } = require('../src/services/ai/short-answer');
 
 beforeEach(() => _resting.clear());
 // The deadline alone does not keep a process alive.
@@ -79,4 +79,15 @@ test('a model that is late with a picture still answers words', async () => {
   const words = client(says('TEXT'));
   assert.equal(await ask(words), 'TEXT');
   assert.deepEqual(Array.isArray(slow.calls[0].payload.messages[1].content), true);
+});
+
+test('the model of the turn looks at the pictures when it sees; one that only reads text does not', async () => {
+  const sees = client(says('YES'));
+  assert.equal(await pictureReaderOf({ client: sees, provider: 'OpenAI', model: 'gpt-6-luna' })({ system: 's', user: [{ type: 'text', text: 'u' }] }), 'YES');
+  assert.equal(sees.calls[0].payload.model, 'gpt-6-luna');
+
+  // Without a connection that sees there is nobody to ask, and theirs is not asked in vain.
+  const reads = client(says('YES'));
+  for (const runtime of [{ client: reads, provider: 'DeepSeek', model: 'deepseek-v4-pro' }, { client: null, provider: 'OpenAI', model: 'gpt-6-luna' }, null]) assert.equal(pictureReaderOf(runtime), null);
+  assert.equal(reads.calls.length, 0);
 });

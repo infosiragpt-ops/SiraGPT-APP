@@ -279,7 +279,7 @@ const ADMIN_MANAGED_IMAGE_MODEL_NAMES = new Set(ADMIN_MANAGED_IMAGE_MODELS.map(m
 const VERIFIED_CHAT_IMAGE_MODEL_NAMES = DEFAULT_ACTIVE_IMAGE_MODEL_NAMES;
 const { isGrokImageModelName, isActiveGrokImageModel, normalizeCatalogModelType } = require('../services/model-output-type');
 const { resolveImageOperation } = require('../services/media/image-input-selection');
-const { prepareEditCanvas, finishEditCanvas } = require('../services/media/image-edit-canvas');
+const { prepareEditCanvas, finishEditCanvas, paintSides } = require('../services/media/image-edit-canvas');
 const videoOperations = require('../services/media/video-operations');
 
 function isVerifiedChatImageModelName(name) {
@@ -626,9 +626,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
  * one that sees when theirs only reads text. Null when nobody can.
  */
 async function pictureReader(req, { provider, model, signal }) {
-  const picked = await pickedModelRuntime(req, { provider, model });
-  const { shortAnswer, visionReader } = require('../services/ai/short-answer');
-  return picked && routeSupportsVision(picked.provider, picked.model) ? (question) => shortAnswer({ ...picked, ...question, signal }) : visionReader(signal);
+  return require('../services/ai/short-answer').pictureReaderOf(await pickedModelRuntime(req, { provider, model }), signal);
 }
 
 // One-shot boot-time provider-key audit. Logs a single WARN for each
@@ -8384,6 +8382,8 @@ router.post(
                     paidMedia: requirePaidPlan.hasPaidAccess(req.user),
                     userPlan: req.user?.plan,
                     chargePictures: ({ model: imageModel, count }) => recordApiUsage({ prisma, userId, model: imageModel, tokens: 1000 * count }),
+                    // Whoever sees the pictures of a change made inside an answer.
+                    pictureReader: () => pictureReader(req, { provider, model, signal }),
                     permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
@@ -12159,6 +12159,7 @@ router.post(
       // looks at the result before they do. The rules word it without that model.
       const { writePictureInstruction } = require('../services/media/picture-instruction');
       const { gather, usesOf } = require('../services/media/picture-material');
+      const { inOrderSeen, nameOf } = require('../services/media/picture-change');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
       const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
@@ -12173,6 +12174,7 @@ router.post(
       // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
       let pieces = [];
       let alike = false;
+      const asks = require('../services/agents/image-directive').askedOf(prompt, typeof editTarget === 'string' ? editTarget : '');
       const wordThePicture = async () => {
         const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
         const count = target.canvases.length > 1 ? 1 : imageCount;
@@ -12182,9 +12184,9 @@ router.post(
             const each = targets.length > 1;
             const change = ask && await writePictureInstruction({
               ask,
-              request: prompt,
+              request: asks,
               pictures: (each ? targets.map(({ source }) => source) : inOrder).map(({ buffer }) => buffer),
-              names: each ? [] : inOrder.map((source) => (drawnHere(source) ? source.metadata?.title : source.record?.originalName) || ''),
+              names: each ? [] : inOrder.map(nameOf),
               base: inOrder.indexOf(sourceImage) + 1,
               // A reply, a marked zone and «la imagen anterior» point at it; an order of upload does not.
               sure: isReplyToImage || Boolean(editSelection || maskDataUrl) || sourceImages.canvasOrigin === 'history',
@@ -12227,9 +12229,7 @@ router.post(
           if (directed.canvas) target.canvases = [canvasFor(directed.canvas)];
         } catch { /* the rules word it */ }
       };
-      // «la segunda» is the second one that the person sees: the ones of the chat, and then what they sent.
-      const sentAt = ({ fileId: id }) => requestOrder.indexOf(String(id));
-      const inOrder = [...sourceImages].sort((a, b) => (a.place ?? Infinity) - (b.place ?? Infinity) || sentAt(a) - sentAt(b));
+      const inOrder = inOrderSeen(sourceImages, requestOrder);
       /** What whoever saw them all said: which one changes, or which one in each piece of a set, and what the others give. */
       const takeGiven = async ({ base, uses }, chosen) => {
         const { width, height } = await shapeOf(sourceImage.buffer);
@@ -12329,7 +12329,7 @@ router.post(
       };
       const ofSeveral = () => `It is one of ${jobs.length} results of the same request («${prompt}»): only this one is made here.`;
       // «ponle a la segunda el sombrero de la primera»: what is sent goes in the order of its material.
-      const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${prompt}».`;
+      const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${asks}».`;
       /** What goes with the one that changes: what was said that each of the others gives or, when nobody said it, all of them whole. */
       const materialFor = (job) => {
         const { target: its, piece } = job;
@@ -12442,20 +12442,28 @@ router.post(
           imageBuffer: view.imageBuffer,
           mimeType: its.editCanvas.mimeType,
           referenceImages: gathered.images,
-          maskBuffer: its.editCanvas.maskBuffer,
+          maskBuffer: view.maskBuffer,
           aspectRatio: view.canvas ? pictureFormats.nearestRatio(view.canvas) : canvas.aspectRatio, background, canvas: view.canvas || canvas.size, timeoutMs,
         });
-        const changes = piece?.part || part;
-        const exactly = changes && instructed && operation === 'edit' && !canvas.reshapes && !its.editCanvas.maskBuffer;
+        const { imageBuffer, maskBuffer, maskBounds } = its.editCanvas;
+        // What the person marked is what changes; without a mark, what was said that changes when the rest has to stay.
+        const changes = maskBuffer ? operation === 'edit' && maskBounds && { only: [maskBounds] }
+          : instructed && operation === 'edit' && !canvas.reshapes && (piece?.part || part);
+        const exactEdit = require('../services/media/exact-edit');
+        const shapeFor = (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed });
         return drawChecked({
           instruction: editPrompt,
-          draw: (instruction, timeoutMs, again) => (exactly ? require('../services/media/exact-edit').editExactly({
-            picture: its.editCanvas.imageBuffer, part: changes, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal: requestAbortController.signal,
-            shapeFor: (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed }),
-            paint: (view) => paintOn(view, instruction, Math.min(timeoutMs, timeLeft())),
-          }) : paintOn({ imageBuffer: its.editCanvas.imageBuffer }, instruction, timeoutMs)),
+          draw: (instruction, timeoutMs, again) => {
+            const signal = requestAbortController.signal;
+            const paint = (view) => paintOn(view, instruction, Math.min(timeoutMs, timeLeft()));
+            const mayRepeat = () => timeLeft() > timeoutMs;
+            if (operation === 'reframe') return paintSides({ canvas: its.editCanvas, shapeFor, paint, mayRepeat, signal });
+            return changes ? exactEdit.editExactly({
+              picture: imageBuffer, part: changes, mask: maskBuffer, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal, shapeFor, paint,
+            }) : paintOn({ imageBuffer, maskBuffer }, instruction, timeoutMs);
+          },
           looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
-          request: piece ? `${piece.name}: ${piece.text}` : prompt,
+          request: piece ? `${piece.name}: ${piece.text}` : asks,
           original: source.buffer,
           given: its.given ? gathered.given : [],
         });
@@ -12597,7 +12605,7 @@ router.post(
           its.editCanvas && !processing && !result.exact && (operation === 'reframe' || editSelection || maskDataUrl || !format)
         );
         const picture = shouldFinishCanvas
-          ? await finishEditCanvas(Buffer.from(result.b64, 'base64'), its.editCanvas)
+          ? await finishEditCanvas(Buffer.from(result.b64, 'base64'), its.editCanvas, { signal: requestAbortController.signal })
           : Buffer.from(result.b64, 'base64');
         job.picture = job.leads || bound() ? picture : null;
         const { imageUrl, fileId: newFileId, width, height, documents: others = [], ...saved } = await saveBase64Image(picture.toString('base64'), userId, prompt, canvas.aspectRatio, {

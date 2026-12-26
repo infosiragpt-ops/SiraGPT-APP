@@ -31,7 +31,7 @@ const KEYS = ['OPENAI_API_KEY', 'FAL_KEY', 'FAL_API_KEY', 'OPENROUTER_API_KEY', 
 const CATALOG = [['fal-ai/flux/schnell', 'Fal'], ['gpt-image-2', 'OpenAI'], ['google/gemini-3.1-flash-image-preview', 'OpenRouter']]
   .map(([name, provider], index) => ({ id: `m${index}`, name, provider, type: 'IMAGE', isActive: true }));
 
-const real = { generateImage: engine.generateImage, editImage: engine.editImage };
+const real = { generateImage: engine.generateImage, editImage: engine.editImage, mostPictures: engine.mostPictures };
 const saved = {};
 let drawn;
 let refuse;
@@ -189,4 +189,184 @@ test('each delivered picture is charged once, to the model that drew it; a faile
   billing.__resetForTests();
   const result = await run('generate_image', { prompt: 'un gato' }, context({ chargePictures: async () => { throw new Error('db'); } }));
   assert.equal(result.ok, true);
+});
+
+// ── As precise as a change that is asked for by itself ──────────────────────
+
+const { photo, withHat, repainted, pixels, near, same, clouds } = require('./helpers/repainted-picture');
+const urlOf = async (picture) => `data:image/png;base64,${(await picture).toString('base64')}`;
+/** What was delivered, from its file. */
+const delivered = (result) => {
+  const [name] = fs.readdirSync(artifacts, { recursive: true }).map(String).filter((file) => file.includes(result.id) && file.endsWith('.png'));
+  return pixels(fs.readFileSync(path.join(artifacts, name)));
+};
+/** Whoever sees the pictures: how to word the change, and then what they think of it. */
+const seenBy = (words, ...verdicts) => {
+  const questions = [];
+  return {
+    questions,
+    pictureReader: async () => async (question) => { questions.push(question); return questions.length === 1 ? words : verdicts[questions.length - 2] || 'YES'; },
+  };
+};
+const HAT_ON = 'ONLY 40,8,22,22\nThe cat now wears a blue party hat; everything else stays exactly as it is.';
+/** What a model paints: the picture, or the part of it that it was shown close up. */
+const paints = (...pictures) => {
+  const specs = [];
+  engine.editImage = async (spec) => {
+    specs.push(spec);
+    let picture = await pictures[Math.min(specs.length, pictures.length) - 1];
+    const part = spec.prompt.match(/from (\d+) % to (\d+) % of its width and from (\d+) % to (\d+) % of its height/);
+    if (part) {
+      const sharp = require('sharp');
+      const [{ width, height }, shown] = await Promise.all([sharp(picture).metadata(), sharp(spec.imageBuffer).metadata()]);
+      const [left, right, top, bottom] = part.slice(1).map((v, i) => Math.round((v * (i < 2 ? width : height)) / 100));
+      picture = await sharp(picture).extract({ left, top, width: right - left, height: bottom - top }).resize(shown.width, shown.height, { fit: 'fill' }).png().toBuffer();
+    }
+    return { ok: true, images: [{ b64: picture.toString('base64'), mime: 'image/png' }], provider: 'test', model: spec.model, attempts: [] };
+  };
+  return specs;
+};
+
+test('a change made inside an answer takes only what changed, and the rest is the photo of the person', async () => {
+  const { questions, pictureReader } = seenBy(HAT_ON);
+  const specs = paints(repainted(await withHat));
+  const result = await run('edit_image', { instruction: 'ponle un gorro azul al gato', imageUrl: await urlOf(photo) }, context({ pictureReader, userQuery: 'escríbeme un poema de mi gato y ponle un gorro azul en la foto' }));
+  assert.equal(result.ok, true, result.error);
+  const [before, after] = [await pixels(await photo), await delivered(result)];
+  assert.ok(near(after.at(450, 150), [31, 95, 208], 14), `the hat is there: ${after.at(450, 150)}`);
+  assert.deepEqual(after.at(800, 90), before.at(800, 90), 'the ball that nobody mentioned is still red');
+  assert.ok(same(before, after) > 0.93);
+  assert.equal(specs.length, 1);
+  assert.match(specs[0].prompt, /blue party hat/);
+  assert.doesNotMatch(specs[0].prompt, /ONLY 40/);
+  assert.equal(questions.length, 2, 'who words it also looks at the result');
+  assert.match(JSON.stringify(questions[0].user), /escríbeme un poema/, 'with what the whole message asks for');
+});
+
+test('the part that was said apart is known to who words the change, to who paints it and to who looks at it', async () => {
+  const { questions, pictureReader } = seenBy('ONLY 44,26,14,8\nThe eyes are now bright blue; everything else stays exactly as it is.');
+  const specs = paints(repainted(await photo));
+  await run('edit_image', { instruction: 'ponlos azules', target: 'los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader }));
+  for (const text of [questions[0].user[0].text, specs[0].prompt, questions[1].user[0].text]) assert.match(text, /los ojos: ponlos azules/);
+  const named = seenBy(HAT_ON);
+  await run('edit_image', { instruction: 'pon azules los ojos', target: 'Los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader: named.pictureReader }));
+  assert.match(named.questions[0].user[0].text, /<request>\npon azules los ojos\n/, 'once is enough');
+});
+
+test('what is not there the first time is painted once more, and with nobody who sees them it is painted as always', async () => {
+  const twice = seenBy(HAT_ON, 'NO: the hat is missing.');
+  const specs = paints(repainted(await photo), repainted(await withHat));
+  const result = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo) }, context({ pictureReader: twice.pictureReader }));
+  assert.equal(specs.length, 2);
+  assert.match(specs[1].prompt, /the hat is missing/);
+  assert.ok(near((await delivered(result)).at(450, 150), [31, 95, 208], 14));
+
+  for (const pictureReader of [undefined, async () => null, async () => { throw new Error('no'); }, async () => async () => null]) {
+    const alone = paints(repainted(await withHat));
+    const plain = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo) }, context({ pictureReader }));
+    assert.equal(plain.ok, true, plain.error);
+    assert.deepEqual([alone.length, alone[0].maskBuffer], [1, undefined]);
+  }
+});
+
+test('an edit that its provider refuses goes to the next model, also when only a part is taken', async () => {
+  const asked = [];
+  paints(repainted(await withHat));
+  const paint = engine.editImage;
+  engine.editImage = async (spec) => {
+    asked.push(spec.model);
+    return spec.model === 'gpt-image-2'
+      ? { ok: false, error: '401 Incorrect API key provided', code: 'PROVIDER_ERROR', attempts: [{ provider: 'openai', model: spec.model, error: '401 Incorrect API key provided' }] }
+      : paint(spec);
+  };
+  const { pictureReader } = seenBy(HAT_ON);
+  const result = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo) }, context({ pictureReader }));
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(asked, ['gpt-image-2', 'google/gemini-3.1-flash-image-preview']);
+});
+
+test('a zone that was marked meets the picture without a line, and three variants are three', async () => {
+  const specs = paints(repainted(await withHat));
+  const result = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo), selection: { x: 36, y: 4, width: 30, height: 40 } }, context());
+  assert.ok(specs[0].maskBuffer, 'the model receives the zone');
+  const [before, after] = [await pixels(await photo), await delivered(result)];
+  assert.ok(near(after.at(450, 150), [31, 95, 208], 14));
+  for (const [x, y] of [[332, 250], [585, 300], [100, 500]]) assert.deepEqual(after.at(x, y), before.at(x, y));
+
+  const { pictureReader } = seenBy(HAT_ON);
+  const three = paints(repainted(await withHat));
+  const many = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo), count: 3 }, context({ pictureReader }));
+  assert.equal(many.ok, true, many.error);
+  assert.deepEqual([three.length, many.images.length], [3, 3]);
+});
+
+/** What was sent with the message, in its order. */
+const sentWith = async (colors) => {
+  const sharp = require('sharp');
+  const files = await Promise.all(Object.entries(colors).map(async ([id, background], index) => {
+    const file = path.join(artifacts, `${id}.png`);
+    await sharp({ create: { width: 640 + 16 * index, height: 480, channels: 3, background } }).png().toFile(file);
+    return { id, userId: 'u1', path: file, filename: `${id}.png`, originalName: `${id}.png`, mimeType: 'image/png', size: 1000, deletedAt: null };
+  }));
+  const ctx = context({ fileIds: files.map(({ id }) => id) });
+  ctx.prisma.file = {
+    findFirst: async ({ where }) => files.find(({ id }) => id === (where.id?.equals ?? where.id)) || null,
+    findMany: async ({ where }) => files.filter(({ id }) => where.id.in.includes(id)),
+  };
+  return ctx;
+};
+const colorOf = async (buffer) => { const { dominant: { r, g, b } } = await require('sharp')(buffer).stats(); return [r, g, b].map((value) => Math.round(value / 85)); };
+
+test('«ponle a la segunda el sombrero de la primera», also inside an answer: the second one changes, and of the first only the hat goes', async () => {
+  const { pictureReader } = seenBy('BASE 2\nUSE 1 30,0,40,50: the straw hat\nThe woman of [2] now wears the straw hat of [1].');
+  const specs = paints(repainted(await photo));
+  const ctx = { ...await sentWith({ uno: '#ff0000', dos: '#00ff00', tres: '#0000ff' }), pictureReader };
+  // The model of the chat named the first one.
+  const result = await run('edit_image', { instruction: 'ponle a la segunda el sombrero de la primera', fileId: 'uno', referenceFileIds: ['uno', 'dos', 'tres'] }, ctx);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(await colorOf(specs[0].imageBuffer), [0, 3, 0]);
+  assert.equal(specs[0].referenceImages.length, 1, 'the third one gives nothing');
+  assert.deepEqual(await colorOf(specs[0].referenceImages[0].buffer), [3, 0, 0]);
+  assert.match(specs[0].prompt, /The woman of image 1 now wears the straw hat of image 2\./);
+  assert.match(specs[0].prompt, /Image 2: the straw hat, taken out of a larger photo/);
+});
+
+test('one made with several is a new picture, and more than the model takes at once share a sheet', async () => {
+  const { pictureReader } = seenBy('BASE NEW\nCANVAS 1536x864\nUSE 1: the man\nUSE 2: the woman\nThe man of [1] and the woman of [2] on one bench.');
+  const together = paints(repainted(await photo));
+  const result = await run('edit_image', { instruction: 'júntalos en una sola foto' }, { ...await sentWith({ uno: '#ff0000', dos: '#00ff00' }), pictureReader });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual([together[0].isNew, together[0].canvas, together[0].referenceImages.length], [true, { width: 1536, height: 864 }, 1]);
+  const { width, height } = await delivered(result);
+  assert.equal(Math.round((width / height) * 100), 178, `${width} × ${height}`);
+
+  // Twenty, with nobody who says what each one gives.
+  const colors = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`foto${index}`, index % 2 ? '#ff0000' : '#0000ff']));
+  engine.mostPictures = () => 16;
+  const all = paints(repainted(await photo));
+  const twenty = await run('edit_image', { instruction: 'fusiónalas' }, await sentWith(colors));
+  assert.equal(twenty.ok, true, twenty.error);
+  assert.equal(1 + all[0].referenceImages.length, 16);
+  assert.match(all[0].prompt, /a sheet with \d+ pictures/);
+});
+
+test('a photo in another format goes on at its sides', async () => {
+  const sharp = require('sharp');
+  const person = await sharp(await photo).extract({ left: 90, top: 0, width: 540, height: 560 }).png().toBuffer();
+  let seen;
+  engine.editImage = async (spec) => {
+    seen = spec;
+    const { width, height } = await sharp(spec.imageBuffer).metadata();
+    // The same place, with what is at both sides of it.
+    const scene = await sharp(await clouds(3, width, height).png().toBuffer()).composite([{ input: person, left: Math.floor((width - 540) / 2), top: Math.floor((height - 560) / 2) }]).removeAlpha().png().toBuffer();
+    return { ok: true, images: [{ b64: (await repainted(scene)).toString('base64') }], provider: 'test', model: spec.model, attempts: [] };
+  };
+  const result = await run('edit_image', { instruction: 'ponla en horizontal', imageUrl: await urlOf(person) }, context({ userQuery: 'ponla en horizontal' }));
+  assert.equal(result.ok, true, result.error);
+  assert.ok(seen.maskBuffer);
+  const [before, after] = [await pixels(person), await delivered(result)];
+  assert.ok(after.width > after.height, `${after.width} × ${after.height}`);
+  const [left, top] = [Math.floor((after.width - 540) / 2), Math.floor((after.height - 560) / 2)];
+  const at = (picture, x, y) => [...picture.data.subarray(3 * (y * picture.width + x), 3 * (y * picture.width + x) + 3)];
+  for (const [x, y] of [[270, 280], [120, 200], [400, 420]]) assert.deepEqual(at(after, left + x, top + y), at(before, x, y));
 });
