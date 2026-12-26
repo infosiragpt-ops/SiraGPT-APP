@@ -76,16 +76,23 @@ function versionsOf(model, provider, pinned) {
   return ready.length ? ready : versions.slice(-1);
 }
 
+/** It does not take a setting that every picture is asked with (the words and the pictures are the person's). */
+const refusesSetting = (err) => (err?.param ? !/^(?:prompt|image)/.test(err.param)
+  : /\b(?:unknown|unsupported|unrecognized) (?:parameter|argument|name|field)\b/i.test(String(err?.message || '')));
+
 /**
- * Whether the older version takes over from this one, that failed. Not when it
- * would fail the same way: the words were refused, or the key or the credit of
- * the account.
+ * Whether the older version takes over from this one, that failed: the account
+ * cannot use it, it does not take our settings, or it did not answer. What is
+ * about this request or about the account (its words, its pace, the key, the
+ * credit) is said at once: nobody else is asked (AGENTS.md §10.1).
  */
 function givesWay({ provider, model }, err, late) {
   const { isImageSafetyRefusal, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
+  if (isImageSafetyRefusal(err) || isImageBillingError(err)) return false;
   const status = Number(err?.status ?? err?.statusCode) || 0;
-  if (status === 401 || isImageSafetyRefusal(err) || isImageBillingError(err)) return false;
-  if (late || status === 403 || status === 404 || isImageModelGone(err)) resting.set(model, Date.now() + REST_MS);
+  const unusable = late || status === 403 || status === 404 || isImageModelGone(err) || (status === 400 && refusesSetting(err));
+  if (!unusable && status >= 400 && status < 500) return false;
+  if (unusable) resting.set(model, Date.now() + REST_MS);
   console.warn(`[images] ${provider}/${model} did not answer; the version before it does:`, String(err?.message || err).slice(0, 200));
   return true;
 }

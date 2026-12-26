@@ -68,9 +68,10 @@ test('the new version draws and edits what was asked of the old one', async () =
   assert.deepEqual(asked, [NEW, NEW]);
 });
 
-test('an account that does not have the new version yet keeps the old one, and asks again in an hour', async (t) => {
+test('an account that cannot use the new version yet keeps the old one, and asks again in an hour', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-26T12:00:00Z') });
-  for (const error of [failed(403, 'Your organization must be verified to use the model.'), failed(404, `The model '${NEW}' does not exist`), failed(400, 'The model has been deprecated', { code: 'model_not_found' })]) {
+  for (const error of [failed(403, 'Your organization must be verified to use the model.'), failed(404, `The model '${NEW}' does not exist`), failed(400, 'The model has been deprecated', { code: 'model_not_found' }),
+    failed(400, "Invalid value: 'high'.", { param: 'quality', code: 'invalid_value' }), failed(400, "Unknown parameter: 'mask'.")]) {
     asked = [];
     newSays(error);
     const { ok, model, attempts } = await draw();
@@ -92,7 +93,7 @@ test('a new version that does not answer in time leaves the work to the old one'
 });
 
 test('what only happened this time does not send the new version away', async () => {
-  for (const error of [failed(429, 'Rate limit reached for images per minute'), failed(503, 'overloaded'), failed(400, "Unknown parameter: 'quality'.")]) {
+  for (const error of [failed(503, 'overloaded'), new Error('socket hang up')]) {
     asked = [];
     newSays(error);
     assert.equal((await draw()).model, OLD, error.message);
@@ -101,8 +102,11 @@ test('what only happened this time does not send the new version away', async ()
   }
 });
 
-test('what the old one would say too is said at once', async () => {
+test('what is about the request or the account is said at once', async () => {
   for (const error of [
+    failed(429, 'Rate limit reached for images per minute'),
+    failed(400, 'The prompt is too long.', { param: 'prompt', code: 'string_above_max_length' }),
+    failed(400, 'Invalid image file or mode for image 1.', { param: 'image' }),
     failed(400, 'Your request was rejected as a result of our safety system.', { code: 'moderation_blocked' }),
     failed(401, 'Incorrect API key provided'),
     failed(429, 'You exceeded your current quota, please check your plan and billing details.', { code: 'insufficient_quota' }),

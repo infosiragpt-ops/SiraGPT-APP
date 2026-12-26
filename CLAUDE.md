@@ -3260,9 +3260,10 @@ OpenAI apaga `gpt-image-2`, el modelo que hacía las imágenes, el 10 de febrero
 y las versiones de prueba de Gemini ya no existen.
 - `media/image-engine.js` es la única puerta a los proveedores. `VERSIONS` dice quién responde por cada modelo que su
   proveedor retira, en la misma API y con la misma clave: `gpt-image-2.6-sunburst` y, si la cuenta aún no lo tiene,
-  tarda demasiado o falla, `gpt-image-2`. Lo que falta o no responde descansa una hora. Una negativa por contenido, la
-  clave o el saldo no pasan a la versión anterior: fallaría igual.
-- Una fila activa de Admin → Modelos con el nombre viejo sigue sirviendo. Un modelo nombrado que sigue vivo no cambia.
+  no acepta un ajuste nuestro o no responde (también un 5xx), `gpt-image-2`. Lo que no se puede usar descansa una hora.
+  Lo que es del pedido o de la cuenta (contenido, ritmo por minuto, clave, saldo) se dice enseguida (AGENTS.md §10.1).
+- Una fila activa de Admin → Modelos con el nombre viejo sigue sirviendo. Si la persona nombra el modelo (`pinned`),
+  solo ese responde.
 - Con 2.6 una imagen «2K» tiene 2K de verdad y «4K», 3840 × 2160; una foto grande que se edita conserva más detalle.
 - Al salir otra versión: su nombre en `VERSIONS` y en `model-catalog-manifest.js`, y `areaFor` si cambian los tamaños.
 - Tests: `backend/tests/image-engine-versions.test.js`.

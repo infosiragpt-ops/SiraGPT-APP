@@ -250,7 +250,7 @@ test('generateImage with failover disabled stops after the requested provider', 
     onGenerate: async () => { throw new Error('boom'); },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2' });
     assert.equal(result.ok, false);
     assert.equal(result.attempts.length, 1);
     assert.equal(result.attempts[0].provider, 'openai');
@@ -395,7 +395,7 @@ test('Grok image selection uses its exact xAI model and never falls back when un
       },
     }));
     const spec = {
-      prompt: 'a landscape', model: 'grok-imagine-image-2.0', provider: 'xai', failover: false,
+      prompt: 'a landscape', model: 'grok-imagine-image-2.0', provider: 'xai',
     };
     const generated = await engine.generateImage(spec);
     assert.equal(generated.ok, true);
@@ -579,11 +579,11 @@ test('generateImage clamps n to 1..5', async () => {
     },
   }));
   try {
-    const nine = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 9, failover: false });
+    const nine = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 9 });
     assert.equal(nine.ok, true);
     assert.equal(nine.images.length, 5);
     assert.deepEqual(seen, [5]);
-    const zero = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 0, failover: false });
+    const zero = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 0 });
     assert.equal(zero.ok, true);
     assert.equal(zero.images.length, 1);
   } finally {
@@ -606,7 +606,7 @@ test('generateImage retries sequential singles when the provider rejects batch n
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3 });
     assert.equal(result.ok, true);
     assert.equal(result.images.length, 3);
     // 1 rejected batch call + 3 sequential singles.
@@ -628,9 +628,9 @@ test('generateImage never multiplies quota failures into sequential retries', as
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3 });
     assert.equal(result.ok, false);
-    assert.equal(calls, 2, 'one for each version, not one for each picture');
+    assert.equal(calls, 1);
   } finally {
     restoreEnv();
   }
@@ -646,7 +646,7 @@ test('generateImage fills up to n when a provider returns fewer images', async (
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'google/gemini-2.5-flash-image', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'google/gemini-2.5-flash-image', n: 3 });
     assert.equal(result.ok, true);
     assert.equal(result.images.length, 3);
     assert.equal(calls, 3);

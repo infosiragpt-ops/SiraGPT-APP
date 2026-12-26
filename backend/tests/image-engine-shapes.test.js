@@ -28,7 +28,7 @@ async function asked(model, canvas, { provider, quality = '2K', n = 1 } = {}) {
     generateContent: async (body) => { sent.push(body); return { candidates: [{ content: { parts: [{ inlineData: { data: PIXEL, mimeType: 'image/png' } }] } }] }; },
   } }));
   _internal.setFalFactory(() => ({ subscribe: async (_endpoint, { input }) => { sent.push(input); return { data: { images: [{ url: `data:image/png;base64,${PIXEL}` }] } }; } }));
-  const result = await engine.generateImage({ prompt: 'a cat', model, provider, canvas, aspectRatio: '1:1', quality, n, failover: false });
+  const result = await engine.generateImage({ prompt: 'a cat', model, provider, canvas, aspectRatio: '1:1', quality, n });
   assert.ok(result.ok, `${model}: ${result.error}`);
   return sent;
 }
@@ -76,7 +76,7 @@ test('a set of pictures is painted at the same time when the provider makes one 
     together -= 1;
     return { data: [{ b64_json: PIXEL }] };
   } } }));
-  const { images } = await engine.generateImage({ prompt: 'logos', model: 'gpt-image-2', provider: 'openai', aspectRatio: '1:1', n: 3, failover: false });
+  const { images } = await engine.generateImage({ prompt: 'logos', model: 'gpt-image-2', provider: 'openai', aspectRatio: '1:1', n: 3 });
   assert.equal(images.length, 3);
   assert.ok(most > 1, 'one after another');
 });
