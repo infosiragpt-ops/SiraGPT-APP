@@ -119,7 +119,7 @@ function maxNestingPython(source) {
 }
 
 function functionsJs(source) {
-  const re = /(?:function\s+[A-Za-z_]\w*\s*\([^)]*\)|(?:const|let|var)\s+[A-Za-z_]\w*\s*=\s*(?:async\s*)?\([^)]*\)\s*=>|[A-Za-z_]\w*\s*\([^)]*\)\s*\{)/g;
+  const re = /(?:function\s+[A-Za-z_]\w*\s*\([^)]*\)|(?:const|let|var)\s+[A-Za-z_]\w*\s*=\s*(?:async\s*)?\([^)]*\)\s*=>|\b[A-Za-z_]\w*\s*\([^)]*\)\s*\{)/g;
   const matches = [];
   let m;
   while ((m = re.exec(source)) !== null) matches.push({ index: m.index, preview: m[0].slice(0, 60) });

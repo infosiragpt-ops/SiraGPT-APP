@@ -31,7 +31,7 @@ function normalizeOcrText(text) {
     .split(/\r?\n/)
     .map(line => line.replace(/[ \t]+/g, ' ').trim())
     .join('\n')
-    .replace(/[ \t]+\n/g, '\n')
+    .replace(/(?<![ \t])[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

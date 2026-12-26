@@ -21,8 +21,9 @@
  *   - response body stream-capped (2 MB read cap) and the extracted text
  *     capped at 50k chars with an explicit truncation marker.
  *
- * HTML is sanitized to readable text: Readability (main-article extraction)
- * → Turndown (markdown) with cheerio tag-stripping as the fallback chain.
+ * HTML is sanitized to readable text (web/page-text.js): Readability
+ * (main-article extraction) → Turndown (markdown) with cheerio tag-stripping
+ * as the fallback chain, each page in a thread of its own.
  * Script/style/template content never reaches the model.
  */
 
@@ -30,6 +31,7 @@ const { z } = require('zod');
 const { fetch: undiciFetch } = require('undici');
 const { WebFetchError } = require('../../connectors/web-fetch');
 const { assertSafeUrl, assertPublicAddress, resolveTarget, createPinnedLookup, createPinnedDispatcher } = require('../../web/public-target');
+const { pageText } = require('../../web/page-text');
 
 const MAX_TEXT_CHARS = 50_000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // raw read cap before extraction
@@ -74,34 +76,6 @@ async function readCappedBody(response, maxBytes) {
     try { reader.cancel(); } catch (_) { /* ignore */ }
   }
   return { body, truncated };
-}
-
-/** HTML → readable text. Readability → Turndown, cheerio strip fallback. */
-function htmlToReadableText(html, baseUrl) {
-  try {
-    const { JSDOM } = require('jsdom');
-    const { Readability } = require('@mozilla/readability');
-    const { quietVirtualConsole } = require('../../../utils/jsdom-quiet');
-    const dom = new JSDOM(html, { url: baseUrl, virtualConsole: quietVirtualConsole() });
-    const article = new Readability(dom.window.document).parse();
-    if (article && article.content) {
-      const TurndownService = require('turndown');
-      const turndown = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
-      const markdown = turndown.turndown(article.content);
-      const text = markdown.replace(/\n{3,}/g, '\n\n').trim();
-      if (text) return { title: article.title || null, text };
-    }
-  } catch (_) { /* fall through to the tag-strip chain */ }
-  try {
-    const cheerio = require('cheerio');
-    const $ = cheerio.load(html);
-    $('script, style, noscript, template, svg, iframe').remove();
-    const title = ($('title').first().text() || '').trim() || null;
-    const text = $('body').text().replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-    return { title, text };
-  } catch (_) {
-    return { title: null, text: String(html).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() };
-  }
 }
 
 function capText(text, maxChars) {
@@ -202,9 +176,11 @@ async function executeAgentWebFetch(args, options = {}) {
     let title = null;
     let text = body;
     if (looksHtml && !args.raw) {
-      const extracted = htmlToReadableText(body, current.toString());
-      title = extracted.title;
-      text = extracted.text;
+      // The page is here: reading it has a limit of its own.
+      clearTimeout(timer);
+      ({ title, text } = await pageText('article', body, current.toString(), { signal: options.signal }).catch((error) => {
+        throw new WebFetchError('web_fetch_unreadable', 502, `the page could not be read: ${error.message}`);
+      }));
     }
     // Preserve the bounded extracted source before clipping the model-facing
     // result. Internal consumers can retain it in the task workspace for
@@ -262,7 +238,6 @@ module.exports = {
   createPinnedLookup,
   createPinnedDispatcher,
   assertSafeUrl,
-  htmlToReadableText,
   capText,
   MAX_TEXT_CHARS,
   MAX_REDIRECTS,

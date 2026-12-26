@@ -3376,6 +3376,14 @@ Un mensaje escrito mientras el chat trabaja esperaba en la página: al cerrarla 
 - Tests: `backend/tests/chat-queue{,-http}.test.js`, `tests/lib/{cloud-queue,turn-request}.test.ts`,
   `e2e/chat-direct-receipt.spec.ts` (página cerrada y recarga, con la ruta real).
 
+## Las páginas web se leen en un hilo propio (added 2026-12-26)
+
+Encontrar el artículo de una página (jsdom + Readability + Turndown) es trabajo pesado y síncrono. `web_fetch` y
+`read_url` lo piden a `backend/src/services/web/page-text.js`, que lee cada página en un hilo
+(`backend/src/workers/page-text.worker.js`): dos a la vez, 10 s y 768 MB por página, y Detener lo corta. Si el artículo
+no sale o tarda demasiado se devuelve todo el texto de la página. Nunca llamar a jsdom ni a Readability desde el hilo que
+atiende a las personas. Test: `backend/tests/web-page-reading-thread.test.js`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`
@@ -4364,3 +4372,21 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   `agent-runner-f2-routing`, `direct-task-http`, `video-ends-in-chat`, `research-query-english`,
   `tests/{ai-service-intent,academic-search-intent}.test.ts` y `tests/lib/turn-request.test.ts`;
   `e2e/{chat-articles-in-chat,chat-picture-editor}.spec.ts`.
+
+## Un texto largo o repetitivo se lee al instante (added 2026-12-26)
+
+Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerlo, sea cual sea el texto.
+- **Patrones**: el que lee lo que escribe una persona o un modelo no lleva una repetición dentro de otra, ni dos
+  alternativas que digan lo mismo («por favor» y «porfa» + «vor»), ni `\s*,?\s*` dentro de un grupo repetido
+  (`\s*(?:,\s*)?`). Lo que mira el final de una línea la recibe ya recortada. Dos palabras en orden (`una.*otra`) se
+  buscan con `inOrder`. Un tope de letras no es el arreglo: la función o la pregunta más larga dejaría de encontrarse.
+  Unos espacios antes de un salto se buscan desde el primero (`(?<!\s)\s+\n`; en la página no, que Safari anterior a 16.4 no lee `(?<!`).
+- **Tokens** (`usage-service.js`): el contador lee por partes los espacios, letras o signos seguidos (una tabla de celdas
+  vacías le tomaba diez segundos). Cada parte termina donde termina un token: el número es el mismo que de una vez.
+- **Documentos** (`backend/src/utils/calm-text.js`): los analizadores buscan en una copia sin huecos de miles de
+  espacios, líneas o celdas, y sin palabras sin fin (una imagen dentro del texto). La sangría de un código y las columnas
+  de una tabla quedan iguales, porque algunos citan lo que encuentran. Lo que leen el modelo y la persona no cambia. De una palabra sin fin
+  quedan el principio y el final; un párrafo en chino o tailandés, sin espacios, se lee entero. Mientras analizan uno
+  largo, el servidor atiende a los demás cada 40 ms (`document-professional-analyzer.js`).
+- **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
+- Test: `backend/tests/long-texts-are-read-at-once.test.js`.

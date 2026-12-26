@@ -21,6 +21,8 @@
  * rewrite or hedge before sending.
  */
 
+const { calmText } = require('../utils/calm-text');
+
 const POSITIVE_WORDS = new Set([
   'improved', 'increased', 'rose', 'gained', 'grew', 'expanded',
   'launched', 'succeeded', 'won', 'achieved', 'beat', 'exceeded',
@@ -49,8 +51,9 @@ function splitSentences(text) {
     .filter((s) => s.length > 0);
 }
 
-function extractLabeledNumbers(text) {
-  if (!text) return [];
+function extractLabeledNumbers(answer) {
+  if (!answer) return [];
+  const text = calmText(answer);
   const out = [];
   const re = /([A-Za-z][a-zA-Z\s]{2,30}?)(?:\s+(?:was|is|were|are|of|reached|hit|reported|fueron|fue|alcanzó))?\s*(?:[:=]\s*)?(\$|€|£)?\s*(\d+(?:[.,]\d+)?)(\s*(?:%|percent|m|million|b|billion|k))?/gi;
   let m;

@@ -28,6 +28,7 @@
  */
 
 const { namesAFile } = require('../media/media-request');
+const { calmText } = require('../../utils/calm-text');
 
 // Spanish + English creation / transformation / analysis verbs (stems).
 const ACTION_VERBS = new RegExp(
@@ -272,7 +273,7 @@ function fuzzyEditVerb(word) {
 const FUZZY_NEW_DOC_RE = /\b(?:gener\w*|cre\w*|elabor\w*|produc\w*|haz(?:me)?|hacer|arma\w*|dise[nñ]\w*)\b[^.;\n]{0,60}\b(?:nuev[oa]s?|desde cero|otro|otra)\b|\b(?:nuev[oa]s?)\s+(?:documento|archivo|informe|word|excel|ppt|pptx|presentacion|reporte)\b/;
 
 function isFuzzyDocumentEditRequest(text) {
-  const t = String(text == null ? '' : text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const t = calmText(text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\\_/g, '_').replace(/#+\s*/g, ' ')
     .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, ' ')
     .replace(/[^a-z0-9ñ\s]/g, ' ').replace(/\s+/g, ' ').trim();

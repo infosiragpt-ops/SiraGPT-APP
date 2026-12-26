@@ -48,7 +48,7 @@ const VALID_EXTENSIONS = new Set([
 // POSIX absolute path with at least one segment beyond root
 const POSIX_ABS_RE = /(?:^|[\s`'"<>(,;:])(\/(?:[a-zA-Z0-9_.\-]+\/)+[a-zA-Z0-9_.\-]+)(?=[\s`'"<>):,;.!?]|$)/g;
 // Home-relative path
-const HOME_REL_RE = /(?:^|[\s`'"<>(,;:])(~\/(?:[a-zA-Z0-9_.\-]+\/?)+)(?=[\s`'"<>):,;.!?]|$)/g;
+const HOME_REL_RE = /(?:^|[\s`'"<>(,;:])(~\/[a-zA-Z0-9_.\-](?:\/?[a-zA-Z0-9_.\-])*\/?)(?=[\s`'"<>):,;.!?]|$)/g;
 // Relative project path: dir/subdir/file.ext OR dir/file.ext
 const PROJECT_REL_RE = /(?:^|[\s`'"<>(,;:])((?:[a-zA-Z0-9_\-]+\/)+[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)(?=[\s`'"<>):,;.!?]|$)/g;
 // Windows absolute

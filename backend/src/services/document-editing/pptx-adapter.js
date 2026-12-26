@@ -203,7 +203,7 @@ function setSlideTitle({ buffer, slideNumber, title }) {
 const DESCRIPTOR_PATTERNS = Object.freeze([
   { kind: 'year', mention: /\b(?:a[ñn]o|year)\b/i, find: /\b(?:19|20)\d{2}\b/g },
   { kind: 'date', mention: /\b(?:fecha|date)\b/i, find: /\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|\b\d{1,2}\s+de\s+[a-záéíóúñ]+\s+(?:de\s+|del\s+)?\d{4}\b|\b\d{4}-\d{2}-\d{2}\b/gi },
-  { kind: 'email', mention: /\b(?:correo|email|e-mail|mail)\b/i, find: /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g },
+  { kind: 'email', mention: /\b(?:correo|email|e-mail|mail)\b/i, find: /[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)+/g },
   { kind: 'phone', mention: /\b(?:tel[eé]fono|celular|m[oó]vil|phone|whatsapp)\b/i, find: /\+?\d[\d\s().-]{6,}\d/g },
   { kind: 'url', mention: /\b(?:url|enlace|link|web|sitio)\b/i, find: /\bhttps?:\/\/[^\s<>"']+|\bwww\.[^\s<>"']+/gi },
   { kind: 'percent', mention: /\b(?:porcentaje|percent(?:age)?)\b/i, find: /\d+(?:[.,]\d+)?\s?%/g },

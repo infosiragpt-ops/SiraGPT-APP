@@ -93,7 +93,7 @@ async function createDocxPureJS(filePath, markdown) {
         }
 
         // Pipe table: gather contiguous | lines.
-        if (/^\s*\|.*\|/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+        if (/^\s*\|.*\|/.test(line) && i + 1 < lines.length && /^\|?\s*:?-+:?(?:\s*\|\s*:?-+:?)+\s*\|?$/.test(lines[i + 1].trim())) {
             const rows = [];
             while (i < lines.length && /^\s*\|/.test(lines[i])) {
                 // Skip the separator line "| --- | --- |"

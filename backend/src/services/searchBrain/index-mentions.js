@@ -52,9 +52,9 @@ function extractIndexMentions(query, registry) {
   }
   if (!providers.length) return { providers, topicQuery: original };
   topic = topic
-    .replace(/\s+([,.;:?!])/g, '$1')
-    .replace(/(?:\s*(?:,|\by\b|\bo\b|\be\b|\band\b|\bor\b))+\s*([.?!]?)\s*$/iu, '$1')
-    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/ ([,.;:?!])/g, '$1')
+    .replace(/(?: ?(?:,|\b(?:y|o|e|and|or)\b))+ ?([.?!]?) ?$/iu, '$1')
     .trim();
   return { providers, topicQuery: topic || original };
 }

@@ -37,7 +37,7 @@ function redactError(value) {
   return String(value || '')
     .replace(/\b(?:sk|pk|key)-[a-zA-Z0-9_-]{16,}\b/g, '[secret]')
     .replace(/\bBearer\s+[a-zA-Z0-9._~+/=-]{12,}\b/gi, 'Bearer [secret]')
-    .replace(/([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY))\s*[=:]\s*\S+/gi, '$1=[secret]')
+    .replace(/([A-Z0-9_]{0,64}(?:TOKEN|SECRET|PASSWORD|API_KEY))\s*[=:]\s*\S+/gi, '$1=[secret]')
     .trim()
     .slice(0, 600);
 }

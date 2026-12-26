@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { calmText } = require('../utils/calm-text');
 
 const DOMAIN_RULES = {
   legal: {
@@ -54,7 +55,7 @@ const COMPILED_DOMAIN_KEYWORDS = Object.fromEntries(
 );
 
 const ENTITY_PATTERNS = [
-  { type: 'email', pattern: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, sensitivity: 'high' },
+  { type: 'email', pattern: /[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, sensitivity: 'high' },
   { type: 'phone', pattern: /(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/g, sensitivity: 'medium' },
   { type: 'url', pattern: /https?:\/\/[^\s<>"{}|\\^`[\]]+/g, sensitivity: 'low' },
   { type: 'date', pattern: /\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b|\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/g, sensitivity: 'low' },
@@ -377,7 +378,8 @@ function extractStructure(text) {
   };
 }
 
-async function analyzeDeep(text, opts = {}) {
+async function analyzeDeep(content, opts = {}) {
+  const text = calmText(content);
   const fileName = opts.fileName || '';
   const mimeType = opts.mimeType || '';
   const userId = opts.userId || null;

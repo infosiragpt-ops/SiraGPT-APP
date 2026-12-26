@@ -11,6 +11,7 @@
 const VERSION = "token-intelligence-2026-05";
 const { fileConversionIntent } = require("../agent-runner/conversion-intent");
 const { hasNoSearchDirective } = require("../computer/web-search-directive");
+const { inOrder } = require("../../utils/calm-text");
 
 const PIPELINE_BY_INTENT = Object.freeze({
   visual_artifact: "VisualArtifactPipeline",
@@ -362,10 +363,14 @@ function hasExplicitPrivateFileReference(tokens, textOnly = hasTextOnlyDirective
   return PRIVATE_FILE_REFERENCE_RE.test(tokensText(tokens));
 }
 
+const ASKS_WHAT_IS_NEW = [
+  inOrder(/\b(?:que|cual|quien|cuando|donde|precio|resultado|marcador|noticias?)\b/i, /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current|202[0-9])\b/i),
+  inOrder(/\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current)\b/i, /\b(?:noticias?|paso|ocurrio|precio|estado|resultado|marcador|avance)\b/i),
+];
+
 function isFreshnessLookup(tokens) {
   const text = tokensText(tokens);
-  return /\b(?:que|cual|quien|cuando|donde|precio|resultado|marcador|noticias?)\b.*\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current|202[0-9])\b/i.test(text)
-    || /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current)\b.*\b(?:noticias?|paso|ocurrio|precio|estado|resultado|marcador|avance)\b/i.test(text)
+  return ASKS_WHAT_IS_NEW.some((pattern) => pattern.test(text))
     || /\b(?:latest news|what happened today|que paso hoy|ultimas noticias)\b/i.test(text);
 }
 

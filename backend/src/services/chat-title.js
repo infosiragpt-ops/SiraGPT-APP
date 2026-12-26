@@ -118,6 +118,8 @@ function extractTitleUrlSubject(rawText) {
   }
 }
 
+const COURTESY_AT_THE_END_RE = /(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i;
+
 // Título estilo Claude a partir del primer mensaje: primera línea con
 // contenido, sin URLs ni ruido de markdown, normalizado y cortado en límite de palabra.
 function deriveChatTitleFromPrompt(prompt, attachedFiles) {
@@ -130,7 +132,9 @@ function deriveChatTitleFromPrompt(prompt, attachedFiles) {
     .replace(/https?:\/\/\S+/g, '')
     .replace(/[#*`>_~]+/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim();
+    .trim()
+    // A title is cut at 60: what a longer line says after this never shows.
+    .slice(0, 400);
   if (!cleaned) {
     if (fileSubject) return fileSubject;
     if (urlSubject) return `Enlace · ${urlSubject}`;
@@ -144,7 +148,7 @@ function deriveChatTitleFromPrompt(prompt, attachedFiles) {
       : rep;
   });
   const strippedFiller = typoFixed
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
+    .replace(COURTESY_AT_THE_END_RE, '')
     .trim() || typoFixed;
   const bareKey = strippedFiller.replace(/^[¡¿"«'(\s]+|[!?"»')\s.…:;]+$/g, '').toLowerCase();
   if (CHAT_TITLE_BARE_VERBS[bareKey]) {
@@ -183,7 +187,7 @@ function shouldUpgradePersistedChatTitle(currentTitle) {
   const lower = raw.toLowerCase();
   if (lower === 'new chat' || lower === 'nuevo chat') return true;
   const fixed = lower
-    .replace(/(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i, '')
+    .replace(COURTESY_AT_THE_END_RE, '')
     .trim();
   const mapped = CHAT_TITLE_ACTION_TYPOS[fixed] || fixed;
   return Boolean(CHAT_TITLE_BARE_VERBS[mapped]);

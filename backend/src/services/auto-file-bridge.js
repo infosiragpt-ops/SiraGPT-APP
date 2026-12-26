@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const prisma = require('../config/database');
 const fileProcessingStatus = require('./file-processing-status');
+const { calmText } = require('../utils/calm-text');
 const documentIntelligence = require('./document-intelligence');
 const documentIntentAnalyzer = require('./document-intent-analyzer');
 const operationalRag = require('./rag/operational-runtime');
@@ -31,7 +32,7 @@ const CONTENT_TYPE_MAP = {
 
 const STRUCTURED_PATTERNS = [
   { pattern: /^\s*[\[{]/m, format: 'json', mime: 'application/json' },
-  { pattern: /^[\w\s]+,[\w\s]+,/m, format: 'csv', mime: 'text/csv' },
+  { pattern: /,(?<=^[\w\s]+,)[\w\s]+,/m, format: 'csv', mime: 'text/csv' },
   { pattern: /^<\?xml|^<\w+/m, format: 'xml', mime: 'application/xml' },
   { pattern: /^<!DOCTYPE|^<html/mi, format: 'html', mime: 'text/html' },
   { pattern: /^---\s*$/m, format: 'yaml', mime: 'application/x-yaml' },
@@ -46,8 +47,9 @@ const STRUCTURED_PATTERNS = [
 
 function detectContentType(content) {
   if (!content || typeof content !== 'string') return { format: 'txt', mime: 'text/plain' };
+  const text = calmText(content);
   for (const { pattern, format, mime } of STRUCTURED_PATTERNS) {
-    if (pattern.test(content)) return { format, mime };
+    if (pattern.test(text)) return { format, mime };
   }
   return { format: 'txt', mime: 'text/plain' };
 }
@@ -69,8 +71,9 @@ function shouldAutoFile(content) {
 function isStructuredContent(content) {
   if (!content || typeof content !== 'string') return false;
   const trimmed = content.trim();
+  const text = calmText(trimmed);
   for (const { pattern } of STRUCTURED_PATTERNS) {
-    if (pattern.test(trimmed)) return true;
+    if (pattern.test(text)) return true;
   }
   const lineCount = trimmed.split('\n').length;
   return lineCount >= 10;
