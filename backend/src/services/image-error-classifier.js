@@ -75,8 +75,8 @@ const failureSays = (error, pattern) => [error, ...(Array.isArray(error?.attempt
   .some((failed) => [failed?.message, failed?.error].some((text) => typeof text === 'string' && pattern.test(text)));
 const isImageSafetyRefusal = (error) => failureSays(error, SAFETY_RE);
 
-// The provider no longer has this model.
-const GONE_RE = /\bmodel\b[^.]{0,120}\b(?:does not exist|not found|no longer (?:available|supported|exists)|(?:has been |is |was )?(?:deprecated|retired|decommissioned|removed|shut ?down))|\b(?:deprecated|retired|decommissioned) model\b|\bmodel_not_found\b|\bno endpoints found\b|\bnot a valid model\b|\bunknown model\b|\binvalid model\b/i;
+// The provider no longer has this model. (The dot of «gemini-2.5» ends nothing.)
+const GONE_RE = /\bmodels?\b(?:[^.]|\.(?!\s)){0,120}\b(?:does not exist|not found|no longer (?:available|supported|exists)|(?:has been |is |was )?(?:deprecated|retired|decommissioned|removed|shut ?down))|\b(?:deprecated|retired|decommissioned) model\b|\bmodel_not_found\b|\bno endpoints found\b|\bnot a valid model\b|\bunknown model\b|\binvalid model\b/i;
 const isImageModelGone = (error) => !isImageSafetyRefusal(error) && failureSays(error, GONE_RE);
 
 /**

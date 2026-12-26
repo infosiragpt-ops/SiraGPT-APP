@@ -93,6 +93,7 @@ const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
 const OpenAI = require('openai');
 const { wrapOpenAIChatClient } = require('../services/ai/openai-sampling-params');
+const { isRetired } = require('../services/ai/model-versions');
 const usageService = require("../services/usage-service");
 const { startDirectTask, recordGeneratedTurn, nameChat } = require('../services/agents/direct-task');
 const { pictureCard, pictureFrame, picturesAgain } = require('../services/media/picture-card');
@@ -1061,6 +1062,8 @@ router.get('/models', optionalAuth, responseCache({ ttlMs: 5 * 60_000, namespace
     if (wantText) {
       models = curateVisibleTextModels(models);
     }
+    // What its provider retired is not offered: nobody can answer with it.
+    models = models.filter(({ name }) => !isRetired(name));
     __dbg('after-curate');
 
     // Plan gating — drop catalogued models the user's plan can't use, but
