@@ -72,7 +72,8 @@ const PRIVATE_KINDS = ['email', 'phone', 'credit_card', 'iban', 'ssn', 'dni_pe',
 const PRIVATE_RE = /(?<![\p{L}\p{N}])(?:(?:contrase[nñ]a|clave|password|pin)\s*(?:es|is|:|=)\s*\S+|\+?\d[\d\s.-]{5,}\d|(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{20,})(?![\p{L}\p{N}])/giu;
 const AMOUNT_RE = /^\d{1,3}(?:[.\s]\d{3})*[.\s]000$/;
 const YEAR_RE = /^(?:19|20)\d\d$/;
-const VERSION_RE = /^(?=.*(?:\.0\.|\.\d{4,}))\d{1,2}\.\d{1,2}(?:\.\d+){1,2}$/; // «Windows 10.0.19045.3803»
+const VERSION_RE = /^(?=.*\.\d{4,})(?:\d{1,2}\.\d{1,2}\.\d+|\d{1,3}\.\d{1,2}\.\d+\.\d+)$/; // «Windows 10.0.19045.3803»
+const ADDRESS_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/; // of a computer
 // Of a work, a flaw, a standard or a trial: «10.1016/j.jbusres.2020.01.001», «CVE-2024-3094», «ISO 9001:2015», «ISBN 978-3-16-148410-0».
 const PUBLIC_ID_RE = /\b(?:10\.\d{4,9}\/\S+|(?:CVE|GHSA|CWE|ISO|IEC|IEEE|ANSI|ASTM|NTP|NTC|NOM|RFC|ISBN|ISSN|PMID|PMC|arXiv|NCT)(?:[\s:/.-]+[A-Z]{2,4}(?=[\s:/.-]))?[\s:/.-]*\d[\w.:-]*)/g;
 // «¿de quién es ese correo?», «busca ese número»
@@ -80,7 +81,7 @@ const LOOKS_UP_RE = /(?<!\p{L})(?:es[eao]s?|est[eao]s?|aquel(?:la|los|las)?|that
 
 /** «2020-2025», «12-12-2026», «Ley 27815 2002», «1.500.000»: years, dates and amounts are nobody's number. */
 function isNobodys(said) {
-  if (/[^\d\s.+-]/.test(said)) return false;
+  if (/[^\d\s.+-]/.test(said) || ADDRESS_RE.test(said)) return false;
   const groups = said.split(/\D+/).filter((group) => group && !YEAR_RE.test(group));
   return AMOUNT_RE.test(said) || VERSION_RE.test(said) || (groups.join('').length < 7 && !(said.includes('-') && groups.length === 1 && groups[0].length === 4)); // «2034-5678»
 }
