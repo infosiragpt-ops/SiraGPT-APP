@@ -154,6 +154,7 @@ test('the years of a request filter the search and are not part of its topic', (
   for (const text of ['artículos científicos de 1990 a 2000 sobre anemia', 'artículos sobre anemia publicados en revistas entre 1990 y 2000', 'artículos sobre anemia publicados (1990-2000)', 'artículos (1990-2000) sobre anemia', 'artículos de revistas indexadas de 1990 a 2000 sobre anemia',
     'artículos sobre anemia que se publicaron entre 1990 y 2000']) assert.deepEqual(asked(text).slice(0, 2), [1990, 2000], text);
   assert.deepEqual(asked('artículos publicados sobre la guerra de 1980 a 2000').slice(0, 2), [null, null]);
+  for (const text of ['artículos sobre anemia de 2020 a 2025, prioriza los más recientes', 'artículos sobre anemia de 2020 a 2025, los más recientes primero', 'articles about anemia from 2020 to 2025, most recent first']) assert.deepEqual(asked(text).slice(0, 2), [2020, 2025], text);
   const start = performance.now();
   asked(`artículos publicados${' '.repeat(60000)}(x 1990-2000)`);
   assert.ok(performance.now() - start < 1000, 'a long text is read at once');

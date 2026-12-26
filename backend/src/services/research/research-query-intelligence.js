@@ -265,6 +265,7 @@ const TIMES = {
 // «artículos de 2020 a 2025», «publicados en revistas entre 1990 y 2000», «artículos (1990-2000)»: when they came out.
 const TIED_RE = new RegExp(`(?:\\b(?:publicad[oa]s?|publicaron|salieron|aparecid[oa]s?|editad[oa]s?|escrit[oa]s?|published|written)(?:\\s+(?!(?:sobre|acerca|respecto|about|on)\\s)[^\\s,.;:()]+){0,6}`
   + `|\\b${PUBLICATIONS}(?:\\s+(?:recientes?|nuev[oa]s|indexad[oa]s|recent|(?:de|en|in|from)\\s+(?:espa[nñ]ol|ingl[eé]s|spanish|english|(?:las\\s+)?revistas?|journals?|scielo|scopus|pubmed|redalyc|latindex)))*)\\s*\\(?\\s*$`, 'i');
+const RANKS_RE = /\b(?:m[aá]s|most)\s+(?:recientes?|recent)\b|\b(?:priori[zc]|prefer|preferi|orden|primero|first|sort)/i;
 const RECENT_RE = /\brecientes?\b|\brecent\b|\b[uú]ltimamente\b/i;
 const LONG_AGO = 10; // years: nobody asks for what came out until 2000; «el conflicto de 1980 a 2000» is a topic, and so is «el plan 2025-2030»
 
@@ -279,7 +280,8 @@ function publicationTime(text) {
   const before = text.slice(0, found.index);
   const years = found.slice(1).filter(Boolean).map(Number);
   const rest = `${before} ${text.slice(found.index + found[0].length)}`;
-  const saidApart = RECENT_RE.test(rest) || ['since', 'until', 'only', 'lastYears', 'thisYear'].some((when) => rest.search(TIMES[when]) >= 0);
+  // «los más recientes», «prioriza los recientes»: which go first, and not since when.
+  const saidApart = (RECENT_RE.test(rest) && !RANKS_RE.test(rest)) || ['since', 'until', 'only', 'lastYears', 'thisYear'].some((when) => rest.search(TIMES[when]) >= 0);
   const last = Math.max(...years) - new Date().getFullYear();
   const ofTheTopic = !TIED_RE.test(before.replace(/\s+/g, ' ').slice(-200)) && (saidApart || last < -LONG_AGO || last > 0);
   return ofTheTopic ? { said: rest, range: null, topicYears: found[0] } : { said: text, range: years };

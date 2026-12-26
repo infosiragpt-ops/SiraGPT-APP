@@ -512,8 +512,9 @@ function readDocumentRequest(prompt, { latest = true, files = [] } = {}) {
   const tells = kinds.findIndex((kind) => kind === 'tells' || kind === 'words');
   const makesIt = (at) => kinds[at] === 'make' && !INFINITIVE_RE.test(words[at]) && !/^(?:como|que|se|si)$/.test(words[at - 1]);
   if (tells >= 0 && (more !== 'document' || (tells < ordered && !words.slice(tells, ordered).some((_, at) => makesIt(tells + at))))) {
-    // «resúmela en 5 diapositivas» makes that presentation shorter.
-    if (kinds[tells] === 'tells' && CLITIC_RE.test(words[tells]) && has.number && formats.length && formats.every((format) => files.some((file) => file.format === format))) return answer('change', latest && !own.length);
+    // «resúmela en 5 diapositivas» makes that presentation shorter; «en 5 puntos», no.
+    const inSoMany = words.some((word, at) => isNumber(word) && /^(?:diapositiva|lamina|slide|pagina|hoja)/.test(words[at + 1]));
+    if (kinds[tells] === 'tells' && CLITIC_RE.test(words[tells]) && inSoMany && (formats.length ? formats : [of]).every((format) => files.some((file) => file.format === format))) return answer('change', latest && !own.length);
     if (formats.length && IN_A_FILE_RE.test(text)) return { ...answer('new', !own.length && !quoted), from: true };
     const also = changeWithWords(text, words, kinds, paused, tells);
     if (also) return answer(also, false);
