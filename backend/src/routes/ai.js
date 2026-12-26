@@ -1123,6 +1123,25 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
   return res.json({ kind: null, pictureId: null, ...verdict });
 });
 
+/** What a message that speaks of articles looks for in the academic indexes, if anything (web/search-in-chat.js). */
+router.post('/intent/articles', authenticateToken, async (req, res) => {
+  const { prompt, chatId, provider, model, questionId } = req.body || {};
+  if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
+    return res.status(400).json({ error: 'E_PARAMS' });
+  }
+  const { allowed } = await pictureIntentLimiter.check(String(req.user.id));
+  const { signal } = bindRequestAbort(req, res);
+  const read = allowed && await require('../services/web/search-in-chat').articlesInChat({
+    prisma,
+    userId: req.user.id,
+    chatId: typeof chatId === 'string' ? chatId : null,
+    prompt: prompt.trim(),
+    questionId: typeof questionId === 'string' ? questionId : null,
+    ask: askPickedModel(req, { provider, model, signal }),
+  }).catch(() => null);
+  return res.json({ search: null, ...read });
+});
+
 router.post('/intent/semantic', optionalAuth, async (req, res) => {
   try {
     const rawUserRequest = String(req.body?.prompt || req.body?.message || '').trim();
@@ -4784,6 +4803,38 @@ router.post(
         try { __understandingHandle.done(); } catch (_) { /* row may already be settled */ }
       }
       if (__beforeNote) __requestBriefBlock += `\n\n${__beforeNote}`;
+      const browserPolicy = require('../services/computer/browser-policy');
+      const mayUseTheWeb = () =>
+        !pageFind && req.body.disableWebSearch !== true
+        && !browserPolicy.webBlocked(customGpt?.capabilities)
+        // Preserve an explicit reader request. A command for the current
+        // browser tab is not a public search query.
+        && (explicitWebRead || !browserPolicy.interactiveBrowserRequest(prompt))
+        && (__publicWebReadonly || explicitWebRead || req.body.disableAgentic !== true);
+      const _webGroundingPrompt = __publicWebReadonly
+        ? __publicWebQuery
+        : readerOnly ? requestedReaderPrompt : prompt;
+      const _webSearchOptions = {
+        mode: webSearchMode === 'dedicated' ? 'dedicated' : 'auto',
+        directUrlGrounding: __publicWebReadonly || readerOnly,
+        readerOnly,
+        signal,
+        userId,
+        chatId: canPersist ? chatId : null,
+      };
+      const _webSearchPlanned = mayUseTheWeb() && webSearchPlanned(_webGroundingPrompt, _webSearchOptions);
+      // «¿y en Lima?» is searched with what the chat says, and «hazlo más
+      // corto» is not. It is read while the rest of the turn gets ready.
+      const _searchReading = _webSearchPlanned && !_webSearchOptions.directUrlGrounding && userId && _webSearchOptions.chatId && !req._trivialTurn
+        ? require('../services/web/search-in-chat').searchInChat({
+          prisma, userId, chatId, prompt,
+          again: regenerate === true,
+          always: _webSearchOptions.mode === 'dedicated',
+          aboutTheAnswer: __requestBriefHints.editsPreviousAnswer,
+          timeZone: req.body.timeZone,
+          ask: askPickedModel(req, { provider: actualProvider, model: actualModel, signal }),
+        })
+        : null;
 
       // Resolve the language policy promise started before quota check.
       // By the time we reach here, it has been running concurrently with
@@ -6136,48 +6187,34 @@ router.post(
       // grounding without enabling the general agent toolset. This separation
       // is a security boundary: untrusted page text never gains shell/files/
       // connectors merely because the user pasted a URL.
-      const _explicitWebGrounding = __publicWebReadonly;
-      const browserPolicy = require('../services/computer/browser-policy');
-      const _webSearchAllowed =
-        !pageFind && req.body.disableWebSearch !== true
-        && !browserPolicy.webBlocked(customGpt?.capabilities)
-        // Preserve an explicit reader request. A command for the current
-        // browser tab is not a public search query.
-        && (explicitWebRead || !browserPolicy.interactiveBrowserRequest(prompt))
-        && (_explicitWebGrounding || explicitWebRead || req.body.disableAgentic !== true)
+      const _webSearchAllowed = mayUseTheWeb()
         // A turn that ends in a clarifying question never searches the web.
         && !(intentTriageDecision && intentTriageDecision.action === 'ask' && intentTriageDecision.question);
       if (typeof prompt === 'string' && prompt.length > 0) {
-        const _webGroundingPrompt = _explicitWebGrounding
-          ? __publicWebQuery
-          : readerOnly ? requestedReaderPrompt : prompt;
         // Run web search + orchestration memory in parallel — both are
         // independent reads on the same prompt/userId.
         const _memoryAdapter = userId && !__publicWebReadonly && !signal.aborted && __memoryLease?.current() ? getMemoryAdapter() : null;
         const _wsStart = Date.now();
-        const _webSearchOptions = {
-          mode: webSearchMode === 'dedicated' ? 'dedicated' : 'auto',
-          directUrlGrounding: _explicitWebGrounding || readerOnly,
-          readerOnly,
-          signal,
-          userId,
-          chatId: canPersist ? chatId : null,
-        };
         // Announce the step only when a search really runs: «Buscando en la
         // web» on a «¿qué hay en esta imagen?» turn was a label, not a search.
-        const _willSearchWeb = _webSearchAllowed && webSearchPlanned(_webGroundingPrompt, _webSearchOptions);
+        const _searchPlanned = _webSearchAllowed && _webSearchPlanned;
+        const _searchRead = _searchPlanned ? await _searchReading : null;
+        if (_searchRead) generateLog.info('web_search.read_in_chat', { readBy: _searchRead.readBy, searches: Boolean(_searchRead.query) });
+        const _searchText = _searchRead ? _searchRead.query : _webGroundingPrompt;
+        const _willSearchWeb = _searchPlanned && Boolean(_searchText);
         // The label quotes the query the search really runs (private URLs
         // reduced to their origin), capped at 60 chars.
         let __webHandle = null;
         let __webFailed = false;
         let readerCoverage = null;
         if (_willSearchWeb) __webHandle = turnProgress.begin('web',
-          readerOnly ? 'Leyendo las fuentes seleccionadas' : turnProgressLib.webLabel(sanitizeWebSearchQuery(_webGroundingPrompt)),
+          readerOnly ? 'Leyendo las fuentes seleccionadas' : turnProgressLib.webLabel(sanitizeWebSearchQuery(_searchText)),
           { tool: 'web_search', kind: 'web' });
         const [_webCtx, _orchMem] = await Promise.all([
           _willSearchWeb
             ? enrichWithWebSearch(_webGroundingPrompt, {
               ..._webSearchOptions,
+              query: _searchText,
               onReaderCoverage: (value) => { if (readerOnly) readerCoverage = value; },
               // Provider errors degrade to null inside: the outcome tells a
               // failed search from one that found nothing.

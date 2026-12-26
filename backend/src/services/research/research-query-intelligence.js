@@ -118,9 +118,17 @@ const LEXICON = [
   { es: ['estrategia', 'estrategico', 'estratégico'], en: ['strategy', 'strategic'] },
   { es: ['publico', 'público', 'publica', 'pública'], en: ['public'] },
   { es: ['mercado', 'marketing'], en: ['market', 'marketing'] },
-  { es: ['clima organizacional', 'organizacional'], en: ['organizational', 'organisational'] },
+  { es: ['clima laboral', 'clima organizacional', 'clima institucional'], en: ['organizational climate', 'work climate'] },
+  { es: ['clima escolar', 'clima de aula'], en: ['school climate', 'classroom climate'] },
+  { es: ['clima social familiar', 'clima familiar'], en: ['family climate', 'family environment'] },
+  { es: ['organizacional'], en: ['organizational', 'organisational'] },
   { es: ['psicologia', 'psicología'], en: ['psychology', 'psychological'] },
-  { es: ['cambio climatico', 'cambio climático', 'clima'], en: ['climate change', 'climate'] },
+  {
+    es: ['cambio climatico', 'cambio climático', 'clima'],
+    en: ['climate change', 'climate'],
+    // «clima laboral», «school climate»: how people get along, not the weather.
+    unless: /\bclima (?:laboral|organizacional|institucional|escolar|educativo|social|familiar|motivacional|de aula|de seguridad)\b|\b(?:organi[sz]ational|work|school|classroom|family|social|safety|motivational) climate\b/g,
+  },
   { es: ['energia', 'energía'], en: ['energy'] },
   { es: ['agua'], en: ['water'] },
   { es: ['genero', 'género'], en: ['gender'] },
@@ -238,8 +246,29 @@ function contentTerms(text) {
   return out;
 }
 
+// The years of a request, as people write them. They choose the articles and
+// are never words to look for in one.
+const YEAR = '((?:19|20)\\d{2})';
+const THE_YEAR = `(?:el\\s+|the\\s+)?(?:a[nñ]o\\s+|year\\s+)?${YEAR}`;
+const COUNT_WORDS = ['dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez'];
+const PUBLICATIONS = '(?:art[ií]culos?|papers?|estudios?|investigaciones|publicaciones|tesis|fuentes|referencias|articles?|studies)(?:\\s+(?:cient[ií]fic[oa]s?|acad[eé]mic[oa]s?|scientific))?';
+const TIMES = {
+  // «de 2020 a 2025», «del 2020 al 2025», «entre 2020 y 2025», «desde el 2020 hasta el 2025», «2020-2025»
+  range: new RegExp(`(?:\\b(?:entre|between)\\s+${THE_YEAR}\\s*(?:y|and|[-–—])\\s*${THE_YEAR}|(?:\\b(?:desde|del?|from)\\s+)?(?:el\\s+)?(?:a[nñ]o\\s+)?\\b${YEAR}(?:\\s*[-–—]\\s*|\\s+(?:al?|hasta|to|through)\\s+)${THE_YEAR})\\b`, 'gi'),
+  since: new RegExp(`\\b(?:desde|since|after|posteriores?\\s+al?|a\\s+partir\\s+del?)\\s+${THE_YEAR}\\b`, 'gi'),
+  until: new RegExp(`\\b(?:hasta|until|before|antes\\s+del?|(?:previos?|anteriores?)\\s+al?)\\s+${THE_YEAR}\\b`, 'gi'),
+  // «publicados en 2023», «artículos de 2023». «la crisis de 2008» is a topic.
+  only: new RegExp(`\\b(?:publicad[oa]s?|published)\\s+(?:en|in|durante)\\s+${THE_YEAR}\\b|\\b(?<=${PUBLICATIONS}\\s+)(?:del?|from)\\s+${THE_YEAR}\\b`, 'gi'),
+  lastYears: new RegExp(`(?<![\\p{L}\\p{N}])(?:de\\s+)?(?:l[oa]s\\s+)?(?:[uú]ltim[oa]s?|last|past)\\s+(\\d{1,2}|${COUNT_WORDS.join('|')})\\s+(?:a[nñ]os|years)(?![\\p{L}\\p{N}])`, 'giu'),
+  thisYear: /(?<![\p{L}\p{N}])(?:de\s+)?(?:este\s+a[nñ]o|this\s+year)(?![\p{L}\p{N}])/giu,
+};
+const yearsIn = (text, re) => {
+  const [found] = String(text).matchAll(re);
+  return found && found.slice(1).filter(Boolean);
+};
+
 function retrievalText(text) {
-  return String(text || '')
+  return Object.values(TIMES).reduce((rest, re) => rest.replace(re, ' '), String(text || ''))
     // A trailing preference clause describes how to rank the evidence, not the
     // scientific topic itself. Keeping it in the provider query made words
     // such as "sistemática", "DOI" or "pertinencia" outweigh the actual topic.
@@ -256,21 +285,19 @@ function extractFilters(text) {
   const filters = {};
   const nowYear = new Date().getFullYear();
 
-  // Explicit "desde YYYY" / "since YYYY" / "after YYYY"
-  const since = lower.match(/\b(?:desde|since|after|posteriores? a|a partir de)\s+(\d{4})\b/);
-  if (since) filters.yearFrom = parseInt(since[1], 10);
-  const until = lower.match(/\b(?:hasta|until|before|antes de|previos? a)\s+(\d{4})\b/);
-  if (until) filters.yearTo = parseInt(until[1], 10);
-  // "entre 2018 y 2022" / "between 2018 and 2022"
-  const between = lower.match(/\b(?:entre|between)\s+(\d{4})\s+(?:y|and|-)\s+(\d{4})\b/);
-  if (between) {
-    filters.yearFrom = parseInt(between[1], 10);
-    filters.yearTo = parseInt(between[2], 10);
+  const [since] = yearsIn(lower, TIMES.since) || [];
+  if (since) filters.yearFrom = Number(since);
+  const [until] = yearsIn(lower, TIMES.until) || [];
+  if (until) filters.yearTo = Number(until);
+  const range = yearsIn(lower, TIMES.range) || yearsIn(lower, TIMES.only);
+  if (range) {
+    const years = range.map(Number);
+    filters.yearFrom = Math.min(...years);
+    filters.yearTo = Math.max(...years);
   }
-  // "últimos N años" / "last N years". No leading \b: it fails before an
-  // accented 'ú' (JS \b is ASCII-\w only), so we anchor on start/whitespace.
-  const lastN = lower.match(/(?:^|\s)(?:[uú]ltimos?|last|past)\s+(\d{1,2})\s+(?:a[nñ]os|years)/);
-  if (lastN) filters.yearFrom = nowYear - parseInt(lastN[1], 10);
+  const [lastN] = yearsIn(lower, TIMES.lastYears) || [];
+  if (lastN) filters.yearFrom = nowYear - (Number(lastN) || COUNT_WORDS.indexOf(lastN) + 2);
+  if (lower.search(TIMES.thisYear) >= 0) filters.yearFrom = nowYear;
   // "recientes" / "recent" → last 5 years
   if (!filters.yearFrom && /\brecientes?\b|\brecent\b|\b[uú]ltimamente\b/.test(lower)) {
     filters.yearFrom = nowYear - 5;
@@ -312,8 +339,10 @@ function extractFilters(text) {
   return filters;
 }
 
-function lexiconEntryMatches(entry, terms, fullTextLower) {
-  const haystack = ` ${stripDiacritics(String(fullTextLower || '').toLowerCase())} `;
+function lexiconEntryMatches(entry, topicTerms, fullTextLower) {
+  const topic = ` ${stripDiacritics(String(fullTextLower || '').toLowerCase())} `;
+  const haystack = entry.unless ? topic.replace(entry.unless, ' ') : topic;
+  const terms = entry.unless ? topicTerms.filter((term) => haystack.includes(term)) : topicTerms;
   return [...entry.es, ...entry.en].some((form) => {
     const normalized = stripDiacritics(form.toLowerCase());
     const formTerms = normalized.split(/\s+/).filter(Boolean);

@@ -439,6 +439,27 @@ test('research: whoever opens the chat sees how far it is, and later its report 
   assert.deepEqual([metadata.selectedSources, metadata.stats], [[SOURCE], STATS]);
 });
 
+test('research: «5 artículos más sobre eso» looks for the topic of the chat, without the ones already given', async () => {
+  const given = [{ doi: '10.1000/a', title: 'El sol' }];
+  h.db.rows.push(
+    { id: 'q-0', chatId: 'chat-1', role: 'USER', content: 'dame 2 artículos sobre energía solar', files: null, metadata: {}, timestamp: new Date(Date.now() - 60_000) },
+    { id: 'a-0', chatId: 'chat-1', role: 'ASSISTANT', content: '## Energía solar', files: null, metadata: { selectedSources: given }, timestamp: new Date(Date.now() - 50_000) },
+  );
+  const goal = 'dame 5 artículos más sobre eso';
+  const { status, body } = await launch('research', { topic: '5 artículos sobre energía solar', others: true }, goal);
+  assert.equal(status, 202);
+  await until(() => provider.asked.length, 'the search');
+  assert.deepEqual([provider.asked[0].query, provider.asked[0].given], ['5 artículos sobre energía solar', given]);
+  // The chat keeps the words of the person, and what was asked for it to be made again.
+  assert.equal(question().at(-1).content, goal);
+  assert.deepEqual(reply().metadata.request, { topK: 2, target: 24, batchSize: 8, topic: '5 artículos sobre energía solar', others: true });
+  await stop(body.taskId);
+  // What leaves is what is checked.
+  for (const [topic, goes] of [['artículos de persona@correo.example', 400], ['a'.repeat(501), 400]]) {
+    assert.equal((await launch('research', { topic })).status, goes);
+  }
+});
+
 test('research: without a report there is no answer, and nobody reads the cause', async () => {
   for (const end of [() => provider.fail(), () => { provider.report = ' '; provider.finish(); }]) {
     h.db.rows.length = 0;

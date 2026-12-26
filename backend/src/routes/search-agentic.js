@@ -69,6 +69,9 @@ router.post(
     body("mailto").optional().isString(),
     body("resolveDois").optional().isBoolean().toBoolean(),
     body("background").optional().isBoolean(),
+    // Of a search in the chat, read with what was said before it.
+    body("topic").optional().isString().trim().isLength({ min: 2, max: 500 }),
+    body("others").optional().isBoolean({ strict: true }),
     // The question of a search that is made again, already in the chat.
     body("userMessageId").optional().isString().trim().isLength({ max: 200 }),
   ],

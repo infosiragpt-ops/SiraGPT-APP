@@ -3962,6 +3962,23 @@ class ApiClient {
     }
   }
 
+  /**
+   * What a message that speaks of articles looks for in the academic indexes, with what
+   * its chat says: an empty `search` when the chat answers it, null when nobody said.
+   */
+  async articlesIntent(
+    data: { prompt: string; provider: string; model: string; chatId?: string; questionId?: string },
+    signal?: AbortSignal,
+  ): Promise<{ search: string | null; others?: boolean } | null> {
+    try {
+      return await this.request('/ai/intent/articles', {
+        method: 'POST', body: JSON.stringify(data), signal, timeoutMs: 8000, maxRetries: 0, suppressFailureLog: true,
+      });
+    } catch {
+      return null;
+    }
+  }
+
   // The server draws the picture as a task of the chat and answers at once with
   // its receipt. The model of the conversation looks at the picture and words
   // the change for the one that draws, which the server picks.
@@ -5493,6 +5510,10 @@ class ApiClient {
     topK?: number;
     target?: number;
     batchSize?: number;
+    /** What is searched: the question with what its chat says. */
+    topic?: string;
+    /** Not the ones that the chat already gave. */
+    others?: boolean;
     /** The question, already in the chat. */
     userMessageId?: string;
     /** The one of its message: sent twice by the queue, it is one search. */

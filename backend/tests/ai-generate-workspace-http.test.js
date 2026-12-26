@@ -5,7 +5,14 @@ const assert = require('node:assert/strict');
 const { generateHttpApp, turn, fixtureUrl, fixtureAnswer, parseStream: parse, assertTerminal: terminal } = require('./helpers/generate-http-app');
 
 let h;
-before(async () => { h = await generateHttpApp(); });
+before(async () => {
+  h = await generateHttpApp(undefined, { completion: async ({ messages }) => {
+    // The only question of these turns: what a search about this chat looks for.
+    if (/^You write the web search/.test(messages[0].content)) return { choices: [{ message: { content: 'SEARCH: precio de hoy de la serie' } }] };
+    h.unexpected.push('completion');
+    throw new Error('unexpected completion');
+  } });
+});
 after(async () => {
   if (!h) return;
   await h.close();
@@ -270,7 +277,7 @@ test('generate HTTP: a legacy dedicated chip cannot turn find in page into sourc
     const meta = messages.at(-1).metadata;
     const sources = (typeof meta === 'string' ? JSON.parse(meta) : meta)?.webSources || [];
     assert.deepEqual(sources.map(s => s.url), local ? [] : ['https://datos.example.org/precio']);
-    assert.equal(calls.length, local ? 0 : 1);
+    assert.deepEqual(calls, local ? [] : ['precio de hoy de la serie']);
     assert.equal(h.reads.length, reads);
   }
 });

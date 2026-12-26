@@ -18,7 +18,11 @@ const broken = status => { throw Object.assign(new Error(status === 402 ? 'Insuf
 
 async function open(t, loop) {
   const asked = [];
-  const h = await generateHttpApp(() => {}, { completion: async request => { asked.push(request); return loop(asked.length); } });
+  const h = await generateHttpApp(() => {}, { completion: async request => {
+    if (/^You write the web search/.test(request.messages[0].content)) return { choices: [{ message: { content: 'SEARCH: precio del cobre' } }] };
+    asked.push(request);
+    return loop(asked.length);
+  } });
   t.after(() => h.close());
   const ask = async key => {
     const res = await h.generate(turn(key, { prompt: PROMPT, webSearchMode: 'auto' }));

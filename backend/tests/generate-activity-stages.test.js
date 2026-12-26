@@ -31,7 +31,8 @@ test('generate route announces attachments, web search, vision and the model pha
   assert.match(src, /protocol: Number\(req\.body\?\.progressProtocol\) === 2 \? 2 : 1,/);
   assert.match(src, /turnProgress\.begin\('attachments'/);
   // Only when a search really runs (not on every allowed turn).
-  assert.match(src, /const _willSearchWeb = _webSearchAllowed && webSearchPlanned\(_webGroundingPrompt, _webSearchOptions\);/);
+  assert.match(src, /const _webSearchPlanned = mayUseTheWeb\(\) && webSearchPlanned\(_webGroundingPrompt, _webSearchOptions\);/);
+  assert.match(src, /const _searchPlanned = _webSearchAllowed && _webSearchPlanned;[\s\S]*?const _willSearchWeb = _searchPlanned && Boolean\(_searchText\);/);
   assert.match(src, /if \(_willSearchWeb\)[^;]*turnProgress\.begin\('web'/);
   assert.match(src, /turnProgressLib\.sourcesNote\(webSearchSources\)/);
   assert.match(src, /turnProgress\.begin\('vision'/);
