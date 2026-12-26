@@ -24,6 +24,7 @@ const { inferProviderFromModelId, providerConnectionReady, PROVIDER_UNAVAILABLE_
 const { stripVendorPrefix } = require('../ai/first-party-chat-clients');
 const { stripUnsupportedSampling } = require('../ai/openai-sampling-params');
 const billingFailover = require('../ai/billing-failover');
+const { asPicked } = require('../ai/model-versions');
 const { getCerebrasConfig, createCerebrasClient } = require('../ai/cerebras-client');
 const { toAnthropicMessages, cacheStableTranscriptPrefix, cacheEnabled } = require('./anthropic-turn');
 const {
@@ -403,7 +404,9 @@ function createOpenRouterClient(env, OpenAICtor) {
  * provider is quarantined and the next rung is tried. Throws only when every
  * candidate failed (with the first error, the most meaningful one).
  */
-async function chatComplete({
+const chatComplete = (asked = {}) => (asked.model ? asPicked(asked.model, () => completeOnce(asked)) : completeOnce(asked));
+
+async function completeOnce({
   messages,
   temperature = 0.3,
   maxTokens,

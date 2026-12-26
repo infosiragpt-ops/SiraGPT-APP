@@ -30,6 +30,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
+const { asPicked } = require('./ai/model-versions');
 const {
   createMediaDeliveryStore,
   isValidDeliveryId,
@@ -1641,7 +1642,7 @@ function createMediaDeliveryService(deps = {}) {
   const postMessage = deps.postMessage || (args => defaultPostMessage(getPrisma(), args));
   const ensureChat = deps.ensureChat || (args => defaultEnsureChat(getPrisma(), args));
   const notify = deps.notify || (args => defaultNotify(getPrisma(), args));
-  const analyze = deps.analyze === undefined ? (args => defaultAnalyze({ ...args, prisma: getPrisma() })) : deps.analyze;
+  const analyze = deps.analyze === undefined ? (args => asPicked(args.delivery?.model?.pinned && args.delivery.model.id, () => defaultAnalyze({ ...args, prisma: getPrisma() }))) : deps.analyze;
   const recordHints = deps.recordHints || (args => require('./media-transcript-store').recordMediaHints(deps.prisma || getPrisma(), args));
   const cancelMediaJobs = deps.cancelMediaJobs || (args => require('./media-transcription-queue').cancelMediaTranscription(args));
 

@@ -858,6 +858,12 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(cookieParser());
 
+// The next version of a model that its provider retires answers for it, except
+// for the one that the person picked for this turn.
+const { asPicked, installModelVersions } = require('./src/services/ai/model-versions');
+installModelVersions();
+app.use((req, _res, next) => asPicked(req.body?.model, next));
+
 // BigInt serialization middleware
 app.use(bigintSerializerMiddleware);
 

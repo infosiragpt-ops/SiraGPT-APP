@@ -1,7 +1,7 @@
 /**
  * intent-triage-judge — el LLM ligero que decide en la zona gris.
  *
- * Usa Gemini 2.5 Flash vía REST directo (sin SDK) porque sólo
+ * Usa Gemini Flash vía REST directo (sin SDK) porque sólo
  * necesitamos una llamada minúscula y queremos cero superficie de
  * dependencias adicional. La key se lee de `GEMINI_API_KEY`.
  *
@@ -11,6 +11,8 @@
  * `judge`. Si no hay key disponible, exportamos `null` y el caller
  * deja de pasar judge — el triage cae al fallback "execute".
  */
+
+const { askVersion } = require("../ai/model-versions");
 
 const SYSTEM = [
   "Eres un clasificador binario para Sira. Recibes el último mensaje del usuario y, si existe, un resumen mínimo de los últimos turnos.",
@@ -26,8 +28,22 @@ const SYSTEM = [
   '{"action":"execute"} o {"action":"ask","question":"<una pregunta>"}',
 ].join("\n");
 
-const GEMINI_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+const GEMINI_HOST = "generativelanguage.googleapis.com";
+
+/** Lo que responde Gemini Flash, o la versión que hoy responde por él. */
+async function askGemini(body, { apiKey, fetchImpl, signal }) {
+  const data = await askVersion("gemini-2.5-flash", GEMINI_HOST, async (model) => {
+    const resp = await fetchImpl(`https://${GEMINI_HOST}/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!resp.ok) throw Object.assign(new Error(`gemini_http_${resp.status}`), { status: resp.status });
+    return resp.json();
+  });
+  return data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+}
 
 function buildUserBlock({ prompt, recentTurns, hintedQuestion }) {
   const lines = [];
@@ -80,24 +96,11 @@ function makeGeminiJudge({ apiKey = process.env.GEMINI_API_KEY, fetchImpl = glob
       ],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: 120,
+        maxOutputTokens: 1024, // lo que piensa antes también cuenta
         responseMimeType: "application/json",
       },
     };
-    const url = `${GEMINI_URL}?key=${encodeURIComponent(apiKey)}`;
-    const resp = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!resp.ok) {
-      throw new Error(`gemini_http_${resp.status}`);
-    }
-    const data = await resp.json();
-    const text =
-      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-    return parseModelOutput(text);
+    return parseModelOutput(await askGemini(body, { apiKey, fetchImpl, signal }));
   };
 }
 
@@ -180,24 +183,11 @@ function makeGeminiCorefJudge({ apiKey = process.env.GEMINI_API_KEY, fetchImpl =
       ],
       generationConfig: {
         temperature: 0.05,
-        maxOutputTokens: 200,
+        maxOutputTokens: 1024,
         responseMimeType: "application/json",
       },
     };
-    const url = `${GEMINI_URL}?key=${encodeURIComponent(apiKey)}`;
-    const resp = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!resp.ok) {
-      throw new Error(`gemini_http_${resp.status}`);
-    }
-    const data = await resp.json();
-    const text =
-      data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-    return parseCorefOutput(text);
+    return parseCorefOutput(await askGemini(body, { apiKey, fetchImpl, signal }));
   };
 }
 

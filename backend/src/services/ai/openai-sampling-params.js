@@ -202,6 +202,7 @@ function wrapOpenAIChatClient(client, { provider = 'OpenAI', log = console } = {
 function __resetForTests() { remembered.clear(); toolsWithoutEffort.clear(); }
 
 module.exports = {
+  acceptedPayload,
   SAMPLING_PARAMS,
   isDefaultTemperatureOnlyModel,
   rememberUnsupported,

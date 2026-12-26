@@ -473,7 +473,7 @@ Devuelve:
         // One fallback to a cheap paid model if the free path is unconfigured.
         if (provider === "Cerebras") {
           setDiagnosis("")
-          void run("OpenAI", "gpt-4o-mini")
+          void run("OpenAI", "gpt-6-luna")
           return
         }
         setDiagnosis(`Error: ${err.message}`)
