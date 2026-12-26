@@ -16,9 +16,9 @@ const {
   assertSafeUrl,
   executeAgentWebFetch,
   capText,
-  htmlToReadableText,
   MAX_TEXT_CHARS,
 } = require('../src/services/agent-harness/tools/web-fetch-tool');
+const { READERS } = require('../src/workers/page-text.worker');
 const { executeRunJavascript } = require('../src/services/agent-harness/tools/run-javascript-tool');
 
 // ── web_fetch: URL safety ───────────────────────────────────────────────────
@@ -121,7 +121,7 @@ test('web_fetch: capText cap is exactly the documented 50k default', () => {
 });
 
 test('web_fetch: tag-strip fallback still extracts text from minimal html', () => {
-  const { text } = htmlToReadableText('<html><body><style>.x{}</style><p>hola <b>mundo</b></p></body></html>', 'https://e.com');
+  const { text } = READERS.article('<html><body><style>.x{}</style><p>hola <b>mundo</b></p></body></html>', 'https://e.com');
   assert.match(text, /hola/);
   assert.ok(!/\.x\{\}/.test(text));
 });

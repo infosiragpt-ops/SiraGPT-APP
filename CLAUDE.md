@@ -3334,6 +3334,14 @@ Un mensaje escrito mientras el chat trabaja esperaba en la página: al cerrarla 
 - Tests: `backend/tests/chat-queue{,-http}.test.js`, `tests/lib/{cloud-queue,turn-request}.test.ts`,
   `e2e/chat-direct-receipt.spec.ts` (página cerrada y recarga, con la ruta real).
 
+## Las páginas web se leen en un hilo propio (added 2026-12-26)
+
+Encontrar el artículo de una página (jsdom + Readability + Turndown) es trabajo pesado y síncrono. `web_fetch` y
+`read_url` lo piden a `backend/src/services/web/page-text.js`, que lee cada página en un hilo
+(`backend/src/workers/page-text.worker.js`): dos a la vez, 10 s y 768 MB por página, y Detener lo corta. Si el artículo
+no sale o tarda demasiado se devuelve todo el texto de la página. Nunca llamar a jsdom ni a Readability desde el hilo que
+atiende a las personas. Test: `backend/tests/web-page-reading-thread.test.js`.
+
 ## Conexiones externas
 - Repo: https://github.com/infosiragpt-ops/SiraGPT-APP
 - Remoto: `origin`
