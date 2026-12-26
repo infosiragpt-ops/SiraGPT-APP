@@ -7848,9 +7848,9 @@ function officeSheetCue(clause, sheets) {
 }
 
 function officeLocationClause(clause, format, sheets) {
-  const match = /^(?:en|in)\s+((?:(?:el|la|este|esta|mismo|misma)\s+)*)(.+?)\s*[,.:]?$/iu.exec(clause);
+  const match = /^(?:en|in)\s+(?:(?:el|la|este|esta|mismo|misma)\s+)*(\S.*)$/iu.exec(clause);
   if (!match) return false;
-  const location = match[2].trim();
+  const location = match[1].trim().replace(/[,.:]$/, '').trim();
   if (/^(?:excel|xlsx|powerpoint|pptx?|archivo|documento|presentaci[oó]n)$/iu.test(location)
     || /^(?:"[^"]+\.(?:pptx|xlsx)"|“[^”]+\.(?:pptx|xlsx)”|[^\s,;]+\.(?:pptx|xlsx))$/iu.test(location)) return true;
   if (format === 'xlsx') {

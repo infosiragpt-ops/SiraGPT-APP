@@ -30,7 +30,7 @@ const BRAND_LABEL = 'SiraGPT';
 const writeLog = new Map();
 
 const PII_OR_SECRET = [
-  /[\w.+-]+@[\w-]+\.[\w.-]+/,
+  /[\w.+-]@[\w-]+\.[\w.-]/,
   /\b(?:sk|pk|rk|ghp|gho|xox[bp]|Bearer)[-_ ]?[A-Za-z0-9._-]{12,}\b/i,
   /\bBEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY\b/,
   /\b(?:contrase\u00f1a|password|api[_\s-]?key|secret|token|tarjeta|cvv)\b/i,

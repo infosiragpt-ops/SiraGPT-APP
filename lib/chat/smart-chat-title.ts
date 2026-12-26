@@ -136,7 +136,7 @@ const GENERIC_PLACEHOLDER_TITLES = new Set([
 ])
 
 const POLITE_FILLER_SUFFIX_RE =
-  /(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa(?:vor)?|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i
+  /(?:[,.;:!¡¿?\s]+(?:por\s*favor|porfa|pf|please|plz|gracias|thanks|urgente))+[!?.…\s]*$/i
 
 const POLITE_FILLER_PREFIX_RE =
   /^(?:(?:hola|buenas(?:\s+tardes|\s+d[ií]as|\s+noches)?|hey|oye)[,.;:!¡¿?\s]+)?(?:(?:por\s*favor|porfa(?:vor)?|please)[,.;:!¡¿?\s]+)?(?:(?:me\s+)?(?:puedes|podr[ií]as|ayudas\s+a|ay[uú]dame\s+a|quiero\s+que\s+me\s+ayudes\s+a|necesito\s+que\s+me\s+ayudes\s+a|quiero|necesito)\s+)?/i

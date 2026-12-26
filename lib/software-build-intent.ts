@@ -64,7 +64,7 @@ export type CodingIntent = { active: boolean; kind: "create" | "repository" | "e
 // authorization: the server still verifies account, chat and project ownership.
 const CODE_ACTION_RE = /\b(?:crea(?:r|me|nos)?|crees|haz(?:me)?|hagas|genera(?:r|me)?|desarrolla(?:r|me)?|desarrolles|construye|construyas|implementa(?:r)?|implementes|programa(?:r)?|corrige|corregir|arregla(?:r)?|repara(?:r)?|edita(?:r)?|modifica(?:r)?|cambia(?:r)?|refactoriza(?:r)?|optimiza(?:r)?|anade|agrega|depura(?:r)?|revisa(?:r)?|verifica(?:r)?|analiza(?:r)?|prueba(?:r)?|ejecuta(?:r)?|clona(?:r)?|abre|abrir|build|create|make|develop|fix|debug|review|inspect|test|refactor|update|implement|clone|open)\b/;
 const CODE_CONTEXT_RE = /\b(?:codigo|source code|codebase|repositorio|repo|github|software|sofware|aplicacion|app|web|website|backend|frontend|fullstack|full stack|api|endpoint|script|funcion|function|componente|component|programa|javascript|typescript|python|react|next\.?js|vue|svelte|django|flask|rust|golang|java|c\+\+)\b/;
-const SENSITIVE_PROJECT_LABEL_RE = /\b(?:sk[-_]|rk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|AIza|Bearer\s|Basic\s|eyJ[\w-]{8,}\.|BEGIN\s+(?:RSA\s+|OPENSSH\s+)?PRIVATE\s+KEY)|[a-z]+:\/\/[^\s/@]+:[^\s/@]+@/i;
+const SENSITIVE_PROJECT_LABEL_RE = /\b(?:sk[-_]|rk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|AIza|Bearer\s|Basic\s|eyJ[\w-]{8,}\.|BEGIN\s+(?:RSA\s+|OPENSSH\s+)?PRIVATE\s+KEY)|[a-z]:\/\/[^\s/@]+:[^\s/@]+@/i;
 const CODE_CREATE_RE = /\b(?:crea(?:r|me|nos)?|crees|genera(?:r|me)?|haz(?:me)?|desarrolla(?:r|me)?|programa(?:r|me)?|construye|build|create|make|develop)\b/;
 const SOURCE_FILE_RE = /\b[\w.-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|h|html|css|scss|sql|sh)\b/;
 const NON_SOFTWARE_CODE_RE = /\b(?:codigo|code)\s+(?:qr|postal|de\s+(?:verificacion|seguridad|acceso|descuento|seguimiento|activacion|barras|whatsapp))\b/;
@@ -97,7 +97,7 @@ export function isAnswer(text: string): boolean {
 }
 
 function stripFencedCode(text: string): string {
-  return text.replace(/(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\1|$)/g, ' ');
+  return text.replace(/(`{3,}(?!`)|~{3,}(?!~))[^\r\n]*\r?\n[\s\S]*?(?:\1|$)/g, ' ');
 }
 
 export function chatGithubRepository(text: string): string | null {

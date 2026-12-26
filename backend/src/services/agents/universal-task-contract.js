@@ -14,6 +14,7 @@ const addFormats = require('ajv-formats');
 const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = require('./request-token-intelligence');
 const { hasNoSearchDirective } = require('../computer/web-search-directive');
 const { pictureRequest, asksForWords } = require('../media/media-request');
+const { inOrder } = require('../../utils/calm-text');
 
 const CONTRACT_VERSION = 'universal-task-contract-2026-04';
 
@@ -527,14 +528,16 @@ function includesAny(n, words) {
 }
 
 function matchAny(raw, patterns) {
-  return patterns.some((pattern) => pattern.test(raw) || pattern.test(normalize(raw)));
+  const plain = normalize(raw);
+  return patterns.some((pattern) => pattern.test(raw) || pattern.test(plain));
 }
 
 const TRANSCRIPTION_REQUEST_RE =
   /\b(tran?s?cr[ií]b\w*|tran?s?cr[ií]p(?:ci[oó]n|cion|t\w*)?|trnadscr\w*|trnasc\w*|transcirb\w*|trasncri\w*|transcip\w*|trancip\w*|transcrb\w*|trascr[ií](?:b|p)\w*|transcript(?:ion)?)\b/i;
 
+const MAKES_A_FILE = inOrder(/\b(?:genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|exporta(?:r|me)?|descarga(?:r|me)?|prepara(?:r|me)?)\b/i, /\b(?:word|docx|pdf|excel|xlsx|pptx|power\s*point|powerpoint|csv|markdown|md|html)\b/i);
 const EXPLICIT_TRANSCRIPTION_ARTIFACT_RE =
-  /\b(?:en|como|a|formato)\s+(?:un|una|el|la)?\s*(?:word|docx|pdf|excel|xlsx|pptx|power\s*point|powerpoint|csv|markdown|md|html|archivo|documento)\b|\b(?:genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|exporta(?:r|me)?|descarga(?:r|me)?|prepara(?:r|me)?)\b.*\b(?:word|docx|pdf|excel|xlsx|pptx|power\s*point|powerpoint|csv|markdown|md|html)\b/i;
+  { test: (text) => /\b(?:en|como|a|formato)\s+(?:un|una|el|la)?\s*(?:word|docx|pdf|excel|xlsx|pptx|power\s*point|powerpoint|csv|markdown|md|html|archivo|documento)\b/i.test(text) || MAKES_A_FILE.test(text) };
 
 function isPlainTranscriptionRequest(raw, explicitExt = null) {
   const value = String(raw || '');
@@ -687,8 +690,8 @@ function extractSourceRequirements(raw, tokenAnalysis = null, { hasFiles = false
 
   const noSearch = Boolean(tokenAnalysis?.context?.has_no_search_directive) || hasNoSearchDirective(raw);
   const freshnessLookup = Boolean(tokenAnalysis?.context?.has_freshness_lookup) || (!noSearch && matchAny(raw, [
-    /\b(?:qu[eé]|cu[aá]l|qui[eé]n|cu[aá]ndo|d[oó]nde|precio|resultado|marcador|noticias?)\b.*\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current|202[0-9])\b/i,
-    /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current)\b.*\b(?:noticias?|pas[oó]|ocurri[oó]|precio|estado|resultado|marcador|avance)\b/i,
+    inOrder(/\b(?:qu[eé]|cu[aá]l|qui[eé]n|cu[aá]ndo|d[oó]nde|precio|resultado|marcador|noticias?)\b/i, /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current|202[0-9])\b/i),
+    inOrder(/\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current)\b/i, /\b(?:noticias?|pas[oó]|ocurri[oó]|precio|estado|resultado|marcador|avance)\b/i),
   ]));
   const tokenResearch = !noSearch && Boolean(tokenAnalysis?.context?.has_research_requirement || tokenAnalysis?.evidence?.research?.present);
   const privateDocumentOnlySource =
@@ -728,8 +731,8 @@ function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
     /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,
   ]);
   const webBuild = matchAny(raw, [
-    /\b(crea|crear|creame|créame|haz|hazme|genera|generar|desarrolla|programa|construye|implementa|diseña|disena)\b.*\b(web|website|pagina web|página web|sitio web|landing|web app|frontend|react|next\.?js|saas|ecommerce|e-commerce|tienda online)\b/i,
-    /\b(web|website|pagina web|página web|sitio web|landing|web app|frontend|react|next\.?js|saas|ecommerce|e-commerce|tienda online)\b.*\b(crea|crear|haz|hazme|genera|generar|desarrolla|programa|construye|implementa|diseña|disena)\b/i,
+    inOrder(/\b(crea|crear|creame|créame|haz|hazme|genera|generar|desarrolla|programa|construye|implementa|diseña|disena)\b/i, /\b(web|website|pagina web|página web|sitio web|landing|web app|frontend|react|next\.?js|saas|ecommerce|e-commerce|tienda online)\b/i),
+    inOrder(/\b(web|website|pagina web|página web|sitio web|landing|web app|frontend|react|next\.?js|saas|ecommerce|e-commerce|tienda online)\b/i, /\b(crea|crear|haz|hazme|genera|generar|desarrolla|programa|construye|implementa|diseña|disena)\b/i),
   ]);
   const summarize = matchAny(raw, [/\b(resume|resumen|resumir|sintetiza|summarize)\b/i]);
   const translate = matchAny(raw, [/\b(traduce|traducir|translate)\b/i]);

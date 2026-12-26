@@ -1484,7 +1484,7 @@ const TERM_WORD_LIMIT = 4;
 
 function splitTermList(tail) {
   const out = [];
-  const items = String(tail || '').split(/\s*(?:,|;|\/|\s+y\s+|\s+e\s+|\s+and\s+)\s*/u);
+  const items = String(tail || '').replace(/\s+/g, ' ').split(/ ?(?:,|;|\/| y | e | and ) ?/u);
   for (let index = 0; index < items.length; index++) {
     // «los nombres son: Pérez y Quispe»: the separator after the verb is not part of the term.
     let item = items[index].trim().replace(/^[\s:;=,\-–—«"“'(]+|[»"”')]+$/g, '').replace(LEADING_ARTICLE_RE, '').trim();

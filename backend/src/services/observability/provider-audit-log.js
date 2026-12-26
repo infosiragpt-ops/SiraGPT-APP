@@ -44,7 +44,7 @@ const PII_PATTERNS = [
   // Order matters: more specific first. Emails before generic words.
   // Bearer + apikey BEFORE phone/cc so a token's digit run isn't
   // mis-matched as a phone number.
-  { name: 'email',     re: /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,        token: '[REDACTED:email]' },
+  { name: 'email',     re: /[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]+\.[A-Z]{2,}/gi,   token: '[REDACTED:email]' },
   { name: 'bearer',    re: /Bearer\s+[A-Za-z0-9._\-]+/g,                     token: 'Bearer [REDACTED]' },
   { name: 'apikey',    re: /\b(?:sk|ak|pk|rk)[-_][A-Za-z0-9_-]{8,}/g,        token: '[REDACTED:key]' },
   { name: 'cc',        re: /\b(?:\d[ -]?){13,16}\b/g,                        token: '[REDACTED:cc]' },

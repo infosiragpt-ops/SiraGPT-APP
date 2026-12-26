@@ -180,7 +180,8 @@ function documentStem(name) {
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/\.[a-z0-9]{2,5}$/, '')
-    .replace(/[\s_]*[-_]?[\s_]*\(?editado(?:[\s_]+v\d+)?\)?_?$/, '')
+    .replace(/[\s_]+/g, '_')
+    .replace(/_?-?_?\(?editado(?:_v\d+)?\)?_?$/, '')
     .replace(/[^a-z0-9]+/g, '');
 }
 

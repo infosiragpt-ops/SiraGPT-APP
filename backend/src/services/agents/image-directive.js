@@ -145,6 +145,20 @@ function fuzzyMediaToken(token) {
   return hit;
 }
 
+const LONGEST_FUZZY = Math.max(...FUZZY_LEXICON.map((word) => word.length)) + 2;
+const corrected = new Map(); // the words of a long text repeat, and several readers ask for each one
+
+function correctToken(token) {
+  if (token.length > LONGEST_FUZZY) return token;
+  let word = corrected.get(token);
+  if (word === undefined) {
+    if (corrected.size >= 20_000) corrected.clear();
+    word = fuzzyMediaToken(token) || token;
+    corrected.set(token, word);
+  }
+  return word;
+}
+
 // Split / merged create verbs: "cre aun" → "crea un", "crea me" → "creame".
 const SPLIT_FIXES = [
   [/\bcre a?un(a|as|os)?\b/g, (m, suf) => `crea un${suf || ''}`],
@@ -160,7 +174,7 @@ function canonicalizeImageTypos(normalizedText) {
     out = out.replace(re, ` ${replacement} `);
   }
   for (const [re, fn] of SPLIT_FIXES) out = out.replace(re, fn);
-  out = out.replace(/[a-z]{4,}/g, (token) => fuzzyMediaToken(token) || token);
+  out = out.replace(/[a-z]{4,}/g, correctToken);
   return out.replace(/\s+/g, ' ').trim();
 }
 

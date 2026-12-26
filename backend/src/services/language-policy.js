@@ -173,7 +173,7 @@ const SPANISH_WORDS_SHARED_WITH = {
 function tokenizeWords(text) {
   // URLs, domains, e-mails and file names («google.com», «informe.pdf») carry
   // no language evidence («com» would read as Portuguese).
-  const prose = String(text || '').replace(/\S*(?:\w[.@]\w|:\/\/)\S*/g, ' ')
+  const prose = String(text || '').split(/\s+/).filter((piece) => !/\w[.@]\w|:\/\//.test(piece)).join(' ')
   return prose.toLowerCase().match(/[\p{L}]+/gu) || []
 }
 
