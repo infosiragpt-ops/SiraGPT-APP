@@ -228,6 +228,7 @@ module.exports = {
   imageFailureCause,
   imageRetryAfterSeconds,
   isImageModelGone,
+  isImageSafetyRefusal,
   imageCauseMessage,
   imageRateLimitMessage,
   imageNoCreditMessage,

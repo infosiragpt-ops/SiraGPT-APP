@@ -68,7 +68,6 @@ async function prepareMediaForPost({
       aspectRatio: '1:1',
       quality: '1K',
       n: 1,
-      failover: true,
     });
     const encoded = result?.images?.[0]?.b64;
     if (!result?.ok || !encoded) {

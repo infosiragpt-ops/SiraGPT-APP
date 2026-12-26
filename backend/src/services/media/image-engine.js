@@ -9,16 +9,16 @@
  *   editImage(spec)     → { ok, images:[{ b64, mime }], provider, model, attempts }
  *
  * The engine routes a model id to its provider (gpt-image-* → OpenAI,
- * imagen-* or gemini-* → Gemini, fal-ai prefixes → fal.ai, grok-* → xAI,
- * any vendor/slug → OpenRouter). A selected model stays pinned to its own
- * API. Failure or missing credentials never substitutes a different model.
- * Attempts are retained for internal diagnostics.
+ * gemini-* → Gemini, fal-ai prefixes → fal.ai, grok-* → xAI, any
+ * vendor/slug → OpenRouter). A selected model stays on its own API: failure or
+ * missing credentials never substitutes a different model. When nobody named
+ * it, the version that its provider gives in its place answers (VERSIONS); one
+ * that the person named (`pinned`) is the only one that does. Attempts are
+ * retained for internal diagnostics.
  *
  * Provider quirks honored here (mined from the battle-tested
  * /api/ai/generate-image route):
- *   - gpt-image-1* only accepts sizes 1024x1024|1536x1024|1024x1536 and
- *     quality auto|high|medium|low; it REJECTS response_format.
- *   - dall-e-* needs response_format:'b64_json' and the legacy sizes.
+ *   - gpt-image-* takes quality auto|high|medium|low; it REJECTS response_format.
  *   - Google is called with its own SDK: its OpenAI-compatible endpoint only
  *     paints squares.
  *   - OpenRouter generates images via chat.completions with
@@ -31,6 +31,7 @@
  */
 
 const { nearestRatio } = require('./picture-format');
+const { isImageSafetyRefusal, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.IMAGE_GEN_TIMEOUT_MS) || 120_000;
 
@@ -38,17 +39,64 @@ const PROVIDERS = ['openai', 'gemini', 'fal', 'openrouter', 'xai'];
 
 const DEFAULT_MODEL_BY_PROVIDER = {
   openai: process.env.SIRAGPT_IMAGE_MODEL_OPENAI || 'gpt-image-2',
-  gemini: process.env.SIRAGPT_IMAGE_MODEL_GEMINI || 'imagen-4.0-generate-001',
+  gemini: process.env.SIRAGPT_IMAGE_MODEL_GEMINI || 'gemini-nano-banana-3',
   fal: process.env.SIRAGPT_IMAGE_MODEL_FAL || 'fal-ai/flux/schnell',
-  openrouter: process.env.SIRAGPT_IMAGE_MODEL_OPENROUTER || 'google/gemini-3.1-flash-image-preview',
+  openrouter: process.env.SIRAGPT_IMAGE_MODEL_OPENROUTER || 'google/gemini-nano-banana-2.1',
   xai: process.env.SIRAGPT_IMAGE_MODEL_XAI || 'grok-2-image',
 };
 
 const EDIT_MODEL_BY_PROVIDER = {
-  gemini: process.env.SIRAGPT_IMAGE_EDIT_MODEL_GEMINI || 'gemini-2.5-flash-image',
-  openai: process.env.SIRAGPT_IMAGE_EDIT_MODEL_OPENAI || 'gpt-image-1',
+  gemini: process.env.SIRAGPT_IMAGE_EDIT_MODEL_GEMINI || DEFAULT_MODEL_BY_PROVIDER.gemini,
+  openai: process.env.SIRAGPT_IMAGE_EDIT_MODEL_OPENAI || DEFAULT_MODEL_BY_PROVIDER.openai,
   openrouter: process.env.SIRAGPT_IMAGE_EDIT_MODEL_OPENROUTER || DEFAULT_MODEL_BY_PROVIDER.openrouter,
 };
+
+// Providers switch their image models off a few months after the next one, and
+// the catalog still names them. Who answers for each, in order, on the same
+// API and with the same key: DALL-E, GPT Image 1, Imagen and the previews are
+// gone, and OpenAI ends GPT Image 2 on 10 February 2027.
+const VERSIONS = [
+  [/^(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?|2\.6-sunburst)|chatgpt-image-latest|dall-e-[23])$/, ['gpt-image-2.6-sunburst', 'gpt-image-2']],
+  [/^gemini-2\.5-flash-image(?:-preview)?$/, ['gemini-nano-banana-3', 'gemini-2.5-flash-image']],
+  [/^(?:gemini-nano-banana-3|gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['gemini-nano-banana-3', 'gemini-3.1-flash-image']],
+  [/^gemini-3-pro-image-preview$/, ['gemini-3-pro-image']],
+  [/^google\/gemini-2\.5-flash-image(?:-preview)?$/, ['google/gemini-nano-banana-2.1', 'google/gemini-2.5-flash-image']],
+  [/^google\/(?:gemini-nano-banana-2\.1|gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['google/gemini-nano-banana-2.1', 'google/gemini-3.1-flash-image']],
+  [/^google\/gemini-3-pro-image-preview$/, ['google/gemini-3-pro-image']],
+  [/^openai\/(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?|2\.6-sunburst)|dall-e-[23])$/, ['openai/gpt-image-2.6-sunburst', 'openai/gpt-image-2']],
+  [/^grok-imagine-image-(?:quality|pro)[\w.-]*$/, ['grok-imagine-image-2.0']],
+];
+const REST_MS = 60 * 60_000;
+const resting = new Map(); // the ones that this account cannot use yet, or that did not answer in time
+
+/** The models that answer for this one, in the order they are tried. fal.ai has its own names, and says itself what each one runs. */
+function versionsOf(model, provider, pinned) {
+  const versions = !pinned && provider !== 'fal' && VERSIONS.find(([named]) => named.test(String(model || '').toLowerCase()))?.[1];
+  if (!versions) return [model];
+  const until = (version) => resting.get(version) || 0;
+  const ready = versions.filter((version) => until(version) <= Date.now());
+  return ready.length ? ready : [...versions].sort((a, b) => until(a) - until(b)).slice(0, 1);
+}
+
+/** It does not take a setting that every picture is asked with (the words and the pictures are the person's). */
+const refusesSetting = (err) => (err?.param ? !/^(?:prompt|image)/.test(err.param)
+  : /\b(?:unknown|unsupported|unrecognized) (?:parameter|argument|name|field)\b/i.test(String(err?.message || '')));
+
+/**
+ * Whether the older version takes over from this one, that failed: the account
+ * cannot use it, it does not take our settings, or it did not answer. What is
+ * about this request or about the account (its words, its pace, the key, the
+ * credit) is said at once: nobody else is asked (AGENTS.md §10.1).
+ */
+function givesWay({ provider, model }, err, late) {
+  if (isImageSafetyRefusal(err) || isImageBillingError(err)) return false;
+  const status = Number(err?.status ?? err?.statusCode) || 0;
+  const unusable = late || status === 403 || status === 404 || isImageModelGone(err) || (status === 400 && refusesSetting(err));
+  if (!unusable && status >= 400 && status < 500) return false;
+  if (unusable) resting.set(model, Date.now() + REST_MS);
+  console.warn(`[images] ${provider}/${model} did not answer; the version before it does:`, String(err?.message || err).slice(0, 200));
+  return true;
+}
 
 // ── Test seams ────────────────────────────────────────────────────────────
 
@@ -138,44 +186,48 @@ function normalizeQuality(value) {
   return '2K';
 }
 
-// The models that know three sizes paint the one nearest to the canvas.
-const GPT_IMAGE_1_SIZES = { '1:1': '1024x1024', '2:3': '1024x1536', '3:2': '1536x1024' };
-const DALL_E_SIZES = { '1:1': '1024x1024', '4:7': '1024x1792', '7:4': '1792x1024' };
-const nearestSize = (sizes, ratio, canvas) => sizes[nearestRatio(canvasOf(ratio, canvas), Object.keys(sizes))];
-const gptImageSizeFor = (ratio, canvas) => nearestSize(GPT_IMAGE_1_SIZES, ratio, canvas);
-const dallESizeFor = (ratio, canvas) => nearestSize(DALL_E_SIZES, ratio, canvas);
+// GPT Image takes any size with edges in multiples of 16, up to 3840 px and
+// 3:1, between 655,360 and 8,294,400 px.
+const LONGEST_EDGE = 3840;
+const LARGEST_AREA = LONGEST_EDGE * 2160;
+const FINE_AREA = 2560 * 1440; // before 2.6, OpenAI calls what is above it experimental
+const USUAL_AREA = 1536 * 1024;
 
-// gpt-image-2 and later take any size with edges in multiples of 16, up to
-// 3840 px and 3:1, between 655,360 and 8,294,400 px. Older gpt-image models
-// only know three sizes, so a 16:9 design came back 3:2 and was cropped
-// through its own text.
-const FLEXIBLE_GPT_IMAGE_RE = /^gpt-image-[2-9]/i;
-const FLEXIBLE_AREA = 1536 * 1024;
-const LARGEST_AREA = 2560 * 1440; // «en 4K»: above it OpenAI calls the size experimental
+/**
+ * How many pixels are painted. Since 2.6 a 2K picture has them, and a larger
+ * photo that is changed, or a sheet to print, keeps more of its detail.
+ */
+function areaFor(model, canvas, quality) {
+  if (!/^gpt-image-2\.[6-9]/i.test(String(model || ''))) return quality === '4K' ? FINE_AREA : USUAL_AREA;
+  if (quality === '4K') return LARGEST_AREA;
+  return quality && quality !== '2K' ? USUAL_AREA : Math.min(FINE_AREA, Math.max(2048 * 1152, canvas.width * canvas.height));
+}
 
-function flexibleGptImageSize(width, height, quality) {
-  const area = quality === '4K' ? LARGEST_AREA : FLEXIBLE_AREA;
-  const ratio = Math.min(3, Math.max(1 / 3, width / height));
-  if (Math.abs(Math.log(ratio)) < 0.03) return quality === '4K' ? '1920x1920' : '1024x1024';
+function gptImageSize(canvas, quality, model) {
+  const ratio = Math.min(3, Math.max(1 / 3, canvas.width / canvas.height));
+  const long = Math.max(ratio, 1 / ratio);
+  const area = Math.min(areaFor(model, canvas, quality), LONGEST_EDGE ** 2 / long);
+  if (long < 1.03) {
+    const side = area === USUAL_AREA ? 1024 : Math.floor(Math.sqrt(area) / 16) * 16;
+    return `${side}x${side}`;
+  }
   const ideal = Math.sqrt(area * ratio);
   let best = null;
   // Within ±8% of the target area, the size whose ratio is most exact.
   for (let w = Math.ceil((ideal * 0.92) / 16) * 16; w <= ideal * 1.08; w += 16) {
     const h = Math.round(w / ratio / 16) * 16;
-    if (Math.max(w, h) > 3 * Math.min(w, h)) continue;
+    if (Math.max(w, h) > Math.min(3 * Math.min(w, h), LONGEST_EDGE) || w * h > LARGEST_AREA) continue;
     const error = Math.abs(Math.log(w / h / ratio));
-    if (!best || error < best.error - 1e-9) best = { w, h, error };
+    const off = Math.abs(w - ideal);
+    if (!best || error < best.error - 1e-9 || (error < best.error + 1e-9 && off < best.off)) best = { w, h, error, off };
   }
   return `${best.w}x${best.h}`;
 }
 
-/** Output size for this model: the exact canvas when it can paint it. */
+/** Output size: the exact canvas, or the one that the model sees fit. */
 function openAIImageSizeFor(model, ratio, canvas, quality) {
-  if (!FLEXIBLE_GPT_IMAGE_RE.test(String(model || ''))) return ratio || canvas ? gptImageSizeFor(ratio, canvas) : 'auto';
-  if (canvas && canvas.width > 0 && canvas.height > 0) return flexibleGptImageSize(canvas.width, canvas.height, quality);
-  if (!ratio) return 'auto';
-  const [w, h] = ratio.split(':').map(Number);
-  return flexibleGptImageSize(w, h, quality);
+  if (!ratio && !(canvas?.width > 0 && canvas?.height > 0)) return 'auto';
+  return gptImageSize(canvasOf(ratio, canvas), quality, model);
 }
 
 function gptImageQualityFor(quality) {
@@ -186,10 +238,6 @@ function gptImageQualityFor(quality) {
     case '4K': return 'high';
     default: return 'auto';
   }
-}
-
-function dallEQualityFor(quality) {
-  return quality === '2K' || quality === '4K' ? 'hd' : 'standard';
 }
 
 function falImageSizeFor(ratio) {
@@ -218,10 +266,9 @@ const FLUX_RE = /^fal-ai\/flux(?:-pro)?\/(?:v1\.1|schnell|dev|krea)$/;
 /** Null for a model that takes any size. */
 function ratiosOf(provider, model) {
   const name = String(model || '').toLowerCase();
-  if (provider === 'openai') return FLEXIBLE_GPT_IMAGE_RE.test(name) ? null : Object.keys(/^dall-e/.test(name) ? DALL_E_SIZES : GPT_IMAGE_1_SIZES);
+  if (provider === 'openai') return null;
   if (provider === 'xai') return /imagine/.test(name) ? GROK_RATIOS : ['4:3'];
   if (provider === 'fal') return FLUX_RE.test(name) ? null : BASIC_RATIOS;
-  if (/imagen/.test(name)) return BASIC_RATIOS;
   return /gemini-3\.1-flash/.test(name) ? STRIP_RATIOS : GEMINI_RATIOS;
 }
 
@@ -231,10 +278,10 @@ const paintedRatio = (provider, model, canvas) => nearestRatio(canvas, ratiosOf(
  * The proportions of what the model will paint for this canvas.
  * @returns {{ width: number, height: number }}
  */
-function paintedShape({ provider, model, canvas }) {
+function paintedShape({ provider, model, canvas, pinned }) {
   const named = String(provider || '').trim().toLowerCase();
   const route = PROVIDERS.includes(named) ? { provider: named, model } : resolveImageModelRoute(model) || {};
-  const ratios = ratiosOf(route.provider, route.model);
+  const ratios = ratiosOf(route.provider, versionsOf(route.model, route.provider, pinned)[0]);
   if (ratios) {
     const [width, height] = nearestRatio(canvas, ratios).split(':').map(Number);
     return { width, height };
@@ -377,49 +424,22 @@ function createAttemptSignal(parentSignal, timeoutMs, label) {
 
 async function generateWithOpenAI({ model, prompt, ratio, quality, n, signal, timeoutMs, canvas }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('openai') });
-  const useModel = model || DEFAULT_MODEL_BY_PROVIDER.openai;
-  const isGptImage = /^(gpt-image|chatgpt-image)/.test(useModel.toLowerCase());
-  const payload = isGptImage
-    ? { model: useModel, prompt, n, size: openAIImageSizeFor(useModel, ratio, canvas, quality), quality: gptImageQualityFor(quality) }
-    : { model: useModel, prompt, n, size: dallESizeFor(ratio, canvas), quality: dallEQualityFor(quality), response_format: 'b64_json' };
-  const call = (body, label = `openai:${useModel}`) => withTimeout(
-    client.images.generate(body, { signal, timeout: timeoutMs }),
+  const response = await withTimeout(
+    client.images.generate({
+      model, prompt, n, size: openAIImageSizeFor(model, ratio, canvas, quality), quality: gptImageQualityFor(quality),
+    }, { signal, timeout: timeoutMs }),
     timeoutMs,
-    label
+    `openai:${model}`
   );
-  let response;
-  try {
-    response = await call(payload);
-  } catch (err) {
-    const message = String((err && err.message) || '');
-    if (isGptImage || !/unknown parameter:?\s*['"]?response_format/i.test(message)) {
-      throw err;
-    }
-    const retryPayload = { ...payload };
-    delete retryPayload.response_format;
-    response = await call(retryPayload, `openai:${useModel}:url`);
-  }
   return imageResponseDataToBase64s(response?.data || [], signal);
 }
 
 // Google's OpenAI-compatible endpoint only paints squares: a 16:9 request lost
 // almost half of its picture to the crop. Its own API paints the shape.
-async function generateWithGemini({ model, prompt, ratio, canvas, quality, n, signal, timeoutMs }) {
+async function generateWithGemini({ model, prompt, ratio, canvas, quality, signal, timeoutMs }) {
   const ai = createGoogleGenAIClient();
   const useModel = model || DEFAULT_MODEL_BY_PROVIDER.gemini;
   const aspectRatio = paintedRatio('gemini', useModel, canvasOf(ratio, canvas));
-  const large = quality === '2K' || quality === '4K';
-  if (/^imagen/i.test(useModel)) {
-    const response = await withTimeout(
-      ai.models.generateImages({ model: useModel, prompt, config: {
-        numberOfImages: Math.min(n, 4), aspectRatio, abortSignal: signal,
-        ...(large && !/fast|imagen-3/i.test(useModel) ? { imageSize: '2K' } : {}),
-      } }),
-      timeoutMs,
-      `gemini:${useModel}`
-    );
-    return (response?.generatedImages || []).map(({ image }) => image?.imageBytes).filter(Boolean);
-  }
   const response = await withTimeout(
     ai.models.generateContent({ model: useModel, contents: [{ text: prompt }], config: {
       abortSignal: signal, responseModalities: ['TEXT', 'IMAGE'],
@@ -592,6 +612,39 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
   return made;
 }
 
+/** Runs a request on the model it names or on the version that answers for it. */
+async function runVersions({ provider, model, pinned }, { signal, timeoutMs, label }, work) {
+  const versions = versionsOf(model, provider, pinned);
+  const attempts = [];
+  let first;
+  if (!isProviderConfigured(provider)) return { ok: false, attempts: [{ provider, model, ok: false, error: 'api key missing' }] };
+  for (const version of versions) {
+    const attempt = createAttemptSignal(signal, timeoutMs, `${provider}:${label || version}`);
+    try {
+      const b64s = await work({ model: version, signal: attempt.signal });
+      attempts.push({ provider, model: version, ok: true });
+      return { ok: true, images: b64s.map((b64) => ({ b64, mime: 'image/png' })), provider, model: version, attempts };
+    } catch (err) {
+      if (signal?.aborted) {
+        attempts.push({ provider, model: version, ok: false, error: 'aborted' });
+        return { ok: false, code: 'ABORTED', error: 'aborted', attempts };
+      }
+      if (version !== versions.at(-1) && givesWay({ provider, model: version }, err, attempt.signal.aborted)) {
+        first ??= { version, err };
+        continue;
+      }
+      // That the older one was switched off explains nothing: what failed is the new one.
+      const failed = first && isImageModelGone(err) ? first : { version, err };
+      if (failed === first) resting.set(version, Date.now() + REST_MS);
+      attempts.push({ provider, model: failed.version, ok: false, error: failed.err?.message || String(failed.err) });
+      break;
+    } finally {
+      attempt.cleanup();
+    }
+  }
+  return { ok: false, attempts };
+}
+
 // ── Public: generateImage ─────────────────────────────────────────────────
 
 /**
@@ -606,7 +659,7 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
  * @param {string} [spec.quality]     '512px'|'1K'|'2K'|'4K' or 'standard'|'hd'
  * @param {number} [spec.n]           1..5 (default 1)
  * @param {AbortSignal} [spec.signal]
- * @param {boolean} [spec.failover]   legacy option; provider substitution is never allowed
+ * @param {boolean} [spec.pinned]     the person named this model: no other version answers for it
  * @returns {Promise<{ok:boolean, images?:Array<{b64:string,mime:string}>, provider?:string, model?:string, attempts:Array, error?:string}>}
  */
 async function generateImage(spec = {}) {
@@ -619,20 +672,13 @@ async function generateImage(spec = {}) {
   const timeoutMs = Number(spec.timeoutMs) || DEFAULT_TIMEOUT_MS;
   // A selection is binding, including when its credentials/provider fail.
   // With no selection choose one configured default; never silently substitute.
-  const plan = [];
   const requestedProvider = String(spec.provider || '').trim().toLowerCase();
-  const route = requestedProvider && PROVIDERS.includes(requestedProvider)
-    ? { provider: requestedProvider, model: spec.model || null }
-    : resolveImageModelRoute(spec.model);
-  if (route) plan.push({ provider: route.provider, model: route.model || null });
-  else if (spec.model || spec.provider) {
+  const route = PROVIDERS.includes(requestedProvider) ? { provider: requestedProvider, model: spec.model } : resolveImageModelRoute(spec.model);
+  if (!route && (spec.model || spec.provider)) {
     return { ok: false, code: 'E_PARAMS', error: 'El modelo de imagen seleccionado no está disponible.', attempts: [] };
-  } else {
-    const provider = listConfiguredProviders()[0];
-    if (provider) plan.push({ provider, model: null });
   }
-
-  if (!plan.length) {
+  const provider = route ? route.provider : listConfiguredProviders()[0];
+  if (!provider) {
     return {
       ok: false,
       code: 'NO_PROVIDER',
@@ -640,41 +686,15 @@ async function generateImage(spec = {}) {
       attempts: [],
     };
   }
-
-  const attempts = [];
-  for (const step of plan) {
-    if (!isProviderConfigured(step.provider)) {
-      attempts.push({ provider: step.provider, model: step.model, ok: false, error: 'api key missing' });
-      continue;
-    }
-    const model = step.model || DEFAULT_MODEL_BY_PROVIDER[step.provider];
-    const attemptSignal = createAttemptSignal(spec.signal, timeoutMs, `${step.provider}:${model}`);
-    try {
-      const b64s = await attemptProviderImages(step.provider, {
-        model, prompt, ratio, quality, n, canvas: spec.canvas,
-        signal: attemptSignal.signal, timeoutMs,
-      });
-      if (!b64s || !b64s.length) throw new Error('provider returned no image data');
-      attempts.push({ provider: step.provider, model, ok: true });
-      return {
-        ok: true,
-        images: b64s.map((b64) => ({ b64, mime: 'image/png' })),
-        provider: step.provider,
-        model,
-        attempts,
-      };
-    } catch (err) {
-      if (spec.signal && spec.signal.aborted) {
-        attempts.push({ provider: step.provider, model, ok: false, error: 'aborted' });
-        return { ok: false, code: 'ABORTED', error: 'generation aborted', attempts };
-      }
-      attempts.push({ provider: step.provider, model, ok: false, error: (err && err.message) || String(err) });
-    } finally {
-      attemptSignal.cleanup();
-    }
-  }
-
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo crear la imagen. Reintenta o descríbela de otra manera.', attempts };
+  const named = route?.model || DEFAULT_MODEL_BY_PROVIDER[provider];
+  const result = await runVersions({ provider, model: named, pinned: Boolean(spec.pinned && spec.model) }, { signal: spec.signal, timeoutMs }, async ({ model, signal }) => {
+    const b64s = await attemptProviderImages(provider, { model, prompt, ratio, quality, n, canvas: spec.canvas, signal, timeoutMs });
+    if (!b64s?.length) throw new Error('provider returned no image data');
+    return b64s;
+  });
+  return result.ok || result.code ? result : {
+    ...result, code: 'E_PROVIDER', error: 'No se pudo crear la imagen. Reintenta o descríbela de otra manera.',
+  };
 }
 
 // ── Edit adapters ─────────────────────────────────────────────────────────
@@ -720,14 +740,13 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
       referenceFiles = await Promise.all(referenceImages.map((image, index) => toFile(image.buffer, `reference-${index + 2}.png`, { type: image.mimeType || 'image/png' })));
     }
   } catch { /* unit tests and runtimes without File still pass a Buffer */ }
-  const useModel = model || EDIT_MODEL_BY_PROVIDER.openai;
   // 'auto' keeps the source frame; a fixed 1024x1024 squared every 16:9 / 3:4 edit.
-  const size = openAIImageSizeFor(useModel, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas, quality && normalizeQuality(quality));
+  const size = openAIImageSizeFor(model, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas, quality && normalizeQuality(quality));
   const request = (extra = {}) => withTimeout(
     client.images.edit({
       image: referenceFiles.length ? [imageFile, ...referenceFiles] : imageFile,
       prompt,
-      model: useModel,
+      model,
       n,
       size,
       quality: quality ? gptImageQualityFor(normalizeQuality(quality)) : 'auto',
@@ -735,7 +754,7 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
       ...extra,
     }, { signal }),
     timeoutMs,
-    `openai-edit:${useModel}`
+    `openai-edit:${model}`
   );
   if (background === 'transparent') {
     try {
@@ -789,6 +808,10 @@ async function editWithOpenRouter({ model, prompt, imageBuffer, mimeType, refere
 
 const EDITORS = { gemini: editWithGemini, openai: editWithOpenAI, openrouter: editWithOpenRouter };
 
+// OpenRouter models known to accept an input image. Others (Flux, Recraft,
+// Ideogram…) and any unknown slug do not edit: saying so beats an edit that 4xx's.
+const OPENROUTER_IMAGE_INPUT_RE = /(?:gemini[^/]*-image|gpt-[\d.]*-?image|seedream|kontext|qwen[^/]*image[^/]*edit|nano-banana|hidream[^/]*e1|omnigen|step1x-edit)/i;
+
 function resolveEditRoute(spec = {}) {
   const requested = String(spec.provider || '').trim().toLowerCase();
   if (requested) return { provider: requested, model: spec.model || EDIT_MODEL_BY_PROVIDER[requested] || null };
@@ -802,18 +825,11 @@ function canEditImage(spec = {}) {
   if (!route || !EDITORS[route.provider]) return false;
   if (spec.background === 'transparent' && route.provider !== 'openai') return false;
   // Image generation-only endpoints cannot be repurposed as editors.
-  if (route.provider === 'openai' && !/^(?:gpt-image|chatgpt-image)/i.test(route.model || '')) return false;
-  if (route.provider === 'gemini' && !/^gemini.*image/i.test(route.model || '')) return false;
-  if (route.provider === 'openrouter' && route.model) {
-    // Parity with image-model-capabilities.js: text-to-image-only OpenRouter
-    // slugs (e.g. black-forest-labs/flux-1.1-pro) cannot accept image_url edit
-    // inputs and must pivot to Visual DNA generation on conversational replies.
-    try {
-      const { OPENROUTER_IMAGE_INPUT_RE } = require('./image-model-capabilities');
-      if (OPENROUTER_IMAGE_INPUT_RE && !OPENROUTER_IMAGE_INPUT_RE.test(route.model)) return false;
-    } catch (_) { /* keep default if capabilities module is unavailable */ }
-  }
-  return true;
+  const [model] = versionsOf(route.model || '', route.provider, spec.pinned && spec.model);
+  if (route.provider === 'openai' && !/^gpt-image/i.test(model)) return false;
+  if (route.provider === 'gemini' && !/^gemini.*(?:image|banana)/i.test(model)) return false;
+  // Some OpenRouter models only make pictures from words (black-forest-labs/flux-1.1-pro).
+  return route.provider !== 'openrouter' || !model || OPENROUTER_IMAGE_INPUT_RE.test(model);
 }
 
 /**
@@ -827,6 +843,7 @@ function canEditImage(spec = {}) {
  * @param {string} [spec.mimeType]   default image/png
  * @param {string} [spec.model]      edit model override (routes provider)
  * @param {string} [spec.provider]   explicit provider ('gemini'|'openai')
+ * @param {boolean} [spec.pinned]    the person named this model: no other version answers for it
  */
 async function editImage(spec = {}) {
   const prompt = String(spec.prompt || '').trim();
@@ -852,67 +869,38 @@ async function editImage(spec = {}) {
   if (!route) return { ok: false, code: 'NO_PROVIDER', error: 'No hay un modelo de edición disponible.', attempts: [] };
   if (spec.background === 'transparent' && !canEditImage(spec)) return { ok: false, code: 'E_PARAMS', error: 'El modelo de imagen disponible ahora no admite transparencia real.', attempts: [] };
   if (!canEditImage(spec)) return { ok: false, code: 'image_edit_unsupported', error: 'El modelo de imagen disponible ahora no permite esta edición.', attempts: [] };
-  const plan = [route];
   const n = Math.min(Math.max(Number.parseInt(spec.n, 10) || 1, 1), MAX_IMAGES_PER_REQUEST);
-
-  const attempts = [];
-  for (const step of plan) {
-    if (!isProviderConfigured(step.provider)) {
-      attempts.push({ provider: step.provider, model: step.model, ok: false, error: 'api key missing' });
-      continue;
+  const { provider } = route;
+  const named = route.model || EDIT_MODEL_BY_PROVIDER[provider];
+  const result = await runVersions({ provider, model: named, pinned: Boolean(spec.pinned && spec.model) }, { signal: spec.signal, timeoutMs, label: 'edit' }, async ({ model, signal }) => {
+    const b64s = [];
+    // All requested variants use the same model and the SAME source.
+    while (b64s.length < n) {
+      if (signal.aborted) throw signal.reason || new Error('aborted');
+      const batch = await EDITORS[provider]({
+        model, prompt: referencePrompt, imageBuffer: spec.imageBuffer, mimeType: spec.mimeType, referenceImages,
+        signal, timeoutMs, aspectRatio: spec.aspectRatio,
+        quality: spec.quality, maskBuffer: spec.maskBuffer, background: spec.background, canvas: spec.canvas,
+        n: provider === 'openai' ? n - b64s.length : 1,
+      });
+      if (!batch?.length) throw new Error('No se recibió una imagen editada.');
+      b64s.push(...batch.slice(0, n - b64s.length));
     }
-    const model = step.model || EDIT_MODEL_BY_PROVIDER[step.provider];
-    const attemptSignal = createAttemptSignal(spec.signal, timeoutMs, `${step.provider}:edit`);
-    try {
-      const b64s = [];
-      // All requested variants use the same pinned model and the SAME source.
-      while (b64s.length < n) {
-        if (attemptSignal.signal.aborted) throw attemptSignal.signal.reason || new Error('aborted');
-        const batch = await EDITORS[step.provider]({
-          model, prompt: referencePrompt, imageBuffer: spec.imageBuffer, mimeType: spec.mimeType, referenceImages,
-          signal: attemptSignal.signal, timeoutMs, aspectRatio: spec.aspectRatio,
-          quality: spec.quality, maskBuffer: spec.maskBuffer, background: spec.background, canvas: spec.canvas,
-          n: step.provider === 'openai' ? n - b64s.length : 1,
-        });
-        if (!batch?.length) throw new Error('No se recibió una imagen editada.');
-        b64s.push(...batch.slice(0, n - b64s.length));
-      }
-      if (spec.background === 'transparent') {
-        for (const b64 of b64s) {
-          const image = require('sharp')(Buffer.from(b64, 'base64'), { limitInputPixels: 40 * 1024 * 1024 });
-          if ((await image.metadata()).format !== 'png' || (await image.stats()).isOpaque) {
-            throw new Error('El resultado no contiene transparencia real.');
-          }
+    if (spec.background === 'transparent') {
+      for (const b64 of b64s) {
+        const image = require('sharp')(Buffer.from(b64, 'base64'), { limitInputPixels: 40 * 1024 * 1024 });
+        if ((await image.metadata()).format !== 'png' || (await image.stats()).isOpaque) {
+          throw new Error('El resultado no contiene transparencia real.');
         }
       }
-      attempts.push({ provider: step.provider, model, ok: true });
-      return {
-        ok: true,
-        images: b64s.map((b64) => ({ b64, mime: 'image/png' })),
-        provider: step.provider,
-        model,
-        attempts,
-      };
-    } catch (err) {
-      if (spec.signal && spec.signal.aborted) {
-        attempts.push({ provider: step.provider, model, ok: false, error: 'aborted' });
-        return { ok: false, code: 'ABORTED', error: 'edit aborted', attempts };
-      }
-      attempts.push({ provider: step.provider, model, ok: false, error: (err && err.message) || String(err) });
-    } finally {
-      attemptSignal.cleanup();
     }
+    return b64s;
+  });
+  if (result.ok || result.code) return result;
+  if (result.attempts.every(({ error }) => error === 'api key missing')) {
+    return { ...result, code: 'NO_PROVIDER', error: 'El modelo de edición de imágenes no está disponible ahora. Inténtalo más tarde.' };
   }
-
-  if (!attempts.some((a) => a.error !== 'api key missing')) {
-    return {
-      ok: false,
-      code: 'NO_PROVIDER',
-      error: 'El modelo de edición de imágenes no está disponible ahora. Inténtalo más tarde.',
-      attempts,
-    };
-  }
-  return { ok: false, code: 'E_PROVIDER', error: 'No se pudo editar la imagen. Reintenta o describe el cambio de otra manera.', attempts };
+  return { ...result, code: 'E_PROVIDER', error: 'No se pudo editar la imagen. Reintenta o describe el cambio de otra manera.' };
 }
 
 // Every generation/edit leaves one structured line in Admin → Logs →
@@ -923,6 +911,7 @@ module.exports = {
   generateImage: instrumentImageEngine('image', generateImage),
   editImage: instrumentImageEngine('image-edit', editImage),
   canEditImage,
+  versionsOf,
   paintedShape,
   resolveImageModelRoute,
   listConfiguredProviders,
@@ -932,12 +921,9 @@ module.exports = {
   _internal: {
     normalizeAspectRatio,
     normalizeQuality,
-    gptImageSizeFor,
-    flexibleGptImageSize,
+    gptImageSize,
     openAIImageSizeFor,
     gptImageQualityFor,
-    dallESizeFor,
-    dallEQualityFor,
     falImageSizeFor,
     falSizeFor,
     openRouterImageSizeFor,
@@ -953,6 +939,6 @@ module.exports = {
     setGoogleGenAIFactory: (fn) => { _googleGenAIFactory = fn; },
     setFalFactory: (fn) => { _falFactory = fn; },
     setFetchImpl: (fn) => { _fetchImpl = fn; },
-    resetTestSeams: () => { _openAIFactory = null; _googleGenAIFactory = null; _falFactory = null; _fetchImpl = null; },
+    resetTestSeams: () => { resting.clear(); _openAIFactory = null; _googleGenAIFactory = null; _falFactory = null; _fetchImpl = null; },
   },
 };

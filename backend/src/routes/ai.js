@@ -11514,208 +11514,6 @@ async function stopPersistedDocumentTurn(uid, chatId, streamId, controller) {
   }
 }
 
-// // ✅ Generate AI image response
-router.post(
-  '/generate-image-old',
-  [
-    body('prompt').trim().notEmpty().withMessage('Prompt is required'),
-    body('chatId').optional().isString(),
-    body('provider').trim().notEmpty().withMessage('Provider is required'),
-    body('model').trim().notEmpty().withMessage('Model is required'),
-  ],
-  authenticateToken,
-  requirePaidPlan({ feature: 'image_generation' }),
-  async (req, res) => {
-    try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        return res.status(400).json({ errors: errors.array() });
-      }
-
-
-      const { prompt, chatId, provider, model } = req.body;
-      const userId = req.user.id;
-
-      console.log("provider", provider);
-
-      const openai = createProviderClient(provider);
-
-      // ✅ Paid-plan token cap (single source of truth: plan-quota.js)
-      const quotaCap = checkPaidTokenCap(req.user);
-      if (!quotaCap.ok) return res.status(quotaCap.status).json(quotaCap.body);
-
-      // Generate image using OpenAI DALL-E with timeout
-      let imageUrl, tokens = 10000;
-      if (provider === "Gemini") {
-
-
-        try {
-          // Add timeout to prevent hanging
-          const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new Error('Image generation timeout')), 50000); // 50 second timeout
-          });
-
-
-          const imagePromise = openai.images.generate({
-            // Google's OpenAI-compatible image endpoint returns b64_json by
-            // default and REJECTS `response_format` with
-            // "400 Unknown parameter: 'response_format'". Do not send it.
-            model: "imagen-3.0-generate-002",
-            prompt: prompt,
-            n: 1,
-            size: "1024x1024"
-          });
-
-          const response = await Promise.race([imagePromise, timeoutPromise]);
-
-          // Convert base64 to file and serve as URL to avoid large data in response
-          const base64Data = response.data[0].b64_json;
-          const data = {
-            ...response.data[0],
-            b64_json: "",
-          };
-
-          console.log("data for Image", data);
-
-          // Check if base64 data is too large (more than 10MB)
-          if (base64Data.length > 10 * 1024 * 1024) {
-            throw new Error('Generated image is too large');
-          }
-
-          // Save image to file system and return URL
-          const fs = require('fs').promises;
-          const path = require('path');
-
-          // Create uploads directory if it doesn't exist
-          const uploadsDir = path.join(__dirname, '../../uploads/images');
-          try {
-            await fs.mkdir(uploadsDir, { recursive: true });
-          } catch (err) {
-            // Directory might already exist
-          }
-
-          // Generate unique filename
-          const timestamp = Date.now();
-          const filename = `generated-${timestamp}-${Math.random().toString(36).substr(2, 9)}.png`;
-          const filepath = path.join(uploadsDir, filename);
-
-          // Convert base64 to buffer and save
-          const imageBuffer = Buffer.from(base64Data, 'base64');
-          await fs.writeFile(filepath, imageBuffer);
-
-          // Return full URL instead of base64 data
-          const baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`;
-          imageUrl = `${baseUrl}/uploads/images/${filename}`;
-          console.log("baseUrl", baseUrl, imageUrl);
-
-          // Optional: Clean up old images (older than 24 hours) to save disk space
-          try {
-            const files = await fs.readdir(uploadsDir);
-            const now = Date.now();
-            const oneDayAgo = now - (24 * 60 * 60 * 1000);
-
-            for (const file of files) {
-              if (file.startsWith('generated-')) {
-                const filePath = path.join(uploadsDir, file);
-                const stats = await fs.stat(filePath);
-                if (stats.mtime.getTime() < oneDayAgo) {
-                  await fs.unlink(filePath);
-                  console.log(`Cleaned up old image: ${file}`);
-                }
-              }
-            }
-          } catch (cleanupError) {
-            console.warn('Image cleanup failed:', cleanupError.message);
-          }
-
-          // Validate the image URL
-          if (!imageUrl || (!imageUrl.startsWith('http') && !imageUrl.startsWith('data:'))) {
-            throw new Error('Invalid image URL received from API');
-          }
-
-          console.log('Image generated successfully:', imageUrl.substring(0, 100) + '...');
-
-        } catch (openaiError) {
-          console.error('OpenAI Image API error:', openaiError);
-
-          if (openaiError.message === 'Image generation timeout') {
-            return res.status(408).json({ error: 'Image generation timed out. Please try again.' });
-          }
-
-          return res.status(500).json({
-            error: 'Image generation failed. Please try again.',
-            details: openaiError.message
-          });
-        }
-      }
-      else {
-        try {
-          const response = await openai.images.generate({
-            model: 'dall-e-3',
-            prompt: prompt,
-            n: 1,
-            size: '1024x1024',
-            quality: 'standard'
-          });
-
-          imageUrl = response.data[0].url;
-        } catch (openaiError) {
-          console.error('OpenAI Image API error:', openaiError);
-          return res.status(500).json({ error: 'Image generation failed. Please check your OpenAI API key.' });
-        }
-      }
-
-      // ✅ Save messages if chatId provided
-      if (chatId) {
-        const chat = await prisma.chat.findFirst({ where: { id: chatId, userId } });
-        if (!chat) {
-          return res.status(404).json({ error: 'Chat not found' });
-        }
-
-        await prisma.message.create({
-          data: {
-            chatId,
-            role: 'USER',
-            content: prompt,
-          }
-        });
-
-        await prisma.message.create({
-          data: {
-            chatId,
-            role: 'ASSISTANT',
-            content: imageUrl, // Store just the image URL
-            tokens,
-            files: JSON.stringify([{ type: 'image', url: imageUrl, prompt: prompt }])
-          }
-        });
-
-        await prisma.chat.update({
-          where: { id: chatId },
-          data: {
-            updatedAt: new Date(),
-            title: chatTitleAfter(chat.title, prompt),
-          }
-        });
-      }
-
-      // ✅ Track usage (single source of truth: plan-quota.js)
-      const updatedUser = await recordApiUsage({ prisma, userId, model: 'dall-e-3', tokens });
-
-      res.json({
-        imageUrl,
-        tokens,
-        usage: usagePayloadFor(updatedUser)
-      });
-
-    } catch (error) {
-      console.error('Image generation error:', error);
-      res.status(500).json({ error: error.message || 'Image generation failed' });
-    }
-  }
-);
-
-
 const IMAGE_ASPECT_RATIOS = {
   '1:1': { width: 1, height: 1, prompt: 'square 1:1 composition' },
   '2:3': { width: 2, height: 3, prompt: 'vertical 2:3 portrait composition' },
@@ -11819,10 +11617,8 @@ async function pickImageAuthFallback({ prismaClient, failedProvider, excludeMode
 }
 
 function imageProviderAttemptTimeoutMs(quality) {
-  if (quality === '4K') return 180000;
-  const raw = Number(process.env.CHAT_IMAGE_PROVIDER_TIMEOUT_MS || process.env.IMAGE_GEN_PROVIDER_TIMEOUT_MS || 120000);
-  if (!Number.isFinite(raw)) return 120000;
-  return Math.min(180000, Math.max(5000, raw));
+  const raw = Number(process.env.CHAT_IMAGE_PROVIDER_TIMEOUT_MS || process.env.IMAGE_GEN_PROVIDER_TIMEOUT_MS);
+  return raw && quality !== '4K' ? Math.min(180000, Math.max(5000, raw)) : 180000;
 }
 
 
@@ -12234,7 +12030,7 @@ router.post(
       // description to draw it again from.
       let historyAnchorSource = null;
       const modelSupportsPixelEdit = Boolean(model) && !grokImageRequested
-        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
+        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model), pinned: imageModelNamed });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
@@ -12300,7 +12096,7 @@ router.post(
         targets.push({ ...other, canvases: canvasesFor(formatsFor(other.shape), other) });
       }
       // What a model that cannot paint those proportions has to know.
-      const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size }));
+      const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size, pinned: imageModelNamed }));
 
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
@@ -12330,10 +12126,10 @@ router.post(
           return { status: 400, error: 'Este modelo no está disponible para generar imágenes.', code: 'image_model_unverified' };
         }
         if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) return INACTIVE;
-        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background, pinned: imageModelNamed })) {
           return { status: 400, error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' };
         }
-        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) {
           return { status: 400, error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' };
         }
         return null;
@@ -12440,7 +12236,7 @@ router.post(
         const all = targets.flatMap((its) => ideas.flatMap((piece) => its.canvases.map((canvas) => ({ target: its, piece, canvas }))));
         jobs = all.slice(0, pictureSet.LARGEST_SET);
         asked = Math.max(all.length, eachFileIds.length, count > 1 ? spokenImageCount || 0 : 0);
-        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) return;
+        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) return;
         // One design in several formats, or the look of a set: the others are made from the first.
         for (const job of jobs) {
           job.from = job.canvas !== target.canvases[0] ? jobs.find(({ piece }) => piece === job.piece) : alike && job !== jobs[0] ? jobs[0] : null;
@@ -12484,7 +12280,7 @@ router.post(
 
       let ragMeta = null;
       const changePicture = async (spec) => {
-        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), quality, failover: false, signal: requestAbortController.signal });
+        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), pinned: imageModelNamed, quality, signal: requestAbortController.signal });
         if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
@@ -12581,7 +12377,7 @@ router.post(
       const paint = async (canvas, instruction, timeoutMs, seen = material) => {
         const spec = {
           prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n: 1,
-          signal: requestAbortController.signal, timeoutMs, failover: false,
+          pinned: imageModelNamed, signal: requestAbortController.signal, timeoutMs,
         };
         const [used, ...others] = seen;
         const result = used

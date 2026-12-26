@@ -27,7 +27,7 @@ const routeSource = fs.readFileSync(routeFile, 'utf8');
 const generateStart = routeSource.indexOf("router.post(\n  '/generate',");
 const generateEnd = routeSource.indexOf('// ─── Deterministic text-to-speech', generateStart);
 const stopStart = routeSource.indexOf("router.post('/stop-stream',");
-const stopEnd = routeSource.indexOf('// // ✅ Generate AI image response', stopStart);
+const stopEnd = routeSource.indexOf("router.post(\n  '/generate-image',", stopStart);
 assert.ok(generateStart > 0 && generateEnd > generateStart);
 assert.ok(stopStart > generateEnd && stopEnd > stopStart);
 

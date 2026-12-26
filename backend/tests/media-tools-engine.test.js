@@ -794,7 +794,7 @@ test('edit_image pivots implicit chat-history follow-ups on generation-only mode
   assert.equal(engineCalls.generate.length, 1, 'pivots cleanly to generateImage');
   assert.equal(engineCalls.generate[0].model, 'fal-ai/flux-pro/v1.1', 'keeps user selected model');
   assert.equal(engineCalls.generate[0].provider, 'fal');
-  assert.equal(engineCalls.generate[0].failover, false);
+  assert.equal(engineCalls.generate[0].pinned, true, 'no other version answers for the model that was named');
   assert.match(engineCalls.generate[0].prompt, /#7DD3FC/);
   assert.equal(r2.parentFileId, 'flux-cat-1');
 

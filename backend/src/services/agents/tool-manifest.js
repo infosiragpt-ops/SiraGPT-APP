@@ -900,7 +900,7 @@ function getVisualMediaManifests() {
           instruction: { type: "string", description: "The transformation to apply, in natural language." },
           imageUrl: { type: "string", description: "Optional source image URL (http(s), data: or /uploads path)." },
           fileId: { type: "string", description: "Optional uploaded file id; defaults to the attached / last chat image." },
-          model: { type: "string", description: "Optional edit-model override (e.g. gemini-2.5-flash-image, gpt-image-1)." },
+          model: { type: "string", description: "Image model id, only when the person names one (e.g. gpt-image-2.6-sunburst)." },
           target: { type: "string", description: "Optional explicit edit target (e.g. 'el cielo'); the rest of the image is preserved." },
           selection: { type: "object", description: "Optional selection scoping the edit: box 0..100, named region, label or mask ref." },
           referenceFileIds: { type: "array", items: { type: "string" }, description: "All image reference file ids in user order; fileId stays the primary canvas." },
