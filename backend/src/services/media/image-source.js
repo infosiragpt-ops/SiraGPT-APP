@@ -4,6 +4,7 @@
 // explicit target is binding: a missing target never becomes a different image.
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { isPictureType, pictureForModel } = require('./picture-for-model');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_REFERENCE_IMAGES = 8;
 const MAX_REFERENCE_BYTES = 40 * 1024 * 1024;
@@ -13,7 +14,6 @@ const artifactIdFrom = (value) => String(value || '').match(/(?:^artifact:|\/api
 // chart AND an image must still yield the image (the first id alone skipped
 // the whole message and fell back to an older picture).
 const allArtifactIdsFrom = (value) => [...new Set(Array.from(String(value || '').matchAll(/\/api\/agent\/artifact\/([a-f0-9]{6,64})(?:\b|$)/gi), (match) => match[1]))];
-const imageMime = (value) => /^image\/(png|jpeg|webp|gif|avif)$/i.test(String(value || ''));
 function messageFiles(message) {
   try {
     const files = typeof message.files === 'string' ? JSON.parse(message.files) : message.files;
@@ -33,7 +33,7 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
   } else if (chatId && ctx.requireChatOwnership) return null;
 
   const fromRecord = async (record, metadata) => {
-    if (!record?.path || record.deletedAt || Number(record.size) > MAX_IMAGE_BYTES || !imageMime(record.mimeType || 'image/png')) return null;
+    if (!record?.path || record.deletedAt || Number(record.size) > MAX_IMAGE_BYTES || !isPictureType(record.mimeType || 'image/png')) return null;
     let cleanup;
     try {
       const materialized = await require('../object-storage').toLocalTemp(record.path);
@@ -41,10 +41,8 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
       const stat = await fs.stat(materialized.path);
       if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES) return null;
       const buffer = await fs.readFile(materialized.path);
-      return buffer.length ? {
-        buffer, mimeType: record.mimeType || 'image/png', fileId: record.id,
-        source: record.originalName || record.filename, record, metadata,
-      } : null;
+      const picture = buffer.length ? await pictureForModel(buffer, record.mimeType || 'image/png') : null;
+      return picture && { ...picture, fileId: record.id, source: record.originalName || record.filename, record, metadata };
     } catch { return null; }
     finally { if (cleanup) await cleanup(); }
   };
@@ -55,12 +53,15 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
     const materialized = await materializeArtifactSource({ id, artifactDir, ownerUserId: userId });
     if (!materialized.ok) return null;
     try {
-      if (materialized.metadata?.deletedAt || metadata?.deletedAt || !imageMime(materialized.metadata?.mime)) return null;
+      const mime = materialized.metadata?.mime;
+      // A chart that the app drew as an SVG is not the picture of the chat.
+      if (materialized.metadata?.deletedAt || metadata?.deletedAt || !isPictureType(mime) || /svg/i.test(mime)) return null;
       if (chatId && !ctx.anyChat && materialized.metadata?.chatId && String(materialized.metadata.chatId) !== String(chatId)) return null;
       const stat = await fs.stat(materialized.sourcePath);
       if (stat.size > MAX_IMAGE_BYTES) return null;
       const buffer = await fs.readFile(materialized.sourcePath);
-      return buffer.length ? { buffer, mimeType: materialized.metadata.mime, fileId: `artifact:${id}`, source: `artifact:${id}`, metadata: { ...materialized.metadata, ...metadata } } : null;
+      const picture = buffer.length ? await pictureForModel(buffer, mime) : null;
+      return picture && { ...picture, fileId: `artifact:${id}`, source: `artifact:${id}`, metadata: { ...materialized.metadata, ...metadata } };
     } finally { await materialized.cleanup(); }
   };
   const fromId = async (id, metadata) => {
@@ -114,11 +115,12 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
         dispatcher = createPinnedDispatcher(parsed.hostname, addresses);
         const fetchImage = ctx.fetch || require('undici').fetch;
         response = await fetchImage(imageUrl, { dispatcher, redirect: 'error', signal: ctx.signal || AbortSignal.timeout(15000) });
-        if (!response.ok || !imageMime(response.headers.get('content-type')?.split(';')[0])) return null;
+        if (!response.ok || !isPictureType(response.headers.get('content-type')?.split(';')[0])) return null;
         if (Number(response.headers.get('content-length')) > MAX_IMAGE_BYTES) return null;
         const chunks = []; let total = 0;
         for await (const chunk of response.body) { total += chunk.length; if (total > MAX_IMAGE_BYTES) return null; chunks.push(chunk); }
-        return total ? { buffer: Buffer.concat(chunks), mimeType: response.headers.get('content-type').split(';')[0], source: imageUrl } : null;
+        const picture = total ? await pictureForModel(Buffer.concat(chunks), response.headers.get('content-type').split(';')[0]) : null;
+        return picture && { ...picture, source: imageUrl };
       } catch { return null; }
       finally {
         // Early MIME/size failures must release the body before closing the
@@ -137,7 +139,7 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
   if (Array.isArray(freshAttachments) && freshAttachments.length && prisma?.file?.findMany) {
     const records = await prisma.file.findMany({ where: { id: { in: freshAttachments.map(String) }, userId, deletedAt: null } });
     const image = freshAttachments.map((id) => records.find((record) => String(record.id) === String(id)))
-      .find((record) => record && imageMime(record.mimeType));
+      .find((record) => record && isPictureType(record.mimeType));
     if (image) return fromRecord(image);
     return null;
   }
@@ -148,7 +150,7 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
   const excluded = new Set((Array.isArray(ctx.excludeFileIds) ? ctx.excludeFileIds : []).map(String));
   for (const message of await history()) {
     for (const file of messageFiles(message)) {
-      if (!file || file.deletedAt || !(file.type === 'image' || imageMime(file.mimeType || file.mime || file.type))) continue;
+      if (!file || file.deletedAt || !(file.type === 'image' || isPictureType(file.mimeType || file.mime || file.type))) continue;
       const id = file.fileId || file.id;
       if (excluded.size && (excluded.has(String(id)) || (artifactIdFrom(id) && excluded.has(`artifact:${artifactIdFrom(id)}`)))) continue;
       const resolved = await fromId(id, file) || await fromUrl(file.url || file.downloadUrl, file);
@@ -220,7 +222,7 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
     const records = await ctx.prisma.file.findMany({ where: { id: { in: candidates }, userId: ctx.userId, deletedAt: null } });
     return candidates.filter((id) => {
       const record = records.find((entry) => String(entry.id) === id);
-      return !record || imageMime(record.mimeType);
+      return !record || isPictureType(record.mimeType);
     });
   };
   if (ctx.userId && !referenceFileIds?.length && contextIds.length && ctx.prisma?.file?.findMany) {

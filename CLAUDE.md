@@ -3014,6 +3014,9 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   - **GIF** (`media/gif-request.js` pura, `media/video-gif.js`): «conviértela en gif» termina como un GIF animado de verdad, una
     imagen más del chat; si no se puede hacer, queda el video pagado. «pásalo a gif» tras un video sale de ese mismo, sin
     render ni costo. Hasta 15 s y 480 px por lado.
+- **Cualquier tipo de foto** (`media/picture-for-model.js`): los modelos leen PNG, JPEG y WebP. Un GIF, AVIF, HEIC, BMP,
+  TIFF o SVG les llega como copia en uno de ellos (una animación, como su primer cuadro), tanto para mirarla
+  (`ai-service.prepareImageForVision`) como para editarla o usarla de referencia (`image-source.js`).
 - **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
   conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
   proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.

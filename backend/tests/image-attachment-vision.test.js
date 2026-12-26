@@ -51,6 +51,8 @@ let savedGetClient;
 let requests;
 let clientProviders;
 
+// A PNG under every name: the model is told what it really is.
+const SENT = 'data:image/png;base64,';
 function writeImage(ext) {
   const p = path.join(tmpDir, `math-${ext}-${Math.random().toString(36).slice(2)}.${ext}`);
   fs.writeFileSync(p, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]));
@@ -132,7 +134,7 @@ describe('image-only send reaches a vision model (chat recovery path)', () => {
       assert.equal(requests.length, 1);
       const parts = imageParts(requests[0]);
       assert.equal(parts.length, 1, 'the model request must carry the image');
-      assert.ok(parts[0].image_url.url.startsWith(`data:${mime};base64,`));
+      assert.ok(parts[0].image_url.url.startsWith(SENT));
       assert.match(textPart(requests[0]), /^resolver/);
     });
   }
@@ -175,7 +177,7 @@ describe('image-only send reaches a vision model (chat recovery path)', () => {
     assert.doesNotMatch(answer, NO_TEXT_RE);
     const parts = imageParts(requests[0]);
     assert.equal(parts.length, 1);
-    assert.ok(parts[0].image_url.url.startsWith('data:image/heic;base64,'));
+    assert.ok(parts[0].image_url.url.startsWith(SENT));
   });
 
   test('mixed document + image: the image is read instead of the no-text copy', async () => {
@@ -273,7 +275,7 @@ describe('combinatorial: prompts × image types always include image content', (
         assert.equal(requests.length, 1);
         const parts = imageParts(requests[0]);
         assert.equal(parts.length, 1);
-        assert.ok(parts[0].image_url.url.startsWith(`data:${mime};base64,`));
+        assert.ok(parts[0].image_url.url.startsWith(SENT));
         assert.ok(textPart(requests[0]).startsWith(prompt));
       });
     }

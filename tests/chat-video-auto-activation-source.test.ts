@@ -64,7 +64,7 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /shouldUseLatestImageForVideo\(prompt\)[\s\S]{0,180}collectLatestGeneratedImageUrls\(currentChat\?\.messages \|\| \[\]\)/,
+      /shouldUseLatestImageForVideo\(prompt\)[\s\S]{0,180}collectLatestVideoReferenceUrls\(currentChat\?\.messages \|\| \[\]\)/,
       "image-to-video follow-ups must reuse the latest generated image when no new image is attached"
     )
     assert.match(

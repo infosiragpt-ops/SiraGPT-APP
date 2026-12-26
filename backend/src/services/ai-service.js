@@ -256,6 +256,7 @@ const {
     shouldAttachVisionContent,
 } = require('./ai/vision-runtime');
 const imageAttachmentVision = require('./image-attachment-vision');
+const { pictureForModel } = require('./media/picture-for-model');
 
 /**
  * Classify a provider error as transient (safe to retry) vs terminal.
@@ -587,13 +588,13 @@ class AIService {
                 return null;
             }
 
-            const imageData = fs.readFileSync(fullPath);
-            const base64Image = imageData.toString('base64');
+            const imageData = await fs.promises.readFile(fullPath);
+            const picture = await pictureForModel(imageData, mimeType) || { buffer: imageData, mimeType };
 
             return {
                 type: 'image_url',
                 image_url: {
-                    url: `data:${mimeType};base64,${base64Image}`,
+                    url: `data:${picture.mimeType};base64,${picture.buffer.toString('base64')}`,
                     detail: 'high' // Use high detail for better analysis
                 }
             };

@@ -6963,24 +6963,10 @@ router.post(
             ];
 
             for (const imgFile of imageFiles) {
-              try {
-                // Async read: a multi-MB image read with readFileSync blocks
-                // the event loop and stalls every concurrent SSE stream.
-                const imageData = await fs.readFile(imgFile.path);
-                const base64Image = imageData.toString('base64');
-                const mimeType = imgFile.mimeType || imgFile.type || 'image/png';
-
-                contentArray.push({
-                  type: 'image_url',
-                  image_url: {
-                    url: `data:${mimeType};base64,${base64Image}`,
-                    detail: 'high'
-                  }
-                });
-                generateLog.info('history.image_added', { imageCount: 1 });
-              } catch (imgError) {
-                generateLog.warnError('history.image_processing_failed', imgError);
-              }
+              const picture = await aiService.prepareImageForVision(imgFile.path, imgFile.mimeType || 'image/png');
+              if (!picture) continue;
+              contentArray.push(picture);
+              generateLog.info('history.image_added', { imageCount: 1 });
             }
 
             if (nonImageFiles.length > 0) {
@@ -7765,21 +7751,9 @@ router.post(
         try {
           const imageDataUrls = [];
           for (const f of processedFiles) {
-            if (!f || !f.mimeType || !f.mimeType.startsWith('image/')) continue;
-            try {
-              if (f.path && objectStorage.isRemote(f.path)) {
-                // Image lives in R2 — pull the bytes to base64-encode for vision.
-                const { stream } = await objectStorage.readStream(f.path);
-                const chunks = [];
-                for await (const c of stream) chunks.push(c);
-                imageDataUrls.push(`data:${f.mimeType};base64,${Buffer.concat(chunks).toString('base64')}`);
-              } else if (f.path && fsSync.existsSync(f.path)) {
-                const b64 = (await fs.readFile(f.path)).toString('base64');
-                imageDataUrls.push(`data:${f.mimeType};base64,${b64}`);
-              }
-            } catch (readErr) {
-              generateLog.warnError('artifacts.vision_image_read_failed', readErr);
-            }
+            if (!f?.path || !f.mimeType?.startsWith('image/')) continue;
+            const picture = await aiService.prepareImageForVision(f.path, f.mimeType);
+            if (picture) imageDataUrls.push(picture.image_url.url);
           }
           // Vision-capable model only when provider is OpenAI; gpt-4o
           // is the reliable default for the visual understanding step.
