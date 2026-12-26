@@ -2066,10 +2066,11 @@ router.post(
           ? Math.max(36000, Math.min(120000, fileIds.length * 6000))
           : 36000,
       });
-      const conversationHistory = await require('../services/agents/task-conversation-history')
-        .loadTaskConversationHistory(prisma, { userId: req.user?.id, chatId, taskId, before: task.createdAt });
+      const thread = await require('../services/agents/task-conversation-history')
+        .loadTaskConversationHistory(prisma, { userId: req.user?.id, chatId, taskId, before: task.createdAt, model });
       const result = await reactAgent.run(openai, {
         query: agentGoal,
+        conversation: thread.conversation,
         tools,
         maxSteps,
         maxRuntimeMs,
@@ -2090,7 +2091,7 @@ router.post(
           uploadedFileContext,
           openclawRuntimeProfile,
           agentGoal
-        ) + (conversationHistory ? `\n\n${conversationHistory}` : '') + (req.body.generatedArtifactRefs?.length
+        ) + (thread.context ? `\n\n${thread.context}` : '') + (req.body.generatedArtifactRefs?.length
           ? `\n\n${buildGeneratedArtifactReadContext(req.body.generatedArtifactRefs, agentGoal)}`
           : '') + require('../services/chat-skills').selectedSkillsSuffix({ userId: req.user?.id, names: req.body.skills }),
         ctx: toolCtx,

@@ -257,6 +257,7 @@ function extractSignals(input = {}) {
     togglePlanificar: bool(input.togglePlanificar) || bool(input.planificar) || bool(toggles.planificar) || agent === 'planificar',
     confirmedConstruir: bool(input.confirmedConstruir) || bool(input.construirConfirmed),
     coding: input.coding === true,
+    answers: input.answers === true,
   };
 }
 
@@ -272,6 +273,7 @@ function extractSignalsFromReq(req, prompt) {
     togglePlanificar: bool(body.planificar) || bool(body.togglePlanificar) || bool(toggles.planificar) || agent === 'planificar',
     confirmedConstruir: bool(body.confirmedConstruir) || bool(body.construirAsk),
     coding: body.workspaceMode === 'coding' && body.webSearchMode !== 'dedicated',
+    answers: req?._answersTheChat === true && body.webSearchMode !== 'dedicated',
   };
 }
 
@@ -403,8 +405,8 @@ function routeTurn(input = {}) {
     });
   }
 
-  // With Coding open, «sí» or «dale» answers what the assistant asked about the project.
-  const trivialEligible = isTrivialPhrase(signals.text) && !hasFiles && !chip && !(signals.coding && isAnswer(signals.text));
+  // «sí» or «dale» answers what the assistant asked or offered; with Coding open, about the project.
+  const trivialEligible = isTrivialPhrase(signals.text) && !hasFiles && !chip && !signals.answers && !(signals.coding && isAnswer(signals.text));
 
   // 2. Toggle — ignored when the §3.2 trivial gate applies (I1).
   if (toggleOn && !trivialEligible) {

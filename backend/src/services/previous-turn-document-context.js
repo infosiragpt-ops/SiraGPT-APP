@@ -9,7 +9,7 @@ const crypto = require('crypto');
 
 const { normalizeForFollowup } = require('./document-followup-context');
 const {
-  refersToConversation, sourceFromMessages, rechartsData,
+  refersToConversation, madeOfAnAnswer, answersFrom, sourceFromMessages, rechartsData,
   MAX_SOURCE_MESSAGES, MAX_CHART_ROWS, MAX_CONTEXT_CHARS,
 } = require('./agent-runner/conversation-context');
 
@@ -499,6 +499,7 @@ async function collectPreviousTurnContext({
   userId,
   chatId,
   instruction,
+  documentTurn = null,
   fileIds = [],
   uploadsDir,
   uploadsRoot,
@@ -511,7 +512,7 @@ async function collectPreviousTurnContext({
   const untouched = { instruction: prompt, fileIds: baseIds, applied: false, sourceContent: null, conversationContext: null, chart: null, reason: 'not_referenced' };
   if (!prompt.trim() || !prisma || !userId || !chatId) return { ...untouched, reason: 'missing_context' };
   const refs = referencesPriorTurn(prompt);
-  if (!refs.content && !refs.visual) return untouched;
+  if (!refs.content && !refs.visual && !madeOfAnAnswer(documentTurn)) return untouched;
 
   let messages;
   try {
@@ -522,7 +523,7 @@ async function collectPreviousTurnContext({
   }
   if (!messages.length) return { ...untouched, reason: 'no_assistant_turns' };
 
-  const selected = sourceFromMessages(messages, prompt);
+  const selected = sourceFromMessages(answersFrom(messages, documentTurn), prompt);
   // IDs come from the ownership-scoped query, never from a client selection.
   const sourceMessage = selected?.sourceMessageId
     ? messages.find((message) => message.id === selected.sourceMessageId) : null;

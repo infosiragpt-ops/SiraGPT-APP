@@ -456,6 +456,7 @@ router.post(
     send({ type: 'stage', label: 'Preparando generador', pct: 1 });
 
     let content = null, file = null, format = null, errorMsg = null, publicError = null;
+    let asksBack = null; // something is missing: the reply is a question
     let delivery = {};
     const standaloneDocument = req.body.inputScope === 'standalone';
     // Persist a category only. This lets the UI request a fresh selection
@@ -470,6 +471,13 @@ router.post(
       // «Crea un word con esta información e incorpora esta gráfica»: the
       // previous answer and its chart (rendered to PNG, owned File row) ride
       // with the turn so the runner does not work blind.
+      // Read with the conversation: «cámbialo a color rosado» is a change of the
+      // presentation that the chat has.
+      const read = hasSelection || standaloneDocument ? null : await require('../services/document-judge').readDocumentTurn({
+        prisma, userId: req.user.id, chatId, prompt: displayPrompt, attachedIds: requestedFileIds,
+      }).catch((error) => { console.warn('[doc] conversation not read:', error?.code || error?.name); return null; });
+      const documentTurn = read?.engine ? read : null;
+      asksBack = read?.kind === 'ask' ? read : null;
       const turnContext = hasSelection || standaloneDocument
         ? { fileIds: requestedFileIds, conversationContext: evidence, applied: false }
         : await collectPreviousTurnContext({
@@ -477,6 +485,7 @@ router.post(
           userId: req.user.id,
           chatId,
           instruction: prompt,
+          documentTurn,
           fileIds: requestedFileIds,
         });
       if (turnContext.applied) {
@@ -544,7 +553,7 @@ router.post(
         (req.body.format === 'pdf' || /\bpdf\b/i.test(displayPrompt) || explicitReferenceFiles.some(item =>
           item.mimeType === 'application/pdf' || /\.pdf$/i.test(item.originalName || ''))) &&
         Boolean(parseHighlightRequest(displayPrompt));
-      if (!researchExport && !pdfReview) {
+      if (!researchExport && !pdfReview && !asksBack) {
         try {
           const { runAgentRunnerForDocRoute } = require('../services/agent-runner');
           agentRunnerResult = await runAgentRunnerForDocRoute({
@@ -556,6 +565,7 @@ router.post(
             routingPrompt: prompt,
             prompt: appendResearchGroundingInstructions(prompt, researchArtifact.sources),
             conversationContext: turnContext.conversationContext,
+            documentTurn,
             fileIds: runnerFileIds,
             model: req.body.model,
             skills: require('../services/chat-skills').normalizeSelectedSkillNames(req.body.skills),
@@ -589,7 +599,11 @@ router.post(
         agentRunnerResult = { agentRunnerClaimed: true, reason: 'artifact_persistence_failed', retryable: false,
           message: 'No pude confirmar los archivos de la entrega. Revisa el historial.' };
       }
-      if (agentRunnerResult && agentRunnerResult.file) {
+      if (asksBack) {
+        logRouting('skipped', 'clarification_required');
+        errorMsg = require('../services/agents/intent-triage').questionWithOptions(asksBack.question, asksBack.options);
+        publicError = { code: 'clarification_required', message: errorMsg, error: errorMsg, retryable: false };
+      } else if (agentRunnerResult && agentRunnerResult.file) {
         const { partial, files } = agentRunnerResult;
         delivery = { ...(files ? { files } : {}), ...(partial ? { partial: true } : {}) };
         const label = partial ? 'Entrega parcial' : agentRunnerResult.reviewPending ? 'Revisión pendiente'
@@ -729,11 +743,12 @@ router.post(
         content = null; file = null;
         errorMsg = cut.message;
         publicError = { code: 'document_generation_failed', reason: cut.code, message: cut.message, error: cut.message, retryable: false };
+        asksBack = null;
       }
       const success = Boolean(content && file && (file.url || file.dataUrl || file.downloadUrl));
       if (success) send({ type: 'stage', label: 'Guardando en la conversación', pct: 98 });
       const reason = errorMsg || 'resultado vacío';
-      const body = success ? content : cut ? reason : 'No pude generar el documento. ' + reason;
+      const body = success ? content : cut || asksBack ? reason : 'No pude generar el documento. ' + reason;
       let assistantMessage = null;
       let persistenceError = null;
       if (chatId) {
@@ -741,7 +756,8 @@ router.post(
           if (creation) {
             const saved = await creation.save({
               content: body, files: success ? delivery.files || [file] : [], format, partial: success && delivery.partial === true,
-              code: success ? null : cut?.code || 'FAILED', agentMetadata: docTrace.toMetadata(), documentInput,
+              code: success ? null : cut?.code || (asksBack ? 'CLARIFICATION' : 'FAILED'), question: asksBack,
+              agentMetadata: docTrace.toMetadata(), documentInput,
             });
             // Stop, another process or a restart can answer first. Show the reply the chat has.
             if (saved.result.content !== body) return send(replayFrame(saved));

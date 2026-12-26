@@ -4071,6 +4071,23 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       && !deterministicVancouverRequest
       && !deterministicAttachmentAnswer;
     const agentRunnerText = String(displayGoal || goal || '');
+    // «agrégale estos datos a la ppt», with a workbook: the presentation of this chat changes.
+    const documentTurn = !agentRunnerPreloopAllowed ? null : await require('../document-judge').readDocumentTurn({
+      prisma, userId: user.id, chatId, prompt: agentRunnerText, attachedIds: files,
+      ask: openai && ((question) => require('../ai/short-answer').shortAnswer({
+        client: openai, provider: runtimeModelProfile.detected?.provider, model: runtimeModelProfile.runtimeModel, ...question, signal: controller.signal,
+      })),
+    }).catch((error) => { console.warn('[agent-task-runner] conversation not read:', error?.code || error?.name); return null; });
+    if (documentTurn?.kind === 'ask') {
+      const { question, options } = documentTurn;
+      return await finishDeterministicTask({
+        finalMarkdown: require('./intent-triage').questionWithOptions(question, options),
+        stoppedReason: 'document_clarification_needed',
+        steps: stepIdCounter,
+        artifactsList: [],
+        metadata: { kind: 'clarification', question, options: options.map((label) => ({ label })), sourceFileIds: files },
+      });
+    }
     // «Crea un word con esta información e incorpora esta gráfica»: the
     // runner receives the previous answer (text + data) and the previous
     // chart as a real PNG in the turn's files. Source data stays separate
@@ -4088,6 +4105,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
           userId: user.id,
           chatId,
           instruction: agentRunnerText,
+          documentTurn,
           fileIds: files,
         });
         agentRunnerConversationContext = turnContext?.conversationContext;
@@ -4148,6 +4166,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
           fileIds: agentRunnerFileIds,
           fileMetadata,
           instruction: runnerText,
+          ...(documentTurn?.engine ? { documentTurn, routingPrompt: documentTurn.request } : {}),
           conversationContext: agentRunnerConversationContext,
           // Engines follow the model picked in the composer (the ladder
           // only takes over on provider errors); after a remap they follow
@@ -4254,14 +4273,14 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
             }
           } catch (_) { /* routing falls back to what was read */ }
         }
-        if (agentRunner.shouldRunAgentRunner({
+        if (documentTurn?.engine || (documentTurn?.kind !== 'words' && agentRunner.shouldRunAgentRunner({
           files: fileMetadata,
           fileIds: files,
           hasPriorArtifacts: agentRunnerPriorArtifacts,
           priorArtifactFormat: agentRunnerPriorFormat,
           text: agentRunnerText,
-        })) {
-          agentRunnerRunnerOnly = agentRunner.isRunnerOnlyDocumentTurn(agentRunnerText, {
+        }))) {
+          agentRunnerRunnerOnly = (documentTurn?.engine && documentTurn.kind !== 'change') || agentRunner.isRunnerOnlyDocumentTurn(agentRunnerText, {
             priorArtifactFormat: agentRunnerPriorFormat,
             files: fileMetadata,
           });
@@ -5191,12 +5210,13 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       console.log(`[agent-task-runner] resuming task ${taskId} from step ${resumeCheckpoint.stepsCompleted}`);
     }
 
-    const conversationHistory = await prepareRead(() =>
-      loadTaskConversationHistory(prisma, { userId: user.id, chatId, taskId, before: task.createdAt }));
+    const thread = await prepareRead(() =>
+      loadTaskConversationHistory(prisma, { userId: user.id, chatId, taskId, before: task.createdAt, model: runtimeModelProfile.runtimeModel }));
     const beforeLoop = await confirmActive();
     if (beforeLoop) return await stopPreparing(beforeLoop);
     const reactRunArgs = {
       query: goal,
+      conversation: thread.conversation,
       tools,
       maxSteps: effectiveMaxSteps,
       maxRuntimeMs,
@@ -5224,7 +5244,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         openclawRuntimeProfile
       ) + (generatedArtifactRefs.length
         ? `\n\n${buildGeneratedArtifactReadContext(generatedArtifactRefs, displayGoal || goal)}`
-        : '') + (conversationHistory ? `\n\n${conversationHistory}` : '')
+        : '') + (thread.context ? `\n\n${thread.context}` : '')
         + require('../chat-skills').selectedSkillsSuffix({
           userId: user && user.id,
           names: skills,

@@ -53,12 +53,10 @@ test("Stop delegates to durable document cancellation before touching a local tr
   const end = source.indexOf("const scopedController", start)
   assert.match(source.slice(start, end), /if \(stopDocumentSandbox\(targetChatId\)\) return/)
 })
-test("legacy document generation cannot admit an explicit edit", () => {
+test("an explicit edit is asked in the chat, never to who makes a new document", () => {
   const context = readFileSync(join(process.cwd(), "lib/chat-context-integrated.tsx"), "utf8")
-  assert.match(context, /looksLikeExplicitDocumentEdit\(content\)/)
-  assert.match(context, /No se usó el editor anterior/)
-  assert.doesNotMatch(
-    context.slice(context.indexOf("looksLikeExplicitDocumentEdit(content)"), context.indexOf("Document generation — Word")),
-    /generateDocStream/,
-  )
+  assert.match(context, /if \(\(intent === 'doc' \|\| intent === 'ppt'\) && \(options\?\.researchArtifact \|\| !looksLikeExplicitDocumentEdit\(content\)\)\) \{\s+\/\/ Document generation — Word/)
+  assert.equal(context.match(/apiClient\.generateDocStream\(/g)?.length, 1)
+  // It used to be answered with a fixed sentence, although the chat had the file.
+  assert.doesNotMatch(context, /Adjunta o exporta el documento original/)
 })

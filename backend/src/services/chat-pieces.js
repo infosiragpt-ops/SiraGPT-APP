@@ -56,12 +56,19 @@ function readablePiece(file) {
   return piece ? { name: `${describePiece(piece)}, made in this answer`, extractedText: piece.json } : file;
 }
 
-/** The words of a message with its line breaks: a table written in the chat is data. */
+/**
+ * The words of a message with its line breaks: a table written in the chat is
+ * data. An answer that delivered files repeats its words inside its state.
+ */
 function wordsOf({ role, content }) {
   const text = String(content || '');
-  return (role === 'USER' ? text : text.replace(TASK_STATE_RE, (_all, state) => {
-    try { return JSON.parse(state).finalText || ''; } catch { return ''; }
-  })).trim();
+  if (role === 'USER') return text.trim();
+  let finalText = '';
+  const outside = text.replace(TASK_STATE_RE, (_all, state) => {
+    try { finalText = String(JSON.parse(state).finalText || ''); } catch { /* an unreadable state says nothing */ }
+    return '';
+  }).trim();
+  return outside || finalText.trim();
 }
 
 /**
@@ -104,4 +111,4 @@ function pieceRequest(kind, { prompt, conversation = '', piece = null }) {
   ].join('\n\n');
 }
 
-module.exports = { fileList, pieceOf, lastPiece, describePiece, readablePiece, conversationText, pieceRequest };
+module.exports = { fileList, pieceOf, lastPiece, describePiece, readablePiece, wordsOf, conversationText, pieceRequest };

@@ -60,7 +60,9 @@ test('the agentic loop honours the brief in its own runner / editor claims and p
   // Text pasted in the message after an answer is chat text: same veto.
   assert.match(loop, /\|\| Boolean\(requestBrief && requestBrief\.target && requestBrief\.target\.kind === 'none' && requestBrief\.target\.source === 'inline'/);
   assert.match(loop, /const briefTargetsGeneratedOffice = Boolean\(requestBrief && requestBrief\.target && requestBrief\.target\.kind === 'generated_artifact'/);
-  assert.match(loop, /const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && !pictureTurn && \(shouldRunAgentRunner\(\{[\s\S]*?\}\) \|\| \(briefTargetsGeneratedOffice && prior && uploadedFileRefs\.length === 0\)\);/);
+  assert.match(loop, /const claimedByWords = \(\) => !briefTargetsPreviousAnswer && \(shouldRunAgentRunner\(\{[\s\S]*?\}\) \|\| \(briefTargetsGeneratedOffice && prior && uploadedFileRefs\.length === 0\)\);/);
+  // What was read with the conversation settles it before any word does.
+  assert.match(loop, /const runnerClaim = !codingWorkspace && !pictureTurn\s*&& \(documentTurn\?\.engine \|\| \(documentTurn\?\.kind !== 'words' && claimedByWords\(\)\)\);/);
   assert.match(loop, /&& isDocumentEditRequest\(userQuery, uploadedFileRefs\)\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*&& !briefTargetsPreviousAnswer/);
   // Persona, then the brief, then the user's own context (profile, custom
   // instructions, learned preferences), then plugins and generic rules.

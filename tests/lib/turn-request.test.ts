@@ -46,12 +46,15 @@ describe("the request of a message that waits", () => {
     expect(fileIds).toEqual(["file-1"])
   })
 
-  it("asks for a new document where its page would, and leaves a change to one for its page", async () => {
+  it("asks for a new document where its page would, and for a change of one in the chat that has it", async () => {
     const asked = await waitingTurn(row("crea un word con un resumen de la célula", { files: [word], choices: { skills: ["docx"] } }), talk, picker)
     expect(asked).toMatchObject({ to: "document", request: {
       chatId: "chat", idempotencyKey: "turn-1", streamId: "queued-1", model: "gpt-6-luna", skills: ["docx"], attachmentIds: ["file-1"],
     } })
     expect(String((asked?.request as { prompt?: string }).prompt)).toContain("crea un word con un resumen de la célula")
+    for (const prompt of ["cámbialo a color rosado", "la misma ppt pero más corta", "edita la presentación y agrega una lámina de costos"]) {
+      expect(await waitingTurn(row(prompt), talk, picker)).toMatchObject({ to: "answer", request: { prompt } })
+    }
   })
 
   it("«resúmelo» after a document brings that document", async () => {

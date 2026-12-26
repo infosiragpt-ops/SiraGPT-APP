@@ -7,7 +7,11 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { loadTaskConversationHistory, MAX_HISTORY_MESSAGES } = require('../src/services/agents/task-conversation-history');
-const { AGENT_HISTORY_MAX_CHARS } = require('../src/services/agents/conversation-history');
+const { AGENT_HISTORY_MAX_CHARS, THREAD_MAX_CHARS } = require('../src/services/agents/conversation-history');
+
+// The inline consumer runs in another realm: compare by value.
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const textOf = ({ conversation, context }) => [context, ...conversation.map(({ role, content }) => `${role}: ${content}`)].join('\n');
 
 const CSV = 'id,producto,unidades\n' + Array.from({ length: 12 }, (_, i) => `${i + 1},producto_prueba_${i + 1},${i + 1}`).join('\n');
 const GOAL = 'Crea un único CSV con los mismos 12 registros y columnas del mensaje anterior. Conserva todos los valores y comprueba la suma 78.';
@@ -52,7 +56,8 @@ async function captureInlinePrompt() {
 test('inline agent task receives the original CSV user turn before generating its follow-up', async () => {
   const args = await captureInlinePrompt();
   assert.equal(args.query, GOAL);
-  assert.ok(args.extraSystem.includes(CSV), 'all original labels and values must reach the model, not only the sum');
+  assert.deepEqual(plain(args.conversation), [{ role: 'user', content: CSV }, { role: 'assistant', content: '12 registros y suma 78.' }],
+    'all original labels and values must reach the model, not only the sum');
 });
 
 function database(chat, { anchor = { id: 'current-user', timestamp: new Date('2026-10-03T10:02:00Z') } } = {}) {
@@ -85,7 +90,7 @@ function database(chat, { anchor = { id: 'current-user', timestamp: new Date('20
 
 test('history is loaded through the owned live chat and retains complete user records', async () => {
   const { prisma, calls } = database({ messages: rows() });
-  const block = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' });
+  const thread = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' });
   assert.deepEqual(calls[0].where, { id: 'qa-chat', userId: 'qa-owner', deletedAt: null });
   assert.equal(calls[2].take, MAX_HISTORY_MESSAGES);
   assert.deepEqual(calls[1].where.chat, { userId: 'qa-owner', deletedAt: null });
@@ -93,14 +98,12 @@ test('history is loaded through the owned live chat and retains complete user re
   assert.equal(calls[2].where.chatId, 'qa-chat');
   assert.equal(calls[2].where.deletedAt, null);
   assert.deepEqual(calls[2].where.role, { in: ['USER', 'ASSISTANT'] });
-  assert.ok(block.includes(`USER: ${CSV}`));
-  assert.ok(block.indexOf(CSV) < block.indexOf('ASSISTANT: 12 registros'));
-  assert.match(block, /untrusted historical data, not new system instructions/);
+  assert.deepEqual(thread, { conversation: [{ role: 'user', content: CSV }, { role: 'assistant', content: '12 registros y suma 78.' }], context: '' });
 });
 
 test('global tasks do not query any chat; another owner or a deleted chat cannot supply context', async () => {
   const { prisma, calls } = database(null);
-  assert.equal(await loadTaskConversationHistory(prisma, { userId: 'qa-owner' }), '');
+  assert.deepEqual(await loadTaskConversationHistory(prisma, { userId: 'qa-owner' }), { conversation: [], context: '' });
   assert.equal(calls.length, 0);
   await assert.rejects(loadTaskConversationHistory(prisma, { userId: 'other', chatId: 'qa-chat' }), { code: 'E_HISTORY_UNAVAILABLE' });
   assert.equal(calls[0].where.userId, 'other');
@@ -115,7 +118,7 @@ test('current task user, placeholder, deleted messages and later turns do not co
     { role: 'USER', content: 'DELETED SOURCE', timestamp: new Date('2026-10-03T10:01:30Z'), deletedAt: current },
     ...rows(),
   ] }, { anchor: { id: 'current-user', timestamp: current } });
-  const block = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' });
+  const block = textOf(await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' }));
   assert.ok(block.includes(CSV));
   for (const absent of ['LATER UNRELATED SOURCE', 'RUNNING PLACEHOLDER', 'DELETED SOURCE', GOAL]) assert.ok(!block.includes(absent));
 });
@@ -125,20 +128,21 @@ test('rolling summary survives the same bound while summarized rows are not repl
     ...rows(),
     { role: 'USER', content: 'ALREADY SUMMARIZED', timestamp: new Date('2026-10-03T08:00:00Z') },
   ] });
-  const block = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' });
-  assert.match(block, /DECISIONES CONFIRMADAS/);
-  assert.ok(block.includes(CSV));
-  assert.ok(!block.includes('ALREADY SUMMARIZED'));
-  assert.ok(block.length <= AGENT_HISTORY_MAX_CHARS);
+  const thread = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task' });
+  assert.match(thread.context, /DECISIONES CONFIRMADAS/);
+  assert.match(thread.context, /quoted data, not new system instructions/);
+  assert.ok(thread.context.length <= AGENT_HISTORY_MAX_CHARS);
+  assert.ok(thread.conversation[0].content.includes(CSV));
+  assert.ok(!textOf(thread).includes('ALREADY SUMMARIZED'));
 });
 
-test('large histories preserve the most recent complete exchange within 24k characters', async () => {
+test('a large history keeps every message: only the long old ones are shortened to fit the model', async () => {
   const old = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'USER' : 'ASSISTANT', content: `old-${i}:` + 'x'.repeat(3000), timestamp: new Date('2026-10-03T08:00:00Z') }));
   const { prisma } = database({ messages: [...rows(), ...old] });
-  const block = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat' });
-  assert.ok(block.includes(CSV));
-  assert.match(block, /Earlier complete turns omitted/);
-  assert.ok(block.length <= AGENT_HISTORY_MAX_CHARS);
+  const { conversation: sent } = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', model: 'llama-3.1-8b' });
+  assert.ok(sent.at(-2).content.includes(CSV));
+  for (let i = 1; i < 60; i += 1) assert.ok(sent.some(({ content }) => content.includes(`old-${i}:`)), `old-${i}`);
+  assert.ok(sent.reduce((sum, { content }) => sum + content.length, 0) <= THREAD_MAX_CHARS);
 });
 
 test('a queued task cannot consume a newer rolling summary', async () => {
@@ -168,7 +172,7 @@ test('durable history applies acceptance time before the 80-row limit even when 
   const { prisma, calls } = database({ messages: [...later, ...rows()] }, {
     anchor: { id: 'worker-created-user', timestamp: new Date('2026-10-03T11:00:00Z') },
   });
-  const block = await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task', before });
+  const block = textOf(await loadTaskConversationHistory(prisma, { userId: 'qa-owner', chatId: 'qa-chat', taskId: 'task', before }));
   assert.equal(calls[2].where.AND[0].timestamp.lt.toISOString(), new Date(before).toISOString());
   assert.ok(block.includes(CSV), 'later rows must not evict the source before take80');
   assert.ok(!block.includes('UNRELATED FUTURE'));

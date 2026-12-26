@@ -95,7 +95,7 @@ function trackCreation(prisma, turn, { controller, trace }) {
         : { code: 'CANCELLED', message: turns.STOPPED_CREATION };
     },
     /** Commits under the chat lock. A lost acknowledgement is read back, never written twice. */
-    async save({ content, files, format, partial, code, agentMetadata, documentInput }) {
+    async save({ content, files, format, partial, code, question = null, agentMetadata, documentInput }) {
       // From here the reply closes the turn. That is not a cut.
       saving = true;
       const data = {
@@ -103,7 +103,10 @@ function trackCreation(prisma, turn, { controller, trace }) {
         metadata: {
           source: SOURCE, idempotencyKey: turn.idempotencyKey, streamId: turn.streamId, questionId: turn.id, documentInput,
           outcome: files.length ? 'final' : 'error', format: format || files[0]?.format || null,
-          ...(partial ? { partial: true } : {}), documentResult: { ok: files.length > 0, ...(code ? { code } : {}) },
+          ...(partial ? { partial: true } : {}),
+          // The page shows it as a question to answer, and the next message completes the order.
+          ...(question ? { kind: 'clarification', question: question.question, options: question.options.map((label) => ({ label })) } : {}),
+          documentResult: { ok: files.length > 0, ...(code ? { code } : {}) },
         },
         ...(agentMetadata ? { agentMetadata } : {}),
       };

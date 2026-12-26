@@ -2,7 +2,7 @@
 
 const { TERMINAL_TOOL_FAILURES } = require('./terminal-outcome');
 const { resolveTurnFiles, assertSelectedSavXlsxInputs } = require('./artifacts');
-const { loadConversationContext } = require('./conversation-context');
+const { loadConversationContext, withThread } = require('./conversation-context');
 const { createExecutionLimits, ExecutionLimit, stopAtLimit, serializableOptions } = require('./execution-limits');
 
 class SelectedFilesUnavailable extends Error {
@@ -24,8 +24,8 @@ function readInputs(params, operation) {
 
 function readTurnContext(params) {
   if (params.standaloneDocument) return null;
-  if (params.conversationContext !== undefined) return params.conversationContext;
-  return readInputs(params, () => loadConversationContext(params));
+  return readInputs(params, async () => withThread(params.conversationContext === undefined
+    ? await loadConversationContext(params) : params.conversationContext, params));
 }
 
 async function prepareTurnSources(params, loadFilesByIds) {
@@ -51,12 +51,15 @@ async function prepareTurnSources(params, loadFilesByIds) {
       if (ids.some(id => !present.has(id))) throw new SelectedFilesUnavailable();
     }
 
-    const resolved = await resolveTurnFiles({
-      prisma, userId, chatId, attachedFiles: loaded, standaloneDocument, instruction, signal,
-    });
-    check();
     const conversationContext = standaloneDocument ? null : turn.conversationContext === undefined
       ? await loadConversationContext(turn) : turn.conversationContext;
+    check();
+    const resolved = await resolveTurnFiles({
+      prisma, userId, chatId, attachedFiles: loaded, standaloneDocument, instruction, signal,
+      documents: conversationContext?.documents,
+      another: conversationContext?.asks === 'new',
+    });
+    check();
     return { ...turn, sourceFiles: resolved.files, priorArtifactId: resolved.latest?.id || null, conversationContext };
   });
 }
