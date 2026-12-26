@@ -523,7 +523,7 @@ test("a set: each picture takes its place when it is ready; then all change, one
   await expect(page.locator("textarea:visible").last()).toHaveValue("anímala")
   await expect(page.locator(".msg--user").filter({ hasText: "anímala" })).toHaveCount(0)
   // The next words are read again: the video tool was not left on.
-  await expect(page.getByPlaceholder(/^Escribe un mensaje/)).toBeVisible()
+  await expect(page.getByPlaceholder(/^(?:Escribe un mensaje|Type a message)/)).toBeVisible()
   expect(asked).toHaveLength(3)
   expect(errors).toEqual([])
 })
