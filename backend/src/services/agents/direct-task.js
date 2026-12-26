@@ -8,6 +8,7 @@
 const crypto = require('node:crypto');
 const taskStore = require('./task-store');
 const { adoptQuestion, ensureTaskMessages, saveTaskAnswer } = require('./task-message-store');
+const { waitTimes } = require('../wait-times');
 
 const STEP = 'direct';
 const PULSE_MS = 15_000; // the watchdog closes a task after two minutes of silence
@@ -34,18 +35,21 @@ const database = () => require('../../config/database');
  * @param {[string, string]} spec.labels  while it works, and once it is done
  * @param {string} [spec.model]
  * @param {number} spec.maxRuntimeMs
+ * @param {{ names?: string[], units?: number }|false} [spec.wait]  what makes this one slower or faster, from wide to narrow, and how many
+ *        times the work of one it is: the page says how long it takes (wait-times.js). `false` for what is ready at once
  * @param {object} [spec.metadata]   saved with the card and with the reply
  * @param {string[]} [spec.asked]    what the request says besides the question, saved for the same to be made again
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
  * @param {(signal: AbortSignal, report: (event: object) => void) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply;
- *        report tells how it goes, for a card that draws more than its single step
+ *        report tells how it goes, for a card that draws more than its single step. `{ type: 'wait', names, units }`: now it is known what it takes
  * @param {() => object|null} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would return it
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
 async function startDirectTask(req, res, { asked, ...spec }, { db = database() } = {}) {
   const tasks = require('../../routes/agent-task').INTERNAL;
+  spec.wait = spec.wait === false ? null : { names: [spec.model], units: 1, ...spec.wait };
   spec.metadata = {
     ...spec.metadata, kind: spec.kind,
     ...(asked ? { request: Object.fromEntries(asked.filter((key) => req.body[key] != null).map((key) => [key, req.body[key]])) } : {}),
@@ -88,9 +92,11 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
       turn.fileIds = [];
       turn.displayGoal = await adoptQuestion(db, turn, spec.questionId);
     }
+    const startedAt = Date.now();
     const state = [
       { type: 'meta', taskId, goal: spec.goal.slice(0, 200), tools: [spec.tool] },
       { type: 'step_start', id: STEP, label: spec.labels[0], icon: 'thought' },
+      ...(spec.wait ? [waitEvent(spec, startedAt)] : []),
     ].reduce(tasks.reduceAgentState, tasks.initialAgentState());
     const pair = await ensureTaskMessages(db, turn, {
       files: prepared.files, content: tasks.serializeAgentState(state), assistantMetadata: spec.metadata,
@@ -101,7 +107,7 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
       ...turn, controller, model: spec.model, modelPinned: true,
       maxSteps: 1, maxRuntimeMs: spec.maxRuntimeMs, streamState: state,
     });
-    const ended = work({ db, tasks, spec, turn, pair, task, controller })
+    const ended = work({ db, tasks, spec, turn, pair, task, controller, startedAt })
       .catch((err) => console.error(`[direct-task] ${spec.kind} could not close its task:`, err?.message || err))
       .finally(() => running.delete(taskId));
     running.set(taskId, { ended, interrupt: (code) => controller.abort(interruption(code)) });
@@ -109,10 +115,13 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
   }
 }
 
-async function work({ db, tasks, spec, turn, pair, task, controller }) {
+/** When it began and what the last ones like it took: the page counts from there. */
+const waitEvent = ({ kind, wait: { names, units } }, startedAt) => (
+  { type: 'wait', wait: { startedAt, expectedMs: waitTimes.expected([kind, ...names], units) } });
+
+async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }) {
   const { taskId, userId } = turn;
   const { signal } = controller;
-  const startedAt = Date.now();
   let state = task.streamState;
 
   // Null when the chat does not take the reply: deleted, its question edited meanwhile, or no database.
@@ -153,6 +162,11 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
   limit.unref();
   const report = (event) => {
     if (signal.aborted) return;
+    if (event.type === 'wait') {
+      const { names, units } = event;
+      spec.wait = { ...spec.wait, ...(names ? { names } : {}), ...(units ? { units } : {}) };
+      event = waitEvent(spec, startedAt);
+    }
     state = tasks.reduceAgentState(state, event);
     tasks.appendTaskEvent(task, event, state);
   };
@@ -184,6 +198,8 @@ async function work({ db, tasks, spec, turn, pair, task, controller }) {
       ...(made.artifact ? [{ type: 'file_artifact', artifact: made.artifact }] : []),
       { type: 'done', stoppedReason: 'finalized' },
     ], made);
+    // What was cut short says nothing of what a whole one takes.
+    if (spec.wait && made !== kept) waitTimes.measured([spec.kind, ...spec.wait.names], Date.now() - startedAt, spec.wait.units);
     if (content !== null) return spec.settle?.(made, content);
     if (made.artifact) return undefined;
     failure = interruption('E_MESSAGE_PERSISTENCE');

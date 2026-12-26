@@ -621,6 +621,7 @@ const { resolveVideoReferenceImages } = require('../services/media/video-referen
 const { checkPaidTokenCap } = require('../services/plan-quota');
 const objectStorage = require('../services/object-storage');
 const turnFailures = require('../services/observability/turn-failures');
+const { waitTimes } = require('../services/wait-times');
 const {
   operations: activeOperations,
   saveVideoLine,
@@ -920,6 +921,9 @@ router.post('/generate', [
         modelDisplayName: modelRouting.model?.displayName || resolvedModel,
         usingPairedEndpoint: modelRouting.usingPairedEndpoint
       };
+      // A longer video is several clips, one after another.
+      const clips = Math.ceil((Number(req.body.target_duration) || 0) / numericDuration) || 1;
+      takesTime(operationData, [endsAsGif(operationData) ? 'as-gif' : 'clip', resolvedModel, effectiveResolution, `${duration}`], clips);
       activeOperations.set(operationId, operationData);
 
       const requestedTargetDuration = Number(req.body.target_duration);
@@ -955,7 +959,7 @@ router.post('/generate', [
         filename: filename,
         status: 'processing',
         message: 'Video generation started successfully. This may take 2-5 minutes.',
-        estimatedTime: '2-5 minutes',
+        wait: operationData.wait,
         checkUrl: `/video/status/${operationId}`,
         prompt: prompt,
         duration: duration,
@@ -1039,6 +1043,7 @@ async function keepLine(operation) {
 async function endVideo(operation, end) {
   if (isFinal(operation)) return;
   Object.assign(operation, end, { updatedAt: now() });
+  if (end.status === 'completed' && operation.took) waitTimes.measured(...operation.took());
   if (end.status === 'failed') {
     turnFailures.recordGenerationFailure({ user: { id: operation.userId } }, {
       kind: 'video',
@@ -1096,6 +1101,13 @@ async function sameVideoAsGif(req) {
   return gifHere(req, shown, (operation) => readVideo(shown.filename).catch(() => null).then((bytes) => completeVideo(operation, bytes, {})));
 }
 
+/** What the last ones like it took: the page counts from here, and its end teaches the next (services/wait-times.js). */
+function takesTime(operation, names, clips = 1) {
+  const startedAt = Date.now();
+  operation.wait = { startedAt, expectedMs: waitTimes.expected(['video', ...names], clips) };
+  operation.took = () => [['video', ...names], Date.now() - startedAt, clips];
+}
+
 /** Starts a GIF that is made in this server. */
 function gifHere(req, { filename, model, modelDisplayName, usingPairedEndpoint, ownVideo }, make) {
   const { prompt, chatId } = req.body;
@@ -1103,10 +1115,11 @@ function gifHere(req, { filename, model, modelDisplayName, usingPairedEndpoint, 
     operationId: generateOperationId(), filename, prompt, originalPrompt: prompt, sameVideo: true,
     userId: req.user.id, chatId, status: 'processing', createdAt: now(), updatedAt: now(),
   };
+  takesTime(operation, ['gif']);
   activeOperations.set(operation.operationId, operation);
   void make(operation);
   return {
-    success: true, free: true, operationId: operation.operationId, filename, status: 'processing', prompt,
+    success: true, free: true, wait: operation.wait, operationId: operation.operationId, filename, status: 'processing', prompt,
     model, modelDisplayName, usingPairedEndpoint, ownVideo, checkUrl: `/video/status/${operation.operationId}`,
   };
 }

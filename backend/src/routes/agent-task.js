@@ -3688,6 +3688,9 @@ function reduceAgentStateBody(state, evt) {
     // The pictures of a set, as they get ready (media/picture-card.js).
     case 'pictures':
       return { ...state, pictures: evt.pictures };
+    // When it began and what others like it took (services/wait-times.js).
+    case 'wait':
+      return { ...state, wait: evt.wait };
     case 'document_policy':
       return { ...state, documentPolicy: evt.policy || evt.documentPolicy || null };
     case 'document_analysis':

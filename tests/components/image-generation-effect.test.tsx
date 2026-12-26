@@ -1,5 +1,5 @@
 import React from 'react'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
 import ImageGenerationEffect, { imageFrame } from '@/components/ImageGenerationEffect'
@@ -66,6 +66,20 @@ describe('ImageGenerationEffect', () => {
     expect(screen.queryByRole('status')).toBeNull()
     render(<ImageGenerationEffect formats={Array.from({ length: 12 }, (_, index) => ({ aspectRatio: '1:1', ...(index < 5 ? { url: `/${index}.png` } : {}) }))} />)
     expect(screen.getByRole('status')).toHaveTextContent('5 de 12 listas')
+  })
+
+  it('says how far it is and what is left, once for a whole set', () => {
+    const wait = { startedAt: Date.now() - 20_000, expectedMs: 40_000 }
+    const { unmount } = render(<ImageGenerationEffect aspectRatio="16:9" wait={wait} />)
+    const frame = screen.getByTestId('image-generation-frame')
+    expect(frame).toHaveTextContent('Creando45 % · faltan 20 s')
+    expect(within(frame).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '45')
+    unmount()
+
+    render(<ImageGenerationEffect wait={wait} formats={[{ aspectRatio: '1:1', url: '/1.png' }, { aspectRatio: '1:1' }]} />)
+    expect(screen.getAllByRole('progressbar')).toHaveLength(1)
+    expect(screen.getAllByTestId('image-generation-frame')[1]).toHaveTextContent(/^Creandoimagen 2 de 2$/)
+    expect(screen.getByRole('status').parentElement).toHaveTextContent('1 de 2 listas · 50 % · faltan 20 s')
   })
 
   it('never shows a picture bigger than it is', () => {

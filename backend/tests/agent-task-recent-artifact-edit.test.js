@@ -191,7 +191,10 @@ test('isRecentArtifactEditTurn: edits and design upgrades yes, a new document or
   assert.equal(isRecentArtifactEditTurn('', [], 'pptx'), false);
 });
 
-test('quick editor without a base → the AgentRunner edits the latest file (no fresh document)', async () => {
+test('quick editor without a base → the AgentRunner edits the latest file (no fresh document)', async (t) => {
+  const { waitTimes } = require('../src/services/wait-times');
+  const learned = t.mock.method(waitTimes, 'measured');
+  t.mock.method(waitTimes, 'expected', (names) => 1000 * names.length);
   const runnerCalls = [];
   const priorFormatSeen = [];
   await withRecentArtifactEnv({
@@ -219,6 +222,10 @@ test('quick editor without a base → the AgentRunner edits the latest file (no 
     assert.equal(result.status, 'completed');
     assert.equal(snapshot.streamState.stoppedReason, 'agent_runner');
     assert.equal(snapshot.streamState.artifacts[0].filename, 'gestion-administrativa-v2.pptx');
+    // The page says how long it takes, and the next one like it knows.
+    assert.equal(snapshot.streamState.wait.expectedMs, 4000);
+    assert.ok(Math.abs(Date.now() - snapshot.streamState.wait.startedAt) < 60_000);
+    assert.deepEqual(learned.mock.calls.map(({ arguments: [names] }) => names), [['document', 'edit', null, 'gpt-4o']]);
     assert.equal(counters.genericPipeline, 0);
     assert.equal(counters.react, 0);
     assert.equal(counters.imported, 1);

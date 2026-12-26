@@ -2,8 +2,10 @@
 
 import React from "react";
 import { ClaudeAsterisk } from "@/components/claude-asterisk";
+import { ProgressBar, TimeLeft } from "@/components/chat/time-left";
 import { Skeleton } from "@/components/ui/skeleton";
 import { MOST_PICTURES, type PictureFrame } from "@/lib/chat/cloud-picture";
+import type { Wait } from "@/lib/chat/time-left";
 
 const DESKTOP_IMAGE_MAX_HEIGHT = 400;
 // On a phone a picture is as big as it can be with its actions still in sight.
@@ -39,14 +41,17 @@ const shapeOf = (aspectRatio: string) => {
 };
 
 /** The place of the pictures being drawn, each with its shape and its name. One that is ready takes its place while the others are drawn. */
-export default function ImageGenerationEffect({ aspectRatio = "1:1", label, count = 1, formats, sourceUrl, url }: PictureFrame & {
+export default function ImageGenerationEffect({ aspectRatio = "1:1", label, count = 1, formats, sourceUrl, url, wait }: PictureFrame & {
     count?: number;
+    /** What it takes, once the server knows it. */
+    wait?: Wait | null;
     /** Each of a set or of several formats; without them, `count` pictures of the same one. */
     formats?: PictureFrame[];
 }) {
     const frames: PictureFrame[] = formats?.length ? formats
         : Array.from({ length: Math.min(MOST_PICTURES, Math.max(1, Number(count) || 1)) }, () => ({ aspectRatio, label, sourceUrl, url }));
     const doing = frames.some((frame) => frame.sourceUrl) ? "Editando" : "Creando";
+    const ready = frames.filter((frame) => frame.url).length;
 
     return (
         <div className="mt-3 flex w-full flex-wrap items-start gap-3" aria-label={`${doing} imagen`}>
@@ -69,10 +74,12 @@ export default function ImageGenerationEffect({ aspectRatio = "1:1", label, coun
                                         <img src={frame.sourceUrl} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover blur-lg" />
                                     )}
                                     <Skeleton className={frame.sourceUrl ? "absolute inset-0 opacity-70" : "absolute inset-0"} />
-                                    <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded-full bg-background px-2.5 py-1 text-xs font-medium shadow-sm">
+                                    <span className="absolute bottom-2 left-2 inline-flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-full bg-background px-2.5 py-1 text-xs font-medium shadow-sm">
                                         <ClaudeAsterisk size={13} color="hsl(var(--foreground))" className="shrink-0" />
                                         {doing}
+                                        {wait && frames.length === 1 && <TimeLeft wait={wait} className="truncate font-normal text-muted-foreground" />}
                                     </span>
+                                    {wait && frames.length === 1 && <ProgressBar wait={wait} className="absolute inset-x-0 bottom-0 rounded-none" />}
                                     <span className="sr-only">imagen {index + 1} de {frames.length}</span>
                                 </>
                             )}
@@ -81,8 +88,12 @@ export default function ImageGenerationEffect({ aspectRatio = "1:1", label, coun
                     </figure>
                 );
             })}
-            {frames.length > A_FEW && (
-                <p role="status" className="w-full text-xs text-muted-foreground">{frames.filter((frame) => frame.url).length} de {frames.length} listas</p>
+            {wait && frames.length > 1 && <ProgressBar wait={wait} made={{ ready, count: frames.length }} className="w-full" />}
+            {(wait ? frames.length > 1 : frames.length > A_FEW) && (
+                <p className="w-full text-xs text-muted-foreground">
+                    <span role="status">{ready} de {frames.length} listas</span>
+                    {wait && <> · <TimeLeft wait={wait} made={{ ready, count: frames.length }} /></>}
+                </p>
             )}
         </div>
     );

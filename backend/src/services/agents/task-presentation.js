@@ -33,6 +33,7 @@ const progressKeys = 'percent etaMs etaLabel phase phaseLabel honest';
 const statsKeys = 'steps artifacts durationMs';
 const queueKeys = 'status queue jobId position estimatedWaitMs updatedAt';
 const frameKeys = 'aspectRatio label sourceUrl url';
+const waitKeys = 'startedAt expectedMs';
 const approvalKeys = 'id status tool action reason decision ts';
 const gateKeys = 'id gate label passed score overallScore summary ts';
 const checkpointKeys = 'id label status ts';
@@ -223,6 +224,9 @@ function publicTaskEvent(event) {
     case 'pictures':
       result.pictures = projectList(event.pictures, frameKeys);
       break;
+    case 'wait':
+      result.wait = fields(event.wait, waitKeys);
+      break;
     case 'cowork_file_changed':
       result.file = fields(event.file, 'id path version mime size artifactId');
       break;
@@ -264,6 +268,7 @@ function publicTaskState(state) {
   if (state.meta) result.meta = meta(state.meta);
   if (state.queue) result.queue = fields(state.queue, queueKeys);
   if (state.pictures) result.pictures = projectList(state.pictures, frameKeys);
+  if (state.wait) result.wait = fields(state.wait, waitKeys);
   if (state.progress) result.progress = fields(state.progress, progressKeys);
   if (state.documentPolicy) result.documentPolicy = policy(state.documentPolicy);
   if (state.documentAnalysisIds) result.documentAnalysisIds = strings(state.documentAnalysisIds);

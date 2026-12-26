@@ -144,6 +144,27 @@ test('the video ends in its chat with no page open, and is paid once', async () 
   assert.equal((await status(operation)).status, 'completed');
 });
 
+test('the line of a video says when it began and what the last ones like it took, and only a whole one teaches the next', async (t) => {
+  const { waitTimes } = require('../src/services/wait-times');
+  const learned = t.mock.method(waitTimes, 'measured');
+  t.mock.method(waitTimes, 'expected', (names, units) => 60_000 * units);
+  const before = Date.now();
+  await ask({ target_duration: 24 });
+  const { wait } = line();
+  assert.ok(wait.startedAt >= before && wait.startedAt <= Date.now());
+  assert.equal(wait.expectedMs, 180_000, 'three clips, one after another');
+  h.db.rows.length = 0;
+  await ask();
+  provider.render.fail(Object.assign(new Error('invalid input'), { status: 422 }));
+  await lineIs('failed');
+  provider.render = later();
+  h.db.rows.length = 0;
+  await ask({ duration: 4 });
+  provider.render.done();
+  await lineIs('completed');
+  assert.deepEqual(learned.mock.calls.map(({ arguments: [names, , clips] }) => [names, clips]), [[['video', 'clip', 'fal-ai/veo3/fast', '720p', '4s'], 1]]);
+});
+
 test('a video that fails says why in its chat with no page open', async () => {
   await ask();
   provider.render.fail(Object.assign(new Error('invalid input'), { status: 422 }));

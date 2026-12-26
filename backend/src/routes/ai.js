@@ -10623,6 +10623,7 @@ router.post(
         tool: 'generate_speech',
         labels: ['Generando audio', 'Audio generado'],
         model: selectedModel,
+        wait: { units: Math.ceil(text.length / 1000) },
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: readBefore,
         work: makeSpeech,
@@ -10879,6 +10880,7 @@ router.post(
         tool: 'generate_music',
         labels: ['Componiendo música', 'Música generada'],
         model: selectedModel,
+        wait: { names: [selectedModel, req.body.durationSeconds && `${req.body.durationSeconds}s`] },
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: readBefore,
         work: makeMusic,
@@ -12075,6 +12077,7 @@ router.post(
           questionId: req.body.userMessageId,
           tool: 'edit_image',
           labels: ['Buscando la imagen', 'Imagen lista'],
+          wait: false,
           maxRuntimeMs: 60_000,
           metadata: { picture: pictureCard({ body: req.body, pictures: shown.map(({ size, file }) => ({ size, title: file.title, url: file.url })), count: 1, userId: req.user.id }) },
           work: async () => ({
@@ -12820,18 +12823,22 @@ router.post(
       };
 
       /** @param {(pictures: object[]) => void} [report] told of every picture as soon as it is known, and again when it is ready */
-      const makePictures = async (report = () => {}) => {
+      const makePictures = async (report = () => {}, expect = () => {}) => {
         if (rewords) await wordThePicture();
         if (!written && !pieces.length) {
           sheet ||= askedSheet;
           split ||= askedParts;
         }
-        if (sheet || split) return arrange();
+        if (sheet || split) {
+          expect(['joined']);
+          return arrange();
+        }
         const together = Math.max(sourceImages.length, material.length);
         if (together > MAX_REFERENCE_IMAGES) {
           throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
         }
         planJobs();
+        expect(likeThis, pictureSet.turnsOf(jobs));
         const show = () => report(jobs.map(frameOf));
         show();
         await drawAll(show);
@@ -12855,9 +12862,11 @@ router.post(
       };
 
       const question = req.body.userText || prompt;
+      const likeThis = [operation === 'generate' ? 'new' : 'edit', model, quality];
       if (asTask) {
         return await startDirectTask(req, res, {
           kind: 'image',
+          wait: { names: likeThis },
           chatId,
           goal: question,
           questionId: req.body.userMessageId,
@@ -12875,7 +12884,7 @@ router.post(
             const end = () => requestAbortController.abort(signal.reason);
             if (signal.aborted) end();
             else signal.addEventListener('abort', end, { once: true });
-            await makePictures((pictures) => report({ type: 'pictures', pictures }));
+            await makePictures((pictures) => report({ type: 'pictures', pictures }), (names, units = 1) => report({ type: 'wait', names, units }));
             return delivery();
           },
           // Stopped or out of time: the pictures of the set that are ready are the person's.
@@ -13495,7 +13504,8 @@ router.post(
                 sourceImageUrl: processedImageUrl,
                 sourceImageUrls: processedImageUrls,
                 imageCount: processedImageUrls.length,
-                generationType
+                generationType,
+                wait: videoResponse.data.wait,
               }])
             }
           });

@@ -283,6 +283,53 @@ for (const [kind, running, finished] of [
   });
 }
 
+test('the card says from the start when it began and how long the last ones like it took', async (t) => {
+  const { waitTimes } = require('../src/services/wait-times');
+  const learned = t.mock.method(waitTimes, 'measured');
+  t.mock.method(waitTimes, 'expected', (names, units = 1) => 1000 * names.length * units);
+  const named = { image: ['new', 'gpt-image-2'], music: ['Suno V4', '20s'], webdev: ['deepseek-v4-flash'], viz: ['deepseek-v4-flash'] };
+  for (const kind of Object.keys(requests)) {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+    learned.mock.resetCalls();
+    const before = Date.now();
+    const { body } = await launch(kind);
+    await until(() => provider.finish, 'the engine at work');
+    const { wait: said } = card(await opened());
+    assert.ok(said.startedAt >= before && said.startedAt <= Date.now(), kind);
+    assert.ok(said.expectedMs > 0, kind);
+    assert.deepEqual((await task(body.taskId)).streamState.wait, said, 'the page that follows it reads the same');
+    provider.finish();
+    await ended(body.taskId);
+    const [[names, ms, units]] = learned.mock.calls.map((call) => call.arguments);
+    assert.equal(names[0], kind);
+    if (named[kind]) assert.deepEqual(names.slice(1, 1 + named[kind].length), named[kind]);
+    assert.ok(ms > 0 && units === 1, kind);
+  }
+
+  // Nine pictures are three turns of the engine: what they took is worth three.
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [], instant: true };
+  learned.mock.resetCalls();
+  const { body } = await launch('image', { imageCount: 9 }, 'nueve logos de una cafetería');
+  await ended(body.taskId);
+  assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [3]);
+
+  // One that fails or is stopped teaches nothing.
+  learned.mock.resetCalls();
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const failing = await launch('speech');
+  await until(() => provider.fail, 'the engine at work');
+  provider.fail('API_ERROR');
+  await ended(failing.body.taskId);
+  provider.finish = null;
+  const stopped = await launch('speech');
+  await until(() => provider.finish, 'the engine at work');
+  await stop(stopped.body.taskId);
+  await ended(stopped.body.taskId);
+  assert.equal(learned.mock.callCount(), 0);
+});
+
 test('Stop reaches the engine at once, from any page, and the chat says so', async () => {
   for (const kind of Object.keys(requests)) {
     h.db.rows.length = 0;
