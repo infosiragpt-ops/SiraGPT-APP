@@ -56,6 +56,14 @@ test('a page whose article takes too long gives everything that it says', async 
   assert.ok(turns > 100, `the server could answer ${turns} times`);
 });
 
+test('Stop pressed before the reading starts leaves nothing being read', async () => {
+  const stop = new AbortController();
+  const reason = new Error('stopped by the person');
+  const page = pageText('article', LARGE, URL, { signal: stop.signal });
+  stop.abort(reason);
+  await assert.rejects(page, (error) => error === reason);
+});
+
 test('Stop ends the reading at once, also for the pages that wait for their turn', async () => {
   const stop = new AbortController();
   const reason = new Error('stopped by the person');
