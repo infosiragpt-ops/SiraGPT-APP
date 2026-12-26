@@ -88,7 +88,7 @@ function deliveriesOf(message) {
     const kind = kindOf(file);
     const name = oneLine(file.filename || file.name || file.originalName || (kind === 'document' ? file.title : ''));
     if (!name && !file.prompt && !id && !file.url) continue;
-    found.push({ kind, id, name, format: formatOf(file), about: kind === 'document' ? '' : oneLine(file.prompt || file.title, 300) });
+    found.push({ kind, id, name, format: formatOf(file), about: kind === 'document' ? '' : oneLine(file.brief || file.prompt || file.title, 300) });
   }
   return found;
 }

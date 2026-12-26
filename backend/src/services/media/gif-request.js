@@ -26,6 +26,9 @@ const PLAIN = new Set(('el la lo los las un una este esta ese esa eso esto mismo
 /** «pásalo a gif», «dámelo en gif»: the same video, nothing new about it. */
 const onlyAsksGif = (text) => wantsGif(text) && fold(text).match(/[a-z0-9]+/g).every((word) => PLAIN.has(word) || VERB_RE.test(word));
 
+/** A video that is delivered as a GIF: asked for as one, or the same GIF again with a change («más lento»). */
+const endsAsGif = ({ originalPrompt, brief }) => wantsGif(originalPrompt) || (wantsGif(brief) && !/\b(?:videos?|mp4)\b/.test(fold(originalPrompt)));
+
 function filesOf({ files } = {}) {
   try {
     const list = typeof files === 'string' ? JSON.parse(files) : files;
@@ -53,4 +56,4 @@ function videoInView(messages) {
   return null;
 }
 
-module.exports = { wantsGif, onlyAsksGif, videoInView };
+module.exports = { wantsGif, onlyAsksGif, endsAsGif, videoInView };

@@ -572,63 +572,148 @@ test("a GIF of the pictures of the chat puts them together: no video is paid for
   expect(errors).toEqual([])
 })
 
-test("after a video the words decide: thanks are answered, «más lento» is another one, and a PDF is welcome", async ({ page }, info) => {
-  await fixture(page, "PRO", "workspace-owner", [])
-  const chat = { id: "video-chat", title: "Perro", userId: "workspace-owner" }
+/** A chat that answers in words, or with what its tools make. `wants` is what the picked model reads in a message. */
+async function openTalk(page: Page, wants: (text: string, tool: string | undefined) => string) {
+  const state = await fixture(page, "PRO", "workspace-owner", [])
+  const chat = { id: "talk-chat", title: "Conversación", userId: "workspace-owner" }
   const saved: any[] = []
-  const videos: string[] = []
+  const made: { kind: string; text: string; [key: string]: unknown }[] = []
   const answered: string[] = []
-  const models = new Set<string>()
-  const turn = (id: string, prompt: string, content: string, files: object[] = []) => saved.push(
-    { id: `q-${id}`, role: "USER", chatId: chat.id, content: prompt, timestamp: new Date().toISOString() },
-    { id: `a-${id}`, role: "ASSISTANT", chatId: chat.id, content, timestamp: new Date().toISOString(), files: JSON.stringify(files) },
-  )
-  await page.route("**/api/ai/models?type=VIDEO", route => route.fulfill({ json: { models: [{ id: "v1", name: "bytedance/seedance-2.0", displayName: "Seedance 2.0", provider: "Fal", type: "VIDEO", isActive: true }] } }))
+  const asked: string[] = []
+  const readers = new Set<string>()
+  const lists: string[] = []
+  const turn = (prompt: string, reply: object) => {
+    const [question, answer] = [`q-${saved.length}`, `a-${saved.length}`]
+    const row = { chatId: chat.id, timestamp: new Date().toISOString() }
+    saved.push({ ...row, id: question, role: "USER", content: prompt }, { ...row, id: answer, role: "ASSISTANT", content: "", ...reply })
+    return { userMessageId: question, assistantMessageId: answer }
+  }
+  const model = (type: string, name: string, displayName: string) => ({ id: `m-${type}`, name, displayName, provider: "Fal", type, isActive: true })
+  const catalog: Record<string, object[]> = {
+    VIDEO: [model("VIDEO", "bytedance/seedance-2.0", "Seedance 2.0")], MUSIC: [model("MUSIC", "Suno V4", "Suno V4")], VOICE: [model("AUDIO", "ElevenLabs", "ElevenLabs")],
+  }
+  await page.route("**/api/ai/models?type=*", route => {
+    const type = new URL(route.request().url()).searchParams.get("type")!
+    if (!catalog[type]) return route.fallback()
+    lists.push(type)
+    return route.fulfill({ json: { models: catalog[type] } })
+  })
   await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat } }) : route.fallback())
-  await page.route("**/api/chats/video-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
+  await page.route("**/api/chats/talk-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
   await page.route("**/api/ai/intent/picture", route => {
-    const { prompt, model, videoTool } = route.request().postDataJSON()
-    models.add(model)
-    return route.fulfill({ json: { kind: videoTool && prompt === "más lento" ? "move" : "words" } })
+    const { prompt, model, tool } = route.request().postDataJSON()
+    asked.push(prompt)
+    readers.add(model)
+    return route.fulfill({ json: { kind: wants(prompt, tool) } })
   })
   await page.route("**/api/ai/video-status/**", route => route.fulfill({ json: { operationId: "op", status: "completed", filename: "v.mp4", result: {} } }))
   await page.route("**/api/ai/generate-video", route => {
-    const { prompt } = route.request().postDataJSON()
-    videos.push(prompt)
-    turn(`v${videos.length}`, prompt, `Video terminado: «${prompt}»`, [{ type: "video", operationId: "op", status: "completed", filename: "v.mp4", prompt }])
+    const { prompt, chatModel } = route.request().postDataJSON()
+    made.push({ kind: "video", ...route.request().postDataJSON(), text: prompt })
+    readers.add(chatModel)
+    turn(prompt, { content: `Video terminado: «${prompt}»`, files: JSON.stringify([{ type: "video", operationId: "op", status: "completed", filename: "v.mp4", prompt }]) })
     return route.fulfill({ json: { success: true, operationId: "op", filename: "v.mp4", status: "processing" } })
+  })
+  // A song or a voice is a task of the chat: its card is saved, and its player comes when it ends.
+  const cards: Record<string, object> = {}
+  for (const [path, kind] of [["generate-music", "music"], ["generate-speech", "speech"]]) {
+    await page.route(`**/api/ai/${path}`, route => {
+      const body = route.request().postDataJSON()
+      made.push({ kind, ...body })
+      readers.add(body.chatModel)
+      const taskId = `task-${made.length}`
+      cards[taskId] = { meta: { taskId }, steps: [], approvals: [], checkpoints: [], qualityGates: [], repairs: [], finalText: "", done: true,
+        artifacts: [{ id: `${kind}-${made.length}`, filename: `${kind}-${made.length}.mp3`, mime: "audio/mpeg", format: "mp3", category: "audio", kind, model: body.model, brief: body.text, downloadUrl: "/uploads/audio/a.mp3", sizeBytes: 900 }] }
+      const content = "```agent-task-state\n" + JSON.stringify(cards[taskId]) + "\n```"
+      const metadata = { source: "agent-task", kind, taskId, status: "completed" }
+      return route.fulfill({ status: 202, json: { ok: true, taskId, chatId: chat.id, ...turn(body.text, { content, metadata }), content, metadata } })
+    })
+  }
+  await page.route("**/api/agent/task/*/events?*", route => {
+    const taskId = new URL(route.request().url()).pathname.split("/").at(-2)!
+    return route.fulfill({ json: { ok: true, taskId, chatId: chat.id, status: "completed", events: [], streamState: cards[taskId] } })
   })
   await page.route("**/api/ai/generate", route => {
     const { prompt, model } = route.request().postDataJSON()
     answered.push(prompt)
-    models.add(model)
-    turn(`t${answered.length}`, prompt, `Respuesta ${answered.length}`)
+    readers.add(model)
+    turn(prompt, { content: `Respuesta ${answered.length}` })
     return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ content: `Respuesta ${answered.length}` })}\n\ndata: [DONE]\n\n` })
   })
-  await page.route("**/api/files/upload", route => route.fulfill({ json: { files: [{ id: "pdf", fileId: "pdf", name: "informe.pdf", originalName: "informe.pdf", mimeType: "application/pdf", type: "application/pdf", size: 900, url: "/uploads/workspace-owner/informe.pdf" }] } }))
+  await page.route("**/api/files/upload", route => route.fulfill({ json: { files: [{ id: "pdf", fileId: "pdf", name: "informe.pdf", originalName: "informe.pdf", mimeType: "application/pdf", type: "application/pdf", size: 900, url: "/uploads/workspace-owner/informe.pdf", userId: "workspace-owner" }] } }))
   await page.goto("/agentes")
   const composer = page.locator("textarea:visible").last()
   const send = async (text: string) => { await composer.pressSequentially(text); await composer.press("Enter") }
+  return { ...state, composer, send, made, answered, asked, readers, lists, texts: () => made.map(({ kind, text }) => `${kind}: ${text}`) }
+}
+const slow = { timeout: 20_000 }
+
+test("after a video the words decide: thanks are answered, «más lento» is another one, and a PDF is welcome", async ({ page }, info) => {
+  const { composer, send, made, answered, readers, lists, texts } = await openTalk(page, (text, tool) => tool === "video" && text === "más lento" ? "make" : "words")
   await send("crea un video de un perro corriendo")
-  await expect(page.locator("video")).toHaveCount(1, { timeout: 20_000 })
+  await expect(page.locator("video")).toHaveCount(1, slow)
   await send("gracias")
-  await expect(page.getByText("Respuesta 1")).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText("Respuesta 1")).toBeVisible(slow)
   await send("¿qué raza es?")
-  await expect(page.getByText("Respuesta 2")).toBeVisible({ timeout: 20_000 })
-  expect([videos, answered]).toEqual([["crea un video de un perro corriendo"], ["gracias", "¿qué raza es?"]])
+  await expect(page.getByText("Respuesta 2")).toBeVisible(slow)
+  expect([texts(), answered]).toEqual([["video: crea un video de un perro corriendo"], ["gracias", "¿qué raza es?"]])
   await send("más lento")
-  await expect(page.locator("video")).toHaveCount(2, { timeout: 20_000 })
-  expect([videos.at(-1), answered.length]).toEqual(["más lento", 2])
+  await expect(page.locator("video")).toHaveCount(2, slow)
+  expect([texts().at(-1), answered.length]).toEqual(["video: más lento", 2])
+  // Nobody chose its shape, its length or its sound: the server keeps those of the last video.
+  expect(made.at(-1)).toMatchObject({ chosen: [], chatModel: "deepseek-v4-flash" })
   // The model that the person picked reads and answers, not the one of the videos.
-  expect([...models]).toEqual(["deepseek-v4-flash"])
+  expect([...readers]).toEqual(["deepseek-v4-flash"])
   // The video tool is still on; a document is for the chat.
   await expect(composer).toHaveAttribute("placeholder", /video/i)
+  // Its models are asked for once in a while, not all the time.
+  expect(lists.filter(type => type === "VIDEO").length).toBeLessThan(12)
   await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
   await page.locator('input[data-accepts-any-format="true"]').first().setInputFiles({ name: "informe.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") })
   await page.keyboard.press("Escape")
   await expect(page.getByTestId("chat-composer-surface").getByText("informe.pdf")).toBeVisible()
   await expect(composer).toHaveAttribute("placeholder", /^(?:Escribe un mensaje|Type a message)/)
   await page.screenshot({ path: info.outputPath("tras-el-video.png") })
+})
+
+// Luis, 2026-12-25: «no puede perder el contexto de nuestro hilo de conversación». «gracias» was charged as another song.
+test("after a song the words decide: thanks are answered, «más alegre» is another one, and a video is a video", async ({ page }, info) => {
+  const { composer, send, made, answered, asked, readers, texts, errors } = await openTalk(page, (text, tool) => tool === "music" && text === "más alegre" ? "make" : "words")
+  const players = page.locator("audio")
+  await send("crea una canción triste sobre el mar")
+  await expect(players).toHaveCount(1, slow)
+  await send("gracias")
+  await expect(page.getByText("Respuesta 1")).toBeVisible(slow)
+  await send("más alegre")
+  await expect(players).toHaveCount(2, slow)
+  await send("¿de qué trataba la primera?")
+  await expect(page.getByText("Respuesta 2")).toBeVisible(slow)
+  expect(texts()).toEqual(["music: crea una canción triste sobre el mar", "music: más alegre"])
+  expect(answered).toEqual(["gracias", "¿de qué trataba la primera?"])
+  expect(made.at(-1)).toMatchObject({ chatId: "talk-chat", chatProvider: "DeepSeek", chatModel: "deepseek-v4-flash", model: "Suno V4" })
+  // Each message is on screen once, and only what was in doubt was asked about.
+  for (const text of ["crea una canción triste sobre el mar", "gracias", "más alegre"]) await expect(page.locator(".msg--user").filter({ hasText: text })).toHaveCount(1)
+  expect(asked).toEqual(["más alegre", "¿de qué trataba la primera?"])
+  await page.screenshot({ path: info.outputPath("tras-la-cancion.png") })
+  // Another tool, only with words: its models were not even loaded.
+  await send("crea un audio que diga: Hola a todos")
+  await expect(players).toHaveCount(3, slow)
+  await send("muchas gracias")
+  await expect(page.getByText("Respuesta 3")).toBeVisible(slow)
+  await send("crea un video de un perro corriendo")
+  await expect(page.locator("video")).toHaveCount(1, slow)
+  await expect(composer).toHaveAttribute("placeholder", /video/i)
+  // Voz turned on by hand reads whatever is written: nobody is asked about it.
+  await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
+  await page.getByRole("menuitem", { name: /^Voz/ }).click()
+  await expect(page.getByRole("menu")).toHaveCount(0)
+  await composer.click()
+  await send("Muy bien, gracias")
+  await expect(players).toHaveCount(4, slow)
+  expect(texts().slice(2)).toEqual(["speech: crea un audio que diga: Hola a todos", "video: crea un video de un perro corriendo", "speech: Muy bien, gracias"])
+  expect([asked.length, answered.length]).toEqual([2, 3])
+  expect([...readers]).toEqual(["deepseek-v4-flash"])
+  expect(errors).toEqual([])
 })
 
 const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="

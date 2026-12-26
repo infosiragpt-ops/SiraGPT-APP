@@ -629,7 +629,7 @@ const {
   STOPPED,
   LOST,
 } = require('../services/media/video-operations');
-const { wantsGif, onlyAsksGif, videoInView } = require('../services/media/gif-request');
+const { endsAsGif, onlyAsksGif, videoInView } = require('../services/media/gif-request');
 const { gifPicture } = require('../services/media/video-gif');
 const router = express.Router();
 const prisma = require('../config/database');
@@ -737,8 +737,11 @@ router.post('/generate', [
       model = 'veo-fast', // Default model
       history: providedHistory = null,
       continuation = null,
-      professionalize = true
+      professionalize = true,
+      brief: wholeRequest = null,
     } = req.body;
+    // «más lento», with all that the chat asked for before (media/whole-request.js).
+    const brief = typeof wholeRequest === 'string' ? wholeRequest.trim().slice(0, 4000) || null : null;
 
     const inputImageUrls = [
       ...(Array.isArray(image_urls) ? image_urls : []),
@@ -791,7 +794,7 @@ router.post('/generate', [
     let direction = null;
     try {
       direction = videoPromptDirector.directVideoPrompt({
-        prompt,
+        prompt: brief || prompt,
         aspectRatio: aspect_ratio,
         durationSeconds: numericDuration,
         resolution,
@@ -823,7 +826,7 @@ router.post('/generate', [
       });
     }
 
-    const directedPrompt = direction ? direction.prompt : prompt;
+    const directedPrompt = direction ? direction.prompt : brief || prompt;
     const effectiveNegativePrompt = negative_prompt || (direction ? direction.negativePrompt : null);
     const continuityMode = direction ? direction.continuityMode : 'none';
     const settingsLocked = direction ? direction.settingsLocked : [];
@@ -890,6 +893,7 @@ router.post('/generate', [
         filename,
         prompt: directedPrompt,
         originalPrompt: prompt,
+        brief,
         enhancedPrompt: directedPrompt,
         continuityMode,
         settingsLocked,
@@ -1051,7 +1055,7 @@ async function endVideo(operation, end) {
 /** Its end, as it was asked for: «conviértela en gif» gives a GIF, and the video itself when one cannot be made. */
 async function completeVideo(operation, bytes, result) {
   let picture = null;
-  if (wantsGif(operation.originalPrompt)) {
+  if (endsAsGif(operation)) {
     picture = await gifPicture(bytes, { userId: operation.userId, prompt: operation.originalPrompt }).catch((error) => {
       console.error(`[video] gif_failed operation=${operation.operationId}: ${error?.message || error}`);
       return null;
@@ -1490,7 +1494,7 @@ async function findOperation({ operationId, userId, chatId }) {
   const saved = await restoreVideoOperation({ prisma, userId, chatId, operationId });
   if (!saved || isFinal(saved)) return saved || known;
   if (await videoExists(saved.filename)) {
-    if (saved.copied || !wantsGif(saved.originalPrompt)) {
+    if (saved.copied || !endsAsGif(saved)) {
       await endVideo(saved, { status: 'completed' });
       return saved;
     }

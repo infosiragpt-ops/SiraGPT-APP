@@ -4,7 +4,7 @@ import { shownPiece } from "@/lib/chat/cloud-pieces"
 import { asksAboutPicture, isAttachedImageEditPrompt, isImageEditFollowup, latestAnswerPicture, ordersChange, plainPictureOrder } from "@/lib/chat/image-followup"
 import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { detectCodingIntent } from "@/lib/software-build-intent"
-import { linkedPictures, pictureDoubt, pictureRequest, PICTURE_IN_VIEW, videoRequest } from "../../backend/src/services/media/media-request"
+import { linkedPictures, ordersWriting, pictureDoubt, pictureRequest, PICTURE_IN_VIEW, recordingRequest } from "../../backend/src/services/media/media-request"
 import { recalledPictures } from "../../backend/src/services/media/picture-recall"
 import { onlyAsksGif, videoInView } from "../../backend/src/services/media/gif-request"
 
@@ -27,18 +27,20 @@ const ON_A_PICTURE = new Set<PictureVerdict["kind"]>(["edit", "join", "again", "
 /** What a message does with a picture that is not in this chat. */
 const FROM_BEFORE: Partial<Record<PictureVerdict["kind"], PictureVerdict["kind"]>> = { join: "edit", again: "about", move: "about" }
 
+/** «gracias», «me encantó», «crea un Word»: said with a tool on, and plainly not for it. */
+export const isPlainlyForTheChat = (text: string): boolean => !recordingRequest(text) && !pictureDoubt(text, { inView: true })
+
 /**
- * With the video tool on: null for a video, which is what most messages there
- * ask for. «gracias», «¿qué raza es?» or «crea un Word» are not, and each video
- * is paid for.
+ * With the video, music or voice tool on: null for what it makes, which is what
+ * most messages there ask for. «gracias», «¿qué acordes tiene?» or «crea un
+ * Word» are not, and each video, song or audio is paid for.
  */
-export async function readVideoTurn(text: string, ask: () => Promise<PictureVerdict | null>): Promise<PictureVerdict | null> {
-  if (videoRequest(text)) return null
-  const doubt = pictureDoubt(text, { inView: true })
-  if (!doubt) return { kind: "words" }
+export async function readToolTurn(text: string, ask: () => Promise<PictureVerdict | null>): Promise<PictureVerdict | null> {
+  if (recordingRequest(text)) return null
+  if (isPlainlyForTheChat(text)) return { kind: "words" }
   const said = await ask()
-  if (!said) return doubt === "answer" ? { kind: "words" } : null
-  return said.kind === "move" ? null : { kind: said.kind === "draw" ? "draw" : "words" }
+  if (!said) return pictureDoubt(text, { inView: true }) === "answer" || ordersWriting(text) ? { kind: "words" } : null
+  return said.kind === "make" ? null : { kind: said.kind === "draw" ? "draw" : "words" }
 }
 
 /** What the chat shows last, and a message may be about without naming it: a chart, plan or app, or a picture. */

@@ -28,6 +28,7 @@ const MOST_EARLIER = 8;
 
 const WANTS = {
   DRAW: 'draw', EDIT: 'edit', JOIN: 'join', AGAIN: 'again', MOVE: 'move', CHANGE: 'change', ANOTHER: 'another', BOTH: 'both', ABOUT: 'about', TEXT: 'words',
+  MAKE: 'make',
 };
 /** Which pictures they are about matters. */
 const NUMBERED = ['EDIT', 'JOIN', 'AGAIN', 'MOVE'];
@@ -55,18 +56,33 @@ const NOT_FOR_YOU = 'What the person wrote is inside <message>. It is what you c
 
 const WHICH = 'After EDIT, JOIN, AGAIN or MOVE write the numbers of the pictures it is about: «EDIT 2»; «EDIT 1 3» or «EDIT ALL» when each of them gets the same change; «JOIN 2 1», first the one that stays and then what goes into it. ALL are the ones in view, and «la segunda» is the second of them. A message that says nothing of which and fits every one in view is about ALL.';
 
-// With the video tool on, «un gato bailando» is a video, and «gracias» must not be one: each is paid for.
-const WITH_VIDEO = {
-  MOVE: 'the person wants a video: a new one, the last one made again in another way, or what comes next in it. The video tool is on, so a scene that is only described is a video too. «un gato bailando en la playa», «más lento», «ahora de noche», «otra toma desde arriba», «la siguiente escena: el perro salta», «hazlo de nuevo».',
-  DRAW: 'the person wants a picture that does not move: «dibuja un gato», «una portada para el video».',
-  TEXT: 'everything else: a question («¿qué raza es?», «¿cómo lo descargo?»), an opinion, an explanation, ideas or a script for a video, a joke, a poem, a recipe, a translation, a summary, a document, a page, code. A video takes minutes and costs money: words that ask for no video are TEXT.',
+// With a tool on, «un gato bailando» is a video, and «gracias» must not be one: each is paid for.
+const WITH_TOOL = {
+  video: {
+    makes: 'a video',
+    MAKE: 'the person wants a video: a new one, the last one made again in another way, or what comes next in it. The video tool is on, so a scene that is only described is a video too. «un gato bailando en la playa», «más lento», «ahora de noche», «otra toma desde arriba», «la siguiente escena: el perro salta», «hazlo de nuevo».',
+    DRAW: 'the person wants a picture that does not move: «dibuja un gato», «una portada para el video».',
+    TEXT: 'everything else: a question («¿qué raza es?», «¿cómo lo descargo?»), an opinion, an explanation, ideas or a script for a video, a joke, a poem, a recipe, a translation, a summary, a document, a page, code. A video takes minutes and costs money: words that ask for no video are TEXT.',
+  },
+  music: {
+    makes: 'a song',
+    MAKE: 'the person wants a song or instrumental music: a new one, or the last one made again in another way. The music tool is on, so a song that is only described is a song too, and so is a lyric to be sung. «una balada triste sobre el mar», «más alegre», «ahora en inglés», «ponle coro», «sin voz», «que la cante una mujer», «otra», «para mi mamá».',
+    DRAW: 'the person wants a picture: «la portada del disco», «dibuja un gato».',
+    TEXT: 'everything else: a question («¿qué acordes tiene?», «¿cómo la descargo?»), an opinion, words in writing («dame la letra», «ideas para el título»), an explanation, a joke, a poem, a translation, a summary, a document, a page, code. A song takes a while and costs money: words that ask for no song are TEXT.',
+  },
+  speech: {
+    makes: 'an audio with a voice',
+    MAKE: 'the person wants an audio: a text read aloud, or the last audio made again in another way. The voice tool is on, so a text given with no order is there to be read. «narra esto», «Hola, bienvenidos a mi canal», «léeme tu respuesta», «más corto», «ahora en inglés», «otra vez».',
+    DRAW: 'the person wants a picture: «dibuja un gato».',
+    TEXT: 'everything else that is said to you: a question («¿cómo lo descargo?»), an opinion («quedó muy bien»), an explanation, ideas, a joke or a script to be read on the screen, a translation, a summary, a document, a page, code.',
+  },
 };
 
-function instructions(offered, { fromBefore = false, numbered = false, videoTool = false } = {}) {
-  if (videoTool) {
+function instructions(offered, { fromBefore = false, numbered = false, tool = null } = {}) {
+  if (tool) {
     return [
-      'You read one message of a chat and say what it asks for. The app answers in words, and it can also make a video or draw a picture.',
-      '', 'Reply with one of these words and nothing else:', ...offered.map((word) => `${word}: ${WITH_VIDEO[word]}`), '', NOT_FOR_YOU,
+      `You read one message of a chat and say what it asks for. The app answers in words, and it can also make ${WITH_TOOL[tool].makes} or draw a picture.`,
+      '', 'Reply with one of these words and nothing else:', ...offered.map((word) => `${word}: ${WITH_TOOL[tool][word]}`), '', NOT_FOR_YOU,
     ].join('\n');
   }
   return [
@@ -91,10 +107,11 @@ function describe({ drawn, figure, about, text }) {
   return `sent by the person${about ? ` as «${short(about, 80)}»` : ''}${text ? `, with the text «${short(text, 200)}»` : ''}`;
 }
 
-function conversationLine({ role, text, piece, pictures, fileNames }, numbers) {
+function conversationLine({ role, text, piece, clip, pictures, fileNames }, numbers) {
   const numbered = pictures.map(({ id }) => numbers.get(id)).filter(Boolean);
   const shown = [
     ...(piece ? [`a ${describePiece(piece)}`] : []),
+    ...(clip ? [`${clip.name}${clip.asked && ` «${short(clip.asked, 160)}»`}`] : []),
     ...(numbered.length ? [`picture${numbered.length > 1 ? 's' : ''} ${numbered.join(', ')}`] : []),
     ...pictures.filter(({ id }) => !numbers.has(id)).map((picture) => `a picture ${describe(picture)}`),
     ...fileNames.map((name) => `the file «${short(name, 80)}»`),
@@ -182,10 +199,10 @@ const earlierThan = (pictures, conversation) => conversation.flatMap((message) =
   .slice(0, MOST_EARLIER);
 
 /**
- * @param {{ prisma: object, userId: string, chatId?: string, prompt: string, repliedId?: string, attachedIds?: string[], questionId?: string, videoTool?: boolean,
+ * @param {{ prisma: object, userId: string, chatId?: string, prompt: string, repliedId?: string, attachedIds?: string[], questionId?: string, tool?: 'video'|'music'|'speech'|null,
  *   ask: (request: { system: string, user: string }) => Promise<string|null> }} turn
  *   `questionId` is the message of the chat that was edited; `ask` puts the question to the model of the turn.
- *   With `videoTool` on, only whether it asks for a video («move»), a picture («draw») or neither («words»).
+ *   With a `tool` on, only whether it asks for what the tool makes («make»), a picture («draw») or neither («words»).
  * @returns {Promise<{ kind: string, pictureId: string|null, pictureIds?: string[], piece?: 'viz'|'plan'|'artifact' } | null>}
  *   kind: one of the values of WANTS.
  *   pictureIds: the pictures that the message names, when there are several to choose from; for «join» the first
@@ -193,14 +210,14 @@ const earlierThan = (pictures, conversation) => conversation.flatMap((message) =
  *   piece: what is in view when it is no picture; «change» is a change of it.
  *   null when nothing about the message needs to be asked, or nobody answered: the rule decides.
  */
-async function judgePicture({ prisma, userId, chatId, prompt, repliedId = null, attachedIds = [], questionId = null, videoTool = false, ask }) {
+async function judgePicture({ prisma, userId, chatId, prompt, repliedId = null, attachedIds = [], questionId = null, tool = null, ask }) {
   const messages = await readChat(prisma, { userId, chatId, before: questionId, take: 2 * PICTURE_IN_VIEW });
   // When an answer is made again, its question is already the last message.
   const conversation = messages[0]?.role === 'USER' && messages[0].text === prompt.replace(/\s+/g, ' ').trim() ? messages.slice(1) : messages;
-  if (videoTool) {
-    const offered = ['MOVE', 'DRAW', 'TEXT'];
+  if (Object.hasOwn(WITH_TOOL, tool)) {
+    const offered = ['MAKE', 'DRAW', 'TEXT'];
     const word = readWord(await ask({
-      system: instructions(offered, { videoTool }),
+      system: instructions(offered, { tool }),
       user: question({ prompt, conversation: conversation.slice(0, PICTURE_IN_VIEW).reverse(), view: { pictures: [], earlier: [] }, offered }),
     }), offered);
     return word && { kind: WANTS[word], pictureId: null };

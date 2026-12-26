@@ -42,8 +42,9 @@ const projectList = (list, keys) => array(list).map(item => fields(item, keys));
 
 function publicArtifact(item) {
   const result = fields(item, 'id filename mime format category kind durationSeconds sizeBytes downloadUrl sourceFileId');
-  // The player of a voice or a song names the engine the person chose.
-  if (item?.category === 'audio') Object.assign(result, fields(item, 'model'));
+  // The player of a voice or a song names the engine the person chose. The
+  // next change of it starts from all that it was asked to be.
+  if (item?.category === 'audio') Object.assign(result, fields(item, 'model brief'));
   if (item?.documentVersion) result.documentVersion = fields(item.documentVersion, 'id version sourceFileId');
   if (item?.validation) result.validation = fields(item.validation, 'ok passed status score pages rows sheets slides');
   return result;

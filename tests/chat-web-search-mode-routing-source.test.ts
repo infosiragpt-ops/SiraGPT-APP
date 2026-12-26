@@ -14,7 +14,7 @@ describe("«Búsqueda web» chip routing", () => {
     assert.match(chatInterface, /const shouldUseAcademicSearch = researchCommand \|\| \(!slash && !selectedReaderTurn && !codingWorkspace &&\s+!wantsDesktop && !foreground && !mediaUnderstandingTurn && !sandboxDecision\.route &&\s+shouldUseDedicatedAcademicSearch\(msg, \{\s*attachmentCount: composerFiles\.length,\s*customGptId: currentChat\?\.customGptId,/)
     assert.match(chatInterface, /if \(shouldUseAcademicSearch\) \{\s*const issue = publicSearchAllowed \? researchQueryIssue\(msg\)/)
     // Its question is on screen before the search is asked, as the task of its chat.
-    const academic = chatInterface.lastIndexOf("if (shouldUseAcademicSearch) {")
+    const academic = chatInterface.lastIndexOf("if (shouldUseAcademicSearch && !readAsWritten) {")
     const painted = chatInterface.indexOf("const assistantPlaceholder =")
     assert.ok(painted > 0 && academic > painted)
     assert.match(chatInterface.slice(academic), /^[^}]*\}?[^}]*await makePiece\('research', msg, \{ request, idempotencyKey \}, cloudTurn\)/)

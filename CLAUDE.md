@@ -3016,11 +3016,11 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
     render ni costo. Hasta 15 s y 480 px por lado. «crea un gif de un perro corriendo», desde cero, es un video que termina
     en GIF (`media-request.videoRequest`, también en la herramienta `generate_video`). «haz un gif con estas fotos» las pone
     una tras otra, gratis (`picture-sheet.slideShow`): `picture-which.oneByOne` gana aunque el modelo diga MOVE.
-- **Con el modo Video encendido deciden las palabras** (`picture-intent.readVideoTurn`, `judgePicture({ videoTool })`): cada
-  video se paga, y «gracias» o «¿qué raza es?» tras uno pedían otro. `videoRequest` o una foto adjunta es un video; lo que no
-  puede serlo («gracias», «crea un Word…») se responde; lo dudoso («más lento», «hazme un chiste») lo lee el modelo elegido.
-  La conversación conserva SU modelo mientras el modo está encendido (`catalogType` en `chat-context-integrated`): el video
-  tiene el suyo. Adjuntar un documento apaga el modo.
+- **Con Video, Música o Voz encendidos deciden las palabras** (`picture-intent.readToolTurn`, `judgePicture({ tool })`): cada
+  uno se paga, y «gracias» o «¿qué raza es?» tras un video pedían otro. Lo que es claro no se pregunta («crea un video…»,
+  una foto adjunta; «gracias», «crea un Word…» se responden); lo dudoso («más lento», «hazme un chiste») lo lee el modelo
+  elegido. Con Voz encendida a mano, el texto escrito es lo que se lee. La conversación conserva SU modelo mientras el modo
+  está encendido (`catalogType` en `chat-context-integrated`): el video tiene el suyo. Adjuntar un documento apaga Video.
 - **Cualquier tipo de foto** (`media/picture-for-model.js`): los modelos leen PNG, JPEG y WebP. Un GIF, AVIF, HEIC, BMP,
   TIFF o SVG les llega como copia en uno de ellos (una animación, como su primer cuadro), tanto para mirarla
   (`ai-service.prepareImageForVision`) como para editarla o usarla de referencia (`image-source.js`).
@@ -4336,6 +4336,14 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   conversación como mensajes, hasta donde cabe en su modelo; el resumen de un chat largo anota los archivos hechos.
 - **Navegador**: tras una respuesta, solo un pedido con tema propio va al creador de documentos (`classifyIntent`); lo
   demás va al chat. Un cambio nunca se contesta con un texto fijo.
+- **Videos, canciones y voces** (`media/whole-request.js`): quien los genera recibe un solo texto y no sabe nada del chat,
+  así que «más alegre» hacía una canción sobre nada y «crea un audio que diga hola» leía la orden entera. El modelo elegido
+  escribe el pedido COMPLETO: `AGAIN` (el último, con todo lo que se le pidió y este cambio), `NEW`, `SAME`, o `LAST` (leer en
+  voz alta la última respuesta). Sin su respuesta, el último pedido va junto con las palabras nuevas (`leansOnTheLast`). Lo
+  que se pidió queda en la tarjeta (`brief`), y así lo ven también el chat («¿de qué trataba la canción?») y el siguiente
+  cambio. Otro video «más lento» conserva forma, duración, calidad y sonido del anterior (`videoSettings`), salvo lo que se
+  eligió ahora en el menú (`chosen`), y un GIF sigue siendo un GIF (`endsAsGif`).
 - Invariante **I18** de AGENTS.md. Tests: `backend/tests/{document-request,document-judge,document-judge-engine,
-  chat-thread,chat-thread-http}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
-  `tests/ai-service-intent.test.ts` y `tests/lib/turn-request.test.ts`.
+  chat-thread,chat-thread-http,whole-request}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
+  `direct-task-http`, `video-ends-in-chat`, `tests/ai-service-intent.test.ts`, `tests/lib/turn-request.test.ts` y
+  `e2e/chat-picture-editor.spec.ts`.

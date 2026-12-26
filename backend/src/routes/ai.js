@@ -585,11 +585,25 @@ const askPickedModel = (req, { provider, model, signal }) => async (question) =>
 };
 
 /**
+ * What a video, a song or a voice has to be, with what the message takes from
+ * the chat (media/whole-request.js), written by the model the person picked.
+ * The chat is read at once, before the question is saved in it.
+ */
+async function requestInChat(req, { kind, prompt, chatId, questionId = null }) {
+  const { chatProvider: provider, chatModel: model } = req.body;
+  const messages = await require('../services/media/chat-pictures').readChat(prisma, { userId: req.user.id, chatId, before: questionId, take: 24 });
+  return (signal) => require('../services/media/whole-request').wholeRequest({
+    kind, prompt, messages,
+    ask: model ? askPickedModel(req, { provider, model, signal }) : null,
+  });
+}
+
+/**
  * What the person wants with a picture (media/picture-judge.js), read by the
  * model they picked. Null when nothing has to be asked or it did not answer:
  * the rule of media/media-request.js decides.
  */
-async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, videoTool, signal }) {
+async function judgePictureForTurn(req, { prompt, chatId, provider, model, repliedId, attachedIds, questionId, tool, signal }) {
   try {
     return await require('../services/media/picture-judge').judgePicture({
       prisma,
@@ -599,7 +613,7 @@ async function judgePictureForTurn(req, { prompt, chatId, provider, model, repli
       repliedId,
       attachedIds,
       questionId,
-      videoTool,
+      tool,
       ask: askPickedModel(req, { provider, model, signal }),
     });
   } catch (_) { return null; }
@@ -1108,7 +1122,7 @@ const pictureIntentLimiter = new SlidingWindowRateLimiter({ windowMs: 60_000, ma
 // The composer asks before it sends the message; `kind: null` leaves the
 // answer to the rule that both sides share (media/media-request.js).
 router.post('/intent/picture', authenticateToken, async (req, res) => {
-  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId, videoTool } = req.body || {};
+  const { prompt, chatId, provider, model, repliedId, attachedIds, questionId, tool } = req.body || {};
   if (![prompt, provider, model].every((value) => typeof value === 'string' && value.trim())) {
     return res.status(400).json({ error: 'E_PARAMS' });
   }
@@ -1122,7 +1136,7 @@ router.post('/intent/picture', authenticateToken, async (req, res) => {
     repliedId: typeof repliedId === 'string' ? repliedId : null,
     attachedIds: Array.isArray(attachedIds) ? attachedIds.map(resolveFileId).filter(Boolean).slice(0, 20) : [],
     questionId: typeof questionId === 'string' ? questionId : null,
-    videoTool: videoTool === true,
+    tool: typeof tool === 'string' ? tool : null,
     signal,
   });
   return res.json({ kind: null, pictureId: null, ...verdict });
@@ -10410,6 +10424,8 @@ router.post(
     body('voiceSettings').optional().isObject(),
     body('regenerate').optional().isBoolean(),
     body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('background').optional().isBoolean(),
   ],
   authenticateToken,
@@ -10451,7 +10467,15 @@ router.post(
     const voiceSettings = req.body.voiceSettings && typeof req.body.voiceSettings === 'object'
       ? req.body.voiceSettings
       : undefined;
+    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
+    let readRequest;
+    const readBefore = async () => {
+      readRequest = await requestInChat(req, { kind: 'speech', prompt: text, chatId, questionId: editedQuestion || null });
+      return {};
+    };
     const makeSpeech = async (signal) => {
+      const { text: spoken } = await readRequest(signal);
+      signal.throwIfAborted();
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -10473,14 +10497,14 @@ router.post(
         try {
           result = provider === 'voicestudio'
             ? await generateVoiceStudioSpeechFile({
-              text,
+              text: spoken,
               voice: siraVoice,
               language,
               signal,
             })
             : provider === 'gemini'
               ? await geminiTts.generateGeminiSpeechFile({
-                text,
+                text: spoken,
                 language,
                 accent,
                 effect,
@@ -10488,7 +10512,7 @@ router.post(
                 signal,
               })
               : await elevenLabsTts.generateSpeechFile({
-                text,
+                text: spoken,
                 voiceId,
                 modelId,
                 voiceSettings,
@@ -10538,6 +10562,7 @@ router.post(
         sizeBytes: result.sizeBytes,
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
+        brief: spoken,
       };
       return {
         artifact,
@@ -10550,7 +10575,6 @@ router.post(
     };
 
     // The chat owns the audio: it is made here even if the page closes.
-    const editedQuestion = regenerate ? String(req.body.userMessageId || '').trim() : '';
     if (req.body.background === true && chatId && (editedQuestion || !regenerate)) {
       return startDirectTask(req, res, {
         kind: 'speech',
@@ -10562,6 +10586,7 @@ router.post(
         labels: ['Generando audio', 'Audio generado'],
         model: selectedModel,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: readBefore,
         work: makeSpeech,
         explain: (error) => ({
           code: ['VOICESTUDIO_BUSY', 'VOICESTUDIO_TIMEOUT'].includes(error?.code) ? 'E_VOICE_BUSY' : 'E_VOICE',
@@ -10572,6 +10597,7 @@ router.post(
 
     const requestAbort = bindRequestAbort(req, res);
     try {
+      await readBefore();
       const { artifact, provider: usedProvider, model: modelLabel, usageModel, voiceId: usedVoiceId, modelId: usedModelId } =
         await makeSpeech(requestAbort.signal);
       const state = buildSpeechAgentState({ displayText: text, artifact, model: modelLabel });
@@ -10656,6 +10682,8 @@ router.post(
     body('influence').optional().isFloat({ min: 0, max: 1 }),
     body('model').optional().isString().trim().isLength({ max: 60 }),
     body('userMessageId').optional().isString().trim().isLength({ max: 120 }),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
     body('background').optional().isBoolean(),
   ],
   authenticateToken,
@@ -10681,16 +10709,6 @@ router.post(
     const honoredMusic = honorPickerModel(req.body.model, { provider: req.body.provider });
     const selectedModel = String(honoredMusic.model || req.body.model || 'Suno V4').trim() || 'Suno V4';
     const resolved = musicRegistry.resolveMusicModel(selectedModel);
-
-    // Fold the composer's visible settings into the prompt so Style / Mood /
-    // Effect / Prompt-influence actually shape the track (displayed prompt = text).
-    const composedPrompt = elevenLabsMusic.composeMusicPrompt(text, {
-      style: req.body.style,
-      mood: req.body.mood,
-      effect: req.body.effect,
-      influence: req.body.influence,
-    });
-    const finalPrompt = composedPrompt || text;
 
     // Provider order: honour the selected model first, then auto-fall back
     // so a credit/rate/slug failure still delivers music instead of a dead end.
@@ -10720,7 +10738,23 @@ router.post(
       if (openRouterReady) order.push({ provider: 'lyria' });
     }
 
+    const editedQuestion = String(req.body.userMessageId || '').trim();
+    let readRequest;
+    const readBefore = async () => {
+      readRequest = await requestInChat(req, { kind: 'music', prompt: text, chatId, questionId: editedQuestion || null });
+      return {};
+    };
     const makeMusic = async (signal) => {
+      const { text: whole } = await readRequest(signal);
+      signal.throwIfAborted();
+      // The composer's visible settings go in the prompt, so Style / Mood /
+      // Effect / Prompt-influence shape the track (displayed prompt = text).
+      const finalPrompt = elevenLabsMusic.composeMusicPrompt(whole, {
+        style: req.body.style,
+        mood: req.body.mood,
+        effect: req.body.effect,
+        influence: req.body.influence,
+      });
       let result = null;
       let usedProvider = null;
       let usedModelLabel = resolved.label;
@@ -10791,6 +10825,7 @@ router.post(
         sizeBytes: result.sizeBytes,
         downloadUrl: result.audioUrl,
         prompt: text.slice(0, 280),
+        brief: whole,
       };
       return { artifact, provider: usedProvider, model: modelLabel, usageModel, durationSeconds: result.durationSeconds };
     };
@@ -10802,11 +10837,12 @@ router.post(
         asked: ['model', 'durationSeconds', 'style', 'mood', 'effect', 'influence'],
         chatId,
         goal: text,
-        questionId: String(req.body.userMessageId || '').trim() || undefined,
+        questionId: editedQuestion || undefined,
         tool: 'generate_music',
         labels: ['Componiendo música', 'Música generada'],
         model: selectedModel,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
+        prepare: readBefore,
         work: makeMusic,
         explain: (error) => ({
           code: ['INSUFFICIENT_CREDITS', 'RATE_LIMITED'].includes(error?.code) ? 'E_MUSIC_CREDITS'
@@ -10819,6 +10855,7 @@ router.post(
     const requestAbort = bindRequestAbort(req, res);
     let made;
     try {
+      await readBefore();
       made = await makeMusic(requestAbort.signal);
     } catch (lastErr) {
       if (requestAbort.signal.aborted || isAbortError(lastErr)) {
@@ -13041,6 +13078,9 @@ router.post(
     body('image_urls').optional().isArray({ max: 12 }),
     body('image_urls.*').optional().isString(),
     body('model').optional().isString().withMessage('Invalid video model'),
+    body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+    body('chatModel').optional().isString().trim().isLength({ max: 200 }),
+    body('chosen').optional().isArray({ max: 8 }),
     body('history').optional().isArray({ max: 5 }),
     body('continuation').optional().isBoolean(),
     body('professionalize').optional().isBoolean(),
@@ -13055,14 +13095,15 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, aspect_ratio = '16:9', resolution = '720p', duration = 8, target_duration: explicitTargetDuration = null, audio = true, negative_prompt, files, image_url, image_urls, model,
+      const { prompt, chatId, chosen, aspect_ratio = '16:9', resolution = '720p', duration = 8, target_duration: explicitTargetDuration = null, audio = true, negative_prompt, files, image_url, image_urls, model,
         history: providedHistory = null, continuation = null, professionalize = true
       } = req.body;
       const userId = req.user.id;
       let effectiveAspectRatio = aspect_ratio;
+      let saidRatio = null;
       try {
-        const promptAspectRatio = require('../services/agents/media-intent').resolveVideoAspectRatio(prompt);
-        if (promptAspectRatio) effectiveAspectRatio = promptAspectRatio;
+        saidRatio = require('../services/agents/media-intent').resolveVideoAspectRatio(prompt);
+        if (saidRatio) effectiveAspectRatio = saidRatio;
       } catch (_) { /* best-effort: keep the selected video aspect ratio */ }
       const requestedVideoModel = String(model || '').trim();
       if (!requestedVideoModel) {
@@ -13174,6 +13215,16 @@ router.post(
           return res.status(422).json({ code: 'E_PARAMS', error: 'No se pudieron recuperar los archivos de referencia. Vuelve a adjuntarlos antes de generar el vídeo.' });
         }
       }
+      const requested = await (await requestInChat(req, { kind: 'video', prompt, chatId }))();
+      const brief = requested.text === prompt ? null : requested.text;
+      // «más lento» after «anímala»: the same picture moves again.
+      if (requested.again && !processedImageUrls.length) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);
+      const settings = require('../services/media/whole-request').videoSettings({
+        aspect_ratio: effectiveAspectRatio, resolution, duration: effectiveDuration, target_duration: resolvedTargetDuration, audio,
+      }, requested, { model: requestedVideoModel, chosen: chosen && [...chosen, saidRatio && 'aspect_ratio', resolvedTargetDuration && 'duration'] });
+      // A GIF is silent: its sound would only cost more.
+      const isGif = require('../services/media/gif-request').endsAsGif({ originalPrompt: prompt, brief });
+      const { target_duration: wholeLength, ...shot } = { ...settings, audio: settings.audio && !isGif };
       const processedImageUrl = processedImageUrls[0] || null;
 
       // ✅ Make internal API call to video service using axios
@@ -13194,10 +13245,11 @@ router.post(
         // clips keep the same universe / character / style ("hilación").
         // An empty history is intentional: a new chat must not inherit other
         // projects or scenes from the same account.
-        let videoHistory = Array.isArray(providedHistory) && providedHistory.length
+        // A request that was read with its chat already says what comes from it.
+        let videoHistory = !requested.read && !brief && Array.isArray(providedHistory) && providedHistory.length
           ? providedHistory.slice(-5)
           : [];
-        if (!videoHistory.length && chatId) {
+        if (!videoHistory.length && chatId && !requested.read && !brief) {
           try {
             const recentMessages = await prisma.message.findMany({
               where: { chatId, deletedAt: null },
@@ -13235,11 +13287,9 @@ router.post(
 
         const videoPayload = {
           prompt,
-          aspect_ratio: effectiveAspectRatio,
-          resolution,
-          duration: effectiveDuration,
-          ...(resolvedTargetDuration ? { target_duration: resolvedTargetDuration } : {}),
-          audio,
+          ...(brief ? { brief } : {}),
+          ...shot,
+          ...(wholeLength ? { target_duration: wholeLength } : {}),
           negative_prompt,
           ...(processedImageUrl && { image_url: processedImageUrl }),
           ...(processedImageUrls.length > 0 && { image_urls: processedImageUrls }),
@@ -13379,11 +13429,10 @@ router.post(
                 filename: videoResponse.data.filename,
                 prompt: prompt,
                 originalPrompt: prompt,
-                aspect_ratio: effectiveAspectRatio,
-                resolution,
-                duration: effectiveDuration,
+                ...(brief ? { brief } : {}),
+                settings,
+                ...shot,
                 requestedDuration: duration,
-                audio,
                 requestedModel: requestedVideoModel,
                 model: videoResponse.data.model || requestedVideoModel,
                 modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,
@@ -13432,11 +13481,8 @@ router.post(
           message: processedImageUrl ? 'Image-to-video generation started successfully' : 'Video generation started successfully',
           tokens,
           usage: usagePayloadFor(updatedUser),
-          aspect_ratio: effectiveAspectRatio,
-          resolution,
-          duration: effectiveDuration,
+          ...shot,
           requestedDuration: duration,
-          audio,
           requestedModel: requestedVideoModel,
           model: videoResponse.data.model || requestedVideoModel,
           modelDisplayName: videoResponse.data.modelDisplayName || adminModel.displayName || requestedVideoModel,

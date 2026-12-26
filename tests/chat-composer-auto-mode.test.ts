@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
-import { detectComposerAutoMode, __test } from "../lib/chat/composer-auto-mode"
+import { detectComposerAutoMode, toolForMessage, __test } from "../lib/chat/composer-auto-mode"
 
 const mode = (input: string, ctx?: Parameters<typeof detectComposerAutoMode>[1]) => detectComposerAutoMode(input, ctx)?.mode ?? null
 
@@ -112,6 +112,14 @@ describe("composer auto mode — deterministic intent → tool chip", () => {
     assert.equal(mode("No uses solo lo anterior, busca en la web las noticias de hoy"), "web_search")
     assert.equal(mode("Busca en la web la expresión «solo con lo anterior»"), "web_search")
     assert.equal(mode("Sin buscar en mis archivos, busca en la web el atlas solar"), "web_search")
+  })
+
+  it("with a tool left on, the words may still ask for another one", () => {
+    for (const [on, text, tool] of [
+      ["music", "haz un video con esta canción", "video"], ["music", "crea un audio que diga hola", "speech"], ["video", "hazme una canción de amor", "music"], ["speech", "crea una canción con ese texto", "music"],
+      // About what was just made: the tool stays.
+      ["music", "más alegre", "music"], ["music", "ponle voz de mujer", "music"], ["video", "ponle música de fondo", "video"], ["video", "un perro cantando una canción", "video"], ["speech", "ahora en inglés", "speech"],
+    ] as const) assert.equal(toolForMessage(text, on), tool, `${on}: ${text}`)
   })
 
   it("exposes the settings extractors", () => {

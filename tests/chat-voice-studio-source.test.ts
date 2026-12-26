@@ -56,7 +56,7 @@ describe("Sira Voz (VoiceStudio) — free local voice studio in /agentes", () =>
     assert.match(chatInterface, /<VoiceStudioModal\s*\n\s*open=\{voiceStudioOpen\}/)
     assert.match(
       chatInterface,
-      /voiceId: selectedVoiceModel === 'ElevenLabs' \? \(selectedVoiceId \|\| undefined\) : isSiraVozModel\(selectedVoiceModel\) \? \(selectedSiraVoiceId \|\| undefined\) : undefined,/,
+      /voiceId: model === 'ElevenLabs' \? \(selectedVoiceId \|\| undefined\) : isSiraVozModel\(model\) \? \(selectedSiraVoiceId \|\| undefined\) : undefined,/,
       "the composer must send the cloned voice id when Sira Voz is the engine",
     )
   })

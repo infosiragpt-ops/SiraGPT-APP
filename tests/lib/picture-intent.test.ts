@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
 import { answeredPiece, besidePiece } from "@/lib/chat/cloud-pieces"
-import { codeWordsMeanPicture, readPictureTurn, readVideoTurn } from "@/lib/chat/picture-intent"
+import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from "@/lib/chat/picture-intent"
 
 const drawn = { id: "a1", role: "ASSISTANT", content: "", files: [{ type: "image", fileId: "gato-1", url: "/uploads/gato.png" }] }
 const said = (content: string, role = "USER") => ({ id: content, role, content })
@@ -13,24 +13,28 @@ async function read(text: string, { messages = [], says = null, ...turn }: { mes
   return { verdict, asked: ask.mock.calls.length > 0 }
 }
 
-// Luis, 2026-12-25: «no está captando la idea del usuario». Each video is paid for.
-describe("what a message wants with the video tool on", () => {
-  const withVideo = async (text: string, says: PictureVerdict | null = null) => {
+// Luis, 2026-12-25: «no está captando la idea del usuario». Each video, song or audio is paid for.
+describe("what a message wants with the video, music or voice tool on", () => {
+  const withTool = async (text: string, says: PictureVerdict | null = null) => {
     const ask = vi.fn(async () => says)
-    return { kind: (await readVideoTurn(text, ask))?.kind ?? "video", asked: ask.mock.calls.length > 0 }
+    return { kind: (await readToolTurn(text, ask))?.kind ?? "tool", asked: ask.mock.calls.length > 0 }
   }
 
   it("does not ask what is plain", async () => {
-    for (const text of ["crea un video de un perro", "hazme un reel de comida", "me haces un gif de un gato"]) expect(await withVideo(text), text).toEqual({ kind: "video", asked: false })
-    for (const text of ["gracias", "me encantó", "ok perfecto", "crea un word con un informe de ventas"]) expect(await withVideo(text), text).toEqual({ kind: "words", asked: false })
+    for (const text of ["crea un video de un perro", "hazme un reel de comida", "me haces un gif de un gato", "crea una canción sobre mi mamá", "crea un audio que diga hola"]) expect(await withTool(text), text).toEqual({ kind: "tool", asked: false })
+    for (const text of ["gracias", "me encantó", "ok perfecto", "crea un word con la letra", "agrega una portada al word"]) {
+      expect(await withTool(text), text).toEqual({ kind: "words", asked: false })
+      expect(isPlainlyForTheChat(text), text).toBe(true)
+    }
+    for (const text of ["más alegre", "una balada triste sobre el mar", "¿qué acordes tiene?"]) expect(isPlainlyForTheChat(text), text).toBe(false)
   })
 
-  it("follows the picked model, and without its answer only a question is words", async () => {
-    expect(await withVideo("más lento", { kind: "move" })).toEqual({ kind: "video", asked: true })
-    expect(await withVideo("hazme un chiste", { kind: "words" })).toEqual({ kind: "words", asked: true })
-    expect(await withVideo("una portada para el video", { kind: "draw" })).toEqual({ kind: "draw", asked: true })
-    for (const text of ["más lento", "un gato bailando en la playa", "otra toma desde arriba"]) expect(await withVideo(text), text).toEqual({ kind: "video", asked: true })
-    expect(await withVideo("¿qué raza es?")).toEqual({ kind: "words", asked: true })
+  it("follows the picked model, and without its answer only a question or an order to write is words", async () => {
+    expect(await withTool("más lento", { kind: "make" })).toEqual({ kind: "tool", asked: true })
+    expect(await withTool("hazme un chiste", { kind: "words" })).toEqual({ kind: "words", asked: true })
+    expect(await withTool("una portada para el video", { kind: "draw" })).toEqual({ kind: "draw", asked: true })
+    for (const text of ["más lento", "un gato bailando en la playa", "otra toma desde arriba", "más alegre", "ponle letra", "una balada triste sobre el mar", "otra"]) expect(await withTool(text), text).toEqual({ kind: "tool", asked: true })
+    for (const text of ["¿qué raza es?", "¿qué acordes tiene?", "dame la letra", "hazme un chiste", "crea una página web para mi banda", "gracias, ahora dame la letra", "escribe un correo para mi jefe"]) expect(await withTool(text), text).toEqual({ kind: "words", asked: true })
   })
 })
 
@@ -214,6 +218,9 @@ describe("a message beside a chart, a plan or a mini app", () => {
     expect(answeredPiece({ content: "GPT 6 Luna no pudo responder", metadata: { source: "agent-task", kind: "plan", status: "error" } })).toBe("plan")
     expect(answeredPiece({ content: "$$4$$", metadata: JSON.stringify({ source: "agent-task", kind: "math" }) })).toBe("math")
     expect(answeredPiece({ content: "", metadata: { source: "agent-task", kind: "music" } })).toBe("music")
+    // One from before its kind was kept has only its card.
+    expect(answeredPiece({ content: '```agent-task-state\n{"steps":[],"artifacts":[{"kind":"speech","filename":"voz.mp3"}],"done":true}\n```' })).toBe("speech")
+    expect(answeredPiece({ content: "", files: [{ type: "video", operationId: "op-1", status: "completed" }] })).toBeNull()
     for (const other of [drawn, undefined, { metadata: { kind: "clarification" } }, { metadata: { kind: "image" } }]) expect(answeredPiece(other)).toBeNull()
   })
 

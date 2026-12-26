@@ -222,6 +222,7 @@ import {
   isTerminalAgentTaskRecoveryHttpStatus,
   resolveChatAgentTaskForRecovery,
   shouldDetachAgentTaskRecovery,
+  type MediaTool,
   type PictureVerdict,
 } from "@/lib/api"
 import { serializeBranchedMessageMetadata } from "@/lib/chat/branch-metadata"
@@ -265,7 +266,7 @@ import { useMediaDeliveryProgress } from "@/hooks/use-media-delivery-progress"
 import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib/media-delivery-refresh"
 import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
-import { codeWordsMeanPicture, readPictureTurn, readVideoTurn } from '@/lib/chat/picture-intent'
+import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from '@/lib/chat/picture-intent'
 import { pictureAct } from '@/backend/src/services/media/picture-which'
 import { onlyAsksGif, videoInView, wantsGif } from '@/backend/src/services/media/gif-request'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
@@ -521,7 +522,7 @@ import {
   type VoiceModel,
 } from "@/lib/chat/media-composer-config"
 import { composerBlocksTools, composerDisablesAgentic, composerRevision, readComposerPermission, sameComposerRevision, supportsBackgroundTask } from "@/lib/chat/composer-session"
-import { detectComposerAutoMode, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
+import { detectComposerAutoMode, toolForMessage, type ComposerAutoMode } from "@/lib/chat/composer-auto-mode"
 import { currentPageFind, declinesWebSearch } from "@/backend/src/services/computer/web-search-directive"
 import type { FindInReader } from "@/components/chat/workspace-browser"
 import {
@@ -5027,6 +5028,8 @@ function ChatInterfaceContent() {
   }, [])
   const [selectedVideoDuration, setSelectedVideoDuration] = React.useState<VideoDuration>(DEFAULT_VIDEO_DURATION)
   const [selectedVideoAudio, setSelectedVideoAudio] = React.useState(true)
+  /** What the menu said for the last video asked for in this page. */
+  const lastVideoMenuRef = React.useRef<Record<string, unknown> | null>(null)
   const [selectedVideoModel, setSelectedVideoModel] = React.useState(DEFAULT_VIDEO_MODEL)
   // Dedicated cancel handle for video generation.
   const videoAbortControllerRef = React.useRef<AbortController | null>(null)
@@ -6300,6 +6303,7 @@ function ChatInterfaceContent() {
    */
   const closeAllToolsAndConnectors = React.useCallback((options: { preserveWebSearch?: boolean; preserveVideo?: boolean } = {}) => {
     if (!options.preserveWebSearch) setIsWebSearchActive(false);
+    autoModeActivationRef.current = null;
     setIsVoiceGenerationActive(false);
     setIsMusicGenerationActive(false);
     if (!options.preserveVideo) {
@@ -6830,25 +6834,16 @@ But first, you need to connect your Spotify account securely using the button be
   React.useEffect(() => {
     if (!isVideoGenerationActive && chatType !== 'video') return;
     let cancelled = false;
+    // Once each time it is turned on: with the list among its dependencies it asked for it without end.
     refreshVideoModels()
       .then((models) => {
-        if (cancelled) return;
-        if (!models.length) {
-          setSelectedVideoModel('');
-          return;
-        }
-        const current = videoCatalogModels.length ? selectedVideoModel : '';
-        if (current && models.some((model: any) => model?.name === current)) {
-          setSelectedVideoModel(current);
-        } else {
-          setSelectedVideoModel(String(models[0]?.name ?? ''));
-        }
+        if (!cancelled) setSelectedVideoModel(current => models.some((model: any) => model?.name === current) ? current : String(models[0]?.name ?? ''));
       })
       .catch((error) => {
         console.warn('No se pudo refrescar el catalogo de modelos de video:', error?.message || error);
       });
     return () => { cancelled = true; };
-  }, [chatType, isVideoGenerationActive, refreshVideoModels, selectedVideoModel, videoCatalogModels]);
+  }, [chatType, isVideoGenerationActive, refreshVideoModels]);
   const [subscribeOpen, setSubscribeOpen] = React.useState(false);
   const [currentUserInfo] = React.useState<any>(null);
   const currentPlan = normalizePlanName(user?.plan);
@@ -7022,9 +7017,17 @@ But first, you need to connect your Spotify account securely using the button be
   // user never has to open the "+" menu first. Same contract as the video
   // auto-activation above: never overrides a tool the user already chose,
   // and Nuevo chat / the chip's X are the manual way out. One flip per draft.
-  const autoModeActivationRef = React.useRef<{ mode: ComposerAutoMode; input: string } | null>(null);
+  const autoModeActivationRef = React.useRef<{ mode: ComposerAutoMode; input: string; sent?: boolean } | null>(null);
   React.useEffect(() => {
     const draft = (input || "").trim();
+    // The words that turned it on were written over before being sent: it goes off with them.
+    const auto = autoModeActivationRef.current;
+    if (auto && !auto.sent && draft && !draft.startsWith(auto.input) && detectComposerAutoMode(draft)?.mode !== auto.mode) {
+      autoModeActivationRef.current = null;
+      setIsVoiceGenerationActive(false);
+      setIsMusicGenerationActive(false);
+      return;
+    }
     if (draft.length < 6 || parseSlashPrefix(draft)) return;
     if (shouldAutoActivateVideoGeneration(draft)) return; // owned by the video effect
     if (draftIsMediaUnderstanding) return; // a recording to transcribe/summarize, not a tool to switch on
@@ -11171,45 +11174,19 @@ But first, you need to connect your Spotify account securely using the button be
       }
     }
 
+    // The tool left on, or the other one that the words ask for: «crea un
+    // video…» with Música on. Voz turned on by hand reads any text as it is.
+    const toolOn: MediaTool | null = isVideoGenerationActive || chatType === 'video' ? 'video'
+      : isMusicGenerationActive ? 'music' : isVoiceGenerationActive ? 'speech' : null;
+    const readAsWritten = toolOn === 'speech' && !autoModeActivationRef.current;
+    const mediaTool = toolOn && (readAsWritten ? toolOn : toolForMessage(msg, toolOn));
     // A sticky Video / Voz / Música chip never claims a media turn: it goes
     // to handleAgentTask below (shouldStartAgenticLoopImmediately).
-    if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn && !pictureTurn) {
+    if (mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn) {
       isGeneratingVideoRef.current = true;
       isVideoGenerationActiveRef.current = true;
       setIsVideoGenerationActive(true);
       setChatType('video');
-    }
-
-    if (isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {
-      isGeneratingVoiceRef.current = true;
-      setIsGeneratingVoice(true);
-      setIsVoiceGenerationActive(true);
-      try {
-        await handleVoiceGeneration(msg, filesToSend);
-        markQueuedSendSucceeded();
-      } finally {
-        isGeneratingVoiceRef.current = false;
-        setIsGeneratingVoice(false);
-        setIsVoiceGenerationActive(true);
-        inFlightSendKeysRef.current.delete(sendKey);
-      }
-      return;
-    }
-
-    if (isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {
-      isGeneratingMusicRef.current = true;
-      setIsGeneratingMusic(true);
-      setIsMusicGenerationActive(true);
-      try {
-        await handleMusicGeneration(msg, filesToSend);
-        markQueuedSendSucceeded();
-      } finally {
-        isGeneratingMusicRef.current = false;
-        setIsGeneratingMusic(false);
-        setIsMusicGenerationActive(true);
-        inFlightSendKeysRef.current.delete(sendKey);
-      }
-      return;
     }
 
     const deterministicAgenticIntent = classifyIntentFastPath(msg);
@@ -11227,9 +11204,7 @@ But first, you need to connect your Spotify account securely using the button be
       || isComputerUseActive
       || isWordConnectorActive
       || isExcelConnectorActive;
-    const hasMediaGenerator = isVoiceGenerationActive
-      || isMusicGenerationActive
-      || isVideoGenerationActive;
+    const hasMediaGenerator = Boolean(mediaTool) && (readAsWritten || !isPlainlyForTheChat(msg));
     // Word/Excel connector generation already returned above. Explicit edits
     // were admitted before those returns so they cannot be skipped here.
     const documentSandboxRoute = researchCommand || summarizing || codingWorkspace ? null : resolveDocumentSandboxAdmission(msg, { attachments: filesToSend }).route;
@@ -11287,7 +11262,7 @@ But first, you need to connect your Spotify account securely using the button be
     // vision runs through /api/ai/generate.
     const shouldStartAgenticLoopImmediately = goalCommand || shouldUseWorkModeAgent
       || mediaUnderstandingTurn
-      || (deterministicAgenticIntent
+      || (deterministicAgenticIntent && !hasMediaGenerator
         && ['web_search', 'agent_task', 'math', 'viz', 'chart', 'ppt'].includes(deterministicAgenticIntent)
         && !imageOnlyTurn
         // Same gate as the semantic switch below: no-file analytical turns
@@ -11336,6 +11311,9 @@ But first, you need to connect your Spotify account securely using the button be
       metadata: JSON.stringify({ idempotencyKey }),
     };
 
+    // Opening a chat turns off the tools that are not at work.
+    isGeneratingMusicRef.current = mediaTool === 'music';
+    isGeneratingVoiceRef.current = mediaTool === 'speech';
     if (isNewChat) {
       const tempChat = {
         id: userMessage.chatId,
@@ -11422,7 +11400,7 @@ But first, you need to connect your Spotify account securely using the button be
       } } : {}),
     };
     try {
-      if (shouldUseAcademicSearch) {
+      if (shouldUseAcademicSearch && !readAsWritten) {
         const request = academicSearchSize(msg, researchCommand ? 25 : undefined);
         if (await makePiece('research', msg, { request, idempotencyKey }, cloudTurn)) markQueuedSendSucceeded();
         return;
@@ -11469,13 +11447,13 @@ But first, you need to connect your Spotify account securely using the button be
       }
       // Everything about pictures is said in words: the plain part is read
       // here, and the model the user picked settles the rest.
-      const videoTool = isVideoGenerationActive || chatType === 'video';
+      const videoTool = mediaTool === 'video';
       const imageIds = collectImageUploadFileIds(filesToSend);
       const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
-      const ask = (videoTool?: boolean) => {
+      const ask = (tool?: MediaTool) => {
         waitForStop();
         return apiClient.pictureIntent({
-          prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId, videoTool,
+          prompt: msg, provider: chosen.provider, model: chosen.name, repliedId: imageEditTarget?.fileId, tool,
           ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
           attachedIds: collectUploadFileIds(filesToSend),
         }, intentController.signal);
@@ -11484,19 +11462,19 @@ But first, you need to connect your Spotify account securely using the button be
       if (markedImage) {
         // A zone was marked on it: the text says the change.
         picture = { kind: asksAboutPicture(msg) ? 'about' : 'edit' };
-      } else if (videoTool && !imageEditTarget) {
+      } else if (mediaTool && !imageEditTarget) {
         // «haz un video de la segunda»: the words say which one moves. Several in one GIF are only put together.
-        const [act, history] = [pictureAct(msg), chatToUpdate?.messages || []];
+        const [act, history] = [videoTool && pictureAct(msg), chatToUpdate?.messages || []];
         if (pictureTurn) picture = { kind: 'draw' };
         else if (act === 'join' && wantsGif(msg)) picture = plainPictureOrder(msg, history, imageIds);
         else if (act === 'move' && !imageIds.length) picture = plainPictureOrder(msg, history, []);
-        else if (!imageIds.length) {
+        else if (!readAsWritten && (!videoTool || !imageIds.length)) {
           reading = true;
-          picture = await readVideoTurn(msg, () => ask(true));
+          picture = await readToolTurn(msg, () => ask(mediaTool));
           if (turnSession.aborted) return;
           if (intentController.signal.aborted) { takeBack(); return; }
           reading = false;
-          if (picture) isGeneratingVideoRef.current = false;
+          if (picture) isGeneratingVideoRef.current = isGeneratingMusicRef.current = isGeneratingVoiceRef.current = false;
         }
       } else if (!codingWorkspace && !githubConnectionRequest && !summarizing && !(turnWebSearch && !filesToSend.length)
         && chatType !== 'thesis' && !isComputerUseActive && chatType !== 'computer-use') {
@@ -11551,6 +11529,26 @@ But first, you need to connect your Spotify account securely using the button be
           isVideoGenerationActiveRef.current = true;
           setIsVideoGenerationActive(true);
           setChatType('video');
+          setIsMusicGenerationActive(false);
+          setIsVoiceGenerationActive(false);
+        }
+        return;
+      }
+      if ((mediaTool === 'music' || mediaTool === 'speech') && !picture) {
+        const [make, showBusy] = mediaTool === 'music' ? [handleMusicGeneration, setIsGeneratingMusic] : [handleVoiceGeneration, setIsGeneratingVoice];
+        showBusy(true);
+        try {
+          if (await make(msg, filesToSend, cloudTurn)) markQueuedSendSucceeded();
+          else takeBack();
+        } finally {
+          showBusy(false);
+          // It stays for what is said next about the song or the audio.
+          isVideoGenerationActiveRef.current = false;
+          setIsVideoGenerationActive(false);
+          setChatType('text');
+          setIsMusicGenerationActive(mediaTool === 'music');
+          setIsVoiceGenerationActive(mediaTool === 'speech');
+          autoModeActivationRef.current = readAsWritten ? null : { mode: mediaTool === 'music' ? 'music' : 'voice', input: msg, sent: true };
         }
         return;
       }
@@ -11689,8 +11687,8 @@ But first, you need to connect your Spotify account securely using the button be
         routingMessages,
         intentController.signal
       );
-      // Only what was read above draws or, with the video tool on, makes a video; the chat has the tool for the rest.
-      const intent = besidePiece((classified === 'image' && !drawsHere) || (classified === 'video' && videoTool) ? 'text' : classified, picture);
+      // Only what was read above draws or, with a tool on, makes a video; the chat has the tool for the rest.
+      const intent = besidePiece((classified === 'image' && !drawsHere) || (classified === 'video' && mediaTool) ? 'text' : classified, picture);
 
       if (turnSession.aborted) return
       if (intentController.signal.aborted) { takeBack(); return }
@@ -11976,6 +11974,7 @@ But first, you need to connect your Spotify account securely using the button be
         setSendingChatId(null);
         intentAbortControllerRef.current = null;
       }
+      isGeneratingMusicRef.current = isGeneratingVoiceRef.current = false;
       sendInFlightChatsRef.current.delete(sendLatchKey);
       if (createdRealChatId) sendInFlightChatsRef.current.delete(createdRealChatId);
       if (!turnSession.aborted && queueOwnerRef.current === queueOwnerId &&
@@ -12376,7 +12375,15 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const moving = sourceImageUrls[0] || imageAssetsFromMessages([{ files: sourceFiles }])[0]?.url;
     const pictureShape = moving && !promptAspectRatio && !videoShapePickedRef.current
       ? videoShapeOf(await sizeOfPicture(moving), activeVideoModel, falModel?.aspectRatioEnum) : null;
-    const clampedClipDuration = clampVideoDuration(extractRequestedVideoDurationSeconds(prompt) ?? selectedVideoDuration, resolveVideoDurationSpec(activeVideoModel, falModel)) ?? selectedVideoDuration;
+    const durations = resolveVideoDurationSpec(activeVideoModel, falModel);
+    const promptDuration = extractRequestedVideoDurationSeconds(prompt);
+    const clampedClipDuration = clampVideoDuration(promptDuration ?? selectedVideoDuration, durations) ?? selectedVideoDuration;
+    // «más lento» keeps the shape, length, quality and sound of the last video, except what this message or the menu chose.
+    const menu: Record<string, unknown> = { aspect_ratio: selectedVideoAspectRatio, resolution: selectedVideoResolution, duration: selectedVideoDuration, audio: selectedVideoAudio };
+    const before = lastVideoMenuRef.current || { aspect_ratio: "9:16", resolution: "720p", duration: clampVideoDuration(DEFAULT_VIDEO_DURATION, durations), audio: true };
+    const said: Record<string, unknown> = { aspect_ratio: promptAspectRatio || pictureShape, resolution: promptResolution, duration: promptDuration, audio: promptAudio };
+    const chosenSettings = Object.keys(menu).filter(name => said[name] != null || menu[name] !== before[name]);
+    lastVideoMenuRef.current = menu;
     const resolvedExtendedDuration = explicitTargetDurationSeconds ?? targetVideoDurationRef.current;
     const videoOptions = {
       resolution: promptResolution || selectedVideoResolution,
@@ -12384,6 +12391,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       duration: clampedClipDuration,
       ...(resolvedExtendedDuration && resolvedExtendedDuration > clampedClipDuration ? { targetDuration: resolvedExtendedDuration } : {}),
       audio: promptAudio ?? selectedVideoAudio,
+      chosen: chosenSettings,
       model: activeVideoModel,
       signal: videoController.signal,
       sourceImageUrls,
@@ -12568,8 +12576,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   type AskedPiece = { files?: any[]; request?: Record<string, unknown>; idempotencyKey?: string }
   const launchPiece = (piece: CloudPiece, text: string, { files = [], request, idempotencyKey }: AskedPiece, chatId: string, questionId?: string) => {
     const turn = { chatId, ...(questionId ? { regenerate: true, userMessageId: questionId } : {}) };
-    if (piece === 'speech') return apiClient.generateSpeechMessage({ ...request, ...turn, text });
-    if (piece === 'music') return apiClient.generateMusicMessage({ ...request, ...turn, text, background: true });
+    // The model of the conversation completes «más alegre» with what was asked before.
+    const talk = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+    const reader = { chatProvider: talk.provider, chatModel: talk.name };
+    if (piece === 'speech') return apiClient.generateSpeechMessage({ ...request, ...turn, ...reader, text });
+    if (piece === 'music') return apiClient.generateMusicMessage({ ...request, ...turn, ...reader, text, background: true });
     if (piece === 'research') return apiClient.searchAcademicSources({ ...request, ...turn, query: text, idempotencyKey });
     const chosen = { ...turn, provider: selectProvider, model: selectedModel };
     return piece === 'webdev'
@@ -13859,55 +13870,43 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }
   }, [currentChat?.id, selectedModel, selectChat])
 
-  const handleVoiceGeneration = async (msg: string, filesToSend: any[] = []) => {
+  /** The active model of a voice or a song. Asked for in words, with another tool on, its models are not here yet. */
+  const activeMaker = async (chosen: string, loaded: any[], load: () => Promise<any[]>): Promise<string> => {
+    const models = loaded.length ? loaded : await load().catch((): any[] => []);
+    const active = models.filter((model: any) => model?.isActive === true).map((model: any) => String(model.name));
+    return active.includes(chosen) ? chosen : (!loaded.length && active[0]) || '';
+  };
+
+  /** False when nothing was sent and the text goes back to the composer: the person has been told why. */
+  const handleVoiceGeneration = async (msg: string, filesToSend: any[] = [], turn?: CloudTurn): Promise<boolean> => {
     const narration = (msg || '').trim();
     if (!narration) {
       toast.error('Escribe el texto que quieres convertir en voz');
-      return;
+      return false;
     }
-    if (!selectedVoiceModel || !voiceCatalogModels.some((model: any) => model?.name === selectedVoiceModel && model?.isActive === true)) {
+    const model = await activeMaker(selectedVoiceModel, voiceCatalogModels, refreshVoiceModels);
+    if (!model) {
       toast.error('No hay modelos de voz activos. Activa uno desde Administración e inténtalo de nuevo.');
-      returnToComposer(msg, filesToSend);
-      return;
+      return false;
     }
 
-    await makePiece('speech', narration, { files: filesToSend, request: chosenVoice() });
+    await makePiece('speech', narration, { files: filesToSend, request: chosenVoice(model) }, turn);
+    return true;
   };
 
-  const chosenVoice = () => ({
-    model: selectedVoiceModel,
+  const chosenVoice = (model: string = selectedVoiceModel) => ({
+    model,
     language: selectedVoiceLanguage,
     accent: selectedVoiceAccent,
     effect: selectedVoiceEffect,
     stability: selectedVoiceStability,
-    voiceId: selectedVoiceModel === 'ElevenLabs' ? (selectedVoiceId || undefined) : isSiraVozModel(selectedVoiceModel) ? (selectedSiraVoiceId || undefined) : undefined,
+    voiceId: model === 'ElevenLabs' ? (selectedVoiceId || undefined) : isSiraVozModel(model) ? (selectedSiraVoiceId || undefined) : undefined,
     voiceSettings: { stability: Math.min(1, Math.max(0, selectedVoiceStability / 100)) },
   });
 
-  // Edit-and-resend while Voice mode is active: regenerate the audio in place
-  // with the modified text instead of falling through to normal chat. Reuses
-  // editUserMessage (updates the user message + deletes the stale audio in the
-  // DB), then calls the deterministic speech endpoint with regenerate:true so
-  // only the new assistant audio is persisted (no duplicate user message).
-  const handleVoiceEditResend = async (messageId: string, newContent: string) => {
-    const narration = (newContent || '').trim();
-    if (!currentChat) return;
-    if (!narration) {
-      toast.error('Escribe el texto que quieres convertir en voz');
-      return;
-    }
-    const question = currentChat.messages.find(m => m.id === messageId);
-    if (!question) {
-      // The edited message vanished — fall back to a fresh voice turn.
-      await handleVoiceGeneration(narration, []);
-      return;
-    }
-    await makePieceAgain('speech', question, narration, chosenVoice());
-  };
-
   // Stable wrapper passed to the memoized MessageComponent. A ref keeps the
-  // latest closure (isVoiceGenerationActive can toggle after the message
-  // rendered) while the callback identity stays constant so memo isn't broken.
+  // latest closure (Voz can be turned on after the message rendered) while
+  // the callback identity stays constant so memo isn't broken.
   const editRegenRef = React.useRef<(messageId: string, newContent: string, files?: any[]) => RevisionDispatch>(() => "keep");
   React.useEffect(() => {
     editRegenRef.current = (messageId: string, newContent: string, files?: any[]) => {
@@ -13959,10 +13958,6 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         }).finally(() => { latch.delete(chat.id) })
         return "accepted"
       }
-      if (isVoiceGenerationActive) {
-        void handleVoiceEditResend(messageId, newContent);
-        return;
-      }
       const answer = chat.messages[chat.messages.indexOf(message) + 1];
       const piece = answeredPiece(answer);
       const made = !files?.length && (savedPicture(answer) || piece);
@@ -13971,8 +13966,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       });
       if (!made) editAndRegenerate(messageId, newContent, files);
       else if (answerInProgress(chat.id)) return "keep";
-      // The question of a voice or a song is its text, not a message to read.
-      else if (piece === "speech" || piece === "music") void makePieceAgain(piece, message, prompt, askedWith(answer));
+      // The question of a voice or a song is its text, not a message to read. With Voz on, its menu says which voice.
+      else if (piece === "speech" || piece === "music") void makePieceAgain(piece, message, prompt, piece === "speech" && isVoiceGenerationActive ? chosenVoice() : askedWith(answer));
       // One sent with /research is a search whatever its words say.
       else if (asksForArticles(prompt) || (piece === "research" && !asksForArticles(message.content))) {
         if (!maySearch(prompt)) return "keep";
@@ -13985,16 +13980,16 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     return editRegenRef.current(messageId, newContent, files);
   }, []);
 
-  const handleMusicGeneration = async (msg: string, filesToSend: any[] = []) => {
+  const handleMusicGeneration = async (msg: string, filesToSend: any[] = [], turn?: CloudTurn): Promise<boolean> => {
     const description = (msg || '').trim();
     if (!description) {
       toast.error('Describe la música que quieres crear');
-      return;
+      return false;
     }
-    if (!selectedMusicModel || !musicCatalogModels.some((model: any) => model?.name === selectedMusicModel && model?.isActive === true)) {
+    const model = await activeMaker(selectedMusicModel, musicCatalogModels, refreshMusicModels);
+    if (!model) {
       toast.error('No hay modelos de música activos. Activa uno desde Administración e inténtalo de nuevo.');
-      returnToComposer(msg, filesToSend);
-      return;
+      return false;
     }
 
     await makePiece('music', description, {
@@ -14005,9 +14000,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
         mood: selectedMusicMood,
         effect: selectedMusicEffect,
         influence: selectedMusicInfluence,
-        model: selectedMusicModel,
+        model,
       },
-    });
+    }, turn);
+    return true;
   };
 
   // ─── Agent task (Claude-style step cards) ────────────────────────────

@@ -9,6 +9,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { chatTitleAfter } = require('../src/services/chat-title');
+const { wholeRequest } = require('../src/services/media/whole-request');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
 const { buildFalVideoInputPayload, validateFalVideoSettings, resolveFalVideoModelRequest } = require('../src/services/fal-video-model-catalog');
 
@@ -33,7 +34,7 @@ function response() {
   };
 }
 
-function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = null, fileRecords = [], fileError = null } = {}) {
+function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = null, fileRecords = [], fileError = null, said = [], reply = null } = {}) {
   const handlers = new Map();
   const calls = { http: [], history: [], chat: [], saved: [], usage: [], failures: [] };
   const recentMessages = [
@@ -102,6 +103,7 @@ function aiHarness({ chatUserId = 'owner', chatDeleted = false, serviceError = n
     modelSyncService: { ensureStaticCatalogModels: async () => {} }, prisma, checkPaidTokenCap,
     videoOperations: require('../src/services/media/video-operations'),
     recordApiUsage: async (args) => { calls.usage.push(args); return {}; }, usagePayloadFor: () => ({}),
+    requestInChat: async (_req, { kind, prompt }) => () => wholeRequest({ kind, prompt, messages: said, ask: async () => reply }),
     turnFailures: { recordGenerationFailure: async (_req, failure) => { calls.failures.push(failure); } },
   }, { filename: aiFile });
   return {
@@ -149,6 +151,41 @@ test('continuity queries real timestamp and sends only nondeleted clips in order
   assert.equal(calls.history[0].where.deletedAt, null);
   assert.equal(calls.saved.length, 2);
   assert.equal(calls.usage.length, 1);
+});
+
+// «más lento» was a video about nothing, of another shape and without its picture.
+test('a change of the last video keeps its subject, its picture and how it was made', async () => {
+  const settings = { aspect_ratio: '16:9', resolution: '1080p', duration: 10, target_duration: null, audio: false };
+  const file = { type: 'video', operationId: 'op-1', status: 'completed', requestedModel: 'selected-video', originalPrompt: 'anímala', brief: 'Un perro corre por la playa.', settings, sourceImageUrls: ['/uploads/owner/perro.png'] };
+  const said = [{ role: 'ASSISTANT', content: 'Video terminado: «anímala»', clip: { kind: 'video', name: 'video', asked: file.brief, file }, fileIds: [] }];
+  const page = { prompt: 'más lento', aspect_ratio: '9:16', resolution: '720p', duration: 8, audio: true, chosen: [] };
+  const read = 'AGAIN\nUn perro corre despacio por la playa.';
+
+  const { request, calls } = aiHarness({ said, reply: read });
+  assert.equal((await request('POST /generate-video', { body: page })).statusCode, 200);
+  const sent = plain(calls.http[0].body);
+  assert.deepEqual([sent.prompt, sent.brief, sent.image_urls, sent.history], ['más lento', 'Un perro corre despacio por la playa.', ['/uploads/owner/perro.png'], []]);
+  assert.deepEqual([sent.aspect_ratio, sent.resolution, sent.duration, sent.audio], ['16:9', '1080p', 10, false]);
+  // The next change starts from this one.
+  const [saved] = JSON.parse(calls.saved.at(-1).files);
+  assert.deepEqual([saved.originalPrompt, saved.brief, saved.settings], ['más lento', 'Un perro corre despacio por la playa.', settings]);
+
+  // What the message says or the menu chose wins, and so does another picture.
+  const other = aiHarness({ said, reply: read });
+  await other.request('POST /generate-video', { body: { ...page, prompt: 'más lento y en vertical', image_urls: ['/uploads/owner/gato.png'], chosen: ['resolution'] } });
+  const changed = plain(other.calls.http[0].body);
+  assert.deepEqual([changed.aspect_ratio, changed.resolution, changed.duration, changed.image_urls], ['9:16', '720p', 10, ['/uploads/owner/gato.png']]);
+
+  // Another video brings nothing of the last one.
+  const fresh = aiHarness({ said, reply: 'NEW\nUn tren cruza los Andes.' });
+  await fresh.request('POST /generate-video', { body: { ...page, prompt: 'ahora un tren cruzando los Andes' } });
+  const train = plain(fresh.calls.http[0].body);
+  assert.deepEqual([train.brief, train.image_urls, train.history, train.aspect_ratio, train.audio], ['Un tren cruza los Andes.', undefined, [], '9:16', true]);
+
+  // The picked model said nothing: the last request goes with the new words.
+  const silent = aiHarness({ said });
+  await silent.request('POST /generate-video', { body: page });
+  assert.deepEqual([silent.calls.http[0].body.brief, plain(silent.calls.http[0].body.image_urls)], ['Un perro corre por la playa.\nmás lento', ['/uploads/owner/perro.png']]);
 });
 
 test('foreign and deleted chats fail before history, internal generation or writes', async () => {

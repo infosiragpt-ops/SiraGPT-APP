@@ -223,9 +223,10 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
 
   it('a voice, a song, a web page or a search that failed is made again as it was asked for', async () => {
     const failed = (kind: string, request?: object) => ({ id: 'made', role: 'ASSISTANT', content: localTaskCard('…', 'No se pudo.'), metadata: { source: 'agent-task', kind, status: 'error', request } })
+    // The model of the conversation reads what a voice or a song takes from it.
     const cases = [
-      ['speech', voice, 'generateSpeechMessage', { ...voice, text: 'Buenos días' }],
-      ['music', song, 'generateMusicMessage', { ...song, text: 'Buenos días', background: true }],
+      ['speech', voice, 'generateSpeechMessage', { ...voice, ...chatModel, text: 'Buenos días' }],
+      ['music', song, 'generateMusicMessage', { ...song, ...chatModel, text: 'Buenos días', background: true }],
       ['research', articles, 'searchAcademicSources', { ...articles, query: 'Buenos días' }],
       ['webdev', undefined, 'generateWebPage', { prompt: 'Buenos días', displayPrompt: 'Buenos días', files: ['f'], provider: 'provider-a', model: 'text-a' }],
     ] as const
@@ -252,7 +253,7 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     handler('againFrom', host)(ids()[1])()
     await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
     expect(host.apiClient.editUserMessage).not.toHaveBeenCalled()
-    expect(host.apiClient.generateMusicMessage.mock.lastCall[0]).toEqual({ ...song, chatId: 'chat-a', text: 'algo alegre', background: true })
+    expect(host.apiClient.generateMusicMessage.mock.lastCall[0]).toEqual({ ...song, ...chatModel, chatId: 'chat-a', text: 'algo alegre', background: true })
   })
 
   it('the edited text of a voice or a song is said or sung, never read as a message', async () => {
@@ -262,6 +263,22 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
       await vi.waitFor(() => expect(host.apiClient[call]).toHaveBeenCalledWith(expect.objectContaining({ ...request, text: 'dibuja un gato', userMessageId: 'saved-question' })))
       expect(host.apiClient.pictureIntent).not.toHaveBeenCalled()
     }
+  })
+
+  // With Voz left on, «hola» edited to «hola, ¿qué tal?» was read aloud and its answer was lost.
+  it('with Voz on, only what was a voice is a voice again, now with the one of the menu', async () => {
+    const menu = { ...voice, voiceId: 'v-2' }
+    const edit = async (answer: object) => {
+      const { host } = open([{ ...asked, content: 'Hola' }, { id: 'made', role: 'ASSISTANT', ...answer }])
+      Object.assign(host, { isVoiceGenerationActive: true, chosenVoice: () => menu })
+      edited(host, '¿Qué tal?')
+      await vi.waitFor(() => expect(host.apiClient.generateSpeechMessage.mock.calls.length + host.editAndRegenerate.mock.calls.length).toBe(1))
+      return host
+    }
+    const spoken = await edit({ content: 'audio', metadata: { source: 'agent-task', kind: 'speech', request: voice } })
+    expect(spoken.apiClient.generateSpeechMessage).toHaveBeenCalledWith(expect.objectContaining({ ...menu, text: '¿Qué tal?', userMessageId: 'saved-question' }))
+    const said = await edit({ content: 'Hola, ¿en qué te ayudo?' })
+    expect(said.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿Qué tal?', undefined)
   })
 
   it('an edited question that asks for articles is another search, if searching is allowed', async () => {
@@ -479,15 +496,27 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     expect(words.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿de qué marca son?')
   })
 
-  it('gives the text back when no voice or music model is active', async () => {
+  it('makes a voice or a song with an active model; without one it says why and the send gives the text back', async () => {
+    const catalog = [{ name: 'off', isActive: false }, { name: 'on', isActive: true }]
     for (const name of ['handleVoiceGeneration', 'handleMusicGeneration']) {
-      const { host } = open()
-      Object.assign(host, { selectedVoiceModel: 'off', voiceCatalogModels: [], selectedMusicModel: 'off', musicCatalogModels: [] })
-      await handler(name, host)('Buenos días', [])
-      expect(host.toast.error).toHaveBeenCalled()
-      expect(host.returnToComposer).toHaveBeenCalledWith('Buenos días', [])
-      expect(host.currentChat.messages).toEqual([])
+      const make = async (chosen: string, listed: any[], saved: any[] = listed) => {
+        const { host } = open()
+        const load = vi.fn(async () => saved)
+        Object.assign(host, { makePiece: vi.fn(), selectedVoiceModel: chosen, voiceCatalogModels: listed, refreshVoiceModels: load, chosenVoice: (model: string) => ({ model }),
+          selectedMusicModel: chosen, musicCatalogModels: listed, refreshMusicModels: load, selectedMusicDuration: 30, selectedMusicStyle: '', selectedMusicMood: '', selectedMusicEffect: '', selectedMusicInfluence: 50,
+          activeMaker: (...args: unknown[]) => handler('activeMaker', host)(...args) })
+        const sent = await handler(name, host)('Buenos días', [])
+        expect(host.toast.error).toHaveBeenCalledTimes(sent ? 0 : 1)
+        return [sent, host.makePiece.mock.calls[0]?.[2].request.model, load.mock.calls.length]
+      }
+      expect(await make('on', catalog)).toEqual([true, 'on', 0])
+      // Asked for in words with another tool on: its models are listed now.
+      expect(await make('', [], catalog)).toEqual([true, 'on', 1])
+      // The one that was chosen is not changed for another.
+      expect(await make('off', catalog)).toEqual([false, undefined, 0])
+      expect(await make('', [], [])).toEqual([false, undefined, 1])
     }
+    expect(source).toMatch(/if \(await make\(msg, filesToSend, cloudTurn\)\) markQueuedSendSucceeded\(\);\s+else takeBack\(\);/)
   })
 
   it('takes the place of the empty reply painted at Send', async () => {

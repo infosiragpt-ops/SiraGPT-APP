@@ -125,14 +125,29 @@ test('the newest of the two is in view: the picture or the chart', async () => {
 // «gracias» after a video was one more video, and it was paid for.
 test('with the video tool on, the model says whether the words ask for a video, a picture or neither', async () => {
   const CLIP = { role: 'ASSISTANT', content: 'Video terminado: «un perro corriendo»', files: json([{ type: 'video', status: 'completed', prompt: 'un perro corriendo' }]) };
-  for (const [prompt, reply, kind] of [['más lento', 'MOVE', 'move'], ['una portada para el video', 'DRAW', 'draw'], ['¿qué raza es?', 'TEXT', 'words']]) {
-    const { verdict, asked } = await turn(prompt, { messages: [CLIP, DREW], reply, videoTool: true });
+  for (const [prompt, reply, kind] of [['más lento', 'MAKE', 'make'], ['una portada para el video', 'DRAW', 'draw'], ['¿qué raza es?', 'TEXT', 'words']]) {
+    const { verdict, asked } = await turn(prompt, { messages: [CLIP, DREW], reply, tool: 'video' });
     assert.deepEqual(verdict, { kind, pictureId: null });
     assert.match(asked.user, /Assistant: .*Video terminado: «un perro corriendo»/);
-    assert.match(asked.user, /One word \(MOVE, DRAW, TEXT\):$/);
+    assert.match(asked.user, /One word \(MAKE, DRAW, TEXT\):$/);
     assert.match(asked.system, /The video tool is on, so a scene that is only described is a video too/);
   }
-  assert.equal((await turn('más lento', { messages: [CLIP], reply: 'EDIT', videoTool: true })).verdict, null);
+  assert.equal((await turn('más lento', { messages: [CLIP], reply: 'EDIT', tool: 'video' })).verdict, null);
+});
+
+test('with the music or the voice tool on, «gracias» is not another song and «más alegre» is', async () => {
+  const state = { steps: [], done: true, artifacts: [{ kind: 'music', brief: 'una canción triste sobre el mar' }] };
+  const SONG = { role: 'ASSISTANT', content: `\`\`\`agent-task-state\n${json(state)}\n\`\`\`` };
+  for (const [tool, about] of [['music', /make a song or draw[^]*The music tool is on, so a song that is only described is a song too/], ['speech', /make an audio with a voice or draw[^]*a text given with no order is there to be read/]]) {
+    for (const [reply, kind] of [['MAKE', 'make'], ['TEXT', 'words'], ['DRAW', 'draw']]) {
+      const { verdict, asked } = await turn('más alegre', { messages: [SONG], reply, tool });
+      assert.deepEqual(verdict, { kind, pictureId: null });
+      assert.match(asked.user, /Assistant: \[song «una canción triste sobre el mar»\]/);
+      assert.match(asked.system, about);
+    }
+  }
+  // A tool that does not exist is no tool.
+  assert.doesNotMatch((await turn('ahora en azul', { messages: [DREW], reply: 'EDIT', tool: 'toString' })).asked.user, /MAKE/);
 });
 
 test('an edited question is read with what came before it', async () => {

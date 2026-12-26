@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   mergeChatPreservingUserMessages,
   mergeMessagesPreservingUserContent,
+  pageIsAhead,
   parseAgentTaskContent,
 } from '../lib/message-preservation';
 
@@ -307,4 +308,17 @@ test('a saved document reply replaces a longer local notice about a lost connect
   const { messages } = mergeChatPreservingUserMessages(server, local);
   assert.deepEqual(messages.map((row) => [row.id, row.content]), [['deu1', 'Crea un Excel'], ['dea1', 'Tu Excel está listo.']]);
   assert.equal(messages[1].files?.length, 1);
+});
+
+// A song has no words of its own: its card was a few letters longer in the page, and the video after it stayed «Creando video» until a reload.
+test('the card of a finished task never makes the page look ahead of the server', () => {
+  const card = (state: object) => '```agent-task-state\n' + JSON.stringify({ meta: { taskId: 'song' }, artifacts: [{ kind: 'music' }], finalText: '', done: true, ...state }) + '\n```';
+  const song = (content: string) => ({ id: 'song', role: 'ASSISTANT', content });
+  const video = (id: string, content: string) => ({ id, role: 'ASSISTANT', content });
+  const saved = [song(card({})), video('v1', 'Video terminado: «un gato»')];
+  assert.equal(pageIsAhead([song(card({ evidenceRefs: [], documentAnalysisIds: [] })), video('msg-assistant-processing-1', 'Creando video: «un gato»')], saved), false);
+  // An answer that is not saved yet, or a task that has just begun, stays on the page.
+  assert.equal(pageIsAhead([...saved, { id: 'a2', role: 'ASSISTANT', content: 'Un gato es un felino.' }], saved), true);
+  assert.equal(pageIsAhead([...saved, { id: 'a3', role: 'ASSISTANT', content: card({ meta: { taskId: 'other' }, done: false }) }], saved), true);
+  assert.equal(pageIsAhead([{ id: 'u1', role: 'USER', content: 'una pregunta muy larga' }], []), false);
 });

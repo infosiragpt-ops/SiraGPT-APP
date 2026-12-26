@@ -34,18 +34,17 @@ describe("media-understanding routing (source contract)", () => {
     assert.match(send, /const mediaUnderstandingTurn = !researchCommand && !codingWorkspace\s*&& \(mediaFollowupFiles\.length > 0 \|\| isMediaUnderstandingTurn\(msg, composerFiles\)\);/)
 
     const freePreview = send.indexOf("const activeFreePreviewTool = isFreePlan && !mediaUnderstandingTurn")
-    const videoSticky = send.indexOf("if ((isVideoGenerationActive || chatType === 'video') && !mediaUnderstandingTurn && !pictureTurn) {")
-    const voice = send.indexOf("if (isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
-    const music = send.indexOf("if (isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn) {")
+    const videoSticky = send.indexOf("if (mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn) {")
+    const audio = send.indexOf("if ((mediaTool === 'music' || mediaTool === 'speech') && !picture) {")
     const agentLoop = send.indexOf("|| mediaUnderstandingTurn")
     const earlyAgentTask = send.indexOf("await handleAgentTask(msg, filesToSend, { userMessageAlreadyAdded: false, idempotencyKey, queuedSkills, turnRevision, onLaunchReceipt })", agentLoop)
     const classify = send.indexOf("await aiService.classifyIntent(")
-    for (const [name, index] of Object.entries({ freePreview, videoSticky, voice, music, agentLoop, earlyAgentTask, classify })) {
+    for (const [name, index] of Object.entries({ freePreview, videoSticky, audio, agentLoop, earlyAgentTask, classify })) {
       assert.ok(index > 0, `missing ${name}`)
     }
     assert.ok(decided < freePreview && freePreview < videoSticky, "the media decision gates the premium preview")
-    assert.ok(videoSticky < voice && voice < music, "sticky Video/Voz/Música chips cannot claim a media turn")
-    assert.ok(music < agentLoop && agentLoop < earlyAgentTask && earlyAgentTask < classify, "media turns reach handleAgentTask before classifyIntent")
+    assert.ok(videoSticky < agentLoop && agentLoop < earlyAgentTask, "a sticky Video chip cannot claim a media turn")
+    assert.ok(earlyAgentTask < audio && audio < classify, "media turns reach handleAgentTask before Voz, Música and classifyIntent")
     assert.match(send, /const shouldStartAgenticLoopImmediately = goalCommand \|\| shouldUseWorkModeAgent\s*\|\| mediaUnderstandingTurn/)
   })
 

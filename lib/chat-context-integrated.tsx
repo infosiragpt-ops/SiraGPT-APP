@@ -44,7 +44,7 @@ import {
 } from "./chat/composer-effort"
 import { getLastModel, getPinnedModel } from "./chat/model-preference"
 import { setComposerPrefill } from "./chat/chat-actions"
-import { hasCompletedAgentTaskAssistantContent, mergeChatPreservingUserMessages, parseAgentTaskContent } from "./message-preservation"
+import { mergeChatPreservingUserMessages, pageIsAhead, parseAgentTaskContent } from "./message-preservation"
 import { toast } from "sonner"
 import { useBackgroundStreams } from "./background-streams-context"
 import {
@@ -607,6 +607,8 @@ type VideoGenerationOptions = {
   duration?: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
   targetDuration?: number
   audio?: boolean
+  /** The settings above that the message or the menu chose; a change of the last video keeps the others. */
+  chosen?: string[]
   model?: string
   sourceImageUrls?: string[]
   sourceImageFiles?: any[]
@@ -1525,7 +1527,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
       }
       const follow = options?.follow
-      if (!follow && chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
+      if (!follow && catalogType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
       }
@@ -2837,19 +2839,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // NEVER overwrite a local chat that has more assistant content
           // than the server returned — the backend may not have persisted
           // the last turn yet (common with document uploads).
-          const prevAssistantContent = prev.messages
-            ?.filter((m: any) => m?.role?.toUpperCase() !== 'USER' && m?.content)
-            .reduce((sum: number, m: any) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) || 0
-          const serverAssistantContent = (chat.messages || [])
-            .filter((m: any) => m?.role?.toUpperCase() !== 'USER' && m?.content)
-            .reduce((sum: number, m: any) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) || 0
-
-          if (
-            prevAssistantContent > serverAssistantContent &&
-            !hasCompletedAgentTaskAssistantContent(chat.messages || [])
-          ) {
-            return prev
-          }
+          if (pageIsAhead(prev.messages, chat.messages)) return prev
 
           return mergeChatPreservingUserMessages(chat, prev)
         })
@@ -3927,6 +3917,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const audio = options?.audio ?? true;
     const videoCatalog = resolveCatalogModel(options?.model || selectedModel, availableModels, selectProvider);
     const model = videoCatalog.name;
+    // The model of the conversation completes «más lento» with what was asked before.
+    const talk = resolveCatalogModel(selectedModel, availableModels, selectProvider);
 
     setMediaLoading(true);
     try {
@@ -3979,7 +3971,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         files: fileIds,
         ...(imageUrl && { image_url: imageUrl }),
         ...(imageUrls.length > 0 && { image_urls: imageUrls }),
-        model
+        model,
+        chosen: options?.chosen,
+        chatProvider: talk.provider,
+        chatModel: talk.name,
       });
       options?.onSent?.();
       const videoResponse = await Promise.race([sending, stopped]);

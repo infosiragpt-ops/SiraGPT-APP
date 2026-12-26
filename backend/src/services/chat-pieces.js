@@ -50,6 +50,22 @@ const lastPiece = (message) => fileList(message).map(pieceOf).filter(Boolean).at
 
 const describePiece = ({ name, title }) => `${name}${title ? ` «${title}»` : ''}`;
 
+/** The video, GIF, song or voice that an answer gave, with all that it was asked to be. */
+function clipOf(message) {
+  const moving = fileList(message).find((file) => file?.operationId);
+  if (moving) {
+    const asked = String(moving.brief || moving.originalPrompt || moving.prompt || '');
+    return { kind: 'video', name: moving.type === 'image' ? 'animated GIF' : 'video', asked, file: moving };
+  }
+  const content = String(message?.content || '');
+  if (!/"kind":"(?:music|speech)"/.test(content)) return null;
+  try {
+    const { artifacts } = JSON.parse(TASK_STATE_RE.exec(content)[1]);
+    const { kind, brief } = artifacts.find((file) => file.kind === 'music' || file.kind === 'speech');
+    return { kind, name: kind === 'music' ? 'song' : 'audio', asked: String(brief || '') };
+  } catch { return null; }
+}
+
 /** A file of an earlier message as a model reads it: a piece, by its data. */
 function readablePiece(file) {
   const piece = pieceOf(file);
@@ -73,9 +89,9 @@ function wordsOf({ role, content }) {
 
 /**
  * What the chat says before the request, oldest first: the newest messages
- * that fit, each with the documents sent with it or the piece it shows.
+ * that fit, each with the documents sent with it, the piece it shows or the video, song or audio it gave.
  *
- * @param {Array<{ role: string, content: string, piece: object|null, fileIds: string[] }>} messages  newest first (media/chat-pictures.js)
+ * @param {Array<{ role: string, content: string, piece: object|null, clip?: object|null, fileIds: string[] }>} messages  newest first (media/chat-pictures.js)
  * @param {{ documents?: Map<string, string>, inView?: object|null, room?: number }} [with]
  *   documents  the text of a file by its id
  *   inView     a piece that the request carries apart
@@ -85,7 +101,8 @@ function conversationText(messages, { documents = new Map(), inView = null, room
   const said = [];
   for (const message of messages) {
     const shows = message.piece && message.piece !== inView ? `[${describePiece(message.piece)}]\n${message.piece.json}` : '';
-    const text = [wordsOf(message), ...message.fileIds.map((id) => documents.get(id)), shows].filter(Boolean).join('\n\n');
+    const clip = message.clip ? `[${message.clip.name}${message.clip.asked && `: «${message.clip.asked}»`}]` : '';
+    const text = [wordsOf(message), ...message.fileIds.map((id) => documents.get(id)), shows, clip].filter(Boolean).join('\n\n');
     if (!text) continue;
     if (room <= 0) break;
     const shown = text.length > room ? `${text.slice(0, room)}\n[… ${text.length - room} more characters, not shown]` : text;
@@ -111,4 +128,4 @@ function pieceRequest(kind, { prompt, conversation = '', piece = null }) {
   ].join('\n\n');
 }
 
-module.exports = { fileList, pieceOf, lastPiece, describePiece, readablePiece, wordsOf, conversationText, pieceRequest };
+module.exports = { fileList, pieceOf, lastPiece, clipOf, describePiece, readablePiece, wordsOf, conversationText, pieceRequest };

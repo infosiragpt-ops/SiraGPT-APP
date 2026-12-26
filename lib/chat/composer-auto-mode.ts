@@ -26,6 +26,7 @@ import {
 import { isAudioComposerFile, isMediaUnderstandingTurn, isVideoComposerFile } from "@/lib/chat/composer-files"
 import { detectDocumentChatFormat } from "@/lib/document-chat-request"
 import { currentPageFind, permittedWebInstruction } from "../../backend/src/services/computer/web-search-directive"
+import type { MediaTool } from "@/lib/api"
 import { recordingRequest } from "../../backend/src/services/media/media-request"
 
 export type ComposerAutoMode = "image" | "video" | "music" | "voice" | "web_search" | "docx" | "xlsx" | "pptx"
@@ -204,6 +205,14 @@ export function detectComposerAutoMode(input: string, ctx: ComposerAutoContext =
   }
 
   return null
+}
+
+const TOOL_OF: Partial<Record<ComposerAutoMode, MediaTool>> = { video: "video", music: "music", voice: "speech" }
+
+/** The tool a message is for with one of them on: another one when its words ask for it («crea un video…» with Música on). */
+export function toolForMessage(text: string, on: MediaTool): MediaTool {
+  const asked = detectComposerAutoMode(text)?.mode
+  return (asked && TOOL_OF[asked]) || on
 }
 
 export const __test = {

@@ -70,6 +70,12 @@ before(async () => {
   h = await generateHttpApp(undefined, {
     // The model that the person picked, asked by the generators of pieces.
     completion: async (params, { signal }) => {
+      // What a song or a voice takes from the chat (media/whole-request.js).
+      if (/knows nothing of the chat/.test(params.messages[0].content)) {
+        provider.questions.push(params.messages[1].content);
+        await provider.reading;
+        return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
+      }
       provider.asked.push(params);
       await new Promise((resolve, reject) => {
         provider.finish = resolve;
@@ -187,7 +193,7 @@ beforeEach(async () => {
   await direct.closeDirectTasks({ graceMs: 0 });
   h.db.rows.length = 0;
   [charged, titles, saves] = [[], [], null];
-  provider = { asked: [], aborted: 0, read: [], each: [] };
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
 });
 
 const requests = {
@@ -726,6 +732,73 @@ for (const [kind, chosen] of [
   assert.equal(question()[0].content, 'Buenas tardes, equipo.');
   assert.match(JSON.stringify(provider.asked[0]), /Buenas tardes, equipo\./);
   assert.deepEqual(publicTaskMetadata(h.db.rows[1].metadata).request, chosen);
+});
+
+// Luis, 2026-12-25: «no puede perder el contexto de nuestro hilo de conversación».
+test('a change of a song is made from all that was asked for it, and each one remembers it', async () => {
+  const model = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  const sing = async (goal, whole = null) => {
+    provider.whole = whole;
+    const { body } = await launch('music', model, goal);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return [provider.asked.at(-1).prompt, card(reply()).artifacts[0]];
+  };
+  provider.instant = true;
+  const [first] = await sing('crea una canción triste sobre el mar');
+  assert.match(first, /^crea una canción triste sobre el mar/);
+  assert.deepEqual(provider.questions, [], 'nothing was said before');
+
+  const [second, happier] = await sing('más alegre', 'AGAIN\nUna canción alegre sobre el mar, en español.');
+  assert.match(second, /^Una canción alegre sobre el mar, en español\./);
+  // The chat keeps the person's own words, and the song all that it was asked to be.
+  assert.deepEqual([question().at(-1).content, happier.brief], ['más alegre', 'Una canción alegre sobre el mar, en español.']);
+  assert.match(provider.questions[0], /\[song: «crea una canción triste sobre el mar»\]/);
+  assert.equal(provider.questions[0].split('más alegre').length, 2, 'its own question is not what was said before');
+
+  // «más alegre» twice in a row, and with a model that says nothing.
+  const [third] = await sing('más alegre', 'no lo sé');
+  assert.match(third, /^Una canción alegre sobre el mar, en español\.\nmás alegre/);
+  assert.match(provider.questions[1], /\[song: «Una canción alegre sobre el mar, en español\.»\]/);
+
+  // The question of the second one, edited: it is read with what came before it.
+  const [, , , , edited] = h.db.rows;
+  provider.whole = 'AGAIN\nUna canción muy alegre sobre el mar.';
+  const { body } = await launch('music', { ...model, userMessageId: edited.id }, 'mucho más alegre');
+  await ended(body.taskId);
+  assert.match(provider.asked.at(-1).prompt, /^Una canción muy alegre sobre el mar\./);
+  assert.equal(provider.questions[2].includes('mucho más alegre'), true);
+});
+
+test('a voice says what it is told to say, never the order', async () => {
+  provider.instant = true;
+  const hears = async (goal, fields = {}) => {
+    const { body } = await launch('speech', fields, goal);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return provider.asked.at(-1).text;
+  };
+  assert.equal(await hears('crea un audio que diga: Hola a todos'), 'Hola a todos');
+  provider.whole = 'AGAIN\nHello everyone';
+  const model = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  assert.equal(await hears('ahora en inglés', model), 'Hello everyone');
+  assert.match(provider.questions[0], /\[audio: «Hola a todos»\]/);
+  // A text to be read is read as it is, and nobody is asked about it.
+  assert.equal(await hears('Hola, bienvenidos a mi canal.', model), 'Hola, bienvenidos a mi canal.');
+  assert.equal(provider.questions.length, 1);
+});
+
+test('Stop while the request is being read asks no engine for it', async () => {
+  provider.instant = true;
+  await ended((await launch('music', {}, 'crea una canción sobre el mar')).body.taskId);
+  let read;
+  provider.reading = new Promise((resolve) => { read = resolve; });
+  provider.whole = 'AGAIN\nUna canción alegre sobre el mar.';
+  const { body } = await launch('music', { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' }, 'más alegre');
+  await until(() => provider.questions.length, 'the question');
+  assert.equal((await stop(body.taskId)).ok, true);
+  read();
+  await until(() => reply().metadata.status === 'cancelled', 'the closed card');
+  await wait(30);
+  assert.equal(provider.asked.length, 1);
 });
 
 test('the engine receives the whole text', async () => {

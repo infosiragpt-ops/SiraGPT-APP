@@ -353,7 +353,9 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
  * and words, words about it, or nothing to do with it. Beside a chart, a plan
  * or an app: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another"
+export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another" | "make"
+/** A tool of the composer that stays on: what is only described is made with it. */
+export type MediaTool = "video" | "music" | "speech"
 /** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
 export type PieceKind = "viz" | "plan" | "artifact"
 export type PictureVerdict = {
@@ -3956,7 +3958,7 @@ class ApiClient {
   }
   /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
   async pictureIntent(
-    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string; videoTool?: boolean },
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string; tool?: MediaTool },
     signal?: AbortSignal,
   ): Promise<PictureVerdict | null> {
     try {
@@ -5016,6 +5018,9 @@ class ApiClient {
     regenerate?: boolean;
     /** With regenerate: the edited question, already in the chat. */
     userMessageId?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
     voiceSettings?: {
       stability?: number;
       similarity_boost?: number;
@@ -5090,6 +5095,9 @@ class ApiClient {
     effect?: string;
     influence?: number;
     model?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
     background?: boolean;
   }): Promise<{
     ok?: boolean;
@@ -5211,6 +5219,11 @@ class ApiClient {
     audio_url?: string;
     audio_urls?: string[];
     model?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
+    /** The settings that this message or the menu chose: a change of the last video keeps the others. */
+    chosen?: string[];
   }, opts?: { signal?: AbortSignal }) {
     return this.request('/ai/generate-video', {
       method: 'POST',

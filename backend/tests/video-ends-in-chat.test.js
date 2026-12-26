@@ -42,7 +42,13 @@ const later = () => {
 };
 
 before(async () => {
-  h = await generateHttpApp();
+  h = await generateHttpApp(undefined, {
+    // The picked model says what the video has to be, with what the chat says (media/whole-request.js).
+    completion: async ({ messages }) => {
+      provider.questions.push(messages[1].content);
+      return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
+    },
+  });
   Object.assign(process.env, { PORT: new URL(h.origin).port, FAL_KEY: 'test-key', UPLOAD_DIR: uploads });
   h.prisma.apiUsage = { aggregate: async () => ({ _sum: { tokens: 0 } }), create: async () => ({}) };
   h.prisma.user.update = async () => ({ id: 'owner', plan: 'ENTERPRISE', apiUsage: 0 });
@@ -53,7 +59,8 @@ before(async () => {
   h.app.use('/api/video', video);
   const clip = { url: `${h.origin}/clip.mp4`, width: 1280, height: 720 };
   const answer = (requestId) => ({ requestId, data: { video: clip } });
-  fal.subscribe = async (endpoint, { onEnqueue }) => {
+  fal.subscribe = async (endpoint, { input, onEnqueue }) => {
+    provider.inputs?.push(input);
     const id = `request-${provider.paid += 1}`;
     if (!provider.silent) onEnqueue?.(id);
     await provider.render;
@@ -76,7 +83,7 @@ after(async () => {
 beforeEach(() => {
   h.db.rows.length = 0;
   video.INTERNAL.activeOperations.clear();
-  provider = { paid: 0, followed: [], dropped: [], render: later(), silent: false, clip: Buffer.alloc(2048, 7) };
+  provider = { paid: 0, followed: [], dropped: [], render: later(), silent: false, clip: Buffer.alloc(2048, 7), inputs: [], questions: [], whole: null };
 });
 
 /** A real one second clip, taller than wide. */
@@ -290,6 +297,54 @@ test('«pásalo a gif» after a video makes it from that one, without paying ano
     await drawn(other);
   }
   assert.equal(provider.paid, 3);
+});
+
+// Luis, 2026-12-25: «no puede perder el contexto de nuestro hilo de conversación». «más lento» made a video about nothing.
+test('«más lento» is the same video slower, and each change starts from the last one', async () => {
+  const talk = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash', chosen: [] };
+  const film = async (prompt, whole, fields = {}) => {
+    provider.whole = whole;
+    provider.render = later();
+    provider.render.done();
+    await ask({ prompt, ...talk, ...fields });
+    await until(() => line().originalPrompt === prompt && line().status === 'completed', prompt);
+    return provider.inputs.at(-1);
+  };
+  const first = await film('un gato en la playa', null, { aspect_ratio: '16:9' });
+  assert.match(first.prompt, /un gato en la playa/);
+  assert.deepEqual(provider.questions, []);
+
+  // The page says 9:16, but nobody chose it for this one: it keeps the shape of the last video.
+  const slower = await film('más lento', 'AGAIN\nUn video de un gato que camina despacio por la playa.', { aspect_ratio: '9:16' });
+  assert.match(slower.prompt, /^Un video de un gato que camina despacio por la playa\./);
+  assert.equal(slower.aspect_ratio, '16:9');
+  assert.match(provider.questions[0], /\[video: «un gato en la playa»\]/);
+  assert.equal(line().text, 'Video terminado: «más lento»');
+
+  const night = await film('ahora de noche', 'no sé', { aspect_ratio: '9:16' });
+  assert.match(night.prompt, /un gato que camina despacio por la playa\.\s+ahora de noche/i);
+  assert.match(provider.questions[1], /\[video: «Un video de un gato que camina despacio por la playa\.»\]/);
+
+  // Another one takes nothing from them, not even their look.
+  const train = await film('ahora un tren cruzando los Andes', 'NEW\nUn video de un tren que cruza los Andes.', { aspect_ratio: '9:16' });
+  assert.match(train.prompt, /^Un video de un tren que cruza los Andes\./);
+  assert.doesNotMatch(train.prompt, /gato|playa|previous shot/);
+  assert.equal(train.aspect_ratio, '9:16');
+});
+
+test('a GIF that is changed is given as a GIF again', { skip: noFfmpeg }, async () => {
+  provider.clip = realClip();
+  provider.render.done();
+  await ask({ prompt: 'hazme un gif de un gato que salta' });
+  await drawn(await until(() => line().type === 'image' && line(), 'the first GIF'));
+  provider.whole = 'AGAIN\nUn GIF de un gato que salta despacio.';
+  await ask({ prompt: 'más lento', chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' });
+  const slower = await until(() => line().originalPrompt === 'más lento' && line().status === 'completed' && line(), 'the second one');
+  assert.match(provider.questions[0], /\[animated GIF: «hazme un gif de un gato que salta»\]/);
+  assert.equal(slower.type, 'image');
+  assert.equal((await drawn(slower)).moves, true);
+  assert.equal(slower.audio, false);
+  assert.equal(provider.paid, 2);
 });
 
 test('a GIF that cannot be made says so, or gives the video that was paid', async () => {

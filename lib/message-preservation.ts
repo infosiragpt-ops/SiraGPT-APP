@@ -15,7 +15,7 @@ export type ChatLike<TMessage extends ChatMessageLike = ChatMessageLike> = {
   [key: string]: unknown;
 };
 
-const isUserMessage = (message: ChatMessageLike | undefined) =>
+const isUserMessage = (message: Pick<ChatMessageLike, 'role'> | undefined) =>
   String(message?.role || '').toUpperCase() === 'USER';
 
 const asText = (value: unknown) =>
@@ -128,12 +128,28 @@ const isCompletedAgentTaskContentInfo = (info: AgentTaskContentInfo) =>
 export const hasCompletedAgentTaskContent = (value: unknown) =>
   isCompletedAgentTaskContentInfo(parseAgentTaskContent(value));
 
-export const hasCompletedAgentTaskAssistantContent = (messages: ChatMessageLike[] = []) =>
+const hasCompletedAgentTaskAssistantContent = (messages: DedupeMessageLike[] = []) =>
   messages.some((message) =>
     message?.role &&
     !isUserMessage(message) &&
     hasCompletedAgentTaskContent(message.content)
   );
+
+/**
+ * The answers on the page say more than the saved ones: the last turn is not
+ * saved yet. The card of a task that ended is the same one however each side
+ * wrote it: a song a few letters longer here hid the video that came after it.
+ */
+export function pageIsAhead(local: DedupeMessageLike[] = [], saved: DedupeMessageLike[] = []): boolean {
+  const ended = new Set(saved.filter(({ id, content }) => {
+    const { hasEnvelope, done } = parseAgentTaskContent(content);
+    return id && hasEnvelope && done;
+  }).map(({ id }) => id));
+  const said = (messages: DedupeMessageLike[]) => messages.reduce((sum, message) => (
+    message?.role && !isUserMessage(message) && !ended.has(message.id) ? sum + asText(message.content).length : sum
+  ), 0);
+  return said(local) > said(saved) && !hasCompletedAgentTaskAssistantContent(saved);
+}
 
 const shouldPreserveLocalAssistantContent = (incomingContent: unknown, localContent: unknown) => {
   const incomingText = asText(incomingContent);

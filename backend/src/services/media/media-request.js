@@ -472,6 +472,11 @@ function mayBeVisual(raw) {
 const bindsPictures = (text) => clausesOf(fold(text)).some((clause) => BOUND_RE.test(clause));
 /** What a message orders, one by one and without its courtesy. */
 const ordersIn = (text) => clausesOf(fold(text)).map(withoutLead);
+/** «hazme un chiste», «dame la letra», «escribe un correo»: what is ordered is written. */
+const ordersWriting = (text) => ordersIn(text).some((body) => {
+  const thing = ORDERED_RE.exec(body)?.[1];
+  return /^(?:escrib|redact|writ)/.test(body) || Boolean(thing && (WRITTEN_RE.test(thing) || /^(?:la |las )?(?:letras?|lyrics)\b/.test(thing)));
+});
 
 /**
  * Do these words leave open whether the person wants a picture? Then the model
@@ -568,4 +573,4 @@ const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jp
 const linkedPictures = (content) => [...String(content || '').matchAll(PICTURE_LINK_RE)]
   .map(([, id, name]) => ({ id: `artifact:${id}`, name, figure: !DRAWN_NAME_RE.test(name) }));
 
-module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, videoRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };
+module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, videoRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, ordersWriting, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };
