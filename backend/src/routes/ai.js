@@ -87,6 +87,7 @@ const minimaxMusic = require('../services/ai/minimax-music');
 const sunoMusic = require('../services/ai/suno-music');
 const musicRegistry = require('../services/ai/music-model-registry');
 const { bindRequestAbort, isAbortError } = require('../utils/abort-signal');
+const { isOwnChat } = require('../utils/own-chat');
 const { SlidingWindowRateLimiter } = require('../utils/sliding-window-rate-limiter');
 const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
@@ -13824,7 +13825,8 @@ router.post(
       const { prompt, chatId, model } = req.body;
       const userId = req.user.id;
 
-      console.log('📧 Gmail AI request:', { prompt, chatId, model, userId });
+      console.log('📧 Gmail AI request:', { chatId, model, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
@@ -14711,7 +14713,8 @@ router.post(
       let { service } = req.body;
       const userId = req.user.id;
 
-      console.log('📅🗂️ Google Services AI request:', { prompt, chatId, model, service, userId });
+      console.log('📅🗂️ Google Services AI request:', { chatId, model, service, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });

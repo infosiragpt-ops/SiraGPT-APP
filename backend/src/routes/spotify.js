@@ -4,6 +4,7 @@ const spotifyService = require('../services/spotify-mcp');
 const { encrypt } = require('../utils/encryption');
 const prisma = require('../config/database');
 const { authenticateToken } = require('../middleware/auth');
+const { isOwnChat } = require('../utils/own-chat');
 const { getSpotifyPostCallbackURL } = require('../config/oauth-url-policy');
 const {
   isOAuthStateInfrastructureError,
@@ -85,6 +86,7 @@ router.post('/command', authenticateToken, async (req, res) => {
   const userId = req.user.id;
 
   try {
+    if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
     const result = await spotifyService.processCommand(prompt, userId);
 
     if (chatId) {
