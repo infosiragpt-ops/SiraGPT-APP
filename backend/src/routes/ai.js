@@ -11857,7 +11857,7 @@ router.post(
         ({ fileId, referenceFileIds } = fromBefore);
         requestedOperation = 'edit';
       }
-      const { resolveImageSources, drawnHere, MAX_REFERENCE_IMAGES } = require('../services/media/image-source');
+      const { resolveImageSources, asSent, drawnHere } = require('../services/media/image-source');
       const { shapeOf, keepInside, pagesOf, pictureName } = require('../services/media/picture-file');
       const sourceAccess = {
         prisma, userId: req.user.id, chatId, signal: requestAbortController.signal, requireChatOwnership: true, most: pictureSheet.MOST_ON_SHEET,
@@ -12158,6 +12158,7 @@ router.post(
       // studio would, or the change, looking at what is changed; one that sees
       // looks at the result before they do. The rules word it without that model.
       const { writePictureInstruction } = require('../services/media/picture-instruction');
+      const { gather, usesOf } = require('../services/media/picture-material');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
       const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
@@ -12182,7 +12183,11 @@ router.post(
             const change = ask && await writePictureInstruction({
               ask,
               request: prompt,
-              pictures: (each ? targets.map(({ source }) => source) : sourceImages).map(({ buffer }) => buffer),
+              pictures: (each ? targets.map(({ source }) => source) : inOrder).map(({ buffer }) => buffer),
+              names: each ? [] : inOrder.map((source) => (drawnHere(source) ? source.metadata?.title : source.record?.originalName) || ''),
+              base: inOrder.indexOf(sourceImage) + 1,
+              // A reply, a marked zone and «la imagen anterior» point at it; an order of upload does not.
+              sure: isReplyToImage || Boolean(editSelection || maskDataUrl) || sourceImages.canvasOrigin === 'history',
               each,
               material: each ? sourceImages.slice(1).map(({ buffer }) => buffer) : [],
               count,
@@ -12198,7 +12203,8 @@ router.post(
             pieces = change?.pieces || [];
             sheet = change?.place;
             split = change?.split;
-            if (change?.canvas) for (const its of targets) its.canvases = [canvasFor(change.canvas, its)];
+            if (change?.given) await takeGiven(change.given, change.canvas);
+            else if (change?.canvas) for (const its of targets) its.canvases = [canvasFor(change.canvas, its)];
             return;
           }
           const writer = await pickedModelRuntime(req, chosen);
@@ -12221,6 +12227,34 @@ router.post(
           if (directed.canvas) target.canvases = [canvasFor(directed.canvas)];
         } catch { /* the rules word it */ }
       };
+      // «la segunda» is the second one that the person sees: the ones of the chat, and then what they sent.
+      const sentAt = ({ fileId: id }) => requestOrder.indexOf(String(id));
+      const inOrder = [...sourceImages].sort((a, b) => (a.place ?? Infinity) - (b.place ?? Infinity) || sentAt(a) - sentAt(b));
+      /** What whoever saw them all said: which one changes, or which one in each piece of a set, and what the others give. */
+      const takeGiven = async ({ base, uses }, chosen) => {
+        const { width, height } = await shapeOf(sourceImage.buffer);
+        const made = new Map();
+        const madeFrom = async (number) => {
+          const its = made.size ? {} : target;
+          const source = number === 'new' ? null : inOrder[number - 1];
+          if (source) Object.assign(source, await asSent(source));
+          if (source !== its.source) Object.assign(its, { source, shape: source && await shapeOf(source.buffer), editCanvas: undefined });
+          its.given = { base: number, uses };
+          its.sources = [source];
+          const theirs = formatsFor(its.shape);
+          // A new one has no canvas to keep: it has the proportions that suit it, or the ones of the first.
+          const suits = chosen ? [{ ...chosen, exact: chosen.exact && Boolean(source) }] : source ? [] : [{ name: '', width, height, exact: false }];
+          its.canvases = canvasesFor(theirs.length ? theirs : suits, its);
+          return its;
+        };
+        for (const piece of pieces.length ? pieces : [{ prompt: written }]) {
+          const number = piece.base || base;
+          if (!made.has(number)) made.set(number, await madeFrom(number));
+          piece.target = made.get(number);
+          const goes = usesOf(piece.target.given, piece.prompt, inOrder.length, { piece: pieces.length > 1 });
+          piece.target.sources = [...new Set([...piece.target.sources, ...goes.map(({ picture }) => inOrder[picture - 1])])].filter(Boolean);
+        }
+      };
       // «una portada para este informe»: what the document says is the subject.
       const documentsForPicture = async () => {
         const ids = documentFileIds?.length ? documentFileIds
@@ -12239,7 +12273,10 @@ router.post(
       const planJobs = () => {
         const count = target.canvases.length > 1 || targets.length > 1 ? 1 : imageCount;
         const ideas = pieces.length > 1 ? pieces : Array.from({ length: count }, () => pieces[0] || null);
-        const all = targets.flatMap((its) => ideas.flatMap((piece) => its.canvases.map((canvas) => ({ target: its, piece, canvas }))));
+        const all = targets.flatMap((one) => ideas.flatMap((piece) => {
+          const its = piece?.target || one;
+          return its.canvases.map((canvas) => ({ target: its, piece, canvas }));
+        }));
         jobs = all.slice(0, pictureSet.LARGEST_SET);
         asked = Math.max(all.length, eachFileIds.length, count > 1 ? spokenImageCount || 0 : 0);
         if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) return;
@@ -12264,13 +12301,13 @@ router.post(
       // What is wrong in a picture is drawn once more, when the ones that are
       // still waiting have time too. Whoever looks at it also foresees what
       // they will ask of it next.
-      const drawChecked = async ({ draw, instruction, request, original = null, looks }) => {
+      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks }) => {
         const startedAt = Date.now();
         const attempt = (words, again) => inTurn(() => draw(words, drawingTime(), again));
         const result = await attempt(instruction);
         if (!looks) return result;
         const took = Date.now() - startedAt;
-        const { wrong, next } = await reviewPicture({ ask, request, original, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
+        const { wrong, next } = await reviewPicture({ ask, request, original, given, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
         const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
         if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
         console.log('[images] the picture is not what was asked for; drawing it once more');
@@ -12291,7 +12328,43 @@ router.post(
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
       const ofSeveral = () => `It is one of ${jobs.length} results of the same request («${prompt}»): only this one is made here.`;
-      const drawChange = async ({ target: its, canvas, piece }) => {
+      // «ponle a la segunda el sombrero de la primera»: what is sent goes in the order of its material.
+      const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${prompt}».`;
+      /** What goes with the one that changes: what was said that each of the others gives or, when nobody said it, all of them whole. */
+      const materialFor = (job) => {
+        const { target: its, piece } = job;
+        const most = imageEngine.mostPictures({ provider: engineProviderForPick(), model, pinned: imageModelNamed });
+        if (job.material?.most !== most) {
+          const uses = !its.given ? its.sources.slice(1).map((source) => ({ source }))
+            : usesOf(its.given, piece?.prompt || written, inOrder.length, { piece: Boolean(piece) }).map((use) => ({ ...use, source: inOrder[use.picture - 1] }));
+          job.material = { most, ready: gather({ uses, base: its.given?.base, most, worded: Boolean(its.given) }) };
+        }
+        return job.material.ready;
+      };
+      /** A new picture made with what several have: none of them is the one that changes. */
+      const drawTogether = async (job) => {
+        const { canvas, piece } = job;
+        const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
+        const { images: [first, ...others], given, note, named } = await materialFor(job);
+        return drawChecked({
+          instruction: neutralizeNamedArtistImitation([
+            piece?.prompt || written,
+            piece ? ofSeveral() : inTheirWords(job.target),
+            fromBefore?.note,
+            [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
+            background && 'Leave the background fully transparent: only what was asked for, with nothing behind it.',
+          ].filter(Boolean).join('\n\n')).prompt,
+          draw: (instruction, timeoutMs) => changePicture({
+            prompt: `${named(instruction)}\n\n${note}`, imageBuffer: first.buffer, mimeType: first.mimeType, referenceImages: others, isNew: true,
+            aspectRatio: canvas.aspectRatio, canvas: canvas.size, background, timeoutMs,
+          }),
+          request: piece ? `${piece.name}: ${piece.text}` : prompt,
+          given,
+          looks: !background,
+        });
+      };
+      const drawChange = async (job) => {
+        const { target: its, canvas, piece } = job;
         const imageDirective = require('../services/agents/image-directive');
         const turnIntent = require('../services/media/image-turn-intent');
         const { sources, source } = its;
@@ -12310,7 +12383,7 @@ router.post(
         if (instructed) {
           editPrompt = [
             instructed,
-            piece ? ofSeveral() : `In the person's own words: «${prompt}».`,
+            piece ? ofSeveral() : inTheirWords(its),
             fromBefore?.note,
             newCanvas,
             background && 'Leave the background fully transparent: only the subject, with nothing behind it.',
@@ -12331,7 +12404,7 @@ router.post(
         // Several inputs whose roles are certain (viewer-chosen canvas,
         // history canvas, ranked on evidence): name the canvas and the
         // material for the editor. A coin toss or a composition gets none.
-        if (operation !== 'reframe' && sources.length >= 2) {
+        if (operation !== 'reframe' && sources.length >= 2 && !its.given) {
           const { describeInputRoles, isCompositionRequest } = require('../services/media/image-canvas-selection');
           const origin = sources.canvasOrigin || (requestedOperation && fileId ? 'pinned' : 'upload-order');
           if (origin !== 'upload-order' && origin !== 'explicit' && !isCompositionRequest(prompt)) {
@@ -12363,25 +12436,28 @@ router.post(
             ragMeta = ragEdit || null;
           } catch (_) { /* best-effort: keep base editPrompt */ }
         }
+        const gathered = await materialFor(job);
         const paintOn = (view, instruction, timeoutMs) => changePicture({
-          prompt: [view.note, instruction].filter(Boolean).join('\n\n'),
+          prompt: [view.note, gathered.named(instruction), gathered.note].filter(Boolean).join('\n\n'),
           imageBuffer: view.imageBuffer,
           mimeType: its.editCanvas.mimeType,
-          referenceImages: sources.slice(1).map(({ buffer, mimeType }) => ({ buffer, mimeType })),
+          referenceImages: gathered.images,
           maskBuffer: its.editCanvas.maskBuffer,
           aspectRatio: view.canvas ? pictureFormats.nearestRatio(view.canvas) : canvas.aspectRatio, background, canvas: view.canvas || canvas.size, timeoutMs,
         });
-        const exactly = part && instructed && operation === 'edit' && !canvas.reshapes && !its.editCanvas.maskBuffer;
+        const changes = piece?.part || part;
+        const exactly = changes && instructed && operation === 'edit' && !canvas.reshapes && !its.editCanvas.maskBuffer;
         return drawChecked({
           instruction: editPrompt,
           draw: (instruction, timeoutMs, again) => (exactly ? require('../services/media/exact-edit').editExactly({
-            picture: its.editCanvas.imageBuffer, part, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal: requestAbortController.signal,
+            picture: its.editCanvas.imageBuffer, part: changes, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal: requestAbortController.signal,
             shapeFor: (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed }),
             paint: (view) => paintOn(view, instruction, Math.min(timeoutMs, timeLeft())),
           }) : paintOn({ imageBuffer: its.editCanvas.imageBuffer }, instruction, timeoutMs)),
           looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
           request: piece ? `${piece.name}: ${piece.text}` : prompt,
           original: source.buffer,
+          given: its.given ? gathered.given : [],
         });
       };
 
@@ -12393,7 +12469,7 @@ router.post(
         };
         const [used, ...others] = seen;
         const result = used
-          ? await imageEngine.editImage({ ...spec, provider: engineProviderForPick(), model, imageBuffer: used.buffer, mimeType: used.mimeType, referenceImages: others })
+          ? await imageEngine.editImage({ ...spec, provider: engineProviderForPick(), model, imageBuffer: used.buffer, mimeType: used.mimeType, referenceImages: others, isNew: true })
           : await imageEngine.generateImage({
             ...spec, provider: engineProviderForPick(),
             model: isGrokImageModelName(model) ? model.replace(/^(?:x-ai|xai)\//i, '') : model,
@@ -12476,6 +12552,7 @@ router.post(
             draw: (instruction, timeoutMs) => paint(canvas, instruction, timeoutMs, likeFirst ? [seen, ...material] : material),
             looks: Boolean(ask),
             request: several ? `${piece.name}: ${piece.text}` : prompt,
+            given: material.map(({ buffer }) => ({ buffer, what: 'Material for it' })),
           });
         }
         canvas.instruction ??= wordedByRules(canvas);
@@ -12491,7 +12568,7 @@ router.post(
         const first = await job.from?.made?.catch(() => null);
         requestAbortController.signal.throwIfAborted();
         if (timeLeft() < 20_000) throw new Error('Image generation timeout');
-        const { images, ...drawn } = await (its.source ? drawChange(job) : drawNew(job, first));
+        const { images, ...drawn } = await (its.given?.base === 'new' ? drawTogether(job) : its.source ? drawChange(job) : drawNew(job, first));
         const result = { ...drawn, b64: images[0].b64 };
         // A blank picture is a failed generation for the user even though the
         // provider answered: «Fallos de respuesta» records it off the response
@@ -12641,10 +12718,6 @@ router.post(
         if (sheet || split) {
           expect(['joined']);
           return arrange();
-        }
-        const together = Math.max(sourceImages.length, material.length);
-        if (together > MAX_REFERENCE_IMAGES) {
-          throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
         }
         planJobs();
         const turns = pictureSet.turnsOf(jobs);

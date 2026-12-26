@@ -9,7 +9,7 @@
 const { setTimeout: pause } = require('node:timers/promises');
 const { imageFailureCause, imageRetryAfterSeconds } = require('../image-error-classifier');
 
-const LARGEST_SET = 12;
+const LARGEST_SET = 20;
 const LANES = 4; // what an image provider takes at once from an account without complaining
 const LONGEST_NAME = 48;
 const LONGEST_TEXT = 1200;

@@ -15,7 +15,7 @@ const { EventEmitter } = require('node:events');
 const sharp = require('sharp');
 const { resolveImageOperation } = require('../src/services/media/image-input-selection');
 const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
-const { paintedShape } = require('../src/services/media/image-engine');
+const { paintedShape, mostPictures } = require('../src/services/media/image-engine');
 const pictureFormats = require('../src/services/media/picture-format');
 const { pictureFrame } = require('../src/services/media/picture-card');
 const pictureSet = require('../src/services/media/picture-set');
@@ -44,7 +44,7 @@ const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
 
-async function harness({ source = true, picture = null, painted = null, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null, before = null, remembers = true } = {}) {
+async function harness({ source = true, picture = null, painted = null, catalog = [], chatOwned = true, editable = true, stateful = false, user = {}, references = [], pictures = {}, documents = {}, sourceAspect = '16:9', history = null, refuse = {}, reader = null, writer = null, before = null, remembers = true } = {}) {
   const sourceBytes = picture || await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
@@ -52,6 +52,10 @@ async function harness({ source = true, picture = null, painted = null, catalog 
   const liveHistory = Array.isArray(history) ? [...history] : [];
   const records = source ? { beach: { id: 'beach', filename: 'generated-beach.png', mimeType: 'image/png', path: sourcePath } } : {};
   for (const id of references) records[id] = { id, filename: `${id}.png`, mimeType: 'image/png', path: sourcePath };
+  for (const [id, buffer] of Object.entries(pictures)) {
+    const own = path.join(dir, `${id}.png`); await fs.writeFile(own, buffer);
+    records[id] = { id, filename: `${id}.png`, originalName: `${id}.png`, mimeType: 'image/png', path: own };
+  }
   for (const [id, doc] of Object.entries(documents)) {
     records[id] = {
       id,
@@ -123,6 +127,7 @@ async function harness({ source = true, picture = null, painted = null, catalog 
     pickedModelRuntime: async () => writer,
     imageEngine: {
       paintedShape,
+      mostPictures,
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
       generateImage: async (spec) => {
         calls.generate.push(spec);
@@ -374,17 +379,89 @@ test('canonical edit preserves every reference and records source lineage with t
   assert.deepEqual(JSON.parse(calls.messages[0].files).map((file) => file.fileId), ['palette', 'logo']);
 });
 
-test('more pictures than a model takes at once are never left out in silence', async () => {
-  const ten = Array.from({ length: 10 }, (_, index) => `photo-${index}`);
-  const { request, calls } = await harness({ references: ten });
-  const refused = await request({ referenceFileIds: ten, prompt: 'Diseña un anuncio profesional con estas referencias' });
-  assert.deepEqual([refused.body.code, refused.body.error], ['E_PARAMS', 'Una imagen nueva puede salir de hasta 8 a la vez, y son 10. Di cuáles usar, o pide un collage: ahí caben todas.']);
-  assert.equal(calls.edit.length + calls.generate.length, 0);
-  const sheet = await request({ referenceFileIds: ten, operation: 'edit', prompt: 'haz un collage con todas' });
+test('twenty pictures go in one, also when they are more than a model takes at once', async () => {
+  const twenty = Array.from({ length: 20 }, (_, index) => `photo-${index}`);
+  const { request, calls } = await harness({ references: twenty });
+  const design = await request({ referenceFileIds: twenty, prompt: 'Diseña un anuncio profesional con estas referencias' });
+  assert.ok(!design.body.error, design.body.error);
+  const [{ referenceImages, prompt }] = calls.edit;
+  assert.equal(referenceImages.length, 15, 'sixteen with the one that changes');
+  assert.match(prompt, /Image 15: a sheet with 3 pictures, each one with its letter under it\. A, material for it; B, material for it; C, material for it\./);
+  assert.match(prompt, /Image 16: a sheet with 3 pictures/);
+  assert.equal(design.body.files[0].referenceFileIds.length, 20);
+  const sheet = await request({ referenceFileIds: twenty, operation: 'edit', prompt: 'haz un collage con todas' });
   assert.deepEqual([sheet.body.error, sheet.body.files?.[0].processing], [undefined, 'local-sheet']);
-  const eight = await harness({ references: ten.slice(0, 8) });
-  assert.ok(!(await eight.request({ referenceFileIds: ten.slice(0, 8), prompt: 'Diseña un anuncio profesional con estas referencias' })).body.error);
+  const eight = await harness({ references: twenty.slice(0, 8) });
+  assert.ok(!(await eight.request({ referenceFileIds: twenty.slice(0, 8), prompt: 'Diseña un anuncio profesional con estas referencias' })).body.error);
   assert.equal(eight.calls.edit[0].referenceImages.length, 7);
+  assert.doesNotMatch(eight.calls.edit[0].prompt, /a sheet with/);
+});
+
+/** Whoever sees the pictures says what the lines of `reply` say, and that the result is right. */
+const readAs = (reply) => {
+  const questions = [];
+  return { questions, reader: async (question) => { questions.push(question); return question.system.startsWith('You write') ? reply : 'YES'; } };
+};
+const sent = async (buffer) => {
+  const { data, info } = await sharp(buffer).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return [[...data.subarray(0, 3)].map((value) => Math.round(value / 64)), info.width, info.height];
+};
+
+test('«ponle a la segunda el sombrero de la primera»: the second one changes, and of the first only the hat goes', async () => {
+  const pictures = { one: await image('#ff0000', 800, 400), two: await image('#00ff00', 640, 480), three: await image('#0000ff', 100, 100) };
+  const { questions, reader } = readAs('BASE 2\nUSE 1 30,0,40,50: the straw hat\nThe woman of [2] now wears the straw hat of [1], and everything else of the picture stays exactly as it is.');
+  const { request, calls } = await harness({ pictures, reader, source: false });
+  const words = 'ponle a la segunda el sombrero de la primera';
+  const res = await request({ operation: 'edit', fileId: 'one', referenceFileIds: ['one', 'two', 'three'], prompt: words, ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  const [{ imageBuffer, referenceImages, prompt, canvas, isNew }, ...more] = calls.edit;
+  assert.deepEqual([more.length, isNew], [0, undefined]);
+  assert.deepEqual([await sent(imageBuffer), { ...canvas }], [[[0, 4, 0], 640, 480], { width: 640, height: 480 }]);
+  // The hat, close up and with a little around it.
+  assert.deepEqual(await Promise.all(referenceImages.map(({ buffer }) => sent(buffer))), [[[4, 0, 0], 512, 297]]);
+  assert.match(prompt, /^The woman of image 1 now wears the straw hat of image 2, and everything else/);
+  assert.ok(prompt.includes(`In the person's own words, which may count the pictures in another order: «${words}».`));
+  assert.match(prompt, /Image 1: the picture to change\.\nImage 2: the straw hat, taken out of a larger photo: nothing else of it is used\.$/);
+  const [{ parentFileId, referenceFileIds }] = res.body.files;
+  assert.deepEqual([parentFileId, [...referenceFileIds]], ['two', ['two', 'one']]);
+  // It read them in the order they were sent, with the name of each, and whoever looks at the result sees the hat too.
+  assert.deepEqual(questions[0].user.filter(({ text }) => /^Picture/.test(text)).map(({ text }) => text), ['Picture 1 («one.png»):', 'Picture 2 («two.png»):', 'Picture 3 («three.png»):']);
+  assert.ok(questions[1].user.some(({ text }) => text === 'the straw hat:'));
+});
+
+test('a new picture is made with what several have, and none of them is its canvas', async () => {
+  const pictures = { one: await image('#ff0000', 800, 400), two: await image('#00ff00', 640, 480), three: await image('#0000ff', 100, 100) };
+  const { reader } = readAs('BASE NEW\nCANVAS 1536x1024\nUSE 1: the grandmother\nUSE 2 10,10,30,80: the boy\nThe grandmother of [1] and the boy of [2] sit side by side on one bench in a park at sunset, under the same warm light.');
+  const all = { operation: 'edit', fileId: 'one', referenceFileIds: ['one', 'two', 'three'], ...chatModel };
+  const { request, calls } = await harness({ pictures, reader, source: false });
+  const res = await request({ ...all, prompt: 'fusiónalas en una sola foto' });
+  assert.ok(!res.body.error, res.body.error);
+  const [{ imageBuffer, referenceImages, prompt, canvas, isNew }] = calls.edit;
+  assert.deepEqual([isNew, { ...canvas }, referenceImages.length], [true, { width: 1536, height: 1024 }, 1]);
+  assert.deepEqual((await sent(imageBuffer))[0], [4, 0, 0]);
+  assert.match(prompt, /^The grandmother of image 1 and the boy of image 2 sit side by side/);
+  assert.match(prompt, /Image 1: the grandmother\.\nImage 2: the boy, taken out of a larger photo/);
+  const [{ parentFileId, referenceFileIds, version }] = res.body.files;
+  assert.deepEqual([parentFileId, [...referenceFileIds], version], [null, ['one', 'two'], 1]);
+  // Two of them: each one takes what it names, and all of it when it names nothing.
+  const posters = await harness({ pictures, source: false, reader: readAs('BASE NEW\nOPTIONS\n1. Uno | [1] and [2] side by side over a clear blue sky.\n2. Dos | A dark street with neon signs and rain at midnight.').reader });
+  const two = await posters.request({ ...all, prompt: '2 afiches con estas fotos' });
+  assert.ok(!two.body.error, two.body.error);
+  assert.deepEqual(posters.calls.edit.map((spec) => [spec.isNew, spec.referenceImages.length]).sort(), [[true, 1], [true, 2]]);
+  // The format that the person says wins over the one that suits it.
+  await request({ ...all, prompt: 'fusiónalas en una sola foto vertical 9:16' });
+  assert.equal(calls.edit[1].canvas.width / calls.edit[1].canvas.height, 9 / 16);
+});
+
+test('each result of a set is made from its own picture, with what goes in all of them', async () => {
+  const pictures = { one: await image('#ff0000', 800, 400), two: await image('#00ff00', 640, 480), cap: await image('#0000ff', 100, 100) };
+  const { reader } = readAs('USE 3: the red cap\nSET: The light stays.\n1. Papá | [1] The same man now wears the red cap of [3].\n2. Mamá | [2] The same woman now wears the red cap of [3].');
+  const { request, calls } = await harness({ pictures, reader, source: false });
+  const res = await request({ operation: 'edit', fileId: 'one', referenceFileIds: ['one', 'two', 'cap'], prompt: 'ponle esta gorra a cada uno', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  const made = await Promise.all(calls.edit.map(async ({ imageBuffer, referenceImages }) => [(await sent(imageBuffer))[0], (await sent(referenceImages[0].buffer))[0], referenceImages.length]));
+  assert.deepEqual(made.sort(), [[[0, 4, 0], [0, 0, 4], 1], [[4, 0, 0], [0, 0, 4], 1]]);
+  assert.deepEqual(res.body.files.map(({ title, parentFileId, referenceFileIds }) => [title, parentFileId, [...referenceFileIds]]), [['Papá', 'one', ['one', 'cap']], ['Mamá', 'two', ['two', 'cap']]]);
 });
 
 test('references without an explicit fileId select the first reference, never a historical source', async () => {
@@ -1313,14 +1390,14 @@ test('what could not be drawn is said by its name, and the rest arrives', async 
   assert.equal(calls.messages[1].content, 'Salieron 2 de 3: falta Tauro. Pídeme la que falta y la dibujo.');
 });
 
-test('more than twelve are begun, and the answer says how many there are', async () => {
+test('more than twenty are begun, and the answer says how many there are', async () => {
   const { request, calls } = await harness({ source: false });
-  const res = await request({ prompt: 'crea 20 stickers de gatos' });
-  assert.deepEqual([calls.generate.length, res.body.files.length], [12, 12]);
-  assert.equal(calls.messages[1].content, 'Van las primeras 12 de 20. Pídeme las que faltan y sigo.');
+  const res = await request({ prompt: 'crea 25 stickers de gatos' });
+  assert.deepEqual([calls.generate.length, res.body.files.length], [20, 20]);
+  assert.equal(calls.messages[1].content, 'Van las primeras 20 de 25. Pídeme las que faltan y sigo.');
 });
 
-test('a set in PDF is one document with every picture, not twelve files', async () => {
+test('a set in PDF is one document with every picture, not one file each', async () => {
   const { request, calls } = await harness({ source: false, writer: zodiac() });
   const res = await request({ prompt: 'crea los signos del zodiaco en pdf', ...chatModel });
   assert.deepEqual(res.body.files.map(({ type }) => type), ['image', 'image', 'image', 'document']);
@@ -1341,7 +1418,7 @@ test('the same change to all of them: one instruction, each picture on its own c
   assert.deepEqual([lost.statusCode, lost.body.code], [400, 'image_source_required']);
 });
 
-test('what goes into each of them travels with every one, and beyond twelve the answer says so', async () => {
+test('what goes into each of them travels with every one, and beyond twenty the answer says so', async () => {
   const asked = [];
   const reader = async (question) => { asked.push(JSON.stringify(question.user)); return asked.length === 1 ? RENDER : 'YES'; };
   const { request, calls } = await harness({ references: ['one', 'two', 'logo'], reader });
@@ -1351,11 +1428,11 @@ test('what goes into each of them travels with every one, and beyond twelve the 
   assert.deepEqual(calls.edit.map(({ referenceImages }) => referenceImages.length), [1, 1]);
   assert.deepEqual(res.body.files.map(({ parentFileId, referenceFileIds }) => [parentFileId, referenceFileIds]), [['one', ['one', 'logo']], ['two', ['two', 'logo']]]);
 
-  const ids = Array.from({ length: 14 }, (_, index) => `photo-${index}`);
+  const ids = Array.from({ length: 22 }, (_, index) => `photo-${index}`);
   const many = await harness({ references: ids });
   await many.request({ prompt: 'ponlas todas en blanco y negro', eachFileIds: ids });
-  assert.equal(many.calls.edit.length, 12);
-  assert.equal(many.calls.messages[1].content, 'Van las primeras 12 de 14. Pídeme las que faltan y sigo.');
+  assert.equal(many.calls.edit.length, 20);
+  assert.equal(many.calls.messages[1].content, 'Van las primeras 20 de 22. Pídeme las que faltan y sigo.');
 });
 
 test('one photo in three styles is three changes of that photo', async () => {

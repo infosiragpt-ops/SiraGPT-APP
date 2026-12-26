@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const sharp = require('sharp');
-const { resolveImageSource, resolveImageSources } = require('../src/services/media/image-source');
+const { resolveImageSource, resolveImageSources, asSent } = require('../src/services/media/image-source');
 const storage = require('../src/services/object-storage');
 const fixtures = fs.mkdtemp(path.join(os.tmpdir(), 'image-source-test-'));
 after(async () => fs.rm(await fixtures, { recursive: true, force: true }));
@@ -122,6 +122,31 @@ test('multiple reference inputs retain explicit target and supplied order, dedup
   assert.deepEqual(sources.map((source) => source.fileId), ['target', 'palette', 'logo']);
   assert.equal(sources.length, 3);
   assert.ok(sources.every((source) => source.buffer.toString() === 'source-pixels'));
+});
+
+test('each picture says where it is in the conversation, from the oldest', async () => {
+  const ctx = await context([
+    { files: [{ type: 'image', fileId: 'third' }], content: 'ahora esta' },
+    { files: [], content: 'Aquí está: [imagen](/api/agent/artifact/abcdef123456)' },
+    { files: JSON.stringify([{ type: 'image/png', id: 'first' }, { type: 'image/png', id: 'second' }]), content: 'mira' },
+  ], { first: {}, second: {}, third: {}, sent: {} });
+  // «JOIN 2 1»: they arrive in the order of what is done with them.
+  const sources = await resolveImageSources({ fileId: 'third', referenceFileIds: ['second', 'first', 'sent'] }, ctx);
+  assert.deepEqual(sources.map(({ fileId, place }) => [fileId, place]), [['third', 3], ['second', 1], ['first', 0], ['sent', null]]);
+});
+
+test('many heavy photos are made lighter, and the one that changes keeps all of its pixels', async () => {
+  const [width, height] = [3000, 2000];
+  const photo = await sharp(require('node:crypto').randomBytes(width * height * 3), { raw: { width, height, channels: 3 } }).png({ compressionLevel: 0 }).toBuffer();
+  const heavy = path.join(await fixtures, 'heavy.png'); await fs.writeFile(heavy, photo);
+  const ctx = await context([], { one: { path: heavy, originalName: 'logo.png' }, two: { path: heavy, originalName: 'icono.png' }, three: { path: heavy, originalName: 'foto.jpg' } });
+  const [canvas, ...others] = await resolveImageSources({ fileId: 'one', referenceFileIds: ['one', 'two', 'three'], arrangeByIntent: 'ponle este logo a la foto' }, ctx);
+  assert.equal(canvas.fileId, 'three');
+  assert.ok(canvas.buffer.equals(photo));
+  const light = others.find(({ whole }) => whole);
+  assert.equal((await sharp(light.buffer).metadata()).width, 2048);
+  assert.ok((await asSent(light)).buffer.equals(photo), 'a part is taken from all there is');
+  assert.equal(await asSent(canvas), canvas);
 });
 
 test('a missing, deleted or unowned reference stops the whole edit, without history substitution', async () => {

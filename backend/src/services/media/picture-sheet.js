@@ -10,7 +10,7 @@ const sharp = require('sharp');
 const { inDigits } = require('./gif-request');
 
 const MOST_ON_SHEET = 24;
-const MOST_PARTS = 12;
+const MOST_PARTS = 20;
 const SHEET_WIDTH = 2400;
 const LONGEST_SHEET = 6000;
 const SLIDE_SIDE = 640; // twelve photos of this side are a GIF that still travels by chat
@@ -44,7 +44,7 @@ const CUT = /\b(?:(?:re)?cort[ae]\w*|divid\w*|separ[ae]\w*|partir\w*|cut|split|s
 const PIECES = '(?:partes?|pedazos?|trozos?|piezas?|cuadros?|cuadritos?|cuadrados?|recuadros?|secciones|tiras|franjas|columnas|filas|slides?|laminas|posts?|publicaciones|imagenes|fotos|parts?|pieces?|squares?|tiles?|strips?|columns|rows|images|pictures)';
 const HOW_MANY = new RegExp(`\\b(\\d{1,2}) ${PIECES}\\b|\\b(?:en|into|in) (\\d{1,2})(?= ?(?:$|[,.;!?]|(?:para|iguales|for|equal)\\b))`);
 const AS_GRID = /\b(\d) ?(?:x|por|by) ?(\d)\b/;
-const GRIDS = { 4: [2, 2], 6: [3, 2], 8: [4, 2], 9: [3, 3], 12: [4, 3] };
+const GRIDS = { 4: [2, 2], 6: [3, 2], 8: [4, 2], 9: [3, 3], 12: [4, 3], 15: [5, 3], 16: [4, 4], 20: [5, 4] };
 
 /**
  * One picture that is cut into equal parts, by the words.
@@ -186,4 +186,4 @@ async function cutInParts(picture, { columns, rows }) {
     .extract({ left: (index % columns) * width, top: Math.floor(index / columns) * height, width, height }).png().toBuffer()));
 }
 
-module.exports = { MOST_ON_SHEET, askedSheet, askedParts, placeTogether, slideShow, secondsEach, cutInParts };
+module.exports = { MOST_ON_SHEET, MOST_PARTS, askedSheet, askedParts, placeTogether, slideShow, secondsEach, cutInParts };

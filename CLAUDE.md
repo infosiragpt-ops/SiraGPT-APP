@@ -3001,7 +3001,7 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   proveedor queda en el log). Un gráfico hecho con código se puede preguntar, no editar con la IA.
 - **Todas las formas de pedir** (2026-12-26): el juez dice además `join`, `again` y `move`, y cuáles («EDIT ALL», «JOIN 2 1»).
   `media/picture-which.js` (pura, la usa también el navegador) lo lee de las palabras cuando ningún modelo respondió.
-  - **Series**: «los 12 signos del zodiaco» son doce imágenes con su nombre (`media/picture-set.js`, 12 por mensaje, 4 a la
+  - **Series**: «los 12 signos del zodiaco» son doce imágenes con su nombre (`media/picture-set.js`, 20 por mensaje, 4 a la
     vez). La tarjeta las muestra según salen (`state.pictures` de la tarea) y «Detener» conserva las listas. «todas en
     blanco y negro» cambia cada una (`eachFileIds`).
   - **Juntar y partir** (`media/picture-sheet.js`): lado a lado, collage, antes y después y PDF se componen aquí, sin
@@ -3305,8 +3305,26 @@ nombró volvía distinta y más borrosa.
   edición se rechazaba. Ahora viaja a la medida que el modelo aprovecha (3840 px; con zona marcada, 2560 px las dos).
 - Adaptado de ComfyUI-jvXimage-editor (MIT, `.agents/comfyui-jvximage-editor-upstream`). En OpenCV.js `Mat.clone()`
   comparte memoria (copia con `matFromArray`) y el módulo tiene su propio `then`: nunca lo devuelvas en una promesa.
-- Pendiente: la herramienta `edit_image` del chat, la zona marcada en el visor y tomar una parte de cada una de varias.
+- Pendiente: la herramienta `edit_image` del chat y la zona marcada en el visor.
 - Tests: `backend/tests/exact-edit.test.js`, casos en `picture-instruction` e `image-generation-workflow`.
+
+### Varias imágenes en una (added 2026-12-26)
+
+«ponle a la segunda el sombrero de la primera», «fusiona estas 20». Cambiaba siempre la primera que se envió, quien leía el
+pedido solo veía cuatro y con más de ocho la respuesta era un error.
+- **Qué da cada una** (`media/picture-material.js`): quien lee el pedido las ve todas, con su número y el nombre de su
+  archivo, en el orden en que la persona las ve (las del chat y luego las que envió). Su respuesta empieza con `BASE 2` (la
+  que cambia) o `BASE NEW` (una nueva hecha con lo que tienen) y una línea `USE 5 x,y,w,h: the straw hat` por cada cosa. Si no
+  lo dice, van todas enteras.
+- **Lo que recibe el modelo que pinta** (`gather`): la que cambia, entera, y de las demás solo esa parte, de cerca. El `[5]`
+  de la instrucción pasa a ser el lugar que tiene en lo que se envía. Cuántas caben lo dice `imageEngine.mostPictures` (16,
+  14 u 8); las que no caben comparten una hoja con letras: ninguna se queda fuera.
+- Una nueva no tiene original (`isNew`): lleva el formato que la persona dijo o el que le conviene. En una serie cada
+  resultado parte de la suya (`[4]` al inicio de su línea). La edición exacta vale también aquí, y quien revisa el resultado
+  ve lo que tenía que entrar.
+- Muchas fotos pesadas viajan a 2048 px; la que cambia y las partes salen del archivo como se envió (`asSent`).
+- Tests: `backend/tests/picture-material.test.js`, casos en `picture-instruction`, `image-source` e
+  `image-generation-workflow`.
 
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 

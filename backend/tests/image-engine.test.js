@@ -772,7 +772,7 @@ test('multi-reference edits transmit all pixels in order to each selected provid
 });
 
 test('invalid or oversized reference sets fail before invoking a paid editor', async () => {
-  for (const referenceImages of [false, [{}], [{ buffer: Buffer.alloc(0) }], [{ buffer: Buffer.from('x'), mimeType: 'text/plain' }], Array.from({ length: 8 }, () => ({ buffer: Buffer.from('x') }))]) {
+  for (const referenceImages of [false, [{}], [{ buffer: Buffer.alloc(0) }], [{ buffer: Buffer.from('x'), mimeType: 'text/plain' }], Array.from({ length: 16 }, () => ({ buffer: Buffer.from('x') }))]) {
     const result = await engine.editImage({ prompt: 'edit', imageBuffer: Buffer.from('source'), referenceImages });
     assert.equal(result.ok, false);
     assert.equal(result.code, 'E_PARAMS');

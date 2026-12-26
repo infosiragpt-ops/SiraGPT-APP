@@ -15,6 +15,7 @@ const { readFormat, readFileTypes } = require('./picture-format');
 
 const MOST = 3;
 const LONGEST = 60;
+const MOST_GIVEN = 8; // of what had to go in it, seen by whoever looks at the result
 
 const MADE = `The image was painted for someone who asked for what is inside <request>. Look at it as the art director of a studio does before it is delivered.
 
@@ -25,6 +26,8 @@ const CHANGED = `The first image is a picture and the second is what an image ed
 
 Answer YES if anyone would see in the second image that the request was fulfilled. Small flaws do not count, nor does anything the request does not mention.
 If it was not fulfilled, wholly or in part, answer NO: followed by one sentence in English that says what still has to be seen in the picture. Two images that look the same mean that it was not, unless the request barely shows by itself, like more sharpness.`;
+
+const GIVEN = 'The images after that show what had to go into it, each one under its name. Each has to be there and be recognisably the same: the same face, the same garment, the same product, the same logo, not another of its kind. One that is missing, or that is somebody or something else, is a NO.';
 
 const FORESEE = `After that, foresee what they will ask of this picture once they see it: three requests, each on its own line after a hyphen.
 - In the language of the request and as that person would type them: an order of two to seven words, such as «quita el texto» or «que salude con la mano».
@@ -59,14 +62,17 @@ function readReview(reply) {
 
 /**
  * @param {{ ask: (question: { system: string, user: object[], timeoutMs: number }) => Promise<string|null>,
- *   request: string, result: Buffer, original?: Buffer|null }} picture  `original`: the one that was changed
+ *   request: string, result: Buffer, original?: Buffer|null, given?: Array<{ buffer: Buffer, what: string }> }} picture
+ *   `original`: the one that was changed. `given`: what had to go into it (picture-material.js).
  * @returns {Promise<{ wrong: string|null, next: string[] }>}
  */
-async function reviewPicture({ ask, request, result, original = null }) {
+async function reviewPicture({ ask, request, result, original = null, given = [] }) {
+  const shown = await Promise.all([original, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
+  for (const { buffer, what } of given.slice(0, MOST_GIVEN)) shown.push({ type: 'text', text: `${what || 'Material for it'}:` }, await smallCopy(buffer, 512));
   return readReview(await ask({
-    system: [original ? CHANGED : MADE, FORESEE, GUARD].join('\n\n'),
-    user: [{ type: 'text', text: quoted(request) }, ...await Promise.all([original, result].filter(Boolean).map(smallCopy))],
-    timeoutMs: 15_000,
+    system: [original ? CHANGED : MADE, given.length > 0 && GIVEN, FORESEE, GUARD].filter(Boolean).join('\n\n'),
+    user: [{ type: 'text', text: quoted(request) }, ...shown],
+    timeoutMs: given.length ? 25_000 : 15_000,
   }));
 }
 

@@ -25,6 +25,15 @@ const readHistory = async ({ prisma, chatId, messageId }) => (!chatId || !prisma
   where: { chatId, deletedAt: null, ...(messageId ? { id: messageId } : {}) }, orderBy: { timestamp: 'desc' }, take: 100, select: { files: true, content: true },
 }));
 
+/** Where a picture is in the conversation, from the oldest; null for one that came with the message. */
+function placeIn(messages, id) {
+  const wanted = artifactIdFrom(id) ? `artifact:${artifactIdFrom(id)}` : String(id);
+  const place = [...messages].reverse()
+    .flatMap((message) => [...messageFiles(message).map((file) => String(file.fileId || file.id)), ...allArtifactIdsFrom(message.content).map((artifact) => `artifact:${artifact}`)])
+    .indexOf(wanted);
+  return place < 0 ? null : place;
+}
+
 async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, history = () => readHistory(ctx)) {
   const { prisma, userId, chatId } = ctx;
   if (!userId) return null;
@@ -90,7 +99,8 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
     const matches = messages.flatMap(messageFiles).filter((file) => String(file.fileId || file.id) === String(fileId));
     const metadata = matches.find((file) => !file.deletedAt);
     if ((matches.length && !metadata) || (ctx.messageId && !metadata)) return null;
-    return fromId(fileId, metadata);
+    const found = await fromId(fileId, metadata);
+    return found && { ...found, place: placeIn(messages, fileId) };
   }
   if (imageUrl) {
     // Direct tool URL support is retained; canonical UI requests send fileId.
@@ -168,14 +178,16 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, 
   return null;
 }
 
-/** Ten photos of a phone weigh more than an edit takes: a smaller copy of one shows the same. */
-async function lighten(source) {
+/** Ten photos of a phone weigh more than an edit takes: a smaller copy of one shows the same. `whole` reads it as it was sent. */
+async function lighten(source, whole) {
   const picture = require('sharp')(source.buffer, { limitInputPixels: 80 * 1024 * 1024 }).rotate()
     .resize({ width: LIGHT_SIDE, height: LIGHT_SIDE, fit: 'inside', withoutEnlargement: true });
   const { hasAlpha } = await picture.metadata();
   const buffer = await (hasAlpha ? picture.webp({ quality: 92 }) : picture.jpeg({ quality: 90 })).toBuffer();
-  if (buffer.length < source.buffer.length) Object.assign(source, { buffer, mimeType: hasAlpha ? 'image/webp' : 'image/jpeg' });
+  if (buffer.length < source.buffer.length) Object.assign(source, { buffer, mimeType: hasAlpha ? 'image/webp' : 'image/jpeg', whole });
 }
+/** The one that changes keeps every pixel that it was sent with, and a part is taken from all of them. */
+const asSent = async (source) => (source.whole ? { ...source, ...await source.whole(), whole: null } : source);
 const weightOf = (sources) => sources.reduce((total, { buffer }) => total + buffer.length, 0);
 
 const sameSource = (a, b) => Boolean(a && b) && (String(a.fileId || '') === String(b.fileId || '')
@@ -276,7 +288,9 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
       throw Object.assign(new Error('No pude abrir una de las imágenes de referencia. Vuelve a adjuntarla para continuar.'), { code: 'image_source_required', status: 400 });
     }
     if (weightOf(sources) + source.buffer.length > MAX_REFERENCE_BYTES) {
-      for (const heavy of [...sources.slice(1), source]) await lighten(heavy).catch(() => {});
+      for (const heavy of [...sources.slice(1), source].filter(({ fileId: id, whole }) => id && !whole)) {
+        await lighten(heavy, () => resolveImageSource({ fileId: heavy.fileId }, ctx, history)).catch(() => {});
+      }
     }
     if (weightOf(sources) + source.buffer.length > MAX_REFERENCE_BYTES) {
       throw Object.assign(new Error('Las imágenes de referencia superan los 40 MB. Reduce su tamaño para continuar.'), { code: 'E_PARAMS', status: 400 });
@@ -314,7 +328,8 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
     // certain; a coin toss stays «upload-order» and gets no placement clause.
     sources.canvasOrigin = ranking.confidence === 'low' ? 'upload-order' : (ranking.reason === 'explicit-order' || ranking.reason === 'composition' ? 'explicit' : 'ranked');
   }
+  sources[0] = await asSent(sources[0]);
   return sources;
 }
 
-module.exports = { resolveImageSource, resolveImageSources, drawnHere, messageFiles, MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES };
+module.exports = { resolveImageSource, resolveImageSources, asSent, drawnHere, messageFiles, MAX_IMAGE_BYTES, MAX_REFERENCE_IMAGES, MAX_REFERENCE_BYTES };
