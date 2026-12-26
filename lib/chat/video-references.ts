@@ -1,4 +1,4 @@
-import { imageAssetsFromMessages } from "@/lib/image-workspace";
+import { imageAssetFromFile, imageAssetsFromMessages } from "@/lib/image-workspace";
 import { parseMessageFiles } from "./composer-files";
 import type { VideoAspectRatio } from "./media-composer-config";
 
@@ -105,8 +105,9 @@ export function videoShapeOf(picture: Size | null, model: string, taken?: string
 }
 
 // Reuse the latest visible image-bearing turn (uploaded or generated), keeping
-// the complete ordered set. Capacity checks belong to the selected model.
-export function collectLatestVideoReferenceUrls(messages: readonly unknown[], resolveUrl: (file: unknown) => string): string[] {
+// the complete ordered set. Capacity checks belong to the selected model. Each
+// one is read where it is kept: the preview of a photo just sent is only of this page.
+export function collectLatestVideoReferenceUrls(messages: readonly unknown[]): string[] {
   for (const entry of [...messages].reverse()) {
     const message = entry as { deletedAt?: unknown; files?: unknown; content?: unknown };
     if (!message || message.deletedAt) continue;
@@ -115,7 +116,7 @@ export function collectLatestVideoReferenceUrls(messages: readonly unknown[], re
       const file = value as ImageFile & { deletedAt?: unknown };
       return file && !file.deletedAt && isImage(file);
     });
-    const urls = files.map(resolveUrl).map((url) => String(url || '').trim()).filter(Boolean);
+    const urls = files.map((file) => imageAssetFromFile(file).url.trim()).filter(Boolean);
     if (urls.length) return [...new Set(urls)];
     // A removed attachment may still leave its URL in legacy message text.
     // Do not resurrect hidden pixels through that fallback.

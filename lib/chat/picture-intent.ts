@@ -6,6 +6,7 @@ import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { linkedPictures, pictureDoubt, pictureRequest, PICTURE_IN_VIEW } from "../../backend/src/services/media/media-request"
 import { recalledPictures } from "../../backend/src/services/media/picture-recall"
+import { onlyAsksGif, videoInView } from "../../backend/src/services/media/gif-request"
 
 export interface PictureTurn {
   messages: any[]
@@ -66,6 +67,8 @@ export function codeWordsMeanPicture(text: string, { replied, files, messages, h
  */
 export async function readPictureTurn(text: string, turn: PictureTurn): Promise<PictureVerdict | null> {
   const { messages, repliedId, attachedIds, withFiles } = turn
+  // «pásalo a gif» after a video: that same one, which needs no picture.
+  if (!repliedId && !attachedIds.length && !withFiles && onlyAsksGif(text) && videoInView(messages)) return { kind: "move", pictureIds: [] }
   const shown = repliedId || attachedIds.length ? "picture" : inView(messages)
   const piece = shown === "picture" || withFiles ? null : shown
   const doubt = pictureDoubt(text, { inView: shown === "picture" ? "picture" : Boolean(piece) })

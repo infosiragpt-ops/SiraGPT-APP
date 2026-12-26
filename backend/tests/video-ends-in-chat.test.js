@@ -15,8 +15,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync, spawnSync } = require('node:child_process');
+const sharp = require('sharp');
 const { fal } = require('@fal-ai/client');
 
+const noFfmpeg = spawnSync('ffmpeg', ['-version']).status !== 0 && 'ffmpeg is not installed';
 const uploads = fs.mkdtempSync(path.join(os.tmpdir(), 'video-chat-'));
 require('../src/services/model-sync-service').ensureStaticCatalogModels = async () => [];
 const { generateHttpApp } = require('./helpers/generate-http-app');
@@ -45,7 +48,7 @@ before(async () => {
   h.prisma.user.update = async () => ({ id: 'owner', plan: 'ENTERPRISE', apiUsage: 0 });
   h.prisma.aiModel.findUnique = async () => ({ name: 'veo-fast', displayName: 'Veo Fast', isActive: true, type: 'VIDEO' });
   h.prisma.aiModel.findMany = async () => [];
-  h.app.get('/clip.mp4', (_req, res) => res.type('video/mp4').send(Buffer.alloc(2048, 7)));
+  h.app.get('/clip.mp4', (_req, res) => res.type('video/mp4').send(provider.clip));
   video = require('../src/routes/video');
   h.app.use('/api/video', video);
   const clip = { url: `${h.origin}/clip.mp4`, width: 1280, height: 720 };
@@ -73,8 +76,24 @@ after(async () => {
 beforeEach(() => {
   h.db.rows.length = 0;
   video.INTERNAL.activeOperations.clear();
-  provider = { paid: 0, followed: [], dropped: [], render: later(), silent: false };
+  provider = { paid: 0, followed: [], dropped: [], render: later(), silent: false, clip: Buffer.alloc(2048, 7) };
 });
+
+/** A real one second clip, taller than wide. */
+const realClip = () => {
+  const file = path.join(uploads, 'real.mp4');
+  if (!fs.existsSync(file)) {
+    execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=360x640:rate=24:duration=1', '-pix_fmt', 'yuv420p', file]);
+  }
+  return fs.readFileSync(file);
+};
+/** The picture that a line shows, read from its file. */
+const drawn = async ({ url }) => {
+  const file = path.join(__dirname, '../uploads/images', path.basename(url));
+  const { format, pages, width, pageHeight } = await sharp(file, { animated: true }).metadata();
+  fs.unlinkSync(file);
+  return { format, moves: pages > 6, width, height: pageHeight };
+};
 
 const post = async (url, body = {}) => {
   const res = await h.api(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -234,4 +253,63 @@ test('nobody reads or stops the render of another person', async () => {
   assert.equal((await post(`/api/ai/video-cancel/${operation}`)).status, 403);
   assert.deepEqual(provider.dropped, []);
   assert.equal((await status('veo3_unknown')).code, 404);
+});
+
+test('«anímala en un gif» ends as an animated GIF, which is a picture of the chat', { skip: noFfmpeg }, async () => {
+  provider.clip = realClip();
+  const operation = await ask({ prompt: 'anímala en un gif' });
+  provider.render.done();
+  const ended = await lineIs('completed');
+  assert.equal(ended.type, 'image');
+  assert.equal(ended.text, ended.url);
+  assert.deepEqual([ended.name, ended.mimeType, ended.width, ended.height, ended.operationId], ['animacion.gif', 'image/gif', 270, 480, operation]);
+  assert.deepEqual(await drawn(ended), { format: 'gif', moves: true, width: 270, height: 480 });
+  assert.equal(provider.paid, 1);
+  assert.equal((await status(operation)).result.picture.url, ended.url);
+  restart();
+  assert.equal((await status(operation)).url, ended.url);
+});
+
+test('«pásalo a gif» after a video makes it from that one, without paying another', { skip: noFfmpeg }, async () => {
+  provider.clip = realClip();
+  await ask();
+  provider.render.done();
+  const clip = await lineIs('completed');
+  await ask({ prompt: 'pásalo a gif porfa' });
+  const gif = await until(() => line().type === 'image' && line(), 'the GIF');
+  assert.deepEqual([gif.status, gif.originalPrompt, gif.filename], ['completed', 'pásalo a gif porfa', clip.filename]);
+  assert.equal((await drawn(gif)).moves, true);
+  assert.equal(provider.paid, 1);
+
+  // Something else about it is another video, and so is one of another thing.
+  for (const prompt of ['pásalo a gif pero más lento', 'hazme un gif de un perro']) {
+    provider.render = later();
+    provider.render.done();
+    await ask({ prompt });
+    const other = await until(() => line().originalPrompt === prompt && line().status === 'completed' && line(), prompt);
+    await drawn(other);
+  }
+  assert.equal(provider.paid, 3);
+});
+
+test('a GIF that cannot be made says so, or gives the video that was paid', async () => {
+  await ask({ prompt: 'un gato en un gif' }); // the clip of the provider is no video
+  provider.render.done();
+  const ended = await lineIs('completed');
+  assert.deepEqual([ended.type, ended.text], ['video', 'Video terminado: «un gato en un gif»']);
+  await ask({ prompt: 'dámelo en gif' });
+  assert.equal((await lineIs('failed')).error, 'No se pudo convertir el video en GIF. Inténtalo de nuevo.');
+  assert.equal(provider.paid, 1);
+});
+
+test('a restart while the GIF is made goes on from the same video', { skip: noFfmpeg }, async () => {
+  const operation = await ask({ prompt: 'anímala en gif' });
+  fs.mkdirSync(path.join(uploads, 'videos'), { recursive: true });
+  fs.writeFileSync(path.join(uploads, 'videos', line().filename), realClip());
+  restart();
+  await Promise.all([status(operation), status(operation)]);
+  const gif = await lineIs('completed');
+  assert.equal(gif.type, 'image');
+  assert.equal((await drawn(gif)).moves, true);
+  assert.equal(provider.followed.length, 0);
 });

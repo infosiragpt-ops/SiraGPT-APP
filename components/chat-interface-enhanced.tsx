@@ -267,6 +267,7 @@ import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
 import { pictureAct } from '@/backend/src/services/media/picture-which'
+import { onlyAsksGif, videoInView, wantsGif } from '@/backend/src/services/media/gif-request'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
 import { imageAssetsFromMessages, pictureEdit, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
 import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
@@ -748,9 +749,6 @@ const queuedReplyTarget = ({ replyTarget, files }: PersistedComposerQueueItem): 
   const file = replyTarget && files.find((row: any) => String(row.fileId || row.id) === replyTarget.fileId);
   return replyTarget && file ? { ...replyTarget, id: replyTarget.fileId, url: String(file.url || ''), name: String(file.name || '') } : null;
 };
-
-const collectLatestGeneratedImageUrls = (messages: any[] = []) =>
-  collectLatestVideoReferenceUrls(messages, (file: any) => resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL))
 
 type DetectedLink = {
   raw: string
@@ -12349,10 +12347,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const promptAspectRatio = extractRequestedVideoAspectRatio(prompt);
     const promptResolution = extractRequestedVideoResolution(prompt);
     const promptAudio = extractRequestedVideoAudio(prompt);
-    const sourceImageUrls = explicitSourceImageUrls?.length
-      ? explicitSourceImageUrls
-      : ((!files?.length && shouldUseLatestImageForVideo(prompt))
-        ? collectLatestGeneratedImageUrls(currentChat?.messages || [])
+    const sourceImageUrls = explicitSourceImageUrls
+      ?? ((!files?.length && shouldUseLatestImageForVideo(prompt))
+        ? collectLatestVideoReferenceUrls(currentChat?.messages || [])
         : []);
     const chosenModel = [...videoModels, ...(availableModels || [])].find((model: any) => model?.name === activeVideoModel);
     const falModel = chosenModel?.apiData?.fal;
@@ -12414,7 +12411,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       } else {
         await addVideoMessage(prompt, files, undefined, videoOptions as any)
       }
-      if (!videoController.signal.aborted) toast.success('Estoy creando el video: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.')
+      if (!videoController.signal.aborted) toast.success(onlyAsksGif(prompt) && videoInView(currentChat?.messages || [])
+        ? 'Estoy haciendo el GIF: aparecerá aquí en unos segundos.'
+        : `Estoy creando el ${wantsGif(prompt) ? 'GIF' : 'video'}: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.`)
       return true;
     } catch (error: any) {
       if (videoController.signal.aborted) {

@@ -192,7 +192,7 @@ function serviceHarness({ user = {}, usage = 1000, referenceError = null, histor
     resolveVideoReferenceImages: async () => { if (referenceError) throw referenceError; return []; },
     videoPromptDirector: { directVideoPrompt: () => null }, checkPaidTokenCap,
     prisma: { apiUsage: { aggregate: async () => ({ _sum: { tokens: usage } }), create: async () => { calls.usage++; } } },
-    generateOperationId: () => 'op', randomUUID: () => 'fixture-uuid', activeOperations: calls.operations,
+    generateOperationId: () => 'op', randomUUID: () => 'fixture-uuid', activeOperations: calls.operations, sameVideoAsGif: async () => null,
     generateVideoAsync: async (...args) => { calls.generated++; calls.requests.push(args); },
   }, { filename: videoFile });
   return {

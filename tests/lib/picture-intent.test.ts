@@ -33,6 +33,17 @@ describe("what a message wants with a picture", () => {
     expect(await read("hazlo por mi", { attachedIds: ["foto-1"], says: about })).toEqual({ verdict: about, asked: true })
   })
 
+  it("a video that is there becomes a GIF without asking anyone", async () => {
+    const clip = { id: "v1", role: "ASSISTANT", content: "Video terminado: «un perro»", files: [{ type: "video", operationId: "op-1", status: "completed", filename: "perro.mp4" }] }
+    const move = { verdict: { kind: "move", pictureIds: [] }, asked: false }
+    expect(await read("pásalo a gif", { messages: [said("un video de un perro"), clip] })).toEqual(move)
+    expect(await read("y ahora dámelo en gif porfa", { messages: [drawn, said("anímala"), clip, said("gracias"), said("De nada", "ASSISTANT")] })).toEqual(move)
+    // Of another thing, of the picture that came after it, or of what was sent, it is read as always.
+    const asked: PictureVerdict = { kind: "move", pictureId: "gato-1" }
+    expect(await read("conviértela en gif", { messages: [clip, drawn], says: asked })).toEqual({ verdict: asked, asked: true })
+    expect((await read("pásalo a gif", { messages: [clip], attachedIds: ["foto-1"], says: { kind: "move", pictureId: "foto-1" } })).verdict).toMatchObject({ pictureId: "foto-1" })
+  })
+
   it("a change always carries the picture it changes", async () => {
     const edit: PictureVerdict = { kind: "edit", pictureId: null }
     expect((await read("ahora en azul", { messages: [drawn], says: edit })).verdict).toEqual({ kind: "edit", pictureId: "gato-1" })

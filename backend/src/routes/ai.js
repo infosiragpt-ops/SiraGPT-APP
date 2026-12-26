@@ -97,6 +97,7 @@ const { startDirectTask, recordGeneratedTurn, nameChat } = require('../services/
 const { pictureCard, pictureFrame, picturesAgain } = require('../services/media/picture-card');
 const pictureSet = require('../services/media/picture-set');
 const pictureSheet = require('../services/media/picture-sheet');
+const { publicUploadUrl, saveMadeFile } = require('../services/media/made-file');
 const { chatTitleAfter } = require('../services/chat-title');
 const contextWindow = require("../services/context-window");
 const conversationCompactor = require('../services/conversation-compactor');
@@ -11786,18 +11787,6 @@ function promptWithImageAspectRatio(prompt, aspectRatio, quality = '2K', format 
   return `${prompt}\n\nImage framing requirement: ${descriptor}. Quality target: ${quality}, crisp professional detail. Keep the main subject safely inside the frame.${format?.note ? ` ${format.note}` : ''}`;
 }
 
-function publicUploadUrl(pathname) {
-  const relative = String(pathname || '').startsWith('/')
-    ? String(pathname || '')
-    : `/${String(pathname || '')}`;
-  const publicBase = String(
-    process.env.PUBLIC_MEDIA_BASE_URL ||
-    process.env.NEXT_PUBLIC_IMAGE_URL ||
-    '',
-  ).trim().replace(/\/+$/, '');
-  return publicBase ? `${publicBase}${relative}` : relative;
-}
-
 // Above it, a provider answered something that is not a picture for a chat.
 const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
 
@@ -11809,19 +11798,6 @@ const LARGEST_PICTURE_BASE64 = 48 * 1024 * 1024;
  *   `format`: its exact size (picture-format.js); `types`: the types of file asked for. The chat
  *   shows the first one that browsers draw; the others, such as a PDF, come beside it as documents.
  */
-/** A file made here, of the person. `called` is what it says in their library. */
-async function saveMadeFile({ type, mimeType, buffer, width, height }, { userId, name, called }) {
-  const uploadsDir = path.join(__dirname, '../../uploads/images');
-  await fs.mkdir(uploadsDir, { recursive: true });
-  const filename = `generated-${Date.now()}-${Math.random().toString(36).slice(2, 11)}.${type}`;
-  const filepath = path.join(uploadsDir, filename);
-  await fs.writeFile(filepath, buffer);
-  const { id: fileId } = await prisma.file.create({
-    data: { userId, filename, path: filepath, mimeType, size: buffer.length, originalName: called.substring(0, 100) },
-  });
-  return { url: publicUploadUrl(`/uploads/images/${filename}`), fileId, name, mimeType, size: buffer.length, width, height };
-}
-
 /** `title`: what the picture is called in its set («Aries»). */
 async function saveBase64Image(base64Data, userId, prompt, aspectRatio = '1:1', { preservePixels = false, format = null, types = [], index = 0, title = '' } = {}) {
   if (!base64Data) {
@@ -13465,7 +13441,9 @@ router.post(
 
         // ✅ Track usage (single source of truth: plan-quota.js)
         const tokens = 1000; // Fixed token count for video generation
-        const updatedUser = await recordApiUsage({ prisma, userId, model: videoResponse.data.model || requestedVideoModel, tokens });
+        const updatedUser = videoResponse.data.free
+          ? req.user
+          : await recordApiUsage({ prisma, userId, model: videoResponse.data.model || requestedVideoModel, tokens });
 
         console.log('📊 Usage tracked for video generation');
 

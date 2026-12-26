@@ -26,8 +26,14 @@ test('video follow-up reuses the latest uploaded image turn and keeps all refere
     { role: 'USER', files },
     { role: 'ASSISTANT', content: 'He revisado tus imágenes.' },
     { role: 'ASSISTANT', deletedAt: 'today', files: [{ type: 'image/png', url: '/uploads/u/deleted.png' }] },
-  ], (file) => (file as { url: string }).url);
-  assert.deepEqual(urls, files.map((file) => file.url));
+  ]);
+  assert.deepEqual(urls.map((url) => new URL(url, base.backendBaseUrl).pathname), files.map((file) => file.url));
+});
+test('a photo sent a moment ago is read where it is kept, not from its preview in the page', async () => {
+  const photo = { id: 'photo', type: 'image/png', preview: 'blob:https://app.example.com/preview', url: '/uploads/u/foto.png' };
+  const urls = collectLatestVideoReferenceUrls([{ role: 'USER', content: 'anímala', files: [photo] }, { role: 'ASSISTANT', files: [{ type: 'video', operationId: 'op' }] }]);
+  const sent = await resolveVideoReferenceUrls({ ...base, sourceImageUrls: urls });
+  assert.deepEqual(sent.map((url) => new URL(url).pathname), ['/uploads/u/foto.png']);
 });
 
 test('asynchronous first-reference lookup keeps the requested image order', async () => {
@@ -40,7 +46,7 @@ test('asynchronous first-reference lookup keeps the requested image order', asyn
 test('removed image cannot be resurrected from the legacy text URL', () => {
   const urls = collectLatestVideoReferenceUrls([{ role: 'ASSISTANT', content: 'https://example.com/hidden.png', files: [
     { type: 'image/png', url: 'https://example.com/hidden.png', deletedAt: 'today' },
-  ] }], (file) => (file as { url: string }).url);
+  ] }]);
   assert.deepEqual(urls, []);
 });
 test('a picture that moves keeps its shape, among the ones its model takes', () => {

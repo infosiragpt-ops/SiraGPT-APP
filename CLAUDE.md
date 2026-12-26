@@ -3010,7 +3010,10 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   - **«anímala»**: un video desde esa imagen, con su forma, y su tarjeta en el chat desde el envío. Si no puede empezar,
     el mensaje y su foto vuelven al compositor. La herramienta de video queda como estaba: lo que se pide después se lee
     otra vez. «Detener» antes de que el servidor responda no corta la petición: espera su respuesta aparte y cancela allí
-    el video que empezó (`addVideoMessage`, `onSent`). Un GIF animado aún sale como video MP4.
+    el video que empezó (`addVideoMessage`, `onSent`).
+  - **GIF** (`media/gif-request.js` pura, `media/video-gif.js`): «conviértela en gif» termina como un GIF animado de verdad, una
+    imagen más del chat; si no se puede hacer, queda el video pagado. «pásalo a gif» tras un video sale de ese mismo, sin
+    render ni costo. Hasta 15 s y 480 px por lado.
 - **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
   conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
   proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.

@@ -447,7 +447,7 @@ async function openSet(page: Page) {
     // Each one that changes is seen under its new version (media/picture-card.js).
     const changed = (request.eachFileIds ?? []).map((id: string) => ({ aspectRatio: "4:5", sourceUrl: `/uploads/images/${id}.png` }))
     const metadata = { source: "agent-task", kind: "image", taskId: drawing.id, picture: {
-      aspectRatio: "1:1", imageCount: changed.length || 1, ...(changed.length ? { ...changed[0], formats: changed } : {}),
+      aspectRatio: "1:1", imageCount: changed.length || Number(/^dame (\d+)/.exec(request.prompt)?.[1] ?? 1), ...(changed.length ? { ...changed[0], formats: changed } : {}),
       ...(request.operation === "again" ? { url: `/uploads/images/${request.fileId}.png` } : {}), request,
     } }
     messages.push({ id: `q-${drawing.id}`, role: "USER", chatId: CHAT, content: request.prompt, files: "[]", timestamp: stamp }, { id: `a-${drawing.id}`, role: "ASSISTANT", chatId: CHAT, files: "[]", timestamp: stamp, metadata })
@@ -533,6 +533,10 @@ test("a set on the phone: two in a row, and what was foreseen is asked of all of
   const { asked, file, send, finish, errors } = await openSet(page)
   const logos = ["Moderno", "Clásico", "Minimalista"].map((name, index) => file(`logo-${index + 1}`, name, { width: 1024, height: 1024, aspectRatio: "1:1" }))
   await send("dame 3 logos para mi cafetería", { kind: "draw" })
+  // Before and after the server answers.
+  await expect(page.getByTestId("image-generation-frame")).toHaveCount(3)
+  await expect.poll(() => asked.length).toBe(1)
+  await page.waitForTimeout(500)
   await expect(page.getByTestId("image-generation-frame")).toHaveCount(3)
   finish(logos.map((logo, index) => ({ ...logo, ...(index ? {} : { next: ["Júntalas en una sola imagen", "Ponlas todas en un PDF"] }) })))
   const shown = page.locator("figure img")
@@ -550,7 +554,7 @@ test("a set on the phone: two in a row, and what was foreseen is asked of all of
 
 const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 for (const [ends, how] of Object.entries({
-  starts: "its video is there from Send",
+  starts: "its video is there from Send, and then becomes a GIF",
   fails: "it cannot start, and nothing is lost",
   stopped: "Stop before the server answers stops it there too",
 })) {
@@ -568,7 +572,11 @@ for (const [ends, how] of Object.entries({
     await page.route("**/api/ai/models?type=VIDEO", route => route.fulfill({ json: { models: [{ id: "v1", name: "bytedance/seedance-2.0", displayName: "Seedance 2.0", provider: "Fal", type: "VIDEO", isActive: true }] } }))
     await page.route("**/api/chats", route => route.request().method() === "POST" ? route.fulfill({ json: { chat } }) : route.fallback())
     await page.route("**/api/chats/photo-chat", route => route.request().method() === "GET" ? route.fulfill({ json: { chat: { ...chat, messages: saved } } }) : route.fallback())
-    await page.route("**/api/ai/video-status/**", route => route.fulfill({ json: { operationId: "op", status: "processing" } }))
+    const states: Record<string, any> = { op: { status: "processing" }, gif: { status: "processing" } }
+    await page.route("**/api/ai/video-status/**", route => {
+      const operationId = new URL(route.request().url()).pathname.split("/").pop()!
+      return route.fulfill({ json: { operationId, ...states[operationId] } })
+    })
     await page.route("**/api/ai/video-cancel/**", route => {
       stopped.push(new URL(route.request().url()).pathname.split("/").pop()!)
       saved[1] = { ...saved[1], content: "Video detenido: «anímala»", files: saved[1].files.replace('"processing"', '"cancelled"') }
@@ -578,11 +586,12 @@ for (const [ends, how] of Object.entries({
       await answered
       if (ends === "fails") return route.fulfill({ status: 422, json: { error: "El modelo de video no tomó la foto." } })
       const { prompt, files, aspect_ratio } = route.request().postDataJSON()
-      expect({ prompt, files, aspect_ratio }).toEqual({ prompt: "anímala", files: ["photo"], aspect_ratio: "9:16" })
+      const [operationId, sent] = prompt === "pásalo a gif" ? ["gif", []] : ["op", [photo]]
+      if (operationId === "op") expect({ prompt, files, aspect_ratio }).toEqual({ prompt: "anímala", files: ["photo"], aspect_ratio: "9:16" })
       const timestamp = new Date().toISOString()
-      saved.push({ id: "q", role: "USER", chatId: chat.id, content: prompt, timestamp, files: JSON.stringify([photo]) },
-        { id: "a", role: "ASSISTANT", chatId: chat.id, content: `Creando video: «${prompt}»`, timestamp, files: JSON.stringify([{ type: "video", operationId: "op", status: "processing", filename: "v.mp4", prompt, aspect_ratio }]) })
-      return route.fulfill({ json: { success: true, operationId: "op", filename: "v.mp4", status: "processing" } })
+      saved.push({ id: `q-${operationId}`, role: "USER", chatId: chat.id, content: prompt, timestamp, ...(sent.length ? { files: JSON.stringify(sent) } : {}) },
+        { id: `a-${operationId}`, role: "ASSISTANT", chatId: chat.id, content: `Creando video: «${prompt}»`, timestamp, files: JSON.stringify([{ type: "video", operationId, status: "processing", filename: "v.mp4", prompt, aspect_ratio }]) })
+      return route.fulfill({ json: { success: true, operationId, filename: "v.mp4", status: "processing" } })
     })
     await page.goto("/agentes")
     await page.getByRole("button", { name: "Adjuntar archivos y herramientas" }).click()
@@ -618,6 +627,27 @@ for (const [ends, how] of Object.entries({
       await expect(page.getByText(/Estoy creando el video/)).toBeVisible()
       await expect(video).toHaveCount(1)
       await expect(question).toHaveCount(1)
+
+      const ends = (row: number, state: any, files: any) => {
+        saved[row] = { ...saved[row], content: files.url || "Video terminado: «anímala»", files: JSON.stringify([{ ...JSON.parse(saved[row].files)[0], status: "completed", ...files }]) }
+        states[state] = { status: "completed", filename: "v.mp4", result: files.url ? { picture: files } : {} }
+      }
+      // The page asks how it goes every five seconds.
+      const soon = { timeout: 20_000 }
+      ends(1, "op", {})
+      await expect(page.locator("video")).toHaveCount(1, soon)
+      await expect(video).toHaveCount(0)
+      // The model is not asked: the words say it all.
+      await page.route("**/api/ai/intent/picture", route => route.abort())
+      await composer.locator("textarea").fill("pásalo a gif")
+      await composer.locator("textarea").press("Enter")
+      await expect(page.getByText("Estoy haciendo el GIF: aparecerá aquí en unos segundos.")).toBeVisible()
+      ends(3, "gif", { type: "image", url: "/uploads/images/generated-1.gif", fileId: "gif-1", name: "animacion.gif", mimeType: "image/gif", width: 270, height: 480, aspectRatio: "9:16", formatLabel: "GIF · 270×480" })
+      const gif = page.locator('.chat-assistant-message img[src$="/uploads/images/generated-1.gif"]')
+      await expect(gif).toBeVisible(soon)
+      await expect(page.getByText("GIF · 270×480")).toBeVisible()
+      await expect(page.locator("video")).toHaveCount(1)
+      await expect(page.locator(".msg--user").filter({ hasText: "pásalo a gif" })).toHaveCount(1)
     } else {
       await expect(page.getByText("El modelo de video no tomó la foto.")).toBeVisible()
       await expect(composer.locator("textarea")).toHaveValue("anímala")

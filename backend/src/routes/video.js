@@ -629,6 +629,8 @@ const {
   STOPPED,
   LOST,
 } = require('../services/media/video-operations');
+const { wantsGif, onlyAsksGif, videoInView } = require('../services/media/gif-request');
+const { gifPicture } = require('../services/media/video-gif');
 const router = express.Router();
 const prisma = require('../config/database');
 
@@ -712,6 +714,9 @@ router.post('/generate', [
     if (!errors.isEmpty()) {
       return res.status(400).json({ errors: errors.array() });
     }
+
+    const same = await sameVideoAsGif(req);
+    if (same) return res.json(same);
 
     const { apiKey: falApiKey, source: falKeySource } = await resolveFalApiKey({ prisma });
     if (!falApiKey) {
@@ -1043,6 +1048,45 @@ async function endVideo(operation, end) {
   await keepLine(operation);
 }
 
+/** Its end, as it was asked for: «conviértela en gif» gives a GIF, and the video itself when one cannot be made. */
+async function completeVideo(operation, bytes, result) {
+  let picture = null;
+  if (wantsGif(operation.originalPrompt)) {
+    picture = await gifPicture(bytes, { userId: operation.userId, prompt: operation.originalPrompt }).catch((error) => {
+      console.error(`[video] gif_failed operation=${operation.operationId}: ${error?.message || error}`);
+      return null;
+    });
+  }
+  await endVideo(operation, operation.sameVideo && !picture
+    ? { status: 'failed', error: 'No se pudo convertir el video en GIF. Inténtalo de nuevo.', errorDetails: { code: 'gif_failed' } }
+    : { status: 'completed', result: { ...result, ...(picture ? { picture } : {}) } });
+}
+
+/** «pásalo a gif» after a video: that same video, so nothing is rendered nor paid. Null for any other request. */
+async function sameVideoAsGif(req) {
+  const { prompt, chatId } = req.body;
+  if (!chatId || !onlyAsksGif(prompt)) return null;
+  const rows = await prisma.message.findMany({
+    where: { chatId, deletedAt: null, chat: { userId: req.user.id } },
+    orderBy: { timestamp: 'desc' },
+    take: 12,
+    select: { role: true, content: true, files: true },
+  });
+  const shown = videoInView(rows.reverse());
+  if (!shown || !(await videoExists(shown.filename))) return null;
+  const operation = {
+    operationId: generateOperationId(), filename: shown.filename, prompt, originalPrompt: prompt, sameVideo: true,
+    userId: req.user.id, chatId, status: 'processing', createdAt: now(), updatedAt: now(),
+  };
+  activeOperations.set(operation.operationId, operation);
+  void readVideo(shown.filename).catch(() => null).then((bytes) => completeVideo(operation, bytes, {}));
+  return {
+    success: true, free: true, operationId: operation.operationId, filename: shown.filename, status: 'processing', prompt,
+    model: shown.model, modelDisplayName: shown.modelDisplayName, usingPairedEndpoint: shown.usingPairedEndpoint,
+    checkUrl: `/video/status/${operation.operationId}`,
+  };
+}
+
 /** Asks the provider to drop a render nobody wants. One that already started may still finish there. */
 function dropRender(request) {
   if (request) fal.queue.cancel(request.endpoint, { requestId: request.id }).catch(() => {});
@@ -1133,6 +1177,16 @@ async function videoExists(rawFilename) {
   if (!objectStorage.enabled()) return false;
   const meta = await objectStorage.stat(objectStorage.refFromKey(objectStorage.videoKey(resolved.filename)));
   return meta?.size != null;
+}
+
+/** The bytes of a video that is kept here or in R2. */
+async function readVideo(rawFilename) {
+  const { filename, filePath } = resolveVideoFile(rawFilename);
+  if (fs.existsSync(filePath)) return fs.promises.readFile(filePath);
+  const { stream } = await objectStorage.readStream(objectStorage.refFromKey(objectStorage.videoKey(filename)));
+  const parts = [];
+  for await (const part of stream) parts.push(part);
+  return Buffer.concat(parts);
 }
 
 function finishedVideo(filename, clip, bytes, facts = {}) {
@@ -1328,29 +1382,26 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
         return;
       }
       await storeVideo(filename, videoBytes);
-      await endVideo(operation, {
-        status: 'completed',
-        result: finishedVideo(filename, clip, videoBytes, {
-          duration: achievedDurationLabel,
-          ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
-          resolution,
-          aspect_ratio: aspectRatio,
-          audio: Boolean(audio),
-          sourceImageUrl: sourceImageUrls[0] || null,
-          sourceImageUrls,
-          processedImageUrl,
-          processedImageUrls,
-          imageCount: sourceImageUrls.length,
-          generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
-          requestedModel: model,
-          model: endpoint,
-          prompt,
-          originalPrompt: directionMeta.originalPrompt,
-          enhanced_prompt: prompt,
-          continuityMode: directionMeta.continuityMode || operation.continuityMode || 'none',
-          settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operation.settingsLocked || []),
-        }),
-      });
+      await completeVideo(operation, videoBytes, finishedVideo(filename, clip, videoBytes, {
+        duration: achievedDurationLabel,
+        ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
+        resolution,
+        aspect_ratio: aspectRatio,
+        audio: Boolean(audio),
+        sourceImageUrl: sourceImageUrls[0] || null,
+        sourceImageUrls,
+        processedImageUrl,
+        processedImageUrls,
+        imageCount: sourceImageUrls.length,
+        generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
+        requestedModel: model,
+        model: endpoint,
+        prompt,
+        originalPrompt: directionMeta.originalPrompt,
+        enhanced_prompt: prompt,
+        continuityMode: directionMeta.continuityMode || operation.continuityMode || 'none',
+        settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operation.settingsLocked || []),
+      }));
 
       console.log(`🎉 Video generation completed successfully for ${operationId}`);
       break; // Success, exit retry loop
@@ -1414,7 +1465,7 @@ async function resumeVideo(operation, attempt = 1) {
     }));
     if (isFinal(operation)) return;
     await storeVideo(filename, clip.bytes);
-    await endVideo(operation, { status: 'completed', result: finishedVideo(filename, clip, clip.bytes) });
+    await completeVideo(operation, clip.bytes, finishedVideo(filename, clip, clip.bytes));
   } catch (error) {
     if (isFinal(operation)) return;
     const failure = classifyFalVideoError(error, { endpoint });
@@ -1439,8 +1490,16 @@ async function findOperation({ operationId, userId, chatId }) {
   const saved = await restoreVideoOperation({ prisma, userId, chatId, operationId });
   if (!saved || isFinal(saved)) return saved || known;
   if (await videoExists(saved.filename)) {
-    await endVideo(saved, { status: 'completed' });
-    return saved;
+    if (saved.copied || !wantsGif(saved.originalPrompt)) {
+      await endVideo(saved, { status: 'completed' });
+      return saved;
+    }
+    // The server stopped while it made the GIF. Another page may have asked meanwhile.
+    if (!activeOperations.has(operationId)) {
+      activeOperations.set(operationId, saved);
+      await completeVideo(saved, await readVideo(saved.filename));
+    }
+    return activeOperations.get(operationId);
   }
   // Another page may have asked meanwhile, and a copied chat shows the render of another one.
   const again = activeOperations.get(operationId);
