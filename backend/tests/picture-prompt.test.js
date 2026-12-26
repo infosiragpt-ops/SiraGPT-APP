@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { ART_DIRECTION, writePicturePrompts, flawInPicture } = require('../src/services/media/picture-prompt');
+const { ART_DIRECTION, writePicturePrompts } = require('../src/services/media/picture-prompt');
 
 const words = (start, count = 60) => `${start} ${Array.from({ length: count }, (_, index) => `detail${index}`).join(' ')}.`;
 const BURGER = words('Photorealistic close-up of a burger for a menu,');
@@ -57,12 +57,4 @@ test('without an answer that can be painted, the rules write it', async () => {
   for (const reply of [null, '', 'NO', 'Claro, aquí tienes el prompt.', '<think>the person wants a burger that looks fresh']) {
     assert.deepEqual(await writePicturePrompts({ ask: async () => reply, request: 'una hamburguesa' }), { prompts: [], canvas: null }, String(reply));
   }
-});
-
-test('the picture is looked at before it is delivered', async () => {
-  const result = await sharp({ create: { width: 1600, height: 900, channels: 3, background: '#335577' } }).png().toBuffer();
-  const model = says('NO: the word «Cafetería» is misspelled as «Cafetría».');
-  assert.equal(await flawInPicture({ ask: model.ask, request: 'un afiche que diga Cafetería', result }), 'the word «Cafetería» is misspelled as «Cafetría».');
-  assert.deepEqual(model.questions[0].user.map(({ type }) => type), ['text', 'image_url']);
-  for (const reply of ['YES', 'NO', null, 'Not bad at all.']) assert.equal(await flawInPicture({ ask: async () => reply, request: 'x', result }), null, String(reply));
 });

@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { writePictureInstruction, missingFromPicture, takeCanvas } = require('../src/services/media/picture-instruction');
+const { writePictureInstruction, takeCanvas } = require('../src/services/media/picture-instruction');
 
 const picture = (width = 2000, height = 1000, color = '#111111') =>
   sharp({ create: { width, height, channels: 3, background: color } }).png().toBuffer();
@@ -90,22 +90,4 @@ test('without an answer that can be drawn, nobody words it', async () => {
     assert.equal((await writePictureInstruction({ ask: async () => reply, request: 'en 3d', pictures })).instruction, null, String(reply));
   }
   assert.equal((await writePictureInstruction({ ask: async () => `<think>a render</think>\n${RENDER}`, request: 'en 3d', pictures })).instruction, RENDER);
-});
-
-test('the result is compared with the original', async () => {
-  const [original, result] = [await picture(), await picture(500, 500, '#eeeeee')];
-  const compare = (reply) => {
-    const model = says(reply);
-    return missingFromPicture({ ask: model.ask, request: 'en 3d', original, result }).then((missing) => ({ missing, question: model.questions[0] }));
-  };
-  const { missing, question } = await compare('NO: the sneakers still look like the same photograph.');
-  assert.equal(missing, 'the sneakers still look like the same photograph.');
-  assert.deepEqual(await Promise.all(parts(question).images.map(sizeOf)), [
-    { width: 1024, height: 512, format: 'jpeg' },
-    { width: 500, height: 500, format: 'jpeg' },
-  ]);
-  // Only a plain «no, this is missing» asks for another picture.
-  for (const reply of ['YES', 'Yes, the render is there.', 'NO', null, 'Not sure', 'Nothing is missing: it is a render.']) {
-    assert.equal((await compare(reply)).missing, null, String(reply));
-  }
 });

@@ -916,6 +916,19 @@ test('a change that is not in the picture is drawn once more, saying what is mis
   assert.deepEqual([other.calls.edit.length, other.calls.saves.length], [2, 1]);
 });
 
+test('a picture arrives with what will be asked of it next', async () => {
+  const { reader, asked } = sees('YES\n- «quítale la sombra»\n- hazlas para historia de Instagram');
+  const seen = await (await harness({ reader })).request({ operation: 'edit', prompt: 'en 3d', ...chatModel });
+  assert.deepEqual(seen.body.files[0].next, ['Quítale la sombra', 'Hazlas para historia de Instagram']);
+  assert.equal(asked.checks.length, 1, 'in the same reply');
+
+  // Nobody looked at it: what is usually asked of its kind. Several at once get none.
+  const unseen = await (await harness()).request({ operation: 'generate', prompt: 'crea un logo para mi cafetería' });
+  assert.deepEqual(unseen.body.files[0].next, ['Dámelo sin fondo', 'Muéstralo en una tarjeta de presentación', 'Prueba con otros colores']);
+  const several = await (await harness()).request({ prompt: 'dámela en historia, post y portada de Facebook' });
+  assert.deepEqual(several.body.files.map(({ next }) => next), [undefined, undefined, undefined]);
+});
+
 test('the marked zone reaches the model that writes and closes the instruction', async () => {
   const { reader, asked } = sees();
   const { request, calls } = await harness({ reader });

@@ -6,7 +6,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { PictureFormat } from "@/lib/chat/cloud-picture";
 
 const DESKTOP_IMAGE_MAX_HEIGHT = 400;
-const MOBILE_IMAGE_MAX_HEIGHT = 250;
+// On a phone a picture is as big as it can be with its actions still in sight.
+const PHONE_IMAGE_MAX_HEIGHT = "min(27.5rem, 58svh)";
+/** Wider than this, a picture of a set takes the whole row; the others go two in each. */
+const WIDE = 1.3;
 
 /** Goes with `imageFrame`: a picture takes the place that its loading card had. */
 export const IMAGE_FRAME_WIDTH = "w-[min(100%,var(--image-loader-width-mobile))] sm:w-[min(100%,var(--image-loader-width))]";
@@ -14,11 +17,14 @@ export const IMAGE_FRAME_WIDTH = "w-[min(100%,var(--image-loader-width-mobile))]
 /** «Miniatura de YouTube · 1280 × 720», under the card and later under the picture. */
 export const IMAGE_CAPTION_CLASS = "mt-1.5 truncate px-0.5 text-xs text-muted-foreground first-letter:uppercase";
 
-export function imageFrame({ width, height }: { width: number; height: number }, widest = Infinity) {
-    const wide = (tallest: number) => `${Math.round(Math.min(widest, tallest * width / height))}px`;
+export function imageFrame({ width, height }: { width: number; height: number }, { widest = Infinity, several = false } = {}) {
+    const ratio = width / height;
+    const alone = `${Math.round(Math.min(widest, DESKTOP_IMAGE_MAX_HEIGHT * ratio))}px`;
+    const onPhone = `calc(${PHONE_IMAGE_MAX_HEIGHT} * ${Number(ratio.toFixed(4))})`;
+    const half = several && ratio < WIDE ? "calc(50% - 0.375rem)" : "";
     return {
-        "--image-loader-width": wide(DESKTOP_IMAGE_MAX_HEIGHT),
-        "--image-loader-width-mobile": wide(MOBILE_IMAGE_MAX_HEIGHT),
+        "--image-loader-width": half ? `min(${alone}, ${half})` : alone,
+        "--image-loader-width-mobile": half || (widest < Infinity ? `min(${widest}px, ${onPhone})` : onPhone),
     } as React.CSSProperties;
 }
 
@@ -45,7 +51,7 @@ export default function ImageGenerationEffect({ aspectRatio = "1:1", label, coun
             {frames.map((frame, index) => {
                 const shape = shapeOf(frame.aspectRatio);
                 return (
-                    <figure key={index} className={IMAGE_FRAME_WIDTH} style={imageFrame(shape)}>
+                    <figure key={index} className={IMAGE_FRAME_WIDTH} style={imageFrame(shape, { several: frames.length > 1 })}>
                         <div
                             data-testid="image-generation-frame"
                             className="relative isolate overflow-hidden rounded-xl bg-muted ring-1 ring-inset ring-foreground/10"

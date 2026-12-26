@@ -267,7 +267,7 @@ import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, readPictureTurn } from '@/lib/chat/picture-intent'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
-import { imageAssetsFromMessages, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, pictureEdit, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
 import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { ErrorBoundary } from "./error-boundary"
@@ -4517,6 +4517,7 @@ type ChatMessageListProps = {
   focusImageMessage?: { id: string; request: number } | null
   onImageMessageFocused?: () => void
   onCreateDocument: (answer: AnswerSource) => void
+  onPictureRequest: (request: string, picture: WorkspaceImage) => void
   onOpenSources: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void
 }
 
@@ -4546,6 +4547,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
   onImageMessageFocused,
   onOpenSources,
   onCreateDocument,
+  onPictureRequest,
 }: ChatMessageListProps) {
   const cloudProgress = useMediaDeliveryProgress({ chatId, ownerId: user?.id ?? null, messages: rawMessages })
   const { stableMessages, streamingMessage } = React.useMemo(() => {
@@ -4583,6 +4585,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
     [stableMessages, streamingMessage, pendingMessages],
   )
   const liveMessageId = streamingMessage?.id ?? null
+  const lastMessageId = renderItems[renderItems.length - 1]?.id
   const readingPrompts = React.useMemo(() => readingPromptLinks(stableMessages, chatId), [stableMessages, chatId])
   const reviewTargets = React.useMemo(() => documentPromptLinks(stableMessages, chatId), [stableMessages, chatId])
   const [review, setReview] = React.useState<{ chatId: string; id: string } | null>(null)
@@ -4654,6 +4657,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
             onImagePreview={onImagePreview}
             onOpenSources={live ? undefined : onOpenSources}
             onCreateDocument={live || message.queued ? undefined : onCreateDocument}
+            onPictureRequest={!live && message.id === lastMessageId ? onPictureRequest : undefined}
           />}
         </ErrorBoundary>
       </div>
@@ -12237,6 +12241,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   };
   const drawEditRef = React.useRef(drawEdit);
   drawEditRef.current = drawEdit;
+  // One of the requests foreseen for a picture: what is being written stays.
+  const askNextPicture = React.useCallback((request: string, picture: WorkspaceImage) => {
+    const wait = drawEditRef.current(pictureEdit(picture, { operation: 'edit', prompt: request }));
+    if (wait) toast.info(wait);
+  }, []);
   // One sent from the library starts here, once its chat shows its messages and is free.
   const libraryEditRef = React.useRef<PictureEdit | null>(null);
   React.useEffect(() => {
@@ -14594,6 +14603,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
                     onImageMessageFocused={stopFollowing}
                     onOpenSources={handleOpenSources}
                     onCreateDocument={openAnswerDocument}
+                    onPictureRequest={askNextPicture}
                   />
 
                   {/* Input & Actions */}

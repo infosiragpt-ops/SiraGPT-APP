@@ -69,10 +69,9 @@ describe("message render stability · source contracts", () => {
   it("reveals image/chart/user actions on keyboard focus and on touch, scoped to their own group", () => {
     assert.match(message, /relative inline-block w-full group\/chart/)
     assert.match(message, /\[@media\(hover:hover\)\]:group-hover\/chart:opacity-100 focus-within:opacity-100/)
-    assert.match(message, /relative group\/img/)
-    assert.match(message, /\[@media\(hover:hover\)\]:group-hover\/img:opacity-100 focus-visible:opacity-100/)
-    assert.match(message, /aria-label="Descargar imagen"/)
-    assert.doesNotMatch(message, /title="Download image"/)
+    // Nothing covers a created picture but its menu: it is downloaded from the row of actions.
+    assert.match(message, /onDownload=\{message\.role === "ASSISTANT" && viewerImages\.length > 0 \? downloadPictures : undefined\}/)
+    assert.doesNotMatch(message, /aria-label="Descargar imagen"/)
     assert.match(message, /\[@media\(hover:hover\)\]:group-hover\/image:opacity-100 focus-within:opacity-100/)
     assert.match(message, /cursor-crosshair touch-none/)
     assert.match(message, /\[@media\(hover:hover\)\]:opacity-0 \[@media\(hover:hover\)\]:group-hover:opacity-100 focus-within:opacity-100/)

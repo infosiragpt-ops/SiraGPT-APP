@@ -12237,8 +12237,9 @@ router.post(
       // People ask in a few words. The model they chose words the picture as a
       // studio would, or the change, looking at what is changed; one that sees
       // looks at the result before they do. The rules word it without that model.
-      const { writePictureInstruction, missingFromPicture } = require('../services/media/picture-instruction');
-      const { writePicturePrompts, flawInPicture } = require('../services/media/picture-prompt');
+      const { writePictureInstruction } = require('../services/media/picture-instruction');
+      const { writePicturePrompts } = require('../services/media/picture-prompt');
+      const { reviewPicture, usuallyNext } = require('../services/media/picture-review');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
@@ -12296,17 +12297,19 @@ router.post(
       };
 
       // What is wrong in a picture is drawn once more, when there is time for it.
-      const drawChecked = async ({ draw, instruction, check }) => {
+      // Whoever looks at it also foresees what they will ask of it next.
+      const drawChecked = async ({ draw, instruction, original = null, looks }) => {
         const startedAt = Date.now();
         const result = await draw(instruction, imageProviderAttemptTimeoutMs(quality));
-        if (!check || result.images.length !== 1) return result;
+        if (!looks || result.images.length !== 1) return result;
         const took = Date.now() - startedAt;
-        const wrong = await check(Buffer.from(result.images[0].b64, 'base64')).catch(() => null);
+        const { wrong, next } = await reviewPicture({ ask, request: prompt, original, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
         const left = __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
-        if (!wrong || left <= took) return result;
+        if (!wrong || left <= took) return { ...result, next };
         console.log('[images] the picture is not what was asked for; drawing it once more');
-        return await draw(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, Math.min(imageProviderAttemptTimeoutMs(quality), left))
-          .catch(() => null) || result;
+        const again = await draw(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, Math.min(imageProviderAttemptTimeoutMs(quality), left))
+          .catch(() => null);
+        return { ...(again || result), next };
       };
       const failed = (result, fallback) => {
         const err = new Error(result.error || fallback.message);
@@ -12316,8 +12319,8 @@ router.post(
       };
 
       let ragMeta = null;
-      const picturesOf = (canvas, { images, provider: drawnBy, model: drawnWith, substitutedFrom = null, attempts }) => images.map(({ b64 }) => ({
-        b64, canvas, provider: drawnBy, model: drawnWith, substitutedFrom, attempts: attempts || [],
+      const picturesOf = (canvas, { images, provider: drawnBy, model: drawnWith, substitutedFrom = null, attempts, next }) => images.map(({ b64 }) => ({
+        b64, canvas, provider: drawnBy, model: drawnWith, substitutedFrom, attempts: attempts || [], next,
       }));
       const changePicture = async (spec) => {
         const result = await imageEngine.editImage({ ...spec, failover: false, signal: requestAbortController.signal });
@@ -12404,8 +12407,8 @@ router.post(
             model, provider: engineProviderForPick(), aspectRatio: canvas.aspectRatio, quality, n: canvases.length > 1 ? 1 : imageCount, background, canvas: canvas.size,
             timeoutMs,
           }),
-          check: written && !editCanvas.maskBuffer && !background
-            ? (drawn) => missingFromPicture({ ask, request: prompt, original: sourceImage.buffer, result: drawn }) : null,
+          looks: Boolean(written && !editCanvas.maskBuffer && !background),
+          original: sourceImage.buffer,
         }));
       };
 
@@ -12459,7 +12462,7 @@ router.post(
               material.length && `The supplied picture. ${fromBefore.note}`,
             ].filter(Boolean).join('\n\n')).prompt,
             draw: (instruction, timeoutMs) => paint(canvas, instruction, 1, timeoutMs),
-            check: ask && ((result) => flawInPicture({ ask, request: prompt, result })),
+            looks: Boolean(ask),
           }))));
         }
         const framedPrompt = [promptWithImageAspectRatio(providerPromptBase, canvas.aspectRatio, quality, canvas.format), safeArea(canvas), fileNote, material.length && fromBefore.note].filter(Boolean).join(' ');
@@ -12597,6 +12600,9 @@ router.post(
             aspectRatio: canvas.aspectRatio,
             index: index + 1,
             count: imageResults.length,
+            ...(imageResults.length === 1 ? {
+              next: imageResult.next?.length ? imageResult.next : usuallyNext(prompt, { of: sourceImage?.source, cutOut: Boolean(background) || processing === 'local-cutout' }),
+            } : {}),
             substitutedFrom: imageResult.substitutedFrom || null,
             ...(processing ? { processing } : {
               model: imageResult.model || model,

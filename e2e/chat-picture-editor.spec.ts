@@ -22,6 +22,7 @@ async function openPicture(page: Page) {
   const picture = (name: string) => ({
     id: name, fileId: name, type: "image", mimeType: "image/png", name: `${name}.png`,
     url: `/uploads/images/${name}.png`, width: 800, height: 600, aspectRatio: "4:3", chatId: CHAT,
+    next: name === "negras" ? ["Hazlas para estado de WhatsApp", "Con cordones dorados"] : ["Ahora de noche"],
   })
   const row = (id: string, role: string, content: string, files: unknown[] = [], metadata?: Record<string, unknown>) =>
     ({ id, role, content, chatId: CHAT, timestamp: new Date().toISOString(), files: JSON.stringify(files), metadata })
@@ -115,6 +116,26 @@ test("an edit sent from the viewer shows the request and the new picture loading
   await expect(page.locator('img[src*="/uploads/images/nuevas.png"]')).toBeInViewport()
   await expect(page.locator(".msg--user").filter({ hasText: "color morado" })).toHaveCount(1)
   await page.screenshot({ path: info.outputPath("3-lista.png") })
+  expect(errors).toEqual([])
+})
+
+test("what was foreseen for a picture is asked with one tap, and what was being written stays", async ({ page }, info) => {
+  const { viewer, drawn, answer, asked, errors } = await openPicture(page)
+  await page.keyboard.press("Escape")
+  await expect(viewer).toHaveCount(0)
+  await page.setViewportSize({ width: 402, height: 874 })
+  const composer = page.locator("textarea:visible").last()
+  await composer.fill("mañana compro unas")
+  const next = page.getByRole("group", { name: /^(Qué más hacer con la imagen|What to do next with the picture)$/ })
+  await next.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: info.outputPath("previstos.png") })
+  await next.getByRole("button", { name: "Hazlas para estado de WhatsApp" }).click()
+  await asked("Hazlas para estado de WhatsApp")
+  await expect(next).toHaveCount(0)
+  await expect(composer).toHaveValue("mañana compro unas")
+  expect(drawn).toEqual([expect.objectContaining({ prompt: "Hazlas para estado de WhatsApp", chatId: CHAT, fileId: "negras", operation: "edit" })])
+  answer()
+  await expect(next.getByRole("button")).toHaveText(["Ahora de noche"])
   expect(errors).toEqual([])
 })
 

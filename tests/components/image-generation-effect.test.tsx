@@ -2,24 +2,24 @@ import React from 'react'
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
-import ImageGenerationEffect from '@/components/ImageGenerationEffect'
+import ImageGenerationEffect, { imageFrame } from '@/components/ImageGenerationEffect'
 
 describe('ImageGenerationEffect', () => {
   it.each([
-    ['1:1', '1 / 1', '400px', '250px'],
-    ['2:3', '2 / 3', '267px', '167px'],
-    ['3:2', '3 / 2', '600px', '375px'],
-    ['3:4', '3 / 4', '300px', '188px'],
-    ['4:3', '4 / 3', '533px', '333px'],
-    ['9:16', '9 / 16', '225px', '141px'],
-    ['16:9', '16 / 9', '711px', '444px'],
-  ] as const)('sizes the loading frame for %s', (aspectRatio, cssRatio, desktopWidth, mobileWidth) => {
+    ['1:1', '1 / 1', '400px', '1'],
+    ['2:3', '2 / 3', '267px', '0.6667'],
+    ['3:2', '3 / 2', '600px', '1.5'],
+    ['3:4', '3 / 4', '300px', '0.75'],
+    ['4:3', '4 / 3', '533px', '1.3333'],
+    ['9:16', '9 / 16', '225px', '0.5625'],
+    ['16:9', '16 / 9', '711px', '1.7778'],
+  ] as const)('sizes the loading frame for %s', (aspectRatio, cssRatio, desktopWidth, ratio) => {
     render(<ImageGenerationEffect aspectRatio={aspectRatio} count={1} />)
 
     const frame = screen.getByTestId('image-generation-frame')
     expect(frame).toHaveStyle({ aspectRatio: cssRatio })
     expect(frame.parentElement!.style.getPropertyValue('--image-loader-width')).toBe(desktopWidth)
-    expect(frame.parentElement!.style.getPropertyValue('--image-loader-width-mobile')).toBe(mobileWidth)
+    expect(frame.parentElement!.style.getPropertyValue('--image-loader-width-mobile')).toBe(`calc(min(27.5rem, 58svh) * ${ratio})`)
     expect(frame).toHaveTextContent(/^Creandoimagen 1 de 1$/)
   })
 
@@ -37,6 +37,21 @@ describe('ImageGenerationEffect', () => {
     render(<ImageGenerationEffect aspectRatio="1:1" count={3} />)
 
     expect(screen.getAllByTestId('image-generation-frame')).toHaveLength(3)
+  })
+
+  it('puts the pictures of a set two in a row, and a wide one in its own', () => {
+    const shown = (shape: { width: number; height: number }) => {
+      const frame = imageFrame(shape, { several: true }) as Record<string, string>
+      return [frame['--image-loader-width'], frame['--image-loader-width-mobile']]
+    }
+    expect(shown({ width: 1080, height: 1350 })).toEqual(['min(320px, calc(50% - 0.375rem))', 'calc(50% - 0.375rem)'])
+    expect(shown({ width: 1280, height: 720 })).toEqual(['711px', 'calc(min(27.5rem, 58svh) * 1.7778)'])
+  })
+
+  it('never shows a picture bigger than it is', () => {
+    const frame = imageFrame({ width: 96, height: 96 }, { widest: 96 }) as Record<string, string>
+    expect(frame['--image-loader-width-mobile']).toBe('min(96px, calc(min(27.5rem, 58svh) * 1))')
+    expect(frame['--image-loader-width']).toBe('96px')
   })
 
   it('shows every format of a request with its own shape, and its name below as the picture will have it', () => {

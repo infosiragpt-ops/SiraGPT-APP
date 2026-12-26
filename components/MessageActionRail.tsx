@@ -4,6 +4,7 @@ import * as React from "react"
 import {
   Check,
   Copy,
+  Download,
   FilePlus2,
   GitBranch,
   MoreHorizontal,
@@ -33,7 +34,7 @@ import { cn } from "@/lib/utils"
 
 import { ThinkingIndicator } from "@/components/ui/thinking-indicator"
 type FeedbackKind = "liked" | "disliked"
-type ActionKind = "copy" | "speak" | "like" | "dislike" | "regenerate" | "share" | "branch" | "document" | "review"
+type ActionKind = "copy" | "download" | "speak" | "like" | "dislike" | "regenerate" | "share" | "branch" | "document" | "review"
 
 export interface MessageActionRailProps {
   /** Message identity — passed straight through to telemetry. */
@@ -86,6 +87,8 @@ export interface MessageActionRailProps {
 
   /** Action hooks — every one is wired to a real handler in the parent. */
   onCopy?: () => Promise<void> | void
+  /** The pictures of the answer. */
+  onDownload?: () => Promise<void>
   onSpeak?: () => void
   onFeedback?: (kind: FeedbackKind) => Promise<void> | void
   onRegenerate?: () => void
@@ -241,6 +244,7 @@ export function MessageActionRail({
   isLoadingAudio = false,
   feedback = null,
   onCopy,
+  onDownload,
   onSpeak,
   onFeedback,
   onRegenerate,
@@ -254,6 +258,7 @@ export function MessageActionRail({
   const [copyPulse, setCopyPulse] = React.useState<"success" | "error" | null>(null)
   const [sharePulse, setSharePulse] = React.useState<"success" | "error" | null>(null)
   const [isCopying, setIsCopying] = React.useState(false)
+  const [isDownloading, setIsDownloading] = React.useState(false)
   const [isSharing, setIsSharing] = React.useState(false)
   const [isBranching, setIsBranching] = React.useState(false)
   const [isSubmittingFeedback, setIsSubmittingFeedback] = React.useState<FeedbackKind | null>(null)
@@ -273,6 +278,7 @@ export function MessageActionRail({
   // used to leak through during streaming). Regenerate was already
   // hidden; the other four now match.
   const isLive = isStreaming
+  const showDownload = !!onDownload && !hasError && !isLive
   const showCopy = canCopy && hasText && !hasError && !isLive
   const showSpeak = canVoice && !!onSpeak && hasText && !hasError && !isLive
   const showFeedback = canFeedback && hasText && !hasError && !isLive
@@ -306,7 +312,7 @@ export function MessageActionRail({
 
   // Nothing to render? Don't render the container either — keeps the
   // bubble visually clean for messages that genuinely have no actions.
-  if (!showCopy && !showSpeak && !showFeedback && !showRegenerate && !showReview && !showShare && !showBranch && !showDocument && !showModelBadge) {
+  if (!showDownload && !showCopy && !showSpeak && !showFeedback && !showRegenerate && !showReview && !showShare && !showBranch && !showDocument && !showModelBadge) {
     return null
   }
 
@@ -364,6 +370,12 @@ export function MessageActionRail({
       }, setCopyPulse)
     } catch { /* pulse already handled */ }
     finally { setIsCopying(false) }
+  }
+
+  const handleDownload = async () => {
+    setIsDownloading(true)
+    await fire("download", () => onDownload?.()).catch(() => {})
+    setIsDownloading(false)
   }
 
   const handleFeedbackClick = async (kind: FeedbackKind) => {
@@ -432,6 +444,15 @@ export function MessageActionRail({
         )}
       >
         <div className="inline-flex shrink-0 items-center gap-0 sm:gap-1 [@media(pointer:coarse)]:gap-0">
+          {showDownload && (
+            <RailButton
+              label="Descargar"
+              disabled={allDisabled}
+              loading={isDownloading}
+              onClick={handleDownload}
+              icon={<Download className="h-[18px] w-[18px]" strokeWidth={1.75} />}
+            />
+          )}
           {showCopy && (
             <RailButton
               label="Copiar"

@@ -3082,7 +3082,7 @@ las instrucciones nada más podamos generar imágenes muy buenas».
   (`onlyConverts`) se hace aquí, sin modelo ni cobro.
 - **Dirección de arte** (`media/picture-prompt.js`): el modelo que eligió la persona escribe el encargo como lo haría un
   estudio (tema, luz, cámara, materiales, textos), con la conversación y el documento de los que habla. Varias imágenes son
-  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`flawInPicture`)
+  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`reviewPicture`)
   y dibuja otra vez lo que salió mal, si queda tiempo. Sin respuesta, lo redactan las reglas de siempre.
 - **En el chat**: la tarjeta de carga ya tiene la forma y el nombre de cada formato, y la imagen ocupa ese mismo lugar.
 - Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
@@ -3108,6 +3108,19 @@ presentación con mi logo».
   comprueba.
 - Tests: `backend/tests/{picture-recall,picture-memory,picture-memory-http}.test.js`, casos en `image-generation-workflow`,
   `media-request`, `picture-judge` y `document-chat-http`, y `e2e/chat-picture-editor.spec.ts`.
+
+### Lo siguiente que se va a pedir, y la imagen en el teléfono (added 2026-12-26)
+
+Luis: «debemos predecir todo lo que el usuario le pedirá» y, con el menú abierto en su iPhone, «se sobrepone en la imagen».
+- **Siguientes pedidos** (`media/picture-review.js`): quien mira la imagen antes de entregarla dice, en la misma respuesta,
+  si está bien y los tres pedidos que vendrán («Quita el texto», «Hazla para estado de WhatsApp»). Sin nadie que la mire,
+  los habituales de su tipo (`usuallyNext`). Van en `files[0].next` y salen bajo la última imagen; un toque los envía como
+  un cambio de esa imagen, por el mismo camino que el visor (`drawEdit`), sin tocar lo que se está escribiendo.
+- **Teléfono**: la imagen creada llega a 440 px de alto y las de un conjunto van de dos en dos (`imageFrame`). Nada la tapa
+  salvo su flecha: «Descargar» está en la fila de acciones, donde una respuesta que es solo imagen no ofrece copiar, leer
+  ni crear documento.
+- Tests: `backend/tests/picture-review.test.js`, `tests/components/{picture-answer-actions,image-generation-effect}.test.tsx`,
+  casos en `image-generation-workflow` y `e2e/chat-picture-editor.spec.ts`.
 
 ### Acabado del chat: menú de la imagen, tablas, título y apertura (added 2026-12-25)
 
