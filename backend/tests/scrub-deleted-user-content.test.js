@@ -164,6 +164,22 @@ describe('scrub-deleted-user-content', () => {
     assert.ok(result.messages >= 1);
   });
 
+  test('their skills go too, and a dry run leaves them', async () => {
+    const erased = [];
+    const once = (dryRun) => run({
+      prisma: buildPrismaStub(),
+      scrubAfterDays: 27,
+      now: new Date('2026-05-19T00:00:00Z'),
+      dryRun,
+      skillsStore: { eraseUserSkills: ({ userId }) => erased.push(userId) },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await once(true);
+    assert.deepEqual(erased, []);
+    await once(false);
+    assert.deepEqual(erased, ['u-old'], 'the account inside its grace period keeps them');
+  });
+
   test('skips messages already marked as scrubbed', async () => {
     const prisma = buildPrismaStub();
     await run({

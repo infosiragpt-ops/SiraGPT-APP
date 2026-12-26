@@ -1420,6 +1420,10 @@ Paridad con claude.ai (pedido de Luis con capturas):
 - **Estado por usuario**: `.skills-state.json` junto a los SKILL.md del usuario
   (`skills-persist` `readSkillState`/`writeSkillState`, escritura atómica): instaladas,
   desactivadas y quitadas. Las desactivadas salen del menú, de «/» y de `use_skill`.
+- **Dónde viven** (2026-12-26): `<UPLOAD_DIR>/.user-skills/<usuario>` (`skillsRoot`), en el disco de los
+  archivos, que dura más que el contenedor de cada publicación, y nunca se sirven por URL. Lo que hubiera en
+  `/app/data/user-skills` se trae una sola vez (`bringFrom`). Al borrar una cuenta se borran
+  (`eraseUserSkills` en `scrub-deleted-user-content`).
 - **API** (`routes/chat-skills.js`, CSRF): `GET /library`, `GET /discover`, `POST /`
   (crear o subir), `GET|PUT|PATCH|DELETE /:name`, `POST /:name/install`, `GET /:name/download`.
 - **Memoria**: «Para ti» ordena el catálogo con lo que el usuario tiene en Ajustes → Memoria

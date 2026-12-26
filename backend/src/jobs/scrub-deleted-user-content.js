@@ -50,6 +50,7 @@ function _bumpScrubCounter(kind, delta) {
  *   logger?: { info: Function, warn: Function, error: Function },
  *   piiMask?: { mask: Function },
  *   transcriptStore?: { purgeMediaTranscript: Function },
+ *   skillsStore?: { eraseUserSkills: Function },
  * }} [opts]
  */
 async function run(opts = {}) {
@@ -232,6 +233,15 @@ async function run(opts = {}) {
         }
       } catch (err) {
         logger.warn(`[scrub-pii] preference events for ${u.id} failed: ${err?.message || err}`);
+      }
+    }
+
+    // Their skills say how they work and what their brand is.
+    if (!dryRun) {
+      try {
+        (opts.skillsStore || require('../services/skills-persist')).eraseUserSkills({ userId: u.id });
+      } catch (err) {
+        logger.warn(`[scrub-pii] skills of ${u.id} failed: ${err?.code || err?.message || err}`);
       }
     }
 
