@@ -47,7 +47,7 @@ function inferModelOutputType(modelId, apiData = {}, fallbackType = 'TEXT') {
   const mode = String(data.mode || '').toLowerCase();
   if (/video|veo|kling|runway|pika|luma|sora/.test(id) || mode.includes('video')) return 'VIDEO';
   if (isGrokImageModelName(id)
-    || /dall-e|gpt-image|imagen|seedream|flux|recraft|ideogram/.test(id)
+    || /dall-e|gpt-image|imagen|nano-banana|seedream|flux|recraft|ideogram/.test(id)
     || /(?:^|[\/-])image(?:$|[\/-])/.test(id)
     || mode.includes('image')) return 'IMAGE';
   if (/suno|udio|music/.test(id) || mode.includes('music')) return 'MUSIC';

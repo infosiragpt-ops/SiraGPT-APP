@@ -27,7 +27,7 @@
 - [Head hydration devtools fix](head-hydration-devtools.md) — suppressHydrationWarning must go on both <head> AND the <script> child; parent prop doesn't propagate to children.
 - [CSRF SameSite iframe](csrf-samesite-iframe.md) — SameSite=Strict/Lax blocks cookies in Replit cross-site iframe; use SameSite=None;Secure when REPLIT_BACKEND_MODE=sidecar.
 - [Reserved VM GCLB 30s timeout](reserved-vm-gclb-timeout.md) — GCLB hard ~30s total-response cut; heartbeats don't reset it (unlike Autoscale). For >30s work: persist-then-poll, don't keep request alive.
-- [Image gen vs edit providers](image-edit-provider-matrix.md) — editing (imagePath) only works on OpenAI/Gemini; OpenRouter is generation-only and must be rerouted, never hard-fail.
+- [Image gen vs edit providers](image-edit-provider-matrix.md) — one engine (`media/image-engine.js`): who edits, and which version answers for a model that its provider retired.
 - [Backend test CI wiring](backend-test-ci-wiring.md) — new backend tests only run in CI if added to package.json `test` string; /health routes live in injectable createHealthRoutes for supertest.
 - [Doc-attached routing paths](doc-attached-routing-paths.md) — edit (source-preserving) vs answer (understanding) both hit agent_task; transform verbs need a document NOUN, not just a pronoun.
 - [npm firewall transient 404](npm-firewall-transient-404.md) — prod build 404s a transitive tarball (mirror lag, not 403 security block) while dev works; pin via overrides + regen lockfile, don't just retry.

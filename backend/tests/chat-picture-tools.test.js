@@ -41,8 +41,8 @@ beforeEach(() => {
   _resting.clear();
   drawn = [];
   refuse = {};
-  const attempt = (kind) => async ({ model, provider }) => {
-    drawn.push([kind, model]);
+  const attempt = (kind) => async ({ model, provider, pinned }) => {
+    drawn.push(pinned ? [kind, model, 'only it'] : [kind, model]);
     const error = refuse[model];
     return error
       ? { ok: false, error, code: 'PROVIDER_ERROR', attempts: [{ provider, model, error }] }
@@ -76,6 +76,12 @@ test('the next active model draws when the first one has no credit, and the empt
   assert.deepEqual(drawn, [['generate', 'gpt-image-2']], 'the next picture does not try the empty account again');
 });
 
+test('the image model that the person names is the only one that draws and edits', async () => {
+  await run('generate_image', { prompt: 'un gato', model: 'gpt-image-2' }, context());
+  await run('edit_image', { instruction: 'ponle un sombrero', imageUrl: PHOTO }, context({ imageModel: 'gpt-image-2' }));
+  assert.deepEqual(drawn, [['generate', 'gpt-image-2', 'only it'], ['edit', 'gpt-image-2', 'only it']]);
+});
+
 test('an edit goes to the next model that edits', async () => {
   refuse['gpt-image-2'] = '401 Incorrect API key provided';
   const result = await run('edit_image', { instruction: 'ponle un sombrero', imageUrl: PHOTO }, context());
@@ -93,7 +99,7 @@ test('a refusal of the words, a slow provider or a model that was named do not c
     refuse = { 'fal-ai/flux/schnell': error };
     const result = await run('generate_image', { prompt: 'un gato' }, context(rest));
     assert.equal(result.ok, false);
-    assert.deepEqual(drawn, [['generate', 'fal-ai/flux/schnell']], error);
+    assert.deepEqual(drawn, [['generate', 'fal-ai/flux/schnell', ...(rest.imageModel ? ['only it'] : [])]], error);
   }
 });
 

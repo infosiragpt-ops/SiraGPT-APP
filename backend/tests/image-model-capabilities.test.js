@@ -1,8 +1,8 @@
 'use strict';
 
 // IMAGE catalog rows tell whether the composer can EDIT with them, so a
-// generation-only row (the legacy seeds, DALL-E, Imagen, Flux, Grok) is
-// visible as «no edita» in the picker and in Admin → Modelos.
+// generation-only row (Flux, Recraft, Grok) is visible as «no edita» in the
+// picker and in Admin → Modelos.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,10 +12,6 @@ const { imageModelCapabilities, withImageCapabilities, engineProviderFor, engine
 
 test('generation-only rows report imageEdit:false, editors report true, non-image rows report null', () => {
   for (const row of [
-    { name: 'openai/dall-e-3', provider: 'OpenAI', type: 'IMAGE' },
-    { name: 'google/imagen-3-0', provider: 'Gemini', type: 'IMAGE' },
-    { name: 'dall-e-3', provider: 'OpenAI', type: 'IMAGE' },
-    { name: 'imagen-4.0-generate-001', provider: 'Gemini', type: 'IMAGE' },
     { name: 'fal-ai/flux/schnell', provider: 'Fal', type: 'IMAGE' },
     // The composer always refuses edits with Grok, direct or via OpenRouter.
     { name: 'grok-2-image', provider: 'xAI', type: 'IMAGE' },
@@ -26,9 +22,16 @@ test('generation-only rows report imageEdit:false, editors report true, non-imag
     { name: 'ideogram/ideogram-v2', provider: 'OpenRouter', type: 'IMAGE' },
   ]) assert.deepEqual(imageModelCapabilities(row), { imageEdit: false }, row.name);
   for (const row of [
-    { name: 'gpt-image-1', provider: 'OpenAI', type: 'IMAGE' },
     { name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE' },
+    { name: 'gpt-image-2.6-sunburst', provider: 'OpenAI', type: 'IMAGE' },
     { name: 'gemini-2.5-flash-image', provider: 'Gemini', type: 'IMAGE' },
+    { name: 'gemini-nano-banana-3', provider: 'Gemini', type: 'IMAGE' },
+    { name: 'google/gemini-nano-banana-2.1', provider: 'OpenRouter', type: 'IMAGE' },
+    // Rows of models that are gone: the one that answers for them edits.
+    { name: 'openai/dall-e-3', provider: 'OpenAI', type: 'IMAGE' },
+    { name: 'dall-e-3', provider: 'OpenAI', type: 'IMAGE' },
+    { name: 'gpt-image-1', provider: 'OpenAI', type: 'IMAGE' },
+    { name: 'imagen-4.0-generate-001', provider: 'Gemini', type: 'IMAGE' },
     // The default-active OpenRouter editors (a slug runs on OpenRouter).
     { name: 'google/gemini-3.1-flash-image-preview', provider: 'OpenRouter', type: 'IMAGE' },
     { name: 'google/gemini-2.5-flash-image', provider: 'OpenRouter', type: 'IMAGE' },
@@ -70,9 +73,9 @@ test('the picker, the admin listing and the composer share the model-aware provi
   assert.match(ai, /require\('\.\.\/services\/media\/image-model-capabilities'\)\.imageModelCapabilities\(m\)/);
   assert.match(ai, /const engineProviderForPick = \(p = provider, m = model\) => \{\s*try \{ return require\('\.\.\/services\/media\/image-model-capabilities'\)\.engineProviderForModel\(p, m\) \|\| toImageEngineProvider\(p\); \}/);
   // Every engine call of the composer handler goes through it.
-  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), background \}\)/);
-  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\) \}\)/);
-  assert.match(ai, /editImage\(\{ \.\.\.spec, n: 1, model, provider: engineProviderForPick\(\), quality,/);
+  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), background, pinned: imageModelNamed \}\)/);
+  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), pinned: imageModelNamed \}\)/);
+  assert.match(ai, /editImage\(\{ \.\.\.spec, n: 1, model, provider: engineProviderForPick\(\), pinned: imageModelNamed, quality,/);
   const admin = fs.readFileSync(path.join(__dirname, '../src/routes/admin.js'), 'utf8');
   assert.match(admin, /const \{ withImageCapabilities \} = require\('\.\.\/services\/media\/image-model-capabilities'\);\s*res\.json\(\{ models: models\.map\(/);
 });

@@ -59,16 +59,19 @@ test('a rectangle is a format only when it describes the picture', () => {
   }
 });
 
-test('every gpt-image-2 size respects the published limits and the exact ratio', () => {
-  const { flexibleGptImageSize, openAIImageSizeFor } = engine._internal;
-  for (const [w, h] of [[16, 9], [9, 16], [4, 3], [3, 4], [3, 2], [820, 312], [1500, 500], [1, 1]]) {
-    const [width, height] = flexibleGptImageSize(w, h).split('x').map(Number);
-    assert.ok(width % 16 === 0 && height % 16 === 0, `${width}x${height}`);
-    assert.ok(width * height >= 655360 && width * height <= 8294400 && Math.max(width, height) <= 3840);
-    assert.ok(Math.max(width, height) <= 3 * Math.min(width, height));
-    assert.ok(Math.abs(Math.log(width / height / (w / h))) < 0.02, `${w}:${h} → ${width}x${height}`);
+test('every size of GPT Image respects the published limits and the exact ratio', () => {
+  const { gptImageSize } = engine._internal;
+  const shapes = [[16, 9], [9, 16], [4, 3], [3, 4], [3, 2], [4, 5], [21, 9], [820, 312], [1500, 500], [1, 1], [3024, 4032], [6000, 4000]];
+  for (const model of ['gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.6-flare']) for (const quality of [undefined, '512px', '1K', '2K', '4K']) {
+    for (const [w, h] of shapes) {
+      const [width, height] = gptImageSize({ width: w, height: h }, quality, model).split('x').map(Number);
+      const said = `${model} ${quality} ${w}:${h} → ${width}x${height}`;
+      assert.ok(width % 16 === 0 && height % 16 === 0, said);
+      assert.ok(width * height >= 655360 && width * height <= 8294400 && Math.max(width, height) <= 3840, said);
+      assert.ok(Math.max(width, height) <= 3 * Math.min(width, height), said);
+      assert.ok(Math.abs(Math.log(width / height / (w / h))) < 0.02, said);
+    }
   }
-  assert.equal(openAIImageSizeFor('gpt-image-1', '16:9'), '1536x1024'); // older models keep their three sizes
 });
 
 async function withOpenAIEdit(onEdit, run) {
@@ -95,7 +98,7 @@ test('remove background: a model whose API refuses transparency still returns a 
     const result = await engine.editImage(await spec());
     assert.equal(result.ok, true, result.error);
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls.map((call) => call.model), ['gpt-image-2', 'gpt-image-2']); // never another model
+    assert.deepEqual(calls.map((call) => call.model), ['gpt-image-2.6-sunburst', 'gpt-image-2.6-sunburst']); // never another model
     const { data } = await sharp(Buffer.from(result.images[0].b64, 'base64')).raw().toBuffer({ resolveWithObject: true });
     assert.equal(data[3], 0);
     const center = (32 * 64 + 32) * 4;

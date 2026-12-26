@@ -350,6 +350,8 @@ function imageProviderSpec(row, durableSpec) {
     seed: seed == null ? null : String(seed),
     quality: spec.quality == null ? (row.quality ?? null) : String(spec.quality),
     style: spec.style == null ? (row.style ?? null) : String(spec.style),
+    // The caller named the model: no other version answers for it.
+    ...(spec.pinned === true ? { pinned: true } : {}),
   };
 }
 
@@ -683,7 +685,7 @@ router.post(
           prompt: data.prompt,
           negativePrompt: data.negativePrompt || null,
           provider: data.provider || imageProvider.DEFAULT_PROVIDER,
-          model: data.model || (data.provider === 'openai' ? 'dall-e-3' : 'mock-v1'),
+          model: data.model || (data.provider === 'openai' ? 'gpt-image-2' : 'mock-v1'),
           size: data.size || '1024x1024',
           n: data.n || 1,
           seed: data.seed != null ? BigInt(data.seed) : null,
@@ -694,7 +696,7 @@ router.post(
           kind: 'original',
         },
       });
-      const providerSpec = imageProviderSpec(dbRow);
+      const providerSpec = imageProviderSpec(dbRow, { pinned: Boolean(data.model) });
       await attachGeneratedImage(req, dbRow, providerSpec);
       // Drive the provider call inline. For real prod we'd push to BullMQ.
       const { row, refunded } = await runGenerationAndPersist(

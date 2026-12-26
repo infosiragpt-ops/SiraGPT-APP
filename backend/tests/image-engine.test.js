@@ -85,10 +85,7 @@ test('normalizeAspectRatio accepts orientations, ratios and w x h forms', () => 
   assert.equal(_internal.normalizeAspectRatio(''), '1:1');
 });
 
-test('gpt-image size/quality mapping honors the fixed allowed sets', () => {
-  assert.equal(_internal.gptImageSizeFor('16:9'), '1536x1024');
-  assert.equal(_internal.gptImageSizeFor('9:16'), '1024x1536');
-  assert.equal(_internal.gptImageSizeFor('1:1'), '1024x1024');
+test('gpt-image quality mapping', () => {
   assert.equal(_internal.gptImageQualityFor('512px'), 'low');
   assert.equal(_internal.gptImageQualityFor('1K'), 'medium');
   assert.equal(_internal.gptImageQualityFor('2K'), 'high');
@@ -151,54 +148,13 @@ test('generateImage routes a gpt-image model to OpenAI with the right payload', 
     const result = await engine.generateImage({ prompt: 'a dog', model: 'gpt-image-2', aspectRatio: 'wide', quality: 'hd' });
     assert.equal(result.ok, true);
     assert.equal(result.provider, 'openai');
-    assert.equal(result.model, 'gpt-image-2');
+    assert.equal(result.model, 'gpt-image-2.6-sunburst'); // the version that answers for it now
     assert.equal(result.images[0].b64, 'IMGDATA');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].size, '1792x1008'); // exact 16:9, nothing to crop
+    assert.equal(calls[0].model, 'gpt-image-2.6-sunburst');
+    assert.equal(calls[0].size, '2048x1152'); // exact 16:9, nothing to crop
     assert.equal(calls[0].quality, 'high');
     assert.equal(calls[0].response_format, undefined); // gpt-image-* rejects it
-  } finally {
-    restoreEnv();
-  }
-});
-
-test('generateImage sends response_format for dall-e models', async () => {
-  setEnv({ OPENAI_API_KEY: 'sk-x' });
-  const calls = [];
-  _internal.setOpenAIFactory(fakeOpenAIFactory({
-    onGenerate: async (payload) => { calls.push(payload); return { data: [{ b64_json: 'D' }] }; },
-  }));
-  try {
-    const result = await engine.generateImage({ prompt: 'a cat', model: 'dall-e-3', aspectRatio: 'portrait' });
-    assert.equal(result.ok, true);
-    assert.equal(calls[0].response_format, 'b64_json');
-    assert.equal(calls[0].size, '1024x1792');
-  } finally {
-    restoreEnv();
-  }
-});
-
-test('generateImage retries dall-e without response_format when OpenAI rejects it', async () => {
-  setEnv({ OPENAI_API_KEY: 'sk-x' });
-  const calls = [];
-  _internal.setOpenAIFactory(fakeOpenAIFactory({
-    onGenerate: async (payload) => {
-      calls.push(payload);
-      if (payload.response_format) throw new Error("400 Unknown parameter: 'response_format'.");
-      return { data: [{ url: 'https://openai.example/generated.png' }] };
-    },
-  }));
-  _internal.setFetchImpl(async () => ({
-    ok: true,
-    arrayBuffer: async () => Buffer.from('openai-url-bytes'),
-  }));
-  try {
-    const result = await engine.generateImage({ prompt: 'a cat', model: 'dall-e-3', aspectRatio: 'portrait', failover: false });
-    assert.equal(result.ok, true);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].response_format, 'b64_json');
-    assert.equal(calls[1].response_format, undefined);
-    assert.equal(Buffer.from(result.images[0].b64, 'base64').toString(), 'openai-url-bytes');
   } finally {
     restoreEnv();
   }
@@ -294,7 +250,7 @@ test('generateImage with failover disabled stops after the requested provider', 
     onGenerate: async () => { throw new Error('boom'); },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2' });
     assert.equal(result.ok, false);
     assert.equal(result.attempts.length, 1);
     assert.equal(result.attempts[0].provider, 'openai');
@@ -439,7 +395,7 @@ test('Grok image selection uses its exact xAI model and never falls back when un
       },
     }));
     const spec = {
-      prompt: 'a landscape', model: 'grok-imagine-image-2.0', provider: 'xai', failover: false,
+      prompt: 'a landscape', model: 'grok-imagine-image-2.0', provider: 'xai',
     };
     const generated = await engine.generateImage(spec);
     assert.equal(generated.ok, true);
@@ -472,7 +428,7 @@ test('editImage prefers Gemini and returns the edited image', async () => {
     assert.equal(result.ok, true);
     assert.equal(result.provider, 'gemini');
     assert.equal(result.images[0].b64, 'EDITED');
-    assert.equal(calls[0].model, 'gemini-2.5-flash-image');
+    assert.equal(calls[0].model, 'gemini-nano-banana-3');
   } finally {
     restoreEnv();
   }
@@ -559,7 +515,7 @@ test('editImage OpenAI uses portrait size when reframing vertical', async () => 
       aspectRatio: '3:4',
     });
     assert.equal(result.ok, true);
-    assert.equal(edits[0].size, '1024x1536');
+    assert.equal(edits[0].size, '1344x1792'); // exact 3:4
   } finally {
     restoreEnv();
   }
@@ -575,8 +531,8 @@ test('editImage sends count, quality and the real PNG mask to the pinned OpenAI 
     const result = await engine.editImage({ model: 'gpt-image-2', provider: 'openai', prompt: 'erase selection',
       imageBuffer: Buffer.from('original'), maskBuffer: Buffer.from('mask'), aspectRatio: '16:9', quality: '2K', n: 2 });
     assert.equal(result.ok, true); assert.equal(result.images.length, 2);
-    assert.equal(calls.length, 1); assert.equal(calls[0].model, 'gpt-image-2');
-    assert.equal(calls[0].n, 2); assert.equal(calls[0].quality, 'high'); assert.equal(calls[0].size, '1792x1008');
+    assert.equal(calls.length, 1); assert.equal(calls[0].model, 'gpt-image-2.6-sunburst');
+    assert.equal(calls[0].n, 2); assert.equal(calls[0].quality, 'high'); assert.equal(calls[0].size, '2048x1152');
     assert.ok(calls[0].mask);
   } finally { restoreEnv(); }
 });
@@ -590,24 +546,24 @@ test('OpenRouter edit uses its own API, preserves model and transmits original i
   try {
     const result = await engine.editImage({ model: 'openai/gpt-image-2', provider: 'openrouter', prompt: 'keep scene', imageBuffer: Buffer.from('beach'), aspectRatio: '3:4', quality: '2K', n: 2 });
     assert.equal(result.ok, true); assert.equal(result.images.length, 2);
-    assert.equal(result.model, 'openai/gpt-image-2'); assert.equal(result.provider, 'openrouter');
+    assert.equal(result.model, 'openai/gpt-image-2.6-sunburst'); assert.equal(result.provider, 'openrouter');
     assert.equal(calls.length, 2);
     for (const { payload, config } of calls) {
-      assert.equal(config.baseURL, 'https://openrouter.ai/api/v1'); assert.equal(payload.model, 'openai/gpt-image-2');
+      assert.equal(config.baseURL, 'https://openrouter.ai/api/v1'); assert.equal(payload.model, 'openai/gpt-image-2.6-sunburst');
       assert.equal(payload.messages[0].content[1].image_url.url, `data:image/png;base64,${Buffer.from('beach').toString('base64')}`);
       assert.equal(payload.image_config.aspect_ratio, '3:4');
     }
   } finally { restoreEnv(); }
 });
 
-test('OpenRouter model errors cannot trigger a different image model within the same API', async () => {
+test('OpenRouter model errors cannot trigger another image model than the one that was named and its new version', async () => {
   setEnv({ OPENROUTER_API_KEY: 'or-x' }); const models = [];
   _internal.setOpenAIFactory(fakeOpenAIFactory({ onChat: async (payload) => {
     models.push(payload.model); const error = new Error('no endpoints'); error.status = 404; throw error;
   } }));
   try {
     const result = await engine.generateImage({ model: 'openai/gpt-image-2', prompt: 'beach' });
-    assert.equal(result.ok, false); assert.equal(result.code, 'E_PROVIDER'); assert.deepEqual(models, ['openai/gpt-image-2']);
+    assert.equal(result.ok, false); assert.equal(result.code, 'E_PROVIDER'); assert.deepEqual(models, ['openai/gpt-image-2.6-sunburst', 'openai/gpt-image-2']);
   } finally { restoreEnv(); }
 });
 
@@ -623,11 +579,11 @@ test('generateImage clamps n to 1..5', async () => {
     },
   }));
   try {
-    const nine = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 9, failover: false });
+    const nine = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 9 });
     assert.equal(nine.ok, true);
     assert.equal(nine.images.length, 5);
     assert.deepEqual(seen, [5]);
-    const zero = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 0, failover: false });
+    const zero = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 0 });
     assert.equal(zero.ok, true);
     assert.equal(zero.images.length, 1);
   } finally {
@@ -650,7 +606,7 @@ test('generateImage retries sequential singles when the provider rejects batch n
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3 });
     assert.equal(result.ok, true);
     assert.equal(result.images.length, 3);
     // 1 rejected batch call + 3 sequential singles.
@@ -672,7 +628,7 @@ test('generateImage never multiplies quota failures into sequential retries', as
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'gpt-image-2', n: 3 });
     assert.equal(result.ok, false);
     assert.equal(calls, 1);
   } finally {
@@ -690,7 +646,7 @@ test('generateImage fills up to n when a provider returns fewer images', async (
     },
   }));
   try {
-    const result = await engine.generateImage({ prompt: 'x', model: 'google/gemini-2.5-flash-image', n: 3, failover: false });
+    const result = await engine.generateImage({ prompt: 'x', model: 'google/gemini-2.5-flash-image', n: 3 });
     assert.equal(result.ok, true);
     assert.equal(result.images.length, 3);
     assert.equal(calls, 3);
@@ -724,9 +680,9 @@ test('remove background requests native transparency and rejects opaque provider
     assert.equal(calls[0].background, 'transparent'); assert.equal(calls[0].output_format, 'png');
     opaque = true;
     const failed = await engine.editImage(spec);
-    assert.equal(failed.ok, false); assert.equal(failed.code, 'E_PROVIDER');
+    assert.equal(failed.ok, false); assert.equal(failed.code, 'E_PROVIDER'); assert.equal(calls.length, 3, 'neither version cut it out');
     const unsupported = await engine.editImage({ ...spec, provider: 'openrouter', model: 'openai/gpt-image-2' });
-    assert.equal(unsupported.code, 'E_PARAMS'); assert.equal(calls.length, 2);
+    assert.equal(unsupported.code, 'E_PARAMS'); assert.equal(calls.length, 3);
   } finally { restoreEnv(); }
 });
 
@@ -781,7 +737,7 @@ test('multi-reference edits transmit all pixels in order to each selected provid
       const result = await engine.editImage({ provider, model, prompt: 'Use the logo and palette in the subject image', imageBuffer, referenceImages });
       assert.equal(result.ok, true, JSON.stringify(result));
       assert.equal(result.provider, provider);
-      assert.equal(result.model, model);
+      assert.equal(result.model, engine.versionsOf(model)[0]);
       assert.equal(called, 1);
     } finally { restoreEnv(); }
   }
@@ -805,11 +761,11 @@ test('editImage OpenAI keeps the source frame (size auto) when no aspectRatio is
     onEdit: async (payload) => { edits.push(payload); return { data: [{ b64_json: 'KEEP_FRAME' }] }; },
   }));
   try {
-    const result = await engine.editImage({ prompt: 'ponle un sombrero', imageBuffer: Buffer.from('img'), provider: 'openai', model: 'gpt-image-1' });
+    const result = await engine.editImage({ prompt: 'ponle un sombrero', imageBuffer: Buffer.from('img'), provider: 'openai', model: 'gpt-image-2.6-flare' });
     assert.equal(result.ok, true);
     assert.equal(edits.length, 1);
     assert.equal(edits[0].size, 'auto');
-    assert.equal(edits[0].model, 'gpt-image-1');
+    assert.equal(edits[0].model, 'gpt-image-2.6-flare');
   } finally { restoreEnv(); }
 });
 
@@ -824,7 +780,7 @@ test('editImage provider openrouter without a model resolves the openrouter defa
     const result = await engine.editImage({ prompt: 'cambia el fondo', imageBuffer: Buffer.from('img'), provider: 'openrouter' });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.provider, 'openrouter');
-    const expected = process.env.SIRAGPT_IMAGE_EDIT_MODEL_OPENROUTER || process.env.SIRAGPT_IMAGE_MODEL_OPENROUTER || 'google/gemini-3.1-flash-image-preview';
+    const expected = process.env.SIRAGPT_IMAGE_EDIT_MODEL_OPENROUTER || process.env.SIRAGPT_IMAGE_MODEL_OPENROUTER || 'google/gemini-nano-banana-2.1';
     assert.equal(calls.length, 1);
     assert.equal(calls[0].config.baseURL, 'https://openrouter.ai/api/v1');
     assert.equal(calls[0].payload.model, expected, 'model must never be undefined for a provider-only openrouter pin');

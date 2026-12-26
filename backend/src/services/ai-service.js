@@ -1,9 +1,7 @@
 // file: services/ai-service.js
 
 const OpenAI = require('openai');
-const { toFile } = require('openai');
 const fs = require('fs');
-const { GoogleGenAI, Modality } = require("@google/genai");
 const path = require('path');
 const PptxGenJS = require('pptxgenjs');
 const vectorPPTService = require('./vector-ppt-service');
@@ -1949,97 +1947,10 @@ class AIService {
         }
     }
 
-    async generateImageFromImage(imagePath, prompt, provider) {
-        try {
-            if (provider === "Gemini") {
-                const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
-                const imageData = fs.readFileSync(imagePath);
-                const base64Image = imageData.toString("base64");
-
-                const requestPrompt = [
-                    { text: prompt },
-                    {
-                        inlineData: {
-                            mimeType: "image/png",
-                            data: base64Image,
-                        },
-                    },
-                ];
-
-                const response = await ai.models.generateContent({
-                    // gemini-2.5-flash-image-preview → 404 on this account;
-                    // gemini-2.5-flash-image is the current edit model.
-                    model: "gemini-2.5-flash-image",
-                    contents: requestPrompt,
-                });
-
-                for (const part of response.candidates[0].content.parts) {
-                    if (part.inlineData && part.inlineData.data) {
-                        return part.inlineData.data;
-                    }
-                }
-
-                throw new Error("No image returned by Gemini");
-
-            } else {
-                const openai = new OpenAI({
-                    apiKey: process.env.OPENAI_API_KEY,
-                });
-
-                const imageFile = await toFile(fs.createReadStream(imagePath), null, {
-                    type: "image/png",
-                });
-
-                const response = await openai.images.edit({
-                    image: imageFile,
-                    prompt: prompt,
-                    model: 'gpt-image-1',
-                    n: 1,
-                    size: '1024x1024',
-                    quality: 'auto',
-                });
-
-                const image_base64 = response.data[0].b64_json;
-                return image_base64;
-            }
-        } catch (error) {
-            console.error("Error:", error.message);
-            throw error;
-        }
-    }
-
-    /**
-     * Generate an image using DALL-E
-     * @param {string} prompt - Text prompt for image generation
-     * @param {string} provider - AI provider
-     * @param {string} model - AI model
-     * @returns {Promise<string|null>} - Base64 encoded image or null
-     */
-    async generateImage(prompt, provider = "OpenAI", model = "gpt-image-2") {
-        try {
-            const client = this.getClient(provider);
-            console.log(`🎨 Generating image with gpt-image-2 for prompt: "${prompt}"`);
-
-            const response = await client.images.generate({
-                // dall-e-3 was removed from this account (400 model does not
-                // exist) → default to gpt-image-2, which REJECTS response_format
-                // (b64_json by default) and only accepts auto/high/medium/low
-                // quality (rejects 'standard'/'hd').
-                model: model,
-                prompt: prompt,
-                n: 1,
-                size: "1024x1024",
-                quality: "auto",
-            });
-
-            const image_b64 = response.data[0].b64_json;
-            return image_b64;
-
-        } catch (error) {
-            console.error('❌ Error generating image with DALL-E:', error.message);
-            return null; // Return null if image generation fails
-        }
+    /** The picture of a slide, in base64; null when it could not be made. */
+    async generateImage(prompt) {
+        const result = await require('./media/image-engine').generateImage({ prompt, provider: 'openai', quality: '1K' });
+        return result.ok ? result.images[0].b64 : null;
     }
 
     /**

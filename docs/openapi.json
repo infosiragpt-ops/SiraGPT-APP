@@ -3839,34 +3839,6 @@
         ]
       }
     },
-    "/api/ai/generate-image-old": {
-      "post": {
-        "operationId": "post_api_ai_generate_image_old",
-        "summary": "POST /api/ai/generate-image-old",
-        "tags": [
-          "ai"
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful response"
-          },
-          "400": {
-            "description": "Bad request"
-          },
-          "401": {
-            "description": "Unauthorized"
-          },
-          "500": {
-            "description": "Server error"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ]
-      }
-    },
     "/api/ai/generate-music": {
       "post": {
         "operationId": "post_api_ai_generate_music",

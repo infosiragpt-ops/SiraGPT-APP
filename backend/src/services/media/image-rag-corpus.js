@@ -588,7 +588,7 @@ function resolveModelFamilyGuidance(model) {
       hint: 'Optical photographic realism, physically grounded light transport, and natural tonal dynamic range.',
     };
   }
-  if (m.includes('gemini') && m.includes('image')) {
+  if (/gemini.*(?:image|banana)/.test(m)) {
     return {
       family: 'gemini-image',
       hint: 'Clear subject-to-background separation, accurate spatial relationships, and faithful material textures.',
