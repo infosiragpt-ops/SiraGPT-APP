@@ -8,7 +8,9 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
 const { signalWithTimeout, throwIfAborted } = require('../../utils/abort-signal');
+const { askVersion } = require('./model-versions');
 
+const GEMINI_HOST = 'generativelanguage.googleapis.com';
 const DEFAULT_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts';
 const DEFAULT_VOICE = process.env.GEMINI_TTS_VOICE || 'Kore';
 const DEFAULT_SAMPLE_RATE = 24000;
@@ -133,40 +135,41 @@ async function generateGeminiSpeechFile({
     throw error;
   }
 
-  const resolvedModel = String(modelId || '').trim() || DEFAULT_MODEL;
+  let resolvedModel = String(modelId || '').trim() || DEFAULT_MODEL;
   const resolvedVoice = String(voiceId || '').trim() || DEFAULT_VOICE;
   const requestSignal = signalWithTimeout(signal, TTS_TIMEOUT_MS);
   throwIfAborted(signal);
 
-  const response = await doFetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(resolvedModel)}:generateContent`,
-    {
+  const asked = JSON.stringify({
+    contents: [{
+      parts: [{
+        text: buildSpeechPrompt(narration, { language, accent, effect, stability }),
+      }],
+    }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: resolvedVoice },
+        },
+      },
+    },
+  });
+  const body = await askVersion(resolvedModel, GEMINI_HOST, async (model) => {
+    const response = await doFetch(`https://${GEMINI_HOST}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       signal: requestSignal,
       headers: {
         'x-goog-api-key': apiKey,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        contents: [{
-          parts: [{
-            text: buildSpeechPrompt(narration, { language, accent, effect, stability }),
-          }],
-        }],
-        generationConfig: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: resolvedVoice },
-            },
-          },
-        },
-      }),
-    },
-  );
-
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw classifyGeminiError(response.status, body);
+      body: asked,
+    });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw classifyGeminiError(response.status, answer);
+    resolvedModel = model;
+    return answer;
+  });
   throwIfAborted(signal);
 
   const part = body?.candidates?.[0]?.content?.parts?.find((entry) => entry?.inlineData?.data);

@@ -5,6 +5,7 @@ const {
   unsupportedSamplingParamFromError,
   rememberUnsupported,
 } = require('../ai/openai-sampling-params');
+const { asPicked } = require('../ai/model-versions');
 const messageAttachments = require('../message-attachments');
 const reactAgent = require('../react-agent');
 const { statusForAgentStopReason, canRecoverAgentStopReason } = require('./react-run-outcome');
@@ -2142,7 +2143,7 @@ function reviewWorkerStart(payload, job, initial) {
 
 function runAgentTaskJob(payload = {}, job = null) {
   const taskId = payload && payload.taskId;
-  if (!taskId) return _runAgentTaskJobImpl(payload, job);
+  if (!taskId) return asPicked(payload.modelPinned === true && payload.model, () => _runAgentTaskJobImpl(payload, job));
   const scope = [payload.user?.id, payload.chatId || null, payload.displayGoal ?? payload.goal,
     ...(Array.isArray(payload.files) ? payload.files : [])];
   const existingRun = inFlightAgentTasks.get(taskId);
@@ -2166,7 +2167,7 @@ function runAgentTaskJob(payload = {}, job = null) {
     return existingRun.run;
   }
   const run = Promise.resolve()
-    .then(() => whenReady(payload.signal, () => _runAgentTaskJobImpl(payload, job)))
+    .then(() => whenReady(payload.signal, () => asPicked(payload.modelPinned === true && payload.model, () => _runAgentTaskJobImpl(payload, job))))
     .finally(() => { inFlightAgentTasks.delete(taskId); });
   inFlightAgentTasks.set(taskId, { run, scope, jobId: job?.id ? String(job.id) : null });
   return run;
