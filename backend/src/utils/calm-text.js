@@ -6,6 +6,7 @@
  * the text) say nothing and take long to search. Its lines, and the space that
  * code and tables have in front and between, stay as they are: some readers
  * quote what they find. The text that a model or a person reads is the original.
+ * A paragraph in a language without spaces (Chinese, Thai) is not one word.
  */
 
 const LONGEST_BLANK = 24;
@@ -20,7 +21,8 @@ const calmText = (text) => String(text ?? '')
     const gap = lines.pop().slice(-LONGEST_GAP);
     return '\n'.repeat(Math.min(lines.length, MOST_EMPTY_LINES)) + gap;
   })
-  .replace(/\S+/g, (word) => (word.length > LONGEST_WORD ? `${word.slice(0, LONGEST_WORD)}…` : word));
+  .replace(/[^\s\p{Lo}]+/gu, (word) => (word.length > LONGEST_WORD
+    ? `${word.slice(0, LONGEST_WORD / 2)}…${word.slice(-LONGEST_WORD / 2)}`.toWellFormed() : word));
 
 /** The same file, with a text to be searched. */
 function calmFile(file) {

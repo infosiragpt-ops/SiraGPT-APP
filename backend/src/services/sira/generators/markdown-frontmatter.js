@@ -150,7 +150,7 @@ function normalizeBody(text) {
   let s = String(text || "");
   if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
   s = s.replace(/\r\n?/g, "\n");
-  s = s.replace(/[ \t]+\n/g, "\n");
+  s = s.replace(/(?<![ \t])[ \t]+\n/g, "\n");
   s = s.replace(/\n{3,}/g, "\n\n");
   return s.trim();
 }

@@ -32,7 +32,7 @@ const CONTENT_TYPE_MAP = {
 
 const STRUCTURED_PATTERNS = [
   { pattern: /^\s*[\[{]/m, format: 'json', mime: 'application/json' },
-  { pattern: /^[\w\s]{1,500},[\w\s]{1,500},/m, format: 'csv', mime: 'text/csv' },
+  { pattern: /,(?<=^[\w\s]+,)[\w\s]+,/m, format: 'csv', mime: 'text/csv' },
   { pattern: /^<\?xml|^<\w+/m, format: 'xml', mime: 'application/xml' },
   { pattern: /^<!DOCTYPE|^<html/mi, format: 'html', mime: 'text/html' },
   { pattern: /^---\s*$/m, format: 'yaml', mime: 'application/x-yaml' },

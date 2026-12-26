@@ -4321,10 +4321,14 @@ Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerl
 - **Patrones**: el que lee lo que escribe una persona o un modelo no lleva una repetición dentro de otra, ni dos
   alternativas que digan lo mismo («por favor» y «porfa» + «vor»), ni `\s*,?\s*` dentro de un grupo repetido
   (`\s*(?:,\s*)?`). Lo que mira el final de una línea la recibe ya recortada. Dos palabras en orden (`una.*otra`) se
-  buscan con `inOrder`, sin tope de letras entre ellas.
+  buscan con `inOrder`. Un tope de letras no es el arreglo: la función o la pregunta más larga dejaría de encontrarse.
+  Unos espacios antes de un salto se buscan desde el primero (`(?<!\s)\s+\n`; en la página no, que Safari anterior a 16.4 no lee `(?<!`).
+- **Tokens** (`usage-service.js`): el contador lee por tramos de 200 los espacios, letras o signos seguidos; una tabla de
+  celdas vacías le tomaba diez segundos.
 - **Documentos** (`backend/src/utils/calm-text.js`): los analizadores buscan en una copia sin huecos de miles de
   espacios, líneas o celdas, y sin palabras sin fin (una imagen dentro del texto). La sangría de un código y las columnas
-  de una tabla quedan iguales, porque algunos citan lo que encuentran. Lo que leen el modelo y la persona no cambia. Mientras analizan uno largo, el servidor atiende a los demás cada 40 ms
-  (`document-professional-analyzer.js`).
+  de una tabla quedan iguales, porque algunos citan lo que encuentran. Lo que leen el modelo y la persona no cambia. De una palabra sin fin
+  quedan el principio y el final; un párrafo en chino o tailandés, sin espacios, se lee entero. Mientras analizan uno
+  largo, el servidor atiende a los demás cada 40 ms (`document-professional-analyzer.js`).
 - **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
 - Test: `backend/tests/long-texts-are-read-at-once.test.js`.

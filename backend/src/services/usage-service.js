@@ -7,6 +7,9 @@ const prisma = require("../config/database");
 const encoders = new Map();
 const MAX_ENCODERS = 2;
 const DEFAULT_TEXT_MODEL = "gpt-3.5-turbo";
+// The encoder reads a run of blanks, letters or signs again for each of its characters:
+// 40,000 empty cells took it ten seconds. In slices, they are counted at once.
+const LONG_RUN = /(\s{200}|\p{L}{200}|[^\s\p{L}\p{N}]{200})/u;
 
 function releaseEncoder(name) {
     const encoder = encoders.get(name);
@@ -26,7 +29,7 @@ function countText(text, model) {
     }
     encoders.set(name, encoder);
     try {
-        return encoder.encode(text).length;
+        return text.split(LONG_RUN).reduce((total, slice) => total + encoder.encode(slice).length, 0);
     } catch (error) {
         releaseEncoder(name);
         throw error;

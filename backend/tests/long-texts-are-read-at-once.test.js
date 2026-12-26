@@ -22,6 +22,11 @@ const { isStructuredContent } = require('../src/services/auto-file-bridge');
 const { chatGithubRepository } = require('../src/services/agents/software-build-intent');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
 const { parseContextRequest } = require('../src/services/docx-engine/context-request');
+const { chunkCode } = require('../src/services/code-chunker');
+const { parseStacktrace } = require('../src/services/agents/debug-agent');
+const { prepareDocumentTextForProfessionalSynthesis } = require('../src/services/message-attachments');
+const { sanitizeFinalAnswerDiagnostics } = require('../src/services/react-agent');
+const usage = require('../src/services/usage-service');
 
 /** What it gives, and never in more than a moment. */
 async function atOnce(read, most = 1000) {
@@ -106,6 +111,8 @@ test('a long text pasted in a message is read at once', async () => {
   assert.ok(performance.now() - start < 1000);
   assert.equal(canonicalizeImageTypos('crea una imgen de un perro'), 'crea una imagen de un perro');
   assert.equal(await atOnce(() => isStructuredContent(`${'código\n'.repeat(4)}${'uno dos tres\n'.repeat(12_000)}`)), true);
+  assert.equal(isStructuredContent(`${'respuesta abierta '.repeat(60)},si,3`), true);
+  await atOnce(() => isStructuredContent(`${'respuesta abierta\n'.repeat(12_000)}.`));
   assert.equal(await atOnce(() => chatGithubRepository(`${'`'.repeat(3000)} en github.com/ana/tesis`)).then(Boolean), true);
 });
 
@@ -121,7 +128,13 @@ test('an ordinary text is searched as it is', () => {
   const text = `# Título\n\n\n${PROSE}\n  - uno\t\tdos\n\n| a | b |\n|---|---|\nhttps://siragpt.com/${'a'.repeat(1500)}\n`;
   assert.equal(calmText(text), text);
   assert.equal(calmText(`a${' '.repeat(500)}b${'\n'.repeat(500)}c`), `a${' '.repeat(80)}b${'\n'.repeat(5)}c`);
-  assert.equal(calmText('x'.repeat(LONGEST_WORD + 1)), `${'x'.repeat(LONGEST_WORD)}…`);
+  // Of an endless word, its start and its end: what follows it is still read.
+  const half = 'x'.repeat(LONGEST_WORD / 2);
+  assert.equal(calmText(`${half}${half}y`), `${half}…${half.slice(1)}y`);
+  assert.ok(calmText('😀'.repeat(LONGEST_WORD)).isWellFormed());
+  // A paragraph in a language without spaces is not one word.
+  const chinese = '行政管理需要计划和控制，负责人是王先生（wang@example.com）。'.repeat(200);
+  assert.equal(calmText(chinese), chinese);
   assert.deepEqual([calmText(null), calmText(undefined), calmText(7)], ['', '', '7']);
   const broken = { id: 'x', get extractedText() { throw new Error('gone'); } };
   assert.equal(calmFile(broken), broken);
@@ -150,4 +163,34 @@ test('a change to a Word asked for among thousands of empty lines is read at onc
   const read = await atOnce(() => parseContextRequest(`${change}${'\n'.repeat(4000)}`));
   assert.deepEqual(read, parseContextRequest(change));
   await atOnce(() => parseContextRequest(`${PROSE}${'\n'.repeat(4000)}${PROSE}`));
+});
+
+test('the tokens of a table of empty cells are counted at once', async () => {
+  const count = (text) => usage.calculateTextTokens(text, 'gpt-4');
+  assert.equal(count('hola mundo'.repeat(3)), 9);
+  for (const blank of ['\t', ' ', '\n', 'a', '─']) {
+    const [few, many] = [count(blank.repeat(2000)), await atOnce(() => count(blank.repeat(100_000)))];
+    assert.equal(many, few * 50, JSON.stringify(blank));
+  }
+  const text = `${PROSE}${'\t'.repeat(40)}\n${PROSE}`;
+  assert.equal(count(`${text}${text}`), count(text) * 2);
+});
+
+test('a document, or an answer, with thousands of lines of blanks loses only the blanks', async () => {
+  const blanks = ' \n'.repeat(20_000);
+  const [first, ...rest] = [2022, 2023, 2024, 2025, 2026].map((year) => PROSE.replace('2026', year));
+  assert.equal(await atOnce(() => prepareDocumentTextForProfessionalSynthesis(`${first}${blanks}${rest.join('')}`)), [first, ...rest].join('').trim());
+  assert.equal(await atOnce(() => sanitizeFinalAnswerDiagnostics(`Uno.${' '.repeat(60_000)}Dos.  \nTres.`)), `Uno.${' '.repeat(60_000)}Dos.\nTres.`);
+});
+
+test('the functions of a file are found however long their line is', async () => {
+  const names = (file, source) => chunkCode(file, source).filter(({ nodeType }) => nodeType === 'function').map(({ name }) => name);
+  const many = Array.from({ length: 90 }, (_, at) => `int argument_${at}`).join(', ');
+  assert.deepEqual(names('a.c', `int one(void) {\n  return 1;\n}\n\nstatic int two(${many}) {\n  return 2;\n}\n`), ['one', 'two']);
+  assert.deepEqual(names('A.java', `class A {\n}\npublic static int two(${many}) throws IOException, SQLException {\n  return 2;\n}\n`), ['two']);
+  assert.deepEqual(names('a.rs', "pub async fn go<'a>(x: &'a str) {\n}\nfn stop () {\n}\n"), ['go', 'stop']);
+  for (const name of ['a.c', 'A.java', 'a.rs']) for (const line of ['a b '.repeat(50_000), `fn a${' '.repeat(100_000)}`, `public void a() throws ${' '.repeat(100_000)}`]) await atOnce(() => chunkCode(name, `${line}\n`));
+  const file = `${'carpeta/'.repeat(60)}ventas.js`;
+  assert.deepEqual(parseStacktrace(`fallo en ${file}:12`), [{ file, line: 12 }]);
+  await atOnce(() => parseStacktrace('a.'.repeat(60_000)));
 });

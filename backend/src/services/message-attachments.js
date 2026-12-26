@@ -568,7 +568,7 @@ function stripDocumentExtractorHeader(text) {
     .replace(/^---\s*\n/, '');
 }
 
-const TOC_HEADING_RE = /\b(?:indice de contenidos|indice de contenido|indice general|tabla de contenidos?|table of contents|declaratoria de autenticidad|lista de tablas|lista de figuras)\b|(?:^|\n)\s*(?:indice|contenido|contenidos)\s*(?:\n|$)/i;
+const TOC_HEADING_RE = /\b(?:indice de contenidos|indice de contenido|indice general|tabla de contenidos?|table of contents|declaratoria de autenticidad|lista de tablas|lista de figuras)\b|(?:^|\n)[^\S\n]*(?:indice|contenido|contenidos)[^\S\n]*(?:\n|$)/i;
 
 function looksLikeTocEntryLine(raw, normalized) {
   // Dotted leader + page number anywhere: "1.1. Realidad problemática ........ 5"
