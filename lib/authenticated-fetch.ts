@@ -1,5 +1,6 @@
 import { getNormalizedApiBaseUrl } from "./api-base-url"
 import { sanitizeFetchHeaders } from "./fetch-sanitize"
+import { noteServerTime } from "./server-clock"
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
 const CSRF_COOKIE_NAME = "csrf_token"
@@ -625,9 +626,13 @@ export function createAuthenticatedFetch(
     }
     // Retain an unconsumed template; native fetch consumes Request bodies.
     const template = typeof Request !== "undefined" && input instanceof Request ? input.clone() : input
-    const dispatch = (prepared: RequestInit) => fetchImpl(
-      typeof Request !== "undefined" && template instanceof Request ? template.clone() : template, prepared,
-    )
+    const dispatch = async (prepared: RequestInit) => {
+      const answer = await fetchImpl(
+        typeof Request !== "undefined" && template instanceof Request ? template.clone() : template, prepared,
+      )
+      noteServerTime(answer)
+      return answer
+    }
     const prepared = await prepare(input, init, requestOptions)
     if (requestOptions.csrfSignal && (requestOptions.csrfSignal.aborted || !isAuthSessionCurrent(marker.session))) {
       throw new DOMException("Session changed", "AbortError")

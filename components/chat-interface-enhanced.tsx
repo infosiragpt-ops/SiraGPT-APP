@@ -12163,7 +12163,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       }
       if (!videoController.signal.aborted) toast.success(sameVideo
         ? 'Estoy haciendo el GIF: aparecerá aquí en unos segundos.'
-        : `Estoy creando el ${wantsGif(prompt) ? 'GIF' : 'video'}: suele tardar de 2 a 5 minutos. Puedes cerrar la página, aparecerá en este chat.`)
+        : `Estoy creando el ${wantsGif(prompt) ? 'GIF' : 'video'}. Puedes cerrar la página, aparecerá en este chat.`)
       return true;
     } catch (error: any) {
       if (videoController.signal.aborted) {

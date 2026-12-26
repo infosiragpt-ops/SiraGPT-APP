@@ -10511,9 +10511,10 @@ router.post(
       readRequest = await requestInChat(req, { kind: 'speech', prompt: text, chatId, questionId: editedQuestion || null });
       return {};
     };
-    const makeSpeech = async (signal) => {
+    const makeSpeech = async (signal, report = () => {}) => {
       const { text: spoken } = await readRequest(signal);
       signal.throwIfAborted();
+      report({ type: 'wait', units: Math.ceil(spoken.length / 1000) });
       // Sira Voz voices are the user's own cloned profiles (voice_profiles);
       // resolve the VoiceStudio profile id only for rows this user owns.
       let siraVoice = 'default';
@@ -10623,6 +10624,7 @@ router.post(
         tool: 'generate_speech',
         labels: ['Generando audio', 'Audio generado'],
         model: selectedModel,
+        wait: { units: Math.ceil(text.length / 1000) },
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: readBefore,
         work: makeSpeech,
@@ -10879,6 +10881,7 @@ router.post(
         tool: 'generate_music',
         labels: ['Componiendo música', 'Música generada'],
         model: selectedModel,
+        wait: { names: [selectedModel, req.body.durationSeconds && `${req.body.durationSeconds}s`] },
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: readBefore,
         work: makeMusic,
@@ -12075,6 +12078,7 @@ router.post(
           questionId: req.body.userMessageId,
           tool: 'edit_image',
           labels: ['Buscando la imagen', 'Imagen lista'],
+          wait: false,
           maxRuntimeMs: 60_000,
           metadata: { picture: pictureCard({ body: req.body, pictures: shown.map(({ size, file }) => ({ size, title: file.title, url: file.url })), count: 1, userId: req.user.id }) },
           work: async () => ({
@@ -12820,19 +12824,28 @@ router.post(
       };
 
       /** @param {(pictures: object[]) => void} [report] told of every picture as soon as it is known, and again when it is ready */
-      const makePictures = async (report = () => {}) => {
+      const makePictures = async (report = () => {}, expect = () => {}) => {
         if (rewords) await wordThePicture();
         if (!written && !pieces.length) {
           sheet ||= askedSheet;
           split ||= askedParts;
         }
-        if (sheet || split) return arrange();
+        if (sheet || split) {
+          expect(['joined']);
+          return arrange();
+        }
         const together = Math.max(sourceImages.length, material.length);
         if (together > MAX_REFERENCE_IMAGES) {
           throw Object.assign(new Error(`Una imagen nueva puede salir de hasta ${MAX_REFERENCE_IMAGES} a la vez, y son ${together}. Di cuáles usar, o pide un collage: ahí caben todas.`), { code: 'E_PARAMS' });
         }
         planJobs();
-        const show = () => report(jobs.map(frameOf));
+        const turns = pictureSet.turnsOf(jobs);
+        expect(likeThis, turns);
+        const show = () => {
+          report(jobs.map(frameOf));
+          const done = pictureSet.turnsOf(jobs.filter(({ file }) => file));
+          if (done && done < turns) expect(likeThis, turns, done);
+        };
         show();
         await drawAll(show);
         if (bound()) await saveBound(jobs.filter(({ picture }) => picture).map(({ picture }) => picture), target.canvases[0].format?.dpi);
@@ -12847,6 +12860,7 @@ router.post(
         const files = [...pictures, ...documents];
         return {
           files,
+          partial: ready.length < jobs.length,
           tokens: 1000 * pictures.filter(({ processing }) => !processing).length,
           reply: pictures.length
             ? pictureSet.whatIsMissing({ ready: ready.length, asked, names: jobs.filter((job) => !job.file).map(titleOf) }) || pictures[0].url
@@ -12855,9 +12869,11 @@ router.post(
       };
 
       const question = req.body.userText || prompt;
+      const likeThis = [operation === 'generate' ? 'new' : 'edit', model, quality];
       if (asTask) {
         return await startDirectTask(req, res, {
           kind: 'image',
+          wait: { names: likeThis },
           chatId,
           goal: question,
           questionId: req.body.userMessageId,
@@ -12875,7 +12891,7 @@ router.post(
             const end = () => requestAbortController.abort(signal.reason);
             if (signal.aborted) end();
             else signal.addEventListener('abort', end, { once: true });
-            await makePictures((pictures) => report({ type: 'pictures', pictures }));
+            await makePictures((pictures) => report({ type: 'pictures', pictures }), (names, units = 1, done) => report({ type: 'wait', names, units, done }));
             return delivery();
           },
           // Stopped or out of time: the pictures of the set that are ready are the person's.
@@ -13495,7 +13511,8 @@ router.post(
                 sourceImageUrl: processedImageUrl,
                 sourceImageUrls: processedImageUrls,
                 imageCount: processedImageUrls.length,
-                generationType
+                generationType,
+                wait: videoResponse.data.wait,
               }])
             }
           });

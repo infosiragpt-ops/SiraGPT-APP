@@ -105,6 +105,7 @@ export type AgentTaskEvent =
   | { type: "step_done"; id: string; ok: boolean; summary?: string }
   | { type: "file_artifact"; stepId?: string; artifact: AgentArtifact }
   | { type: "final_text"; markdown: string }
+  | { type: "wait"; wait: { startedAt: number; expectedMs: number } }
   | { type: "done"; stoppedReason: string; stats: { steps: number; artifacts: number }; dbMessageId?: string | null }
   | { type: "run.started"; runId?: string; taskId?: string; assistantMessageId?: string }
   | { type: "run.succeeded"; stoppedReason?: string; stats?: { steps?: number; artifacts?: number } }
@@ -636,6 +637,8 @@ export interface AgentTaskState {
   qualityGates: Array<{ id: string; label: string; passed: boolean; score?: number | null; summary?: string; payload?: Record<string, unknown> | null; ts?: string }>
   repairs: Array<{ attempt: number; status: string; message: string; ts?: string }>
   finalText: string
+  /** When it began and what the last ones like it took (lib/chat/time-left.ts). */
+  wait?: { startedAt: number; expectedMs: number } | null
   currentActivity?: string | null
   done: boolean
   stoppedReason?: string
@@ -917,6 +920,8 @@ export function reduceEvent(prevState: AgentTaskState, evt: AgentTaskEvent): Age
     }
     case "final_text":
       return { ...state, finalText: evt.markdown }
+    case "wait":
+      return { ...state, wait: evt.wait }
     case "done":
     case "run.succeeded":
       return withTaskOutcome({ ...state, done: true, stoppedReason: evt.stoppedReason, currentActivity: null })
