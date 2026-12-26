@@ -489,11 +489,10 @@ test("a set: each picture takes its place when it is ready; then all change, one
   finish(signs.map((sign, index) => ({ ...sign, index: index + 1, count: 12, ...(index ? {} : { next: ["Júntalas en una sola imagen", "Ponlas todas en un PDF"] }) })))
   await expect(card).toHaveCount(0)
   await expect(shown).toHaveCount(12)
-  // In rows of three, the same place that each had while it was drawn.
-  const places = await Promise.all([0, 1, 2, 3].map(async (index) => (await shown.nth(index).boundingBox())!))
-  expect(places[1].y).toBeCloseTo(places[0].y, 0)
-  expect(places[2].y).toBeCloseTo(places[0].y, 0)
-  expect(places[3].y).toBeGreaterThan(places[0].y + places[0].height)
+  // More than nine go in rows of four, in the same place that each had while it was drawn.
+  const places = await Promise.all([0, 1, 2, 3, 4].map(async (index) => (await shown.nth(index).boundingBox())!))
+  for (const place of places.slice(1, 4)) expect(place.y).toBeCloseTo(places[0].y, 0)
+  expect(places[4].y).toBeGreaterThan(places[0].y + places[0].height)
   await page.screenshot({ path: info.outputPath("2-lista.png"), fullPage: true })
 
   // Every one of them, over the one it changes.
