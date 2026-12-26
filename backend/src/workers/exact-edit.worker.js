@@ -19,12 +19,14 @@ const { parentPort, workerData, isMainThread } = require('node:worker_threads');
 
 const SIDE = 1024; // the size where the change is looked for
 const REGISTER_SIDE = 512;
+const FIND_SIDE = 200;
 const TONE_SIDE = 128;
 const SOFTNESS = 2.2; // of the edge between both pictures, at SIDE
 const FAINT = 1 / 255;
 const STRIP = 256; // rows put together at a time, so that the photo of a phone fits in memory
 const WEIGHTS = [0.6, 0.5, 0.4]; // of the light, of the red and of the blue in a difference
 const SLACK = 3; // the shift that is forgiven, at SIDE
+const BURNT = 252;
 
 let cv;
 
@@ -48,9 +50,18 @@ const plane = (data, size, work) => tidy((keep) => {
 });
 const blur = (data, size, sigma) => plane(data, size, (from, to) => cv.GaussianBlur(from, to, new cv.Size(0, 0), sigma, sigma, cv.BORDER_REPLICATE));
 const resize = (data, size, to, how) => plane(data, size, (from, out) => cv.resize(from, out, new cv.Size(to.width, to.height), 0, 0, how));
+const square = (keep, radius) => keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(2 * radius + 1, 2 * radius + 1)));
 const disc = (keep, radius) => keep(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(2 * radius + 1, 2 * radius + 1)));
 
-function shrink({ data, width, height }, to) {
+/** The size where a picture is compared. */
+function sizeAt({ width, height }) {
+  const scale = Math.min(1, SIDE / Math.max(width, height));
+  return { width: Math.round(width * scale), height: Math.round(height * scale) };
+}
+
+function shrink(picture, to) {
+  const { data, width, height } = picture;
+  if (width === to.width && height === to.height) return picture;
   return tidy((keep) => {
     const small = keep(new cv.Mat());
     cv.resize(matOf(keep, { data, width, height }, cv.CV_8UC3), small, new cv.Size(to.width, to.height), 0, 0, cv.INTER_AREA);
@@ -60,11 +71,11 @@ function shrink({ data, width, height }, to) {
 
 // ── Masks: a byte for each point, zero outside ──────────────────────────────
 
-/** Grows (radius > 0) or shrinks (radius < 0) a mask. */
-function spread(mask, size, radius) {
+/** Grows (radius > 0) or shrinks (radius < 0) a mask. By much, only as a square: a large disc takes a minute. */
+function spread(mask, size, radius, shape = disc) {
   return tidy((keep) => {
     const out = keep(new cv.Mat());
-    (radius > 0 ? cv.dilate : cv.erode)(matOf(keep, { ...size, data: mask }, cv.CV_8UC1), out, disc(keep, Math.abs(radius)), new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE, cv.morphologyDefaultBorderValue());
+    (radius > 0 ? cv.dilate : cv.erode)(matOf(keep, { ...size, data: mask }, cv.CV_8UC1), out, shape(keep, Math.abs(radius)), new cv.Point(-1, -1), 1, cv.BORDER_REPLICATE, cv.morphologyDefaultBorderValue());
     return Uint8Array.from(out.data);
   });
 }
@@ -134,9 +145,10 @@ const between = (least, value, most) => Math.min(most, Math.max(least, value));
 
 /**
  * Where each point of the original is in the repainted one, as a 2×3 matrix. It
- * is measured only in `among`: what was asked for would pull it.
+ * is measured only in `among`: what was asked for would pull it. `from`: where
+ * to start looking. A repaint may be a little larger or moved; `far`, by much.
  */
-function register(original, painted, among, from = null) {
+function register(original, painted, among, from = null, far = false) {
   const scale = Math.min(1, REGISTER_SIDE / Math.max(original.width, original.height));
   const shape = new cv.Size(Math.max(32, Math.round(original.width * scale)), Math.max(32, Math.round(original.height * scale)));
   const [fx, fy] = [shape.width / original.width, shape.height / original.height];
@@ -159,7 +171,8 @@ function register(original, painted, among, from = null) {
     const start = from ? [from[0], (from[1] * fx) / fy, from[2] * fx, (from[3] * fy) / fx, from[4], from[5] * fy] : [1, 0, 0, 0, 1, 0];
     let best = keep(cv.matFromArray(2, 3, cv.CV_32FC1, start));
     let least = error(best);
-    const furthest = Math.max(shape.width, shape.height) * 0.15;
+    const furthest = Math.max(shape.width, shape.height) * (far ? 0.6 : 0.15);
+    const [smallest, largest] = far ? [0.5, 2] : [0.8, 1.25];
     for (const motion of [cv.MOTION_TRANSLATION, cv.MOTION_AFFINE]) {
       const matrix = keep(cv.matFromArray(2, 3, cv.CV_32FC1, [...best.data32F]));
       try {
@@ -167,12 +180,47 @@ function register(original, painted, among, from = null) {
       } catch { continue; } // it did not converge: what there was stays
       // A model may paint everything a little larger or moved, never squeezed: that is what is read on something flat.
       const [a, b, x, c, d, y] = matrix.data32F;
-      const sane = [a, d].every((v) => v > 0.8 && v < 1.25) && Math.abs(a - d) < 0.04 && Math.max(Math.abs(b), Math.abs(c)) < 0.04 && Math.max(Math.abs(x), Math.abs(y)) <= furthest;
+      const sane = [a, d].every((v) => v > smallest && v < largest) && Math.abs(a - d) < 0.04 && Math.max(Math.abs(b), Math.abs(c)) < 0.04 && Math.max(Math.abs(x), Math.abs(y)) <= furthest;
       const left = sane ? error(matrix) : Infinity;
       if (left < least * 0.97 - 0.02) { best = matrix; least = left; }
     }
     const [a, b, x, c, d, y] = best.data32F;
     return [a, (b * fy) / fx, x / fx, (c * fx) / fy, d, y / fy];
+  });
+}
+
+/**
+ * Where a picture that gained sides was painted, as a 2×3 matrix: larger, smaller
+ * or in another place, to make room for the rest. Null when it is not seen there.
+ */
+function find(original, painted, kept) {
+  const box = boundsOf(kept, original);
+  const scale = FIND_SIDE / Math.max(original.width, original.height);
+  const size = { width: Math.round(original.width * scale), height: Math.round(original.height * scale) };
+  return tidy((keep) => {
+    const grey = (picture) => {
+      const [flat, out] = [keep(new cv.Mat()), keep(new cv.Mat())];
+      cv.cvtColor(matOf(keep, shrink(picture, size), cv.CV_8UC3), flat, cv.COLOR_RGB2GRAY);
+      cv.GaussianBlur(flat, out, new cv.Size(0, 0), 1, 1, cv.BORDER_REPLICATE);
+      return out;
+    };
+    const [still, seen] = [grey(original), grey(painted)];
+    // Its middle: painted larger, its edges are out of the picture.
+    const [w, h] = [Math.round((box.width * size.width * 0.6) / 100), Math.round((box.height * size.height * 0.6) / 100)];
+    if (Math.min(w, h) < 12) return null;
+    const [left, top] = [Math.round(((box.x + box.width * 0.2) * size.width) / 100), Math.round(((box.y + box.height * 0.2) * size.height) / 100)];
+    const middle = keep(still.roi(new cv.Rect(left, top, Math.min(w, size.width - left), Math.min(h, size.height - top))));
+    let best = { score: 0.6 };
+    for (let zoom = 0.6; zoom <= 1.62; zoom *= 1.05) {
+      const to = new cv.Size(Math.round(middle.cols * zoom), Math.round(middle.rows * zoom));
+      if (to.width >= size.width || to.height >= size.height) break;
+      const [part, scores] = [keep(new cv.Mat()), keep(new cv.Mat())];
+      cv.resize(middle, part, to, 0, 0, cv.INTER_AREA);
+      cv.matchTemplate(seen, part, scores, cv.TM_CCOEFF_NORMED);
+      const { maxVal: score, maxLoc: { x, y } } = cv.minMaxLoc(scores);
+      if (score > best.score) best = { score, matrix: [zoom, 0, x - zoom * left, 0, zoom, y - zoom * top] };
+    }
+    return best.matrix?.map((v, i) => (i === 2 ? (v * original.width) / size.width : i === 5 ? (v * original.height) / size.height : v)) || null;
   });
 }
 
@@ -339,6 +387,11 @@ function leftOut([a, , x, , d, y], { width, height }) {
   const seen = (from, long, size) => (Math.min(size, from + long) - Math.max(0, from)) / size;
   return 1 - seen(x, a * width, width) * seen(y, d * height, height);
 }
+/** The part of the original where nothing was painted. */
+function missing([a, , x, , d, y], { width, height }) {
+  const there = (from, long, size) => (Math.min(size, from + long) - Math.max(0, from)) / long;
+  return 1 - there(x, a * width, width) * there(y, d * height, height);
+}
 /** Whether the boxes leave room around them, in one direction and in the other. */
 const hasRoom = (boxes) => [['x', 'width'], ['y', 'height']].every(([from, long]) => (
   Math.max(...boxes.map((box) => box[from] + box[long])) - Math.min(...boxes.map((box) => box[from])) < 80));
@@ -379,10 +432,9 @@ function seam(mask, maps, size) {
  * @returns {{ mask: Uint8Array, matrix: number[], light: { gain: number[], shift: number[] }, tone: Float32Array[], size: Size, taken: number, seam: number, relit?: boolean }|null}
  */
 function match({ original, painted, only = null, stays = null, trust = false }) {
-  const scale = Math.min(1, SIDE / Math.max(original.width, original.height));
-  const size = { width: Math.round(original.width * scale), height: Math.round(original.height * scale) };
+  const size = sizeAt(original);
   const n = size.width * size.height;
-  const still = scale < 1 ? shrink(original, size) : original;
+  const still = shrink(original, size);
   const seen = shrink(painted, size);
   const reading = readingOf(still);
   const done = (mask, matrix, tone, maps, more) => ({ mask, matrix, tone, size, taken: count(mask) / n, seam: seam(mask, maps, size), ...more });
@@ -433,7 +485,10 @@ function match({ original, painted, only = null, stays = null, trust = false }) 
 }
 
 /** The original with what was taken in its place, at full size. The rest keeps every byte. */
-function compose({ original, painted, size, mask, matrix, tone, light: { gain, shift }, relit = false }) {
+function compose({
+  original, painted, size, mask, matrix, tone, light: { gain, shift }, relit = false,
+  alpha = blur(Float32Array.from(mask, (v) => (v ? 1 : 0)), size, SOFTNESS), beyond = cv.BORDER_REPLICATE,
+}) {
   const { width, height } = original;
   const [fx, fy] = [width / size.width, height / size.height];
   // Painted larger than it goes: it is brought down first, so that nothing flickers.
@@ -444,7 +499,6 @@ function compose({ original, painted, size, mask, matrix, tone, light: { gain, s
   // From a point of the original to the same point of what was painted, and to the smaller size of the mask.
   const across = [(a * px) / fx, (b * px) / fy, (a * cx + b * cy + x + 0.5) * px - 0.5, (c * py) / fx, (d * py) / fy, (c * cx + d * cy + y + 0.5) * py - 0.5];
   const inside = [1 / fx, 0, cx, 0, 1 / fy, cy];
-  const alpha = blur(Float32Array.from(mask, (v) => (v ? 1 : 0)), size, SOFTNESS);
   const box = relit ? { left: 0, right: size.width - 1, top: 0, bottom: size.height - 1 } : { left: size.width, right: -1, top: size.height, bottom: -1 };
   for (let row = 0, i = 0; row < size.height; row += 1) {
     for (let column = 0; column < size.width; column += 1, i += 1) {
@@ -456,6 +510,7 @@ function compose({ original, painted, size, mask, matrix, tone, light: { gain, s
     }
   }
   const { data } = original;
+  const lit = [0, 0, 0];
   if (box.right < 0) return data;
   const left = Math.max(0, Math.floor(box.left * fx) - 1);
   const wide = Math.min(width, Math.ceil((box.right + 1) * fx) + 1) - left;
@@ -466,22 +521,24 @@ function compose({ original, painted, size, mask, matrix, tone, light: { gain, s
     for (let top = Math.max(0, Math.floor(box.top * fy) - 1); top < last; top += STRIP) {
       const high = Math.min(STRIP, last - top);
       tidy((hold) => {
-        const warp = (mat, [m, q, o, r, s, t], how) => {
+        const warp = (mat, [m, q, o, r, s, t], how, border = cv.BORDER_REPLICATE) => {
           const out = hold(new cv.Mat());
           const from = hold(cv.matFromArray(2, 3, cv.CV_64FC1, [m, q, o + m * left + q * top, r, s, t + r * left + s * top]));
-          cv.warpAffine(mat, out, from, new cv.Size(wide, high), how | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE, new cv.Scalar());
+          cv.warpAffine(mat, out, from, new cv.Size(wide, high), how | cv.WARP_INVERSE_MAP, border, new cv.Scalar());
           return out;
         };
-        const strip = warp(seen, across, cv.INTER_CUBIC).data;
+        const strip = warp(seen, across, cv.INTER_CUBIC, beyond).data;
         const [much, ...around] = fields.map((field) => warp(field, inside, cv.INTER_LINEAR).data32F);
         for (let i = 0; i < wide * high; i += 1) {
           const part = Math.min(1, much[i]);
           if (part < FAINT && !relit) continue;
           const at = 3 * ((top + Math.floor(i / wide)) * width + left + (i % wide));
+          if (!relit) for (let k = 0; k < 3; k += 1) lit[k] = gain[k] * strip[3 * i + k] + shift[k] + around[k][i];
           for (let k = 0; k < 3; k += 1) {
             const [was, came] = [data[at + k], strip[3 * i + k]];
-            const value = relit ? ((was - around[k][i] - shift[k]) / gain[k]) * (1 - part) + came * part
-              : was * (1 - part) + (gain[k] * came + shift[k] + around[k][i]) * part;
+            // What is burnt has no light of its own to correct: a white stays white.
+            const now = !relit && came >= BURNT ? Math.max(lit[k], Math.min(lit[(k + 1) % 3], lit[(k + 2) % 3])) : lit[k];
+            const value = relit ? ((was - around[k][i] - shift[k]) / gain[k]) * (1 - part) + came * part : was * (1 - part) + now * part;
             data[at + k] = between(0, Math.round(value), 255);
           }
         }
@@ -489,6 +546,105 @@ function compose({ original, painted, size, mask, matrix, tone, light: { gain, s
     }
   });
   return data;
+}
+
+/**
+ * What stays was said by whoever asked: outside of the zone that they marked, or
+ * the whole picture when it gains new sides. What was painted is laid over it by
+ * what surrounds each opening, takes its light there and meets it without a line.
+ *
+ * @param {{ original: Picture, painted: Picture, kept: Uint8Array, grew?: boolean }} edit
+ *   `kept`: what stays, at SIDE. `grew`: what is open are new sides, and in the original there is nothing under them.
+ * @returns {{ data: Uint8Array|null, taken: number, seam: number }}  no data when what came with the new sides is another picture
+ */
+function meet({ original, painted, kept, grew = false, placed = false }) {
+  const size = sizeAt(original);
+  const n = size.width * size.height;
+  const still = shrink(original, size);
+  const seen = shrink(painted, size);
+  const all = register(still, seen, kept, grew ? find(still, seen, kept) : null, grew);
+  // It came larger or moved, and part of the new sides was never painted: the picture goes where it was painted.
+  if (grew && !placed && missing(all, size) > 0.02) return meet({ ...inTheFrameOf(all, { original, kept, size }), painted, grew, placed: true });
+  const reading = readingOf(still);
+  const open = opposite(kept);
+  let [taken, worst] = [0, 0];
+  for (const opening of openingsOf(open, size)) {
+    // A model does not move everything alike: next to each side, it is read again.
+    const reach = grew ? SIDE * 0.14 : between(SIDE * 0.06, Math.sqrt(count(opening)) * 0.6, SIDE * 0.2);
+    const around = shared(kept, spread(opening, size, Math.round(reach), square));
+    const beside = count(around) > n * 0.005 ? around : kept;
+    const matrix = register(still, seen, beside, all, grew);
+    let laid = lay(seen, matrix, size);
+    const light = lightBetween(still, laid, beside);
+    laid = under(laid, light);
+    const tone = toneBetween(still, laid, beside);
+    const maps = difference(reading, laid, tone);
+    const loose = seam(opening, maps, size);
+    if (grew && loose > 3 * LOOSE_SEAM) return { data: null, taken: 0, seam: loose };
+    const fits = loose <= LOOSE_SEAM;
+    let alpha;
+    if (grew) {
+      // Both fade into each other over the last points of the picture: under the new side there is nothing to fade with.
+      const soft = fits ? SOFTNESS : SIDE * 0.012;
+      alpha = blur(Float32Array.from(spread(opening, size, Math.round(2 * soft), square), (v) => (v ? 1 : 0)), size, soft).map((v, i) => (opening[i] ? 1 : v));
+    } else {
+      const { mask } = changedIn({ maps, size, only: [boundsOf(opening, size)], calm: beside, trust: !fits });
+      const changed = shared(mask, opening);
+      const what = fits && count(changed) >= Math.max(12, count(opening) * 0.002) ? changed : opening;
+      const within = spread(opening, size, -Math.round(2 * SOFTNESS));
+      const inside = shared(what, within);
+      // A stroke is thinner than its own edge: it goes whole.
+      const fade = count(inside) > count(shared(what, opening)) * 0.3 ? inside : what;
+      alpha = blur(Float32Array.from(fade, (v) => (v ? 1 : 0)), size, SOFTNESS).map((v, i) => (opening[i] ? v : 0));
+    }
+    compose({ original, painted, size, matrix, tone, light, alpha, ...(grew ? { beyond: cv.BORDER_REFLECT_101 } : {}) });
+    taken += count(opening) / n;
+    worst = Math.max(worst, loose);
+  }
+  return { data: original.data, taken, seam: worst };
+}
+const LOOSE_SEAM = 10; // how different both may be next to what is new, in levels of 255
+const MOST_OPENINGS = 4;
+const shared = (mask, where) => mask.map((v, i) => (v && where[i] ? 255 : 0));
+
+/** The original, and what of it stays, as large and where it was painted. */
+function inTheFrameOf([a, b, x, c, d, y], { original, kept, size }) {
+  const { width, height } = original;
+  const [fx, fy] = [width / size.width, height / size.height];
+  const whole = a * d - b * c;
+  const [p, q, r, s] = [d / whole, -b / whole, -c / whole, a / whole];
+  const back = [p, q, -(p * x + q * y), r, s, -(r * x + s * y)];
+  return tidy((keep) => {
+    const move = (mat, [m, n, o, u, v, w], { width: wide, height: high }, how, border) => {
+      const out = keep(new cv.Mat());
+      cv.warpAffine(mat, out, keep(cv.matFromArray(2, 3, cv.CV_64FC1, [m, n, o, u, v, w])), new cv.Size(wide, high), how | cv.WARP_INVERSE_MAP, border, new cv.Scalar());
+      return Uint8Array.from(out.data);
+    };
+    const [cx, cy] = [0.5 / fx - 0.5, 0.5 / fy - 0.5];
+    const large = [back[0], (back[1] * fx) / fy, (back[0] * cx + back[1] * cy + back[2] + 0.5) * fx - 0.5, (back[3] * fy) / fx, back[4], (back[3] * cx + back[4] * cy + back[5] + 0.5) * fy - 0.5];
+    return {
+      original: { width, height, data: move(matOf(keep, original, cv.CV_8UC3), large, original, cv.INTER_CUBIC, cv.BORDER_REPLICATE) },
+      kept: move(matOf(keep, { ...size, data: kept }, cv.CV_8UC1), back, size, cv.INTER_NEAREST, cv.BORDER_CONSTANT),
+    };
+  });
+}
+
+/** Each zone by itself; those that are close to each other, or too many, together. */
+function openingsOf(open, size) {
+  const { found, labels } = pieces(spread(open, size, Math.round(SIDE * 0.04), square), size);
+  if (found.length < 2 || found.length > MOST_OPENINGS) return [open];
+  return found.map(({ id }) => open.map((v, i) => (v && labels[i] === id ? 255 : 0)));
+}
+
+/** The box around a mask, in percent. */
+function boundsOf(mask, { width, height }) {
+  let [left, top, right, bottom] = [width, height, 0, 0];
+  for (let i = 0; i < mask.length; i += 1) {
+    if (!mask[i]) continue;
+    const [x, y] = [i % width, Math.floor(i / width)];
+    [left, top, right, bottom] = [Math.min(left, x), Math.min(top, y), Math.max(right, x + 1), Math.max(bottom, y + 1)];
+  }
+  return { x: (100 * left) / width, y: (100 * top) / height, width: (100 * (right - left)) / width, height: (100 * (bottom - top)) / height };
 }
 
 /** OpenCV has a `then` of its own: a promise that gave it back would never end. */
@@ -512,6 +668,10 @@ function isCut(mask, { width, height }, cutAt) {
 
 async function run({ seam: loosest, cutAt = {}, ...edit }) {
   await start();
+  if (edit.kept) {
+    const { data, ...found } = meet(edit);
+    return parentPort.postMessage({ data, ...found }, data ? [data.buffer] : []);
+  }
   const found = match(edit);
   if (!found) return parentPort.postMessage(null);
   const { taken, seam: loose } = found;
@@ -524,4 +684,4 @@ async function run({ seam: loosest, cutAt = {}, ...edit }) {
 // What it throws ends the thread, and whoever asked for it hears it.
 if (!isMainThread && workerData?.original) run(workerData);
 
-module.exports = { start, match, compose };
+module.exports = { start, match, compose, meet, sizeAt };

@@ -3305,7 +3305,6 @@ nombró volvía distinta y más borrosa.
   edición se rechazaba. Ahora viaja a la medida que el modelo aprovecha (3840 px; con zona marcada, 2560 px las dos).
 - Adaptado de ComfyUI-jvXimage-editor (MIT, `.agents/comfyui-jvximage-editor-upstream`). En OpenCV.js `Mat.clone()`
   comparte memoria (copia con `matFromArray`) y el módulo tiene su propio `then`: nunca lo devuelvas en una promesa.
-- Pendiente: la herramienta `edit_image` del chat y la zona marcada en el visor.
 - Tests: `backend/tests/exact-edit.test.js`, casos en `picture-instruction` e `image-generation-workflow`.
 
 ### Varias imágenes en una (added 2026-12-26)
@@ -3325,6 +3324,21 @@ pedido solo veía cuatro y con más de ocho la respuesta era un error.
 - Muchas fotos pesadas viajan a 2048 px; la que cambia y las partes salen del archivo como se envió (`asSent`).
 - Tests: `backend/tests/picture-material.test.js`, casos en `picture-instruction`, `image-source` e
   `image-generation-workflow`.
+
+### Zonas marcadas, lados nuevos y cambios dentro de una respuesta (added 2026-12-26)
+
+Lo pintado en una zona marcada, o al pasar una foto a otro formato, se pegaba sobre el original tal como venía: con una
+línea en el borde y, a menudo, un poco más grande o corrido.
+- **La unión** (`exact-edit.worker.js` `meet`, `image-edit-canvas.js` `join`): encuentra dónde y a qué tamaño quedó la foto
+  en lo pintado, iguala luz y tono con lo que rodea cada zona y funde el borde. De una zona toma solo lo que cambió; fuera
+  de ella cada byte es el original (`protect`). Los huecos que deja el pincel dentro de un trazo cuentan como marcados.
+- **Lados nuevos** (`paintSides`): el lienzo tiene las proporciones del modelo que pinta, así nada se recorta. Si llega otra
+  escena se pinta una vez más; si vuelve a pasar, se entrega como vino, sin pegarle la foto encima.
+- **Dentro de una respuesta** (`media/picture-change.js`, herramienta `edit_image` del chat y de las tareas): «cuéntame de
+  mi gato y ponle un gorro en la foto» tiene la misma precisión que un pedido directo: quien ve las imágenes dice qué cambia
+  y qué da cada una (hasta 24), se toma solo eso y se revisa. Sin un modelo que vea imágenes se pinta como antes.
+- OpenCV: dilatar con una elipse grande tarda 45 s; con radios grandes se usa `MORPH_RECT`.
+- Tests: casos en `image-edit-canvas`, `image-generation-workflow`, `chat-picture-tools` y `short-answer`.
 
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 

@@ -15,6 +15,7 @@ const { Semaphore } = require('../../utils/async-semaphore');
 const { inThread } = require('../../utils/in-thread');
 
 const WORKER = require.resolve('../../workers/exact-edit.worker.js');
+const COMPARED_SIDE = 1024; // the size where the worker compares two pictures
 const LIMIT_MS = 45_000;
 const MAX_PIXELS = 40 * 1024 * 1024;
 const LEAST_PIXELS = 640 * 480; // a smaller picture gains more from being painted again, larger
@@ -69,10 +70,21 @@ const percent = (value, size) => Math.round((value * 100) / size);
 const closeUpNote = (part, { width, height }) => `The first image is a part of a larger picture, seen close up: it goes from ${percent(part.left, width)} % to ${percent(part.left + part.width, width)} % of its width and from ${percent(part.top, height)} % to ${percent(part.top + part.height, height)} % of its height. A place that the instruction mentions is a place of the larger picture. Keep the framing, the scale, the light and everything that touches the edges exactly as they are, because it goes back to its place.`;
 
 /**
+ * What stays, for the worker: a byte for each point, at the size where both pictures are compared.
+ * @param {Buffer} mask  a PNG where what may change is transparent
+ */
+async function keptAt(mask, { width, height }) {
+  const scale = Math.min(1, COMPARED_SIDE / Math.max(width, height));
+  const alpha = await open(mask).extractChannel('alpha').resize(Math.round(width * scale), Math.round(height * scale), { fit: 'fill', kernel: 'linear' }).raw().toBuffer();
+  return Uint8Array.from(alpha, (v) => (v ? 255 : 0));
+}
+
+/**
  * Takes from `painted` only what changed.
- * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], trust?: boolean, cutAt?: object, signal?: AbortSignal }} edit
+ * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], kept?: Uint8Array, grew?: boolean, trust?: boolean, cutAt?: object, signal?: AbortSignal }} edit
+ *   `kept`: what stays, said point by point (keptAt), when the person marked a zone or, with `grew`, when the picture has new sides.
  *   `trust`: what is in the zone is taken as it came, with whatever else changed. `cutAt`: where it is cut, from 0 to 1, on each side where the picture goes on.
- * @returns {Promise<{ data: Uint8Array, width: number, height: number, taken: number }|null>}  null when both do not fit
+ * @returns {Promise<{ data: Uint8Array, width: number, height: number, taken: number, seam: number }|null>}  null when both do not fit
  */
 async function takeChange({ original, painted, signal, ...edit }) {
   const { width, height } = original;
@@ -84,25 +96,33 @@ async function takeChange({ original, painted, signal, ...edit }) {
   }), { signal });
   const fits = Boolean(found?.data);
   console.log(`[images] exact edit: ${fits ? 'fits' : 'does not fit'}, ${found ? `${(found.taken * 100).toFixed(1)} % is new, seam ${found.seam}` : 'nothing is the same'}${Object.values(edit.cutAt || {}).some((at) => at !== null) ? ', close up' : ''}`);
-  return fits ? { data: found.data, width, height, taken: found.taken } : null;
+  return fits ? { data: found.data, width, height, taken: found.taken, seam: found.seam } : null;
+}
+
+/** What is outside of the zone, from the original to the last byte. */
+async function protect(changed, picture, mask) {
+  const { data, width, height } = await pixelsOf(picture);
+  const over = await sharp(data, { raw: { width, height, channels: 3 } }).joinChannel(await open(mask).extractChannel('alpha').png().toBuffer()).png().toBuffer();
+  return sharp(changed, { limitInputPixels: MAX_PIXELS }).composite([{ input: over }]).removeAlpha().png().toBuffer();
 }
 
 /**
  * Paints a change and puts it on the picture.
  *
- * @param {{ picture: Buffer, part: { only?: Box[], stays?: Box[] }, shapeFor: (canvas: Size) => Size,
- *   paint: (view: { imageBuffer: Buffer, canvas?: Size, note: string }) => Promise<{ images: Array<{ b64: string }> }>,
+ * @param {{ picture: Buffer, part: { only?: Box[], stays?: Box[] }, mask?: Buffer|null, shapeFor: (canvas: Size) => Size,
+ *   paint: (view: { imageBuffer: Buffer, maskBuffer?: Buffer, canvas?: Size, note: string }) => Promise<{ images: Array<{ b64: string }> }>,
  *   trust?: boolean, mayRepeat?: boolean, signal?: AbortSignal }} edit
+ *   `mask`: the zone that the person marked, transparent; nothing outside of it changes, and `part.only` is the box around it.
  *   `part`: what changes, or who stays when the rest does; without boxes, it is found by comparing. `shapeFor`: the
  *   proportions that the model paints for a canvas. `paint`: draws the change on what it is given. `trust`: it is the
  *   second time that this is asked for. `mayRepeat`: there is time to paint the whole picture if the close up does not fit.
  * @returns the result of `paint` with the exact picture in it, `exact: true`; as it was painted when it cannot be put on the other
  */
-async function editExactly({ picture, part, shapeFor, paint, trust = false, mayRepeat = true, signal }) {
+async function editExactly({ picture, part, mask = null, shapeFor, paint, trust = false, mayRepeat = true, signal }) {
   // Who was meant to stay may be what was not right («más pequeño», «de espaldas»): the second time it comes as it is painted.
   const possible = !(trust && part.stays) && (await open(picture).stats()).isOpaque;
   const whole = possible ? await pixelsOf(picture) : null;
-  if (!whole || whole.width * whole.height < LEAST_PIXELS) return paint({ imageBuffer: picture, note: '' });
+  if (!whole || whole.width * whole.height < LEAST_PIXELS) return paint({ imageBuffer: picture, ...(mask ? { maskBuffer: mask } : {}), note: '' });
   const size = { width: whole.width, height: whole.height };
   const image = ({ data, width, height }) => sharp(data, { raw: { width, height, channels: 3 } });
 
@@ -115,9 +135,10 @@ async function editExactly({ picture, part, shapeFor, paint, trust = false, mayR
     const seen = all && !framed ? whole.data
       : new Uint8Array(await image(whole).extract(view).extend({ ...margins, extendWith: 'mirror' }).raw().toBuffer());
     const larger = Math.max(1, SEEN_SIDE / Math.max(canvas.width, canvas.height));
-    const shown = all && !framed ? picture
-      : await image({ ...canvas, data: seen }).resize(Math.round(canvas.width * larger), Math.round(canvas.height * larger), { fit: 'fill', kernel: 'lanczos3' }).png().toBuffer();
-    const result = await paint({ imageBuffer: shown, canvas, note });
+    const shownAt = [Math.round(canvas.width * larger), Math.round(canvas.height * larger)];
+    const shown = all && !framed ? picture : await image({ ...canvas, data: seen }).resize(...shownAt, { fit: 'fill', kernel: 'lanczos3' }).png().toBuffer();
+    const zone = mask && (all && !framed ? mask : await open(await open(mask).extract(view).extend({ ...margins, background: '#ffffff' }).png().toBuffer()).resize(...shownAt, { fit: 'fill', kernel: 'nearest' }).png().toBuffer());
+    const result = await paint({ imageBuffer: shown, ...(zone ? { maskBuffer: zone } : {}), canvas, note });
     const boxes = (list) => list?.map((box) => ({
       x: (((box.x * size.width) / 100 - view.left + margins.left) * 100) / canvas.width,
       y: (((box.y * size.height) / 100 - view.top + margins.top) * 100) / canvas.height,
@@ -126,7 +147,7 @@ async function editExactly({ picture, part, shapeFor, paint, trust = false, mayR
     const stays = part.stays && (part.stays.length ? part.stays : [{ x: 0, y: 0, width: 100, height: 100 }]);
     const changed = await takeChange({
       original: { ...canvas, data: seen }, painted: Buffer.from(result.images[0].b64, 'base64'), trust, signal,
-      ...(stays ? { stays: boxes(stays) } : { only: part.only?.length ? boxes(part.only) : null }),
+      ...(zone ? { kept: await keptAt(zone, canvas) } : stays ? { stays: boxes(stays) } : { only: part.only?.length ? boxes(part.only) : null }),
       // What is beyond those sides, also in the margins, does not go back to the picture.
       cutAt: {
         left: view.left > 0 ? margins.left / canvas.width : null,
@@ -139,9 +160,14 @@ async function editExactly({ picture, part, shapeFor, paint, trust = false, mayR
       console.warn('[images] exact edit failed:', error?.message || error);
       return null;
     });
-    return { result, changed: changed && (framed ? image(changed).extract({ left: margins.left, top: margins.top, width: view.width, height: view.height }) : image(changed)) };
+    // Close up, a zone that does not meet the picture well is worth painting again with all of it in sight.
+    if (!changed || (zone && !all && changed.seam > LOOSEST_SEAM)) return { result, changed: null };
+    return { result, changed: framed ? image(changed).extract({ left: margins.left, top: margins.top, width: view.width, height: view.height }) : image(changed) };
   };
-  const deliver = async (result, exact) => ({ ...result, exact: true, images: [{ ...result.images[0], b64: (await exact.png().toBuffer()).toString('base64') }] });
+  const deliver = async (result, exact) => {
+    const changed = await exact.png().toBuffer();
+    return { ...result, exact: true, images: [{ ...result.images[0], b64: (mask ? await protect(changed, picture, mask) : changed).toString('base64') }] };
+  };
 
   const near = mayRepeat && !trust && Date.now() >= closeUps.restUntil ? closeUp(part.only, size) : null;
   if (near) {
@@ -154,4 +180,4 @@ async function editExactly({ picture, part, shapeFor, paint, trust = false, mayR
   return changed ? deliver(result, changed) : result;
 }
 
-module.exports = { editExactly, takeChange, closeUp, marginsFor, _closeUps: closeUps };
+module.exports = { editExactly, takeChange, keptAt, pixelsOf, protect, closeUp, marginsFor, LEAST_PIXELS, _closeUps: closeUps };

@@ -72,4 +72,12 @@ function visionReader(signal) {
   });
 }
 
-module.exports = { shortAnswer, leastEffort, visionReader, _resting: resting };
+/** Who looks at a picture: the model of the turn when it sees, or another one that does. Null when nobody can. */
+function pictureReaderOf(runtime, signal) {
+  const { modelSupportsVision } = require('./vision-runtime');
+  return runtime?.client && modelSupportsVision(runtime.provider, runtime.model)
+    ? (question) => shortAnswer({ ...runtime, ...question, signal })
+    : visionReader(signal);
+}
+
+module.exports = { shortAnswer, leastEffort, visionReader, pictureReaderOf, _resting: resting };
