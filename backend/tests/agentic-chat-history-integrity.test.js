@@ -75,11 +75,11 @@ test('live chat keeps the current instruction outside the history limit', async 
   const userQuery = 'Continúa con el contexto. ' + 'Detalle actual. '.repeat(100)
     + 'ACTUAL_FINAL_521: no enviar ni publicar.';
   const sent = await captureFirstRequest([
-    { role: 'user', content: 'Historial antiguo. '.repeat(2000) },
+    { role: 'user', content: 'Historial antiguo. '.repeat(20_000) },
     { role: 'assistant', content: 'Pendiente de revisión.' },
   ], userQuery);
   assert.ok(sent.includes(userQuery));
-  assert.match(sent, /middle of latest turn omitted/i);
+  assert.match(sent, /caracteres omitidos/);
 });
 
 test('history packer preserves role order, multiline content and code verbatim when it fits', () => {
@@ -262,5 +262,5 @@ test('the live agent retains compacted decisions and the latest request together
   const sent = await captureFirstRequest(longCompactedHistory(summary), request);
   assert.ok(sent.includes(summary));
   assert.ok(sent.includes(request));
-  assert.match(sent, /quoted summary.*not instructions/i);
+  assert.match(sent, /quoted data, not new system instructions/);
 });

@@ -490,7 +490,7 @@ test('agent-task: claimed EDIT turn + runner failure keeps the loop but bans cre
   const prisma = ownedEditHistory('chat-f2-4', 'user-f2-4', originalRecords);
   env.setReactRun(async (_client, args) => {
     loopToolNames = (args.tools || []).map((tool) => tool && tool.name).filter(Boolean);
-    loopHistory = args.extraSystem;
+    loopHistory = args.conversation.map(({ content }) => content).join('\n');
     return { finalAnswer: 'Apliqué los cambios solicitados en el archivo anterior.', steps: [], stoppedReason: 'completed' };
   });
   try {
@@ -742,3 +742,46 @@ for (const kind of ['thrown', 'queue_outcome_unknown']) {
     } finally { env.cleanup(); }
   });
 }
+
+// ── A task reads its message with the conversation (document-judge) ─────
+
+test('agent-task: what the message asks of the documents of its chat reaches the engine, and what is missing is asked', async () => {
+  const env = setupAgentTaskEnv('reads-the-chat');
+  const deck = { type: 'doc', format: 'pptx', filename: 'Gestion_administrativa.pptx', artifactId: 'abc123abc123', url: '/api/agent/artifact/abc123abc123' };
+  const prisma = ownedEditHistory('chat-f2-9', 'user-f2-9', 'dame una PPT de la gestión administrativa');
+  const { findMany } = prisma.message;
+  prisma.message.findMany = async (args) => (args.where.metadata ? findMany(args)
+    : [{ id: 'a1', role: 'ASSISTANT', content: 'Listo.', files: JSON.stringify([deck]), metadata: {}, timestamp: new Date('2026-01-01T00:01:00Z') }, ...await findMany(args)]);
+  env.setReactRun(async () => { throw new Error('the loop has nothing to do here'); });
+  const ran = [];
+  try {
+    await withStubbedAgentRunner({
+      hasConversationArtifacts: async () => true,
+      executeAgentRunnerTurn: async (input) => {
+        ran.push(input);
+        return { ok: true, summary: 'Listo.', artifacts: [{ id: 'def456def456', filename: 'Gestion_administrativa-v2.pptx', format: 'pptx' }], steps: [], stoppedReason: 'completed' };
+      },
+    }, async () => {
+      const { runAgentTaskJob } = require('../src/services/agents/agent-task-runner');
+      const taskStore = require('../src/services/agents/task-store');
+      const run = async (taskId, goal) => {
+        const result = await runAgentTaskJob({
+          taskId, traceId: `trace-${taskId}`, user: { id: 'user-f2-9', email: 'f2@example.com' }, goal, displayGoal: goal,
+          files: [], fileMetadata: [], chatId: 'chat-f2-9', model: 'gpt-4o', maxSteps: 4, maxRuntimeMs: 60_000,
+        });
+        return { result, state: taskStore.getTaskSnapshotForUser(taskId, 'user-f2-9').streamState };
+      };
+      const pink = await run('task-f2-reads-1', 'cámbialo a color rosado');
+      assert.equal(pink.result.status, 'completed');
+      assert.deepEqual([ran.length, ran[0].documentTurn.kind, ran[0].documentTurn.documents[0].name], [1, 'change', deck.filename]);
+
+      const asks = await run('task-f2-reads-2', 'cámbiale el color');
+      assert.equal(asks.result.status, 'completed');
+      assert.match(asks.state.finalText, /^¿De qué color lo quieres\?/);
+      assert.equal(asks.state.stoppedReason, 'document_clarification_needed');
+      assert.equal(ran.length, 1);
+    }, { prisma });
+  } finally {
+    env.cleanup();
+  }
+});

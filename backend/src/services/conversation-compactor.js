@@ -27,6 +27,7 @@
  */
 
 const contextWindow = require('./context-window');
+const { answerWords, deliveriesOf, describe } = require('./chat-thread');
 
 const DEFAULTS = Object.freeze({
   // Compact when system + history + prompt + reserved completion exceeds this
@@ -92,14 +93,21 @@ function roleLabel(role) {
   return r.toLowerCase() || 'mensaje';
 }
 
+const isAnswer = (row) => String(row.role || '').toUpperCase() === 'ASSISTANT';
+/** What a row says: an answer without the state of its task, which can be a hundred times longer. */
+const wordsOfRow = (row) => (isAnswer(row) ? answerWords(row) : typeof row.content === 'string' ? row.content : '');
+const DELIVERY_TOKENS = 60;
+
 /**
- * Tokens the generate route will spend replaying this row verbatim: the text
- * plus every non-image attachment's extracted text (replayed inline as
- * "Attached file: … Content: …"). Images count a flat vision allowance.
+ * Tokens the generate route will spend replaying this row verbatim: the text,
+ * what an answer delivered (told by name) and, of the person, every non-image
+ * attachment's extracted text (replayed inline as "Attached file: … Content:
+ * …"). Images count a flat vision allowance.
  */
 function estimateRowTokens(row) {
   if (!row) return 0;
-  let tokens = contextWindow.tokensOfMessage({ content: typeof row.content === 'string' ? row.content : '' });
+  let tokens = contextWindow.tokensOfMessage({ content: wordsOfRow(row) });
+  if (isAnswer(row)) return tokens + DELIVERY_TOKENS * deliveriesOf(row).length;
   for (const file of parseFiles(row.files)) {
     const mime = String(file.mimeType || file.type || '');
     if (/^image\//i.test(mime) || file.type === 'image') {
@@ -224,8 +232,9 @@ function buildTranscript(rows, { previousSummary = '', env = process.env } = {})
   list.forEach((row, index) => {
     const stamp = formatStamp(row.timestamp);
     lines.push(`[#${index + 1} ${roleLabel(row.role)}${stamp ? ` ${stamp}` : ''}]`);
-    lines.push(clip(row.content, perMessage) || '(sin texto)');
-    for (const file of parseFiles(row.files)) {
+    lines.push(clip(wordsOfRow(row), perMessage) || '(sin texto)');
+    for (const made of deliveriesOf(row)) lines.push(`  ↳ entregó ${describe(made)}`);
+    for (const file of isAnswer(row) ? [] : parseFiles(row.files)) {
       const name = String(file.name || file.originalName || 'archivo');
       const mime = String(file.mimeType || file.type || 'desconocido');
       const text = typeof file.extractedText === 'string' ? file.extractedText : '';
@@ -300,13 +309,11 @@ function extractiveSummary(rows, { previousSummary = '' } = {}) {
       const line = firstSentence(row.content, 220);
       if (line) requests.push(`- ${line}`);
     } else if (role === 'ASSISTANT') {
-      const line = firstSentence(row.content, 600);
+      const line = firstSentence(wordsOfRow(row), 600);
       if (line) lastAssistant = line;
     }
-    for (const file of parseFiles(row.files)) {
-      const name = String(file.name || file.originalName || 'archivo');
-      if (!files.includes(name)) files.push(name);
-    }
+    const names = isAnswer(row) ? deliveriesOf(row).map(describe) : parseFiles(row.files).map((file) => String(file.name || file.originalName || 'archivo'));
+    for (const name of names) if (!files.includes(name)) files.push(name);
   }
   if (requests.length) {
     out.push('## Objetivo del usuario');

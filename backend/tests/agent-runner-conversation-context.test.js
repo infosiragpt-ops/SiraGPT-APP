@@ -288,3 +288,30 @@ test('orchestrator passes the same context to its planner and actual specialist 
     assert.deepEqual(specialistContext, context);
   } finally { runner.runAgentRunner = originalRun; }
 });
+
+test('the engine is told the conversation, and whether the request changes a document, makes one of it or makes one more', async () => {
+  const { withThread } = require('../src/services/agent-runner/conversation-context');
+  const said = [
+    { id: 'm4', role: 'USER', content: 'el pedido', files: null, metadata: {} },
+    { id: 'm3', role: 'ASSISTANT', content: 'Listo.', files: null, metadata: {} },
+    { id: 'm2', role: 'USER', content: 'soy de la empresa Andina', files: null, metadata: {} },
+  ];
+  const prisma = { message: { findMany: async ({ where }) => (where.chat.userId === 'u1' ? said : []) } };
+  const DECK = [{ id: 'aaa111aaa111', name: 'Gestion.pptx', format: 'pptx' }];
+  const told = async (documentTurn, source = null) => conversationContextMessage(await withThread(source, { prisma, userId: 'u1', chatId: 'c1', documentTurn: { prompt: 'el pedido', request: 'el pedido', documents: [], ...documentTurn } })).content;
+
+  const change = await told({ kind: 'change', documents: DECK, request: 'cambia la presentación a color rosado' });
+  assert.match(change, /PERSON: soy de la empresa Andina[^]*ASSISTANT: Listo\./);
+  assert.match(change, /Deliver that SAME document[^]*«cambia la presentación a color rosado»/);
+  assert.doesNotMatch(change, /ONE MORE document/);
+
+  assert.match(await told({ kind: 'new' }), /ONE MORE document: its topic is the one it names/);
+  assert.match(await told({ kind: 'new', documents: DECK }), /takes its design, structure and length from it, never its topic/);
+
+  // «haz un resumen en word», «pásalo a word»: its content is what is there.
+  const summary = await told({ kind: 'new', from: true, documents: DECK });
+  assert.match(summary, /made of uploads\/Gestion\.pptx/);
+  const answer = await told({ kind: 'new', from: true }, { sourceMessageId: 'm3', content: 'La explicación completa.', visualizations: [], incomplete: false });
+  assert.match(answer, /made of what was just said[^]*La explicación completa\./);
+  for (const text of [summary, answer]) assert.doesNotMatch(text, /ONE MORE document|never its topic/);
+});

@@ -193,6 +193,8 @@ async function fixture(testContext, options = {}) {
     createProviderClient: (provider) => ({ provider }),
     modelRouter: { getModel: () => null },
     messageAttachments: require('../src/services/message-attachments'),
+    chatThread: require('../src/services/chat-thread'),
+    askPickedModel: () => async () => null,
     loadUserFile: async (fileId, userId) => {
       assert.equal(userId, 'owner');
       const file = options.imageFile || options.documentFile;

@@ -167,20 +167,19 @@ export type WaitingTurn =
   | { to: "answer"; request: PendingGeneratePayload }
   | { to: "document"; request: Record<string, unknown> & { chatId: string; idempotencyKey: string } }
 
-/** The request that a message of the queue will make, whoever makes it. Null when only its page can. */
+/** The request that a message of the queue will make, whoever makes it. Null without a chat. */
 export async function waitingTurn(item: PersistedComposerQueueItem, messages: any[], picker: TurnPicker): Promise<WaitingTurn | null> {
   const { ownerId: owner, chatId, msg: content, idempotencyKey } = item
   if (!chatId) return null
   const choices = waitingChoices(item)
   const intent = await aiService.classifyIntent(content, messages)
   const { attachedIds, fileIds, model, envelope } = composeTurn({ content, files: item.files, messages, owner, picker, choices })
-  if (intent !== "doc" && intent !== "ppt") {
+  // A change of a document is asked in the chat, which knows the ones it has.
+  if ((intent !== "doc" && intent !== "ppt") || looksLikeExplicitDocumentEdit(content)) {
     return { to: "answer", request: buildPendingGeneratePayload({
       fallbackEnvelope: envelope, prompt: content, chatId, files: fileIds, streamId: item.id, idempotencyKey,
     }) }
   }
-  // It asks for its document in the chat.
-  if (looksLikeExplicitDocumentEdit(content)) return null
   return { to: "document", request: {
     ...buildDocumentChatRequest({ prompt: content, chatId, model: model.name, fileIds }),
     chatId, model: model.name, idempotencyKey,

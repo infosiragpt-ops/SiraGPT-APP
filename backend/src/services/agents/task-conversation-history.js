@@ -1,6 +1,8 @@
 'use strict';
 
-const { buildAgentHistoryBlock } = require('./conversation-history');
+const { buildTurnContextBlock, conversationMessages } = require('./conversation-history');
+const { getContextLimit } = require('../context-window');
+const { threadMessages } = require('../chat-thread');
 
 const MAX_HISTORY_MESSAGES = 80;
 
@@ -10,9 +12,15 @@ function unavailable() {
   return error;
 }
 
-/** Owner-scoped source for both inline and durable /agent/task consumers. */
-async function loadTaskConversationHistory(prisma, { userId, chatId, taskId, before } = {}) {
-  if (!chatId) return '';
+/**
+ * What the chat said before a task, for the inline and the durable consumers of
+ * /agent/task: what fits the `model` that works on it. Owner-scoped.
+ *
+ * @returns {Promise<{ conversation: Array<{ role: 'user'|'assistant', content: string }>, context: string }>}
+ *   context: the summary of the messages that are no longer replayed
+ */
+async function loadTaskConversationHistory(prisma, { userId, chatId, taskId, before, model } = {}) {
+  if (!chatId) return { conversation: [], context: '' };
   if (!userId || !prisma?.chat?.findFirst || !prisma?.message?.findMany
     || (taskId && !prisma?.message?.findFirst)) throw unavailable();
   const beforeTime = before == null ? Infinity : new Date(before).getTime();
@@ -60,7 +68,7 @@ async function loadTaskConversationHistory(prisma, { userId, chatId, taskId, bef
       },
       orderBy: [{ timestamp: 'desc' }, { id: 'desc' }],
       take: MAX_HISTORY_MESSAGES,
-      select: { id: true, role: true, content: true, metadata: true, timestamp: true },
+      select: { id: true, role: true, content: true, files: true, metadata: true, timestamp: true },
     });
   } catch (_) {
     // DB errors can contain connection details. Never put them in task output.
@@ -71,15 +79,17 @@ async function loadTaskConversationHistory(prisma, { userId, chatId, taskId, bef
   const summary = typeof chat.contextSummary === 'string' ? chat.contextSummary.trim() : '';
   const summaryTime = summary && chat.contextSummaryUntil
     ? new Date(chat.contextSummaryUntil).getTime() : -Infinity;
-  const history = (Array.isArray(rows) ? rows : []).filter(row => row && !row.deletedAt && !isCurrentTask(row)
+  const messages = (Array.isArray(rows) ? rows : []).filter(row => row && !row.deletedAt && !isCurrentTask(row)
     && ['USER', 'ASSISTANT'].includes(row.role)
     && new Date(row.timestamp).getTime() < beforeTime
     && (!Number.isFinite(summaryTime) || new Date(row.timestamp).getTime() > summaryTime)
     && (!anchor || new Date(row.timestamp).getTime() < currentTime
       || new Date(row.timestamp).getTime() === currentTime && row.id < anchor.id))
-    .reverse().map(row => ({ role: row.role.toLowerCase(), content: row.content }));
-  if (summary) history.unshift({ role: 'system', content: `## Memoria del hilo (contexto comprimido)\n${summary}` });
-  return buildAgentHistoryBlock(history);
+    .reverse();
+  return {
+    conversation: conversationMessages(await threadMessages({ prisma, userId, chatId, messages }), model ? { contextTokens: getContextLimit(model) } : {}),
+    context: summary ? buildTurnContextBlock([{ role: 'system', content: `## Memoria del hilo (contexto comprimido)\n${summary}` }]) : '',
+  };
 }
 
 module.exports = { loadTaskConversationHistory, MAX_HISTORY_MESSAGES };

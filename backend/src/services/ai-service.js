@@ -795,7 +795,7 @@ class AIService {
         return out.text;
     }
 
-    async generateStream({ provider, model, messages, systemBlocks, chatId, res, signal, streamId, files, language = 'es', userPrompt = '', qualityGuard = true, temperature = 0.55, skipDoneSentinel = false, reasoningSink = null, maxOutputTokens = null, client = null, customConnection = null, thinkingLevel = null, thinkingLevelExplicit = false, trivialTurn = null, toolChoice = undefined, tools = undefined, onProviderFailure = null, onModelFailover = null, modelLabel = null, onProgress = null, mayReusePrompt = null }) {
+    async generateStream({ provider, model, messages, systemBlocks, chatId, res, signal, streamId, files, language = 'es', userPrompt = '', qualityGuard = true, temperature = 0.55, skipDoneSentinel = false, reasoningSink = null, maxOutputTokens = null, client = null, customConnection = null, thinkingLevel = null, thinkingLevelExplicit = false, trivialTurn = null, answersTheChat = false, toolChoice = undefined, tools = undefined, onProviderFailure = null, onModelFailover = null, modelLabel = null, onProgress = null, mayReusePrompt = null }) {
         // Live progress (services/turn-progress modelSink): structured events
         // only — the Spanish labels are built by the sink. Synchronous, never
         // awaited, and a throwing sink never touches the stream.
@@ -1137,12 +1137,14 @@ class AIService {
                 // we restore the old behaviour for gpt-oss (exclude, so the
                 // user isn't staring at silence until the final answer).
                 const extraPayload = { temperature: normalizedTemperature };
+                // «sí» after «¿la paso a PDF?» is an order, not a greeting.
+                const greeting = answersTheChat ? '' : userPrompt;
                 const turnThinkingLevel = resolveThinkingLevelForTurn({
                     thinkingLevel,
-                    userPrompt,
+                    userPrompt: greeting,
                     fallback: currentThinkingLevel(),
                 });
-                const isTrivial = trivialTurn === true || isTrivialChatTurn(userPrompt);
+                const isTrivial = trivialTurn === true || isTrivialChatTurn(greeting);
                 const thinkingDisabled = isTrivial || String(turnThinkingLevel).toLowerCase() === 'disabled';
                 // OpenRouter-shaped `reasoning` 400s on Meta/Llama/Muse Spark
                 // ("unknown parameter reasoning"). Only attach it for OpenRouter.

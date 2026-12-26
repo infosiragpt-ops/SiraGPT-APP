@@ -732,7 +732,7 @@ async function deliverRun({
     };
   }
   throwIfAborted(signal);
-  const selection = runnerModule().prepareDelivery({ instruction: routingPrompt || instruction, sourceFiles, run, completion, onEvent });
+  const selection = runnerModule().prepareDelivery({ instruction: routingPrompt || instruction, sourceFiles, conversationContext, run, completion, onEvent });
   if (selection.failure) return selection.failure;
   const valid = selection.outputs;
   const artifacts = await persist({

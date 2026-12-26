@@ -6,6 +6,7 @@ import { devLog } from "./dev-log"
 import { isLiveComputerUsePrompt } from "./computer-login-handoff"
 import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
 import { meantWords } from "../backend/src/services/meant-words"
+import { readDocumentRequest } from "../backend/src/services/document-request"
 import { pictureRequest, recordingRequest } from "../backend/src/services/media/media-request"
 import { isSoftwareBuildRequest } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
@@ -895,6 +896,10 @@ export function buildIntentAttributionGraph(
   }
 }
 
+const hasEarlierAnswer = (conversationHistory: any[] = []) => Array.isArray(conversationHistory) && conversationHistory.some((message: any) => (
+  String(message?.role || '').toUpperCase() === 'ASSISTANT' && Boolean(String(getMessageText(message) || '').trim() || parseFilesFromMessage(message).length)
+))
+
 const LIGHTWEIGHT_CHAT_RE =
   /^(hola|hello|hi|hey|buenas|buenos dias|buenos días|buenas tardes|buenas noches|que tal|qué tal|como estas|cómo estás|gracias|ok|okay|vale|si|sí|no)[\s.!?¿¡]*$/i
 
@@ -1325,9 +1330,24 @@ export class AIService {
     }
   }
 
+  /**
+   * «hazlo rosado», «ahora en word», «la misma pero más corta»: the chat reads
+   * it with the conversation and changes what is there. Only an order that
+   * says what the new document is about goes straight to whoever makes it.
+   */
   async classifyIntent(
     prompt: string,
     conversationHistory: any[] = [],
+    signal?: AbortSignal
+  ): Promise<ChatIntent> {
+    const intent = await this.readIntent(prompt, conversationHistory, signal)
+    const makesDocument = intent === 'doc' || intent === 'ppt'
+    return makesDocument && hasEarlierAnswer(conversationHistory) && readDocumentRequest(prompt).want !== 'new' ? 'text' : intent
+  }
+
+  private async readIntent(
+    prompt: string,
+    conversationHistory: any[],
     signal?: AbortSignal
   ): Promise<ChatIntent> {
 
@@ -1351,11 +1371,7 @@ export class AIService {
       return normalizeRoutingIntent(attributionGraph.inferredIntent);
     }
 
-    const hasPriorContext = Array.isArray(conversationHistory) && conversationHistory.some((m: any) => {
-      const role = String(m?.role || '').toUpperCase()
-      return role === 'ASSISTANT' && Boolean(String(getMessageText(m) || '').trim() || parseFilesFromMessage(m).length)
-    })
-    const deterministicIntent = classifyIntentFastPath(prompt, { hasContext: hasPriorContext });
+    const deterministicIntent = classifyIntentFastPath(prompt, { hasContext: hasEarlierAnswer(conversationHistory) });
     if (deterministicIntent) return normalizeRoutingIntent(deterministicIntent);
 
     if (shouldUseFastTextRoute(prompt)) {

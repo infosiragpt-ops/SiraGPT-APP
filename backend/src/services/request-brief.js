@@ -32,6 +32,7 @@
 
 const { pictureRequest, asksForWords } = require('./media/media-request');
 const { meantWords } = require('./meant-words');
+const { readDocumentRequest, convertedFormat } = require('./document-request');
 const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
 const { readerIntentText, readerSelection } = require('../orchestration/web-address');
 
@@ -1195,7 +1196,7 @@ function normalizeFormatWord(word) {
 
 const ACTION_LABEL = Object.freeze({
   create: 'Crear', edit: 'Editar', answer: 'Responder', analyze: 'Analizar', transform: 'Convertir', search: 'Buscar',
-  visualize: 'Graficar', code: 'Programar', continue: 'Continuar', converse: 'Conversar',
+  visualize: 'Graficar', code: 'Programar', continue: 'Continuar', converse: 'Conversar', deliver: 'Entregar',
 });
 
 function targetLabel(target) {
@@ -1240,7 +1241,7 @@ function buildSummary(brief) {
     case 'create':
       head = deliverable.kind === 'text'
         ? `Redactar el texto pedido${tl ? ` a partir de ${tl}` : ''}`
-        : `Crear ${DELIVERABLE_LABEL[deliverable.kind] || 'un entregable'}${tl ? ` a partir de ${tl}` : ''}`;
+        : `Crear ${DELIVERABLE_LABEL[deliverable.kind] || 'un entregable'}${tl ? ` a partir de ${tl}`.replace(' de el ', ' del ') : ''}`;
       break;
     case 'visualize':
       head = `Graficar ${tl ? `los datos de ${tl}` : 'los datos'}`;
@@ -1256,6 +1257,9 @@ function buildSummary(brief) {
       break;
     case 'converse':
       head = 'Conversar';
+      break;
+    case 'deliver':
+      head = `Entregar ${tl}`;
       break;
     default:
       head = tl ? `Responder sobre ${tl}` : 'Responder la pregunta';
@@ -1485,6 +1489,7 @@ function buildRequestBriefPromptBlock(brief) {
   if (brief.constraints.length) {
     lines.push(`- Restricciones explícitas: ${brief.constraints.map((c) => c.value).join(' · ')}`);
   }
+  if (brief.request) lines.push(`- Pedido completo, leído con la conversación: «${brief.request}»`);
   if (brief.references.length) {
     lines.push(`- Referencias resueltas: ${brief.references.map((r) => `«${r.span}» → ${r.resolvesTo}`).join('; ')}`);
   }
@@ -1599,6 +1604,55 @@ async function refineRequestBriefWithLlm(brief, ctx = {}, deps = {}) {
 }
 
 /** Routing hints the gates consume (one place, so the regexes stop disagreeing). */
+const FILE_KINDS = Object.freeze({ pptx: 'presentation', docx: 'document', xlsx: 'spreadsheet', csv: 'spreadsheet', pdf: 'pdf' });
+
+/**
+ * The brief with what was read in the conversation about the documents of the
+ * chat (document-judge.js). The words alone took «más profesional» after a
+ * presentation for an edit of the last answer, and «dame la misma ppt en
+ * rosado» for a new one.
+ */
+function withDocumentTurn(brief, turn) {
+  if (!brief || !turn) return brief;
+  const { kind, prompt, request, from, documents = [] } = turn;
+  const [document] = documents;
+  const made = () => ({ kind: 'generated_artifact', id: document.id, name: documents.map(({ name }) => name).join('» y «'), format: document.format, source: 'thread' });
+  const settled = { score: 0, ask: false, reasons: [], question: null, options: [], note: null };
+  const read = { ...brief, trivial: false, ambiguity: settled, confidence: turn.source === 'model' ? 0.9 : 0.95 };
+  if (request !== prompt) read.request = clip(request, 400);
+  if (kind === 'ask') {
+    read.confidence = brief.confidence;
+    read.ambiguity = { ...settled, score: 1, ask: true, reasons: ['document_turn'], question: turn.question, options: (turn.options || []).map((label) => ({ label })) };
+  } else if (kind === 'change' && document) {
+    const converted = convertedFormat(request, documents);
+    const translates = brief.deliverable.kind === 'translation';
+    read.action = converted || translates ? 'transform' : 'edit';
+    read.target = made();
+    read.deliverable = translates
+      ? { kind: 'translation', format: document.format, ofTarget: true }
+      : { kind: FILE_KINDS[converted || document.format] || 'document', format: converted || document.format, ofTarget: !converted };
+  } else if (kind === 'same') {
+    read.action = 'deliver';
+    read.target = made();
+    read.deliverable = { kind: FILE_KINDS[document.format] || 'document', format: document.format, ofTarget: true };
+  } else if (kind === 'new') {
+    const { formats, into } = readDocumentRequest(request);
+    const [format] = into.length ? into : formats;
+    read.action = 'create';
+    // What it is made of; «una ppt de marketing» is made of nothing that is here.
+    if (from) read.target = document ? made() : { kind: 'previous_answer', name: null, format: null, source: 'content' };
+    else if (brief.target.kind === 'generated_artifact' || (brief.target.kind === 'previous_answer' && brief.target.source !== 'content')) {
+      read.target = { kind: 'none', name: null, format: null, source: 'none' };
+    }
+    read.deliverable = format ? { kind: FILE_KINDS[format] || 'document', format, ofTarget: false } : { ...brief.deliverable, ofTarget: false };
+  } else if (kind === 'words' && (Object.values(FILE_KINDS).includes(brief.deliverable.kind) || (brief.target.kind === 'generated_artifact' && ['edit', 'transform'].includes(brief.action)))) {
+    read.action = 'answer';
+    read.deliverable = { kind: 'text', format: null, ofTarget: false };
+  }
+  read.summary = buildSummary(read);
+  return read;
+}
+
 function routingHints(brief) {
   if (!brief) return { editsPreviousAnswer: false, editsInlineText: false, editsGeneratedOfficeFile: false, officeTargetFormat: null, templateFile: null, templateFormat: null };
   const officeFormat = brief.target.kind === 'generated_artifact' && OFFICE_FORMATS.has(String(brief.target.format || '')) && brief.target.format !== 'csv'
@@ -1631,6 +1685,7 @@ module.exports = {
   shouldRefineWithLlm,
   refineRequestBriefWithLlm,
   mergeLlmBrief,
+  withDocumentTurn,
   routingHints,
   // exported for tests
   _internal: { fold, detectConstraints, resolveTarget, detectAmbiguity, pickAction, carriesOwnMaterial, inlinePaste, inlineReplacesAnswer, isMaterialReference, isHowTo, objectCore },

@@ -1758,24 +1758,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         }
         devLog('intent', intent);
 
-        if ((intent === 'doc' || intent === 'ppt') && !options?.researchArtifact && looksLikeExplicitDocumentEdit(content)) {
-          // Verified edits must go through F1 /api/docs/jobs. Never recreate
-          // the file on the legacy /api/doc/generate path.
-          const blocked = {
-            id: aiMessagePlaceholder.id,
-            role: 'ASSISTANT' as const,
-            content: 'Adjunta o exporta el documento original para aplicar la edición verificada. No se usó el editor anterior.',
-            files: [],
-          };
-          setCurrentChat((prev) => {
-            if (!prev) return prev;
-            const msgs = prev.messages.map((m: any) =>
-              m.id === aiMessagePlaceholder.id ? blocked : m
-            );
-            return { ...prev, messages: msgs };
-          });
-
-        } else if (intent === 'doc' || intent === 'ppt') {
+        // A change of a document is asked in the chat, which knows the ones it has.
+        if ((intent === 'doc' || intent === 'ppt') && (options?.researchArtifact || !looksLikeExplicitDocumentEdit(content))) {
           // Document generation — Word, Excel, PowerPoint, PDF and exports
           // share cancellation, visible progress and the owned turn receipt.
           bg.register(activeChat.id, activeChat.title || 'Nuevo chat', controller);

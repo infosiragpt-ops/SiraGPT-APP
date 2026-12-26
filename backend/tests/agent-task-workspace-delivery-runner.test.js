@@ -48,7 +48,7 @@ async function workerFixture(t, { deterministic = false, failImport = false, blo
   const originalLoad = Module._load;
   const intercept = function(request, parent) {
     if (request === '../../config/database' && parent?.filename === source) return prisma;
-    if (request === './task-conversation-history') return { loadTaskConversationHistory: async (_db, args) => { captures.push(args); if (historyFailure) { const error = new Error('No pude recuperar el contexto de esta conversación. Reintenta antes de generar el archivo.'); error.code = 'E_HISTORY_UNAVAILABLE'; throw error; } return '\nSynthetic previous USER: id,units\n1,7'; } };
+    if (request === './task-conversation-history') return { loadTaskConversationHistory: async (_db, args) => { captures.push(args); if (historyFailure) { const error = new Error('No pude recuperar el contexto de esta conversación. Reintenta antes de generar el archivo.'); error.code = 'E_HISTORY_UNAVAILABLE'; throw error; } return { conversation: [{ role: 'user', content: 'id,units\n1,7' }], context: '' }; } };
     if (request === '../cowork/workspace-store') return {
       ensureWorkspaceForChat: async (_db, args) => { assert.equal(args.userId, 'user-a'); assert.equal(args.chatId, 'chat-a'); return { id: 'workspace-a' }; },
       importAgentArtifact: async (_db, args) => {
@@ -68,7 +68,7 @@ async function workerFixture(t, { deterministic = false, failImport = false, blo
     }
     if (request === '../react-agent' && parent?.filename === source) return { run: async (_client, args) => {
       editPrompt();
-      captures.push({ extraSystem: args.extraSystem });
+      captures.push({ extraSystem: args.extraSystem, conversation: args.conversation });
       args.ctx.onEvent({ type: 'file_artifact', artifact: OLD });
       args.ctx.onEvent({ type: 'file_artifact', artifact: ARTIFACT });
       return { finalAnswer: 'Guardado en el workspace.', steps: [], stoppedReason: 'finalized' };
@@ -138,9 +138,9 @@ for (const deterministic of [false, true]) test(`the ${deterministic ? 'determin
   assert.equal(f.imports[0].workspaceId, 'workspace-a');
   assert.ok(f.events.some(e => e.type === 'cowork_file_changed'));
   if (!deterministic) {
-    assert.deepEqual(f.captures[0], { userId: 'user-a', chatId: 'chat-a', taskId: 'loop-delivery', before: QUEUED_AT });
+    assert.deepEqual(f.captures[0], { userId: 'user-a', chatId: 'chat-a', taskId: 'loop-delivery', before: QUEUED_AT, model: f.captures[0].model });
     assert.equal(f.snapshot().createdAt, QUEUED_AT);
-    assert.match(f.captures[1].extraSystem, /Synthetic previous USER: id,units\n1,7/);
+    assert.deepEqual(f.captures[1].conversation, [{ role: 'user', content: 'id,units\n1,7' }]);
   }
 });
 

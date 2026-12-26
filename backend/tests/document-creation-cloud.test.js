@@ -303,3 +303,27 @@ test('the question keeps the files sent with it, never those of an earlier messa
   await post({ ...request, fileIds: ['a', 'b'], attachmentIds: ['a', 'x'] });
   assert.deepEqual(JSON.parse(store.rows[0].files).map(file => [file.id, file.name, file.type]), [['a', 'plano.png', 'image/png']]);
 });
+
+test('«cámbialo a color rosado» sent as a new document is a change of the presentation of this chat', async () => {
+  const deck = { type: 'doc', format: 'pptx', filename: 'Gestion_administrativa.pptx', artifactId: 'abc123abc123', url: '/api/agent/artifact/abc123abc123' };
+  store.rows.push(
+    { id: 'q1', chatId: 'alpha', role: 'USER', content: 'dame una PPT de la gestión administrativa', timestamp: new Date(Date.now() - 60_000) },
+    { id: 'a1', chatId: 'alpha', role: 'ASSISTANT', content: 'Listo.', files: JSON.stringify([deck]), timestamp: new Date(Date.now() - 50_000) },
+  );
+  control.runDocument = async () => ({ content: 'Listo.', format: 'pptx', file: { ...deck, filename: 'Gestion_administrativa-v2.pptx', id: 'def456def456', artifactId: 'def456def456', url: '/api/agent/artifact/def456def456' } });
+  const next = (prompt) => post({ ...request, prompt, format: 'pptx', idempotencyKey: 'chat-send-' + randomUUID(), streamId: randomUUID() });
+  await next('cámbialo a color rosado');
+  const { documentTurn } = executions.at(-1);
+  assert.deepEqual([documentTurn.kind, documentTurn.documents], ['change', [{ id: deck.artifactId, name: deck.filename, format: 'pptx' }]]);
+
+  // To which colour? It asks, and the answer completes the order.
+  const { last } = await next('cámbiale el color');
+  assert.deepEqual([last.type, last.code], ['error', 'clarification_required']);
+  const question = store.rows.at(-1);
+  assert.match(question.content, /^¿De qué color lo quieres\?/);
+  assert.equal(question.metadata.kind, 'clarification');
+  assert.ok(question.metadata.options.length > 1);
+  assert.equal(executions.length, 1);
+  await next('verde');
+  assert.deepEqual([executions.at(-1).documentTurn.kind, executions.at(-1).documentTurn.request], ['change', 'cámbiale el color. verde']);
+});

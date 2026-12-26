@@ -38,6 +38,7 @@ const { stableSchemaKey, toolCallSignature } = require('./agent-harness/call-ide
 const { calculateCost } = require('./observability/llm-cost');
 const { createHash } = require('node:crypto');
 const { normalizeToolCalls, collectToolCallIds } = require('./agents/tool-call-normalizer');
+const { oneMessagePerTurn } = require('./chat-thread');
 const {
   attachToolFailureCircuit,
   circuitSessionKeyOf,
@@ -734,8 +735,9 @@ function compactMessages(messages, opts = {}) {
   const originalChars = estimateMessagesChars(messages);
   if (originalChars <= maxChars) return messages;
 
-  // Head: leading non-assistant messages (system + first user query).
-  let headEnd = 0;
+  // Head: the system prompt, what was said before the request, and the
+  // request. Without a count, the leading non-assistant messages.
+  let headEnd = Math.max(0, Math.min(messages.length, Math.floor(Number(opts.headMessages)) || 0));
   while (headEnd < messages.length && messages[headEnd].role !== 'assistant') headEnd += 1;
   if (headEnd === 0) return messages; // malformed (no head) — leave untouched
   const head = messages.slice(0, headEnd);
@@ -968,6 +970,8 @@ function sanitizeFinalAnswerDiagnostics(answer) {
  * @param {OpenAI} openai — an instantiated OpenAI client
  * @param {object} opts
  * @param {string} opts.query
+ * @param {Array<{role:'user'|'assistant',content:string}>} [opts.conversation]
+ *   what was said before the query, oldest first; never compacted
  * @param {Array<Tool>} opts.tools
  * @param {number} [opts.maxSteps=8]
  * @param {function} [opts.onBeforeStep] async control hook for pause,
@@ -991,6 +995,7 @@ function sanitizeFinalAnswerDiagnostics(answer) {
 async function run(openai, opts) {
   const {
     query,
+    conversation = [],
     // image_url parts of the pictures the question is about, for a model that sees them.
     images = [],
     tools,
@@ -1181,6 +1186,16 @@ async function run(openai, opts) {
   const registryNames = new Set(registry.map((t) => t.name));
   let promptedBlock = prompted ? promptedTC.buildPromptedToolsBlock(registry) : '';
 
+  // The conversation before the request. What comes right before it and is no
+  // answer (a note of the app, a message nobody answered) is read with it: some
+  // providers refuse two messages in a row of the same speaker, or a first one
+  // that is not the person's.
+  const thread = oneMessagePerTurn(conversation.filter((message) => message?.content && ['user', 'assistant'].includes(message.role)));
+  const before = thread.at(-1)?.role === 'user' ? thread.pop().content : '';
+  if (thread[0]?.role === 'assistant') thread.unshift({ role: 'user', content: '[La conversación empieza con este mensaje del asistente.]' });
+  const request = before ? `${before}\n\n${query}` : query;
+  const headMessages = thread.length + 2;
+
   const currentDateLine = buildCurrentDateLine(opts.now === undefined ? Date.now() : opts.now);
   const messages = [
     {
@@ -1190,8 +1205,9 @@ async function run(openai, opts) {
         + (extraSystem ? `\n\n${extraSystem}` : '')
         + (promptedBlock ? `\n\n${promptedBlock}` : ''),
     },
+    ...thread,
     // The pictures of the turn, when the model sees them.
-    { role: 'user', content: images.length ? [{ type: 'text', text: query }, ...images] : query },
+    { role: 'user', content: images.length ? [{ type: 'text', text: request }, ...images] : request },
   ];
 
   const steps = [];
@@ -1298,7 +1314,7 @@ async function run(openai, opts) {
         throw new Error('invalid_checkpoint_progress');
       }
       {
-        messages.length = 1; // keep the fresh system head
+        messages.length = 1 + thread.length; // keep the fresh system head and the conversation
         messages.push(...cpMessages);
         messages.push({
           role: 'user',
@@ -1348,8 +1364,9 @@ async function run(openai, opts) {
     v: 2,
     stepsCompleted,
     savedAt: new Date().toISOString(),
-    messages: messages.filter((m) => m && m.role !== 'system')
-      .map((m) => (images.length && m.role === 'user' && Array.isArray(m.content) ? { ...m, content: query } : m)),
+    // From the request on: the conversation before it is read again on resume.
+    messages: messages.slice(1 + thread.length).filter((m) => m && m.role !== 'system')
+      .map((m) => (images.length && m.role === 'user' && Array.isArray(m.content) ? { ...m, content: request } : m)),
     steps: steps.map((s) => ({
       step: s.step,
       thought: typeof s.thought === 'string' ? s.thought.slice(0, 500) : '',
@@ -1457,6 +1474,7 @@ async function run(openai, opts) {
       const compacted = compactMessages(messages, {
         maxChars: compactMaxChars,
         tailRounds: compactTailRounds,
+        headMessages,
       });
       if (compacted !== messages && compacted.length < messages.length) {
         const removed = messages.length - compacted.length;

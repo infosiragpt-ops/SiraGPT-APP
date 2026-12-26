@@ -3009,7 +3009,8 @@ ingresos y gatos», que crearon una imagen: sin selector de herramienta de image
   - **Volver a una anterior** (`operation: 'again'`): se muestra tal cual, sin dibujar ni cobrar.
   - **«anímala»**: un video desde esa imagen, con su forma, y su tarjeta en el chat desde el envío. Si no puede empezar,
     el mensaje y su foto vuelven al compositor. La herramienta de video queda como estaba: lo que se pide después se lee
-    otra vez. Un GIF animado aún sale como video MP4.
+    otra vez. «Detener» antes de que el servidor responda no corta la petición: espera su respuesta aparte y cancela allí
+    el video que empezó (`addVideoMessage`, `onSent`). Un GIF animado aún sale como video MP4.
 - **Modelo de imagen**: nadie lo elige. `active-image-model.js` toma el primero activo en Admin → Modelos que esté
   conectado, con saldo y, para editar, que sepa editar; sin saldo, sin saldo para una imagen o retirado por su
   proveedor, sigue el siguiente. Un modelo nombrado no cambia, y una negativa por contenido no pasa a otro.
@@ -4288,3 +4289,31 @@ Una búsqueda de artículos se cortaba al recargar o cerrar la página, y su inf
   el mensaje salía con el modelo de ese otro chat.
 - Tests: `backend/tests/{voice-studio-pipelines,document-edit-http-preservation}.test.js`,
   `tests/lib/{composer-queue,chat-turn-single-retry-path}`, `e2e/chat-followup-queue.spec.ts`.
+
+## Contexto del hilo — cada mensaje se lee con su conversación (added 2026-12-26)
+
+Reporte de Luis: «hola» → «dame una PPT de la gestión administrativa» → «cámbialo a color rosado» hacía OTRA
+presentación, sobre el color rosado. Cada camino decidía con listas de frases y sin leer el chat; el pedido de
+documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de la tarea o «Attached file: undefined».
+- **Qué pide el mensaje** (`backend/src/services/document-request.js`, puro; la página importa el mismo archivo):
+  decide lo que el mensaje trae PROPIO. Si solo dice cómo debe verse, cuánto debe durar o en qué idioma o formato
+  («en rosado», «la misma pero más corta», «ahora en word»), es del documento que hay; con tema propio, es otro. El tema
+  se reconoce por su lugar («una ppt de producción», «sobre el color», «de mejora continua»), no por la palabra. Una
+  frase nueva se añade como palabra de su grupo, nunca como otra regex de frase completa.
+- **Con la conversación** (`document-judge.js` `readDocumentTurn`): `change | new | same | words | ask`, qué archivos
+  (el último, el nombrado, «la primera», «la otra», la versión anterior) y el pedido COMPLETO. Lo que las palabras
+  dejan en duda lo lee el modelo elegido con una pregunta corta (`ai/short-answer`). Si falta algo o hay dos archivos
+  posibles, se pregunta con opciones, y la respuesta («rosado», «2») completa la orden. «otra vez» tras un fallo
+  repite el pedido; «sí» tras «¿la hago en rosado?» lo hace. «pásalo a word», «haz un resumen en pdf» o «crea la ppt»
+  hacen el archivo con lo último que hay, completo (`from`, `answerId`: esa respuesta, nunca el «de nada» de después).
+- **Las tres entradas leen igual**: `/api/ai/generate`, `/api/doc/generate` y las tareas de la nube; el motor recibe
+  `documentTurn` (archivo exacto y pedido completo). `same` entrega el archivo guardado sin modelo. Si el motor falla en
+  un cambio, el chat sigue con sus otras herramientas; un documento nuevo que no se pudo hacer termina en su aviso.
+- **Lo que cada modelo lee del chat** (`chat-thread.js`): las palabras de cada respuesta (nunca el estado de su tarea) y,
+  en el mensaje siguiente, una nota de la app con lo que entregó y lo que el archivo dice ahora. El bucle recibe la
+  conversación como mensajes, hasta donde cabe en su modelo; el resumen de un chat largo anota los archivos hechos.
+- **Navegador**: tras una respuesta, solo un pedido con tema propio va al creador de documentos (`classifyIntent`); lo
+  demás va al chat. Un cambio nunca se contesta con un texto fijo.
+- Invariante **I18** de AGENTS.md. Tests: `backend/tests/{document-request,document-judge,document-judge-engine,
+  chat-thread,chat-thread-http}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
+  `tests/ai-service-intent.test.ts` y `tests/lib/turn-request.test.ts`.

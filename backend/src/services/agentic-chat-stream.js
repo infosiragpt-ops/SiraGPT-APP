@@ -611,7 +611,9 @@ function extractObservationError(obs) {
   return truncate(s, 200);
 }
 
-const { buildAgentHistoryBlock, textFromMessageContent, AGENT_HISTORY_MAX_CHARS } = require('./agents/conversation-history');
+const {
+  buildAgentHistoryBlock, buildTurnContextBlock, conversationMessages, textFromMessageContent, AGENT_HISTORY_MAX_CHARS,
+} = require('./agents/conversation-history');
 
 const PROFESSIONAL_MINIMAL_COGNITION_RULES = Object.freeze([
   'Professional minimal cognition profile:',
@@ -769,6 +771,9 @@ function resolveToolCallMode(provider, model) {
 }
 
 const SIMPLE_CHAT_PROMPT = /^\s*(hola|hi|hello|hey|buenas|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|gracias|thanks|ok|vale|listo|perfecto|sí|si|no|test|prueba)[.!?¡¿\s]*$/i;
+// A reply to what the last answer asked or offered, and one that only greets.
+const SHORT_REPLY_WORDS = 8;
+const COURTESY_ONLY = /^[\s¿¡]*(?:(?:hola+|hi|hello|hey|buenas(?:\s+(?:tardes|noches))?|buenos\s+d[ií]as|(?:(?:muchas|mil)\s+)?gracias|thanks|thank\s+you|adi[oó]s|bye|chao|hasta\s+luego|qu[eé]\s+tal|c[oó]mo\s+(?:est[aá]s|vas))[\s.,!?¡¿]*)+$/i;
 const DIRECT_ONLY_PROMPT = /^\s*(?:responde|contesta|reply|answer)\s+(?:únicamente|unicamente|solo|solamente|only)\s*:?[\s\S]{1,120}$/i;
 const AGENTIC_PROMPT_HINT = /\b(clon|repo|repositorio|github|git|commit|push|pr|pull ?request|deploy|despleg|codex|cursor|claude.?code|program|c[oó]digo|refactor|mejora|arregla|corrige|no.?funciona|no.?sirve|todav[ií]a|sigue|contin[uú]a|investiga|busca|fuentes?|cita|web|internet|actual|reciente|pdf|documento|archivo|excel|word|ppt|tabla|analiza|compara|genera.?archivo|descargable|aut[oó]nom|background|segundo.?plano|meses?|semanas?|historial|sesiones?|conversaci[oó]n(?:es)?|navegador|browser|naveg|scrap|rasp|extrae.?web|click|clic|scroll|desplaz|\b\/goal\b|\b\/plan\b)\b/i;
 
@@ -864,6 +869,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
   if (!text) return false;
   // The model of the turn read an order for a picture: only the loop has its tools.
   if (['draw', 'edit', 'both'].includes(pictureIntent)) return true;
+  // «sí», «la segunda», «hazlo» after «¿la paso a PDF?» or «puedo buscarlo»:
+  // what was offered needs the tools that would have made it.
+  const lastAnswer = Array.isArray(history) ? history.findLast((message) => message?.role === 'assistant') : null;
+  if (!chip && lastAnswer && text.split(/\s+/).length <= SHORT_REPLY_WORDS && !COURTESY_ONLY.test(text)
+    && require('./chat-thread').leavesSomethingOpen(textFromMessageContent(lastAnswer.content))) return true;
   try {
     const { routeTurn } = require('./turn-router');
     const decision = routeTurn({ text: prompt, attachments: files, chip });
@@ -1272,6 +1282,9 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       // aimed at the generated Office file always does.
       requestBrief = null,
       requestBriefBlock = '',
+      // What the message asks about the documents of this chat, read with the
+      // conversation (document-judge.js): it settles who takes the turn.
+      documentTurn = null,
       // What the model of the turn read about a picture (media/picture-judge.js),
       // and the pictures of the turn as image_url parts when that model sees them.
       pictureIntent = null,
@@ -1630,14 +1643,20 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const runnerStartStage = { type: 'stage', label: 'Agente trabajando', tool: 'agent_runner' };
         if (agentRunnerTrace) agentRunnerTrace.push(runnerStartStage);
         await writeSse(res, runnerStartStage);
+        // «agrega esa gráfica a la ppt»: the chart of the last answer goes as a picture.
+        const said = await require('./previous-turn-document-context').collectPreviousTurnContext({
+          prisma: toolContext.prisma, userId: toolContext.userId, chatId: toolContext.chatId, instruction: userQuery, documentTurn, fileIds: preloopFileIds,
+        });
         ran = await executeAgentRunnerTurn({
           prisma: toolContext.prisma,
           ...runnerMemoryOptions(toolContext.disableMemory !== true, toolContext.mayUseMemory),
           disableWebSearch: blockPublicSearch,
           userId: toolContext.userId,
           chatId: toolContext.chatId || null,
-          fileIds: preloopFileIds,
+          fileIds: said.fileIds,
+          conversationContext: said.conversationContext,
           instruction: userQuery,
+          ...(documentTurn ? { documentTurn, routingPrompt: documentTurn.request } : {}),
           model,
           // Keep document generation on the model and provider picked in the composer.
           pickedModel: require('./agent-runner').runnerModelSpec(provider, model),
@@ -1711,20 +1730,22 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const imageIds = new Set(uploadedFileRefs
           .filter((f) => f && isImageAttachment(f))
           .map((f) => String(f.id)));
-        const runnerClaim = !codingWorkspace && !briefTargetsPreviousAnswer && !pictureTurn && (shouldRunAgentRunner({
+        const claimedByWords = () => !briefTargetsPreviousAnswer && (shouldRunAgentRunner({
           files: uploadedFileRefs,
           fileIds: preloopFileIds.filter((id) => !imageIds.has(String(id))),
           hasPriorArtifacts: prior,
           priorArtifactFormat,
           text: userQuery,
         }) || (briefTargetsGeneratedOffice && prior && uploadedFileRefs.length === 0));
+        const runnerClaim = !codingWorkspace && !pictureTurn
+          && (documentTurn?.engine || (documentTurn?.kind !== 'words' && claimedByWords()));
         // The veto follows the runner's own predicate: a document noun or an
         // Office artifact in the chat keeps the runner («crea una ppt con esta
         // imagen de fondo», «ponle el logo a la portada»); an edit of the
         // attached / last picture skips it.
         try {
           const { isImageMediaTurn } = require('./agent-runner');
-          imageEditTurn = isImageMediaTurn(userQuery, {
+          if (!documentTurn?.engine) imageEditTurn = isImageMediaTurn(userQuery, {
             files: uploadedFileRefs,
             priorArtifactFormat: priorArtifactFormat || (recentImage ? 'png' : null),
           });
@@ -1766,6 +1787,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const canEditDocument = directChanges && !codingWorkspace && !pictureTurn && (preloopFileIds.length > 0 || Boolean(toolContext.chatId))
       && toolContext.prisma && toolContext.userId && customGptCapabilities?.documents !== false;
     const generalDocumentEdit = canEditDocument && !directWordCover
+      && !['words', 'new'].includes(documentTurn?.kind)
       && isDocumentEditRequest(userQuery, uploadedFileRefs)
       // «agrega 2 ejemplos más a tu explicación»: an edit of the answer, not
       // of a file — the surgical editor must not claim it.
@@ -1985,7 +2007,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       let answer = null;
       try {
         const { isRunnerOnlyDocumentTurn, buildAgentRunnerFailureMessage } = require('./agent-runner');
-        runnerOnly = isRunnerOnlyDocumentTurn(userQuery, { priorArtifactFormat, files: uploadedFileRefs });
+        // Another way of changing what is there may still be found; a document
+        // that could not be made is never made in some other way.
+        runnerOnly = (documentTurn?.engine && documentTurn.kind !== 'change')
+          || isRunnerOnlyDocumentTurn(documentTurn?.request || userQuery, { priorArtifactFormat, files: uploadedFileRefs });
         // A picked model without a connection: its name and «no configurada».
         answer = (await runnerUnconfiguredAnswer(agentRunnerFailure, provider, model, toolContext.prisma || null))
           || buildAgentRunnerFailureMessage(agentRunnerFailure.reason, agentRunnerFailure.detail);
@@ -2430,7 +2455,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         signal, userId: toolContext.userId, chatId: toolContext.chatId, prompt: userQuery,
         historyBlock: textFromMessageContent(first.content),
       }, announced) : '';
-    const historyForPrompt = buildAgentHistoryBlock(safeHistory, currentWeb);
+    // What was said goes to the loop as its own messages (`conversation` below).
+    const historyForPrompt = buildTurnContextBlock(safeHistory, currentWeb);
     const preGroundedSources = currentWeb && historyForPrompt.includes(currentWeb) ? announced : 0;
     if (preGroundedSources > 0 && initialToolChoice === 'web_search') initialToolChoice = null;
     const webLookupLimit = webSearchBudget({ preGroundedSources: announced });
@@ -3304,6 +3330,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     try {
       const loop = {
         query: userQuery,
+        conversation: conversationMessages(safeHistory, { contextTokens: require('./context-window').getContextLimit(model) }),
         images,
         searchSources,
         tools: coreTools,

@@ -119,10 +119,10 @@ test('a new scoped search after reading pages keeps both the current evidence an
   assert.equal(sources[0].query, query);
   assert.deepEqual(sources[0].sources.map(row => row.url), hits.slice(-2).map(row => row.url));
   const calls = model.slice(start);
-  const context = calls[0].messages[0].content;
+  const [{ content: context }, asked, answered, now] = calls[0].messages;
   assert.equal(context.split('[Fresh Web Context').length, 2, 'new evidence must reach the agent exactly once');
-  assert.ok(context.includes(previous));
-  assert.ok(context.indexOf(prior.row.content) > context.indexOf(previous));
+  assert.deepEqual([asked, answered].map(({ role, content }) => [role, content]), [['user', previous], ['assistant', prior.row.content]]);
+  assert.ok(now.role === 'user' && now.content.includes(query));
   for (const source of sources[0].sources) assert.ok(context.includes(source.url));
   assert.equal(calls.length, 1);
   assert.deepEqual(lookups.slice(sent), ['Busca en la web Panel solar Norte']);

@@ -10,7 +10,7 @@ import path from "node:path"
 const source = fs.readFileSync(path.join(process.cwd(), "lib", "chat-context-integrated.tsx"), "utf8")
 
 test("doc generation keeps the runner rows on the placeholder and the delivered message", () => {
-  const start = source.indexOf("} else if (intent === 'doc' || intent === 'ppt') {")
+  const start = source.indexOf("if ((intent === 'doc' || intent === 'ppt') && (")
   const end = source.indexOf("waitsForDefaultStreamTerminal = true", start)
   assert.ok(start >= 0 && end > start)
   const branch = source.slice(start, end)

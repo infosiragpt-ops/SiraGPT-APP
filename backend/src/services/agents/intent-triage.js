@@ -401,7 +401,14 @@ function isShortChitchatPrompt(text) {
   return wordCount <= 6 && SHORT_CHITCHAT_RE.test(promptText);
 }
 
+/** A question of the app as the chat shows it, with its answers to choose from. */
+function questionWithOptions(question, options = []) {
+  if (options.length < 2) return question;
+  return `${question}\n\n${options.map((label, index) => `${index + 1}. ${label}`).join('\n')}\n\nResponde con el número de la opción o describe otra.`;
+}
+
 module.exports = {
+  questionWithOptions,
   triageIntent,
   isShortChitchatPrompt,
   DEFAULTS,

@@ -103,6 +103,37 @@ async function listConversationArtifacts(prisma, { userId, chatId, take = 8 } = 
   }
 }
 
+/**
+ * The documents the conversation says the request is about (document-judge.js).
+ * Some were left by other tools and have no row: their owner and chat are
+ * checked against the metadata of the file when it is read.
+ */
+async function documentsOfTheRequest(prisma, { userId, chatId, documents }) {
+  const wanted = (Array.isArray(documents) ? documents : []).filter((item) => item?.id).slice(0, 4);
+  if (!wanted.length || !userId || !chatId) return [];
+  const owner = { userId: String(userId), chatId: String(chatId) };
+  const rows = await prisma?.generatedArtifact?.findMany?.({ where: { id: { in: wanted.map(({ id }) => String(id)) }, ...owner } }) || [];
+  return wanted.map(({ id, name }) => rows.find((row) => String(row.id) === String(id)) || { id: String(id), filename: name, mime: null, path: null, ...owner });
+}
+
+/** «pásamela otra vez», «vuelve a la versión anterior»: the documents as they are. */
+async function deliverAgain({ prisma, userId, chatId, documents, saveArtifact, signal, onEvent }) {
+  const rows = await documentsOfTheRequest(prisma, { userId, chatId, documents });
+  const outputs = await Promise.all(rows.map(async (row) => ({ name: row.filename, buffer: await loadArtifactBuffer({ ...row, userId, chatId }) })));
+  const found = outputs.length > 0 && outputs.every(({ buffer }) => Buffer.isBuffer(buffer) && buffer.length);
+  const artifacts = found ? await persistOutputs({ outputs, prisma, userId, chatId, saveArtifact, signal, onEvent }) : [];
+  const ok = artifacts.length > 0 && artifacts.length === outputs.length;
+  return {
+    ok,
+    skipped: false,
+    steps: [],
+    artifacts: ok ? artifacts : [],
+    summary: ok ? `Aquí tienes ${outputs.map(({ name }) => `«${name}»`).join(' y ')}.` : '',
+    stoppedReason: ok ? 'finalize' : 'exception',
+    errorMessage: ok ? null : 'No pude cargar ese archivo.',
+  };
+}
+
 async function getLatestConversationArtifact(prisma, { userId, chatId, instruction = '' } = {}) {
   const rows = await listConversationArtifacts(prisma, { userId, chatId, take: 20 });
   // Quoted replacement/title values are CONTENT, not source selectors:
@@ -210,6 +241,9 @@ async function resolveTurnFiles({
   attachedFiles = [],
   objectStorage,
   instruction = '',
+  documents = [],
+  // One more document: the last one made here is not its source.
+  another = false,
   artifactDir,
   standaloneDocument = false,
   signal,
@@ -272,21 +306,23 @@ async function resolveTurnFiles({
   if (pairEdit) {
     throw new Error('Adjunta ambos originales SAV y Excel para esta edición conjunta. No se usó un archivo anterior ni se inició una edición parcial.');
   }
-  const latest = await getLatestConversationArtifact(prisma, { userId, chatId, instruction });
+  const chosen = await documentsOfTheRequest(prisma, { userId, chatId, documents });
+  const targets = chosen.length || another ? chosen : [await getLatestConversationArtifact(prisma, { userId, chatId, instruction })].filter(Boolean);
+  const [latest = null] = targets;
   throwIfAborted(signal);
   const prior = [];
-  if (latest) {
-    const buffer = await loadArtifactBuffer({ ...latest, userId, chatId }, { objectStorage, artifactDir });
+  for (const target of targets) {
+    const buffer = await loadArtifactBuffer({ ...target, userId, chatId }, { objectStorage, artifactDir });
     if (buffer) {
       prior.push({
-        name: latest.filename || `artifact.${mimeToExt(latest.mime, latest.filename)}`,
+        name: target.filename || `artifact.${mimeToExt(target.mime, target.filename)}`,
         buffer,
-        mime: latest.mime,
-        artifactId: latest.id,
+        mime: target.mime,
+        artifactId: target.id,
         isPriorArtifact: true,
       });
     }
-    else if (require('../source-preserving-document-edit').isSourcePreservingEditRequest(instruction, [latest])) {
+    else if (chosen.length || require('../source-preserving-document-edit').isSourcePreservingEditRequest(instruction, [target])) {
       throw new Error('No pude cargar la última versión del documento; adjúntala de nuevo. No usaré una versión anterior en su lugar.');
     }
   }
@@ -294,11 +330,11 @@ async function resolveTurnFiles({
   // can include that exact filename (especially PDF outputs which keep their
   // original name). Staging them after the artifact overwrote the edited bytes
   // before the agent saw the file. Keep the other attached documents available.
-  const priorName = prior.length ? sanitizeUploadName(prior[0].name, 0).toLowerCase() : null;
+  const priorNames = new Set(prior.map(({ name }) => sanitizeUploadName(name, 0).toLowerCase()));
   const sourceFileId = String(latest?.validation?.documentEdit?.sourceFileId || '');
-  const otherAttachments = priorName
+  const otherAttachments = priorNames.size
     ? attached.filter((file, index) => {
-      if (sanitizeUploadRelativePath(file.relativePath, file.name, index).toLowerCase() !== priorName) return true;
+      if (!priorNames.has(sanitizeUploadRelativePath(file.relativePath, file.name, index).toLowerCase())) return true;
       // When stored lineage exists, a different upload with the same name is
       // not the source of this version. Let the staging collision gate report
       // the ambiguity instead of silently discarding that user's attachment.
@@ -546,6 +582,7 @@ async function persistOutputs({
 }
 
 module.exports = {
+  deliverAgain,
   MAX_UPLOAD_NAME,
   listConversationArtifacts,
   getLatestConversationArtifact,

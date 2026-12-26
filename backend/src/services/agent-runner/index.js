@@ -28,6 +28,7 @@ const { WORK_RE, onlyTells, asksForWords, worksOnFile } = require('./file-work')
 const { meantWords } = require('../meant-words');
 const { buildAgentRunnerPrompt } = require('./prompt');
 const { conversationContextMessage } = require('./conversation-context');
+const { readDocumentRequest, convertedFormat } = require('../document-request');
 const { prepareTurnSources, readTurnContext, inputFailure } = require('./turn-sources');
 const { TOOL_DEFINITIONS, WEB_TOOL_DEFINITIONS, VETTED_INSTALL_TOOL_DEFINITION, makeToolExecutors, officeEngineEnabled } = require('./tools');
 const { declinesWebSearch } = require('../computer/web-search-directive');
@@ -149,6 +150,7 @@ const { createExecutionLimits, ExecutionLimit, stopAtLimit, serializableOptions 
 const { runAgentLoop, MAX_ITERATIONS_DEFAULT, isLlmCreditError } = require('./loop');
 const { logProviderFailure } = require('./provider-failure-diagnostics');
 const {
+  deliverAgain,
   persistOutputs,
   hasConversationArtifacts,
   getConversationArtifactFormat,
@@ -1162,7 +1164,7 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
     if (out.valid && ext === 'pdf') {
       // The general agent also edits PDFs, outside the document-agent route.
       // Byte inequality proves neither a readable PDF nor a requested edit.
-      const requiresPdfSource = editContext.isEdit && !isExplicitPdfConversion(editContext.instruction, editContext.files);
+      const requiresPdfSource = editContext.isEdit && editContext.converts !== 'pdf' && !isExplicitPdfConversion(editContext.instruction, editContext.files);
       let proof = requiresPdfSource
         ? (source ? verifyContentChanged(source.buffer, out.buffer, ext) : { passed: false, reason: sources.length ? 'source_ambiguous' : 'source_missing' })
         : { passed: true };
@@ -1214,7 +1216,7 @@ async function collectValidOutputs(sandbox, onEvent = () => {}, editContext = {}
     // slides. Generation, redesign and ambiguous/multi-part edits stay strict.
     if (!audit.passed && editContext.isEdit
       && out.validation?.scope === 'requested_slide_title_and_unchanged_other_parts'
-      && !asksForNewDocument(editContext.instruction, officeFormatsOf(editContext.files))
+      && !(editContext.asksNew ?? asksForNewDocument(editContext.instruction, officeFormatsOf(editContext.files)))
       && !isDesignUpgradeRequest(editContext.instruction, { officeTarget: 'pptx' })) {
       const sources = (editContext.files || []).filter((file) => /\.pptx$/i.test(String(file.name || '')));
       const source = resolveOutputEditSource(out.name, sources);
@@ -1424,7 +1426,11 @@ async function runAgentRunner({
     const verifying = verificationStart !== null;
     const reviewTargets = [];
     const existing = officeFormatsOf(files);
-    const surgical = verifying || asksForNewDocument(task, existing) ? null : trySurgicalPresentationFollowup({ instruction: task, files });
+    // What the conversation says the request is (document-judge.js); without
+    // it, its words decide.
+    const asks = conversationContext?.asks || null;
+    const asksNew = asks ? asks === 'new' : asksForNewDocument(task, existing);
+    const surgical = verifying || asksNew ? null : trySurgicalPresentationFollowup({ instruction: task, files });
     if (surgical) return surgical;
     // This is an output-integrity gate, not the document-routing classifier:
     // same-format artifacts returned from an existing-file turn must contain
@@ -1442,7 +1448,10 @@ async function runAgentRunner({
     const editContext = { files, instruction: task,
       isEdit: !earlyTemplate.isTemplateFill
         && files.some((file) => Buffer.isBuffer(file?.buffer))
-        && (!asksForNewDocument(task, existing) || SOURCE_COPY_RE.test(task) || changesAttached) };
+        && (!asksNew || SOURCE_COPY_RE.test(task) || changesAttached),
+      asksNew,
+      // «ahora en word» of a presentation: the file comes out in another format.
+      converts: asks === 'change' ? convertedFormat(task, conversationContext.documents) : null };
     // Capacity queue progress (remote driver): one visible checkpoint when
     // the wait starts and another every ~10 s, so the user sees the turn is
     // alive instead of an instant «sandbox service 429» failure.
@@ -1501,7 +1510,8 @@ async function runAgentRunner({
       await sandbox.putFile(`uploads/${name}`, f.buffer);
       names.push(name);
       if (verifying && i >= verificationStart) reviewTargets.push('uploads/' + name);
-      if (f.isPriorArtifact) priorNames.push(name);
+      // For one more document it is only the look to follow.
+      if (f.isPriorArtifact && asks !== 'new') priorNames.push(name);
       else if (f.fileId) stagedUploads.push({ rel: `uploads/${name}`, fileId: String(f.fileId) });
     }
     let previousOutputs = new Map();
@@ -1576,7 +1586,7 @@ async function runAgentRunner({
       userId, chatId, instruction: task, prisma, memoryStore, mcpToolLoader, signal: abortScope.signal,
     });
     const pairEdit = require('../agents/generated-artifact-followup').isSavXlsxPairEditRequest(task);
-    const isCreateRequest = !pairEdit && !changesAttached && (isCreateDocumentRequest(task, existing) || requestsSavExcelDelivery(task));
+    const isCreateRequest = !pairEdit && !changesAttached && (asks ? asksNew : isCreateDocumentRequest(task, existing) || requestsSavExcelDelivery(task));
     let creatingNewFile = isCreateRequest && !SOURCE_COPY_RE.test(task);
     // ── Template fill: the attached .pptx/.potx/.docx/.dotx is the FORMAT ──
     // The deliverable is built ON it (prompt TEMPLATE WORKFLOW +
@@ -1770,7 +1780,9 @@ async function runAgentRunner({
     // Never on a deck built from the user's template (its format is theirs)
     // and never when the request names specific slides.
     const siraDeck = pptxUpload && !isCreateRequest && !templateFill ? await isSiraDesignedDeck(sandbox, `uploads/${pptxUpload}`) : false;
-    if (color && pptxUpload && siraDeck && !isCreateRequest && !designUpgrade && !templateFill && !slideScope && isDeckColorRestyleRequest(task)) {
+    // «en rosado y agrega una lámina de costos» is more than a colour.
+    const onlyLooks = readDocumentRequest(task).looks;
+    if (color && pptxUpload && siraDeck && !isCreateRequest && !designUpgrade && !templateFill && !slideScope && onlyLooks && isDeckColorRestyleRequest(task)) {
       const restyled = await restyleSiraDeckWithColor({
         sandbox: toolSandbox, executors, source: `uploads/${pptxUpload}`, colorHex: color, onEvent,
       });
@@ -2133,12 +2145,15 @@ async function runAgentRunnerForChat(params = {}) {
 
 // Apply the same contract to the chat, queue and orchestration before a
 // single download card, storage record or memory note can be created.
-function prepareDelivery({ instruction, sourceFiles = [], run, completion, onEvent }) {
+function prepareDelivery({ instruction, sourceFiles = [], conversationContext = null, run, completion, onEvent }) {
   const outputs = (run.outputs || []).filter(o => o && o.valid !== false && Buffer.isBuffer(o.buffer) && o.buffer.length);
   if (!outputs.length || requestsSavExcelDelivery(instruction)) return { outputs };
-  const sourceFormats = new Set(sourceFiles.filter(file => /\.(?:docx|xlsx|pptx)$/i.test(file.name)).map(file => officeFamily(file.name)));
-  const editing = sourceFormats.size > 0 && (SOURCE_COPY_RE.test(instruction) ||
-    (!isCreateDocumentRequest(instruction, [...sourceFormats]) && (FOLLOWUP_EDIT_VERB_RE.test(normalizeIntentText(instruction))
+  const { asks = null, documents = [] } = conversationContext || {};
+  const sources = asks === 'change' && documents.length ? documents : sourceFiles;
+  const sourceFormats = new Set(sources.filter(file => /\.(?:docx|xlsx|pptx)$/i.test(file.name)).map(file => officeFamily(file.name)));
+  const creates = asks ? asks === 'new' : isCreateDocumentRequest(instruction, [...sourceFormats]);
+  const editing = sourceFormats.size > 0 && (asks === 'change' || SOURCE_COPY_RE.test(instruction) ||
+    (!creates && (FOLLOWUP_EDIT_VERB_RE.test(normalizeIntentText(instruction))
       || STYLE_EDIT_RE.test(instruction) || isDesignUpgradeRequest(instruction) || isScopedSlideMutation(instruction))));
   const selection = selectOfficeDelivery({
     instruction, sourceFiles, outputs, nodes: run.nodes,
@@ -2220,7 +2235,7 @@ async function deliverChatTurn({
   throwIfAborted(signal);
   const delivery = assessDelivery(run);
   const selection = delivery.blocked ? { outputs: [] }
-    : prepareDelivery({ instruction: routingPrompt || instruction, sourceFiles, run, completion, onEvent });
+    : prepareDelivery({ instruction: routingPrompt || instruction, sourceFiles, conversationContext, run, completion, onEvent });
   if (selection.failure) return selection.failure;
   const valid = selection.outputs;
   const persisted = await persistOutputs({
@@ -2383,6 +2398,7 @@ function executeAgentRunnerTurn(params = {}) {
 }
 
 async function executeAgentRunnerTurnUnlocked(params = {}) {
+  if (params.documentTurn?.kind === 'same') return deliverAgain({ ...params, documents: params.documentTurn.documents });
   // «crea un excelente que…» asks for «un excel». The model reads the person's
   // own words, and how a short request for a new file was understood.
   const instruction = meantWords(params.routingPrompt || params.instruction);
@@ -2415,11 +2431,7 @@ async function executeAgentRunnerTurnUnlocked(params = {}) {
   }
   // Resolve once before dispatch: queued workers and specialists see the same
   // owner-scoped source, even if the conversation advances later.
-  if (params.standaloneDocument) {
-    params = { ...params, conversationContext: null };
-  } else if (params.conversationContext === undefined) {
-    params = { ...params, conversationContext: await readTurnContext(params) };
-  }
+  params = { ...params, conversationContext: await readTurnContext(params) };
   // F4 — genuinely multi-step goals run the hierarchical orchestrator
   // (planner → specialized sub-agents, each a full AgentRunner loop) instead
   // of one single-runner call. Same outcome contract: verified artifacts or
@@ -2548,6 +2560,8 @@ async function runAgentRunnerForDocRoute({
   routingPrompt = null,
   standaloneDocument = false,
   conversationContext,
+  // What the message asks, read with its conversation (document-judge.js).
+  documentTurn = null,
   fileIds = [],
   model,
   pickedModel = null,
@@ -2565,18 +2579,18 @@ async function runAgentRunnerForDocRoute({
   // mention unrelated formats and "create", which would bypass edit proofs.
   // Keep all guidance for the model and ignore only that entire suffix for
   // routing, edit checks and delivery, never a partial or embedded quotation.
-  const supplied = String(routingPrompt || '').trim() || text;
+  const supplied = documentTurn?.request || String(routingPrompt || '').trim() || text;
   const routingText = fileIds.length && supplied.endsWith(DOCUMENT_EDITING_POLICY)
     ? supplied.slice(0, -DOCUMENT_EDITING_POLICY.length).trim() || supplied : supplied;
   let prior = false;
   let priorArtifactFormat = null;
-  if (!standaloneDocument && prisma && userId && chatId) {
+  if (!standaloneDocument && !documentTurn?.engine && prisma && userId && chatId) {
     try {
       prior = await hasConversationArtifacts(prisma, { userId, chatId });
       if (prior) priorArtifactFormat = await getConversationArtifactFormat(prisma, { userId, chatId, instruction: routingText });
     } catch (_) { /* routing falls back to what was read */ }
   }
-  if (!shouldRunAgentRunner({ fileIds, hasPriorArtifacts: prior, priorArtifactFormat, text: routingText })) return null;
+  if (!documentTurn?.engine && !shouldRunAgentRunner({ fileIds, hasPriorArtifacts: prior, priorArtifactFormat, text: routingText })) return null;
   const sendStage = progressObserver(onStage);
   const memoryOptions = await require('../memory/automatic').documentMemoryOptions(prisma, {
     userId, disableMemory, standaloneDocument,
@@ -2593,6 +2607,7 @@ async function runAgentRunnerForDocRoute({
     ...(routingText !== text ? { routingPrompt: routingText } : {}),
     standaloneDocument,
     conversationContext: standaloneDocument ? null : conversationContext,
+    ...(documentTurn ? { documentTurn } : {}),
     model,
     pickedModel,
     client,
