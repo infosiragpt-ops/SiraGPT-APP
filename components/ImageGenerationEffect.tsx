@@ -12,10 +12,12 @@ const DESKTOP_IMAGE_MAX_HEIGHT = 400;
 const PHONE_IMAGE_MAX_HEIGHT = "min(27.5rem, 58svh)";
 /** Wider than this, one of a few pictures takes the whole row; the others go two in each. */
 const WIDE = 1.3;
-/** A longer set goes in rows of three, of two when they are wide or on a phone. */
+/** A longer set goes in rows of three, and one of more than nine in rows of four; one less when they are wide or on a phone. */
 const A_FEW = 4;
+const MANY = 9;
 const HALF = "calc(50% - 0.375rem)";
 const THIRD = "calc(33.333% - 0.5rem)";
+const QUARTER = "calc(25% - 0.5625rem)";
 
 /** Goes with `imageFrame`: a picture takes the place that its loading card had. */
 export const IMAGE_FRAME_WIDTH = "w-[min(100%,var(--image-loader-width-mobile))] sm:w-[min(100%,var(--image-loader-width))]";
@@ -28,9 +30,10 @@ export function imageFrame({ width, height }: { width: number; height: number },
     const alone = `${Math.round(Math.min(widest, DESKTOP_IMAGE_MAX_HEIGHT * ratio))}px`;
     const onPhone = `calc(${PHONE_IMAGE_MAX_HEIGHT} * ${Number(ratio.toFixed(4))})`;
     const inRows = count > A_FEW || (count > 1 && ratio < WIDE);
+    const [narrow, wide] = count > MANY ? [QUARTER, THIRD] : count > A_FEW ? [THIRD, HALF] : [HALF, HALF];
     return {
-        "--image-loader-width": inRows ? `min(${alone}, ${count > A_FEW && ratio < WIDE ? THIRD : HALF})` : alone,
-        "--image-loader-width-mobile": inRows ? HALF : widest < Infinity ? `min(${widest}px, ${onPhone})` : onPhone,
+        "--image-loader-width": inRows ? `min(${alone}, ${ratio < WIDE ? narrow : wide})` : alone,
+        "--image-loader-width-mobile": inRows ? (count > MANY && ratio < WIDE ? THIRD : HALF) : widest < Infinity ? `min(${widest}px, ${onPhone})` : onPhone,
     } as React.CSSProperties;
 }
 

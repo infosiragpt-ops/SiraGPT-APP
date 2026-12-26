@@ -19,7 +19,7 @@ describe("the picture that a message asks for", () => {
     // The server reads the format and the amount from the words.
     expect(picture.request).toEqual({ prompt: "genera 3 fotos de un bosque, formato vertical", operation: "generate" })
     expect(pictureCard("dame 12 imágenes de gatos").imageCount).toBe(12)
-    expect(pictureCard("dame 30 imágenes de gatos").imageCount).toBe(12) // what the server makes for one message
+    expect(pictureCard("dame 30 imágenes de gatos").imageCount).toBe(20) // what the server makes for one message
   })
 
   // Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos los formatos que le pido».

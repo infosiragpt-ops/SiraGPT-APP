@@ -8,7 +8,7 @@ import { pictureCount } from "../../backend/src/services/media/media-request"
 import { formatLabel, readFormat, readFormats, readNewFormat } from "../../backend/src/services/media/picture-format"
 
 /** What the server makes for one message, and how many pictures it puts together. */
-export const MOST_PICTURES = 12
+export const MOST_PICTURES = 20
 const MOST_TOGETHER = 24
 
 /** What the server needs to draw: it picks the image model and reads the format and the amount from the words. */

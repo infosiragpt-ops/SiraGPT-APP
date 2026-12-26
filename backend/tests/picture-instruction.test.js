@@ -16,7 +16,7 @@ const sizeOf = async ({ image_url }) => {
   const { width, height, format } = await sharp(Buffer.from(image_url.url.split(',')[1], 'base64')).metadata();
   return { width, height, format };
 };
-const NOTHING = { instruction: null, pieces: [], canvas: null, part: null, place: null, split: null };
+const NOTHING = { instruction: null, pieces: [], canvas: null, part: null, place: null, split: null, given: null };
 const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
 
 test('the change is worded by a model that sees the picture', async () => {
@@ -34,14 +34,64 @@ test('it knows the marked zone, the other pictures and what was asked before', a
     ask: model.ask,
     request: 'ahora con este logo',
     pictures: await Promise.all([picture(), picture(400, 400), picture(300, 300), picture(200, 200), picture(100, 100)]),
+    names: ['zapatillas.jpg', '', 'mi «logo».png'],
+    base: 1, sure: true,
     zone: { kind: 'box', x: 10, y: 20, width: 30, height: 40 },
     before: ['zapatillas negras', 'de color morado'],
   });
+  const [{ system, user }] = model.questions;
   const { text, images } = parts(model.questions[0]);
   assert.match(text, /^Earlier requests of this chat:\n- zapatillas negras\n- de color morado\n/);
-  assert.match(text, /starts at 10 % from the left and 20 % from the top, and is 30 % wide and 40 % high/);
-  assert.match(text, /<request>\nahora con este logo\n<\/request>$/);
-  assert.equal(images.length, 4);
+  assert.match(text, /marked a zone of picture 1: it starts at 10 % from the left and 20 % from the top, and is 30 % wide and 40 % high/);
+  assert.match(text, /<request>\nahora con este logo\n<\/request>\n/);
+  // Every one of them is seen, each after its number and the name of its file.
+  assert.equal(images.length, 5);
+  assert.deepEqual(user.filter(({ type }) => type === 'text').slice(1).map((part) => part.text), ['Picture 1 («zapatillas.jpg»):', 'Picture 2:', 'Picture 3 («mi logo .png»):', 'Picture 4:', 'Picture 5:']);
+  assert.match(system, /Here it is BASE 1: the person chose it\./);
+});
+
+test('several pictures in one: which one changes, what each of the others gives and where the change is', async () => {
+  const three = await Promise.all([picture(20, 20), picture(20, 20), picture(20, 20)]);
+  const HAT = 'The woman of [2] now wears the straw hat of [1], tilted a little to the left, and everything else stays as it is.';
+  const asked = (reply, more = {}) => writePictureInstruction({ ask: says(reply).ask, request: 'ponle a la segunda el sombrero de la primera', pictures: three, base: 1, ...more });
+  const hat = await asked(`BASE 2\nUSE 1 30,0,40,30: the straw hat\nONLY 35,5,30,20\n${HAT}`);
+  assert.deepEqual(hat, {
+    ...NOTHING, instruction: HAT, part: { only: [{ x: 35, y: 5, width: 30, height: 20 }] },
+    given: { base: 2, uses: [{ picture: 1, box: { x: 30, y: 0, width: 40, height: 30 }, what: 'the straw hat' }] },
+  });
+  // The one that the person pointed at is the one that changes, whatever a model says.
+  assert.equal((await asked(`BASE 2\n${HAT}`, { base: 3, sure: true })).given.base, 3);
+  // Without those lines the words still say which ones; without any mark, all of them go.
+  assert.deepEqual((await asked(HAT)).given, { base: 1, uses: [{ picture: 2, box: null, what: '' }] });
+  assert.deepEqual((await asked(RENDER)).given.uses.map(({ picture: number }) => number), [2, 3]);
+  assert.deepEqual((await asked(`BASE 2\n${RENDER}`)).given, { base: 2, uses: [] }, 'the others give nothing');
+  // A new picture with what they have: it has no part to keep, and the size that suits it unless the person said one.
+  const together = 'BASE NEW\nCANVAS 1536x1024\nUSE 1: the grandmother\nUSE 3 10,10,50,80: the boy\nONLY 1,1,50,50\nThe grandmother of [1] and the boy of [3] sit side by side on one bench in a park at sunset.';
+  const all = await asked(together);
+  assert.deepEqual([all.given.base, all.given.uses.length, all.part, all.canvas], ['new', 2, null, { name: '', width: 1536, height: 1024, exact: true }]);
+  assert.equal((await asked(together, { canvas: 'vertical 9:16' })).canvas, null);
+});
+
+test('several results of several pictures: each one is made from its own', async () => {
+  const three = await Promise.all([picture(20, 20), picture(20, 20), picture(20, 20)]);
+  const { pieces, given, instruction } = await writePictureInstruction({
+    ask: says('USE 3: the red cap\nSET: The light stays.\n1. Papá | [1] ONLY 38,2,20,15 The same man now wears the red cap of [3].\n2. Mamá | [2] The same woman now wears the red cap of [3].').ask,
+    request: 'ponle esta gorra a cada uno', pictures: three, base: 1,
+  });
+  assert.equal(instruction, null);
+  assert.deepEqual(pieces.map(({ name, base, part, text, prompt }) => [name, base, part, text, prompt]), [
+    ['Papá', 1, { only: [{ x: 38, y: 2, width: 20, height: 15 }] }, 'The same man now wears the red cap of [3].', 'The light stays.\n\nThe same man now wears the red cap of [3].'],
+    ['Mamá', 2, undefined, 'The same woman now wears the red cap of [3].', 'The light stays.\n\nThe same woman now wears the red cap of [3].'],
+  ]);
+  assert.deepEqual(given.uses, [{ picture: 3, box: null, what: 'the red cap' }]);
+  // A new one that starts with its material is not a change of it.
+  const posters = await writePictureInstruction({
+    ask: says('BASE NEW\nOPTIONS\n1. Uno | [1] and [2] side by side over a blue sky.\n2. Dos | [3] is held by the man of [1] in a dark street.').ask, request: '2 afiches con estas fotos', pictures: three, base: 1,
+  });
+  assert.deepEqual([posters.given.base, posters.given.uses.length, posters.pieces.map((piece) => piece.base)], ['new', 3, [undefined, undefined]]);
+  // One that does not say where anything comes from leaves nothing out.
+  const plain = await writePictureInstruction({ ask: says(`OPTIONS\n1. Una | ${RENDER}\n2. Otra | ${RENDER}`).ask, request: '2 afiches con estas fotos', pictures: three, base: 1 });
+  assert.deepEqual(plain.given.uses.map(({ picture: number }) => number), [2, 3]);
 });
 
 test('it knows the new format and that nothing goes behind the subject', async () => {
