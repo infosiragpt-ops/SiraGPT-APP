@@ -140,7 +140,7 @@
  *   TRANSCRIBE_ESCALATION_PROVIDERS (none; «voicestudio,elevenlabs» opt-in, paid)
  *   TRANSCRIBE_ESCALATION_BUDGET_RATIO (0.3) / TRANSCRIBE_ESCALATION_MAX_PER_PIECE (2)
  *   TRANSCRIBE_LAST_RUNG_WAIT_BUDGET_MS (1200000)
- *   ELEVENLABS_API_KEY + ELEVENLABS_STT_MODEL (scribe_v1) for the elevenlabs rung
+ *   ELEVENLABS_API_KEY + ELEVENLABS_STT_MODEL (scribe_v2) for the elevenlabs rung
  */
 
 const fsPromises = require('fs').promises;

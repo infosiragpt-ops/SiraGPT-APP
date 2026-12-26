@@ -6257,16 +6257,6 @@ footer {
   outline: none !important;
 }
 
-/* The "mic is hot" halo pulses forever while dictation records. For users who
-   asked the OS for reduced motion, freeze the pulse into a steady ring — the
-   recording state stays unmistakable without the repeating animation. */
-@media (prefers-reduced-motion: reduce) {
-  .composer-mic-pulse {
-    animation: none !important;
-    opacity: 0.5;
-  }
-}
-
 /* Idle / single-line: compact ChatGPT-style row
    [+]  [textarea]  [model · mic · send]
    Stacked (image/media tools, wrapped text, or data-composer-layout):
@@ -6283,6 +6273,11 @@ footer {
   min-height: 3.35rem;
   /* Symmetric optical inset so + and send share equal margin to the rim. */
   padding: 0.4rem 0.45rem 0.4rem 0.4rem !important;
+}
+
+/* The dictation takes the place of the box; what was written waits behind it. */
+.composer-input-row[hidden] {
+  display: none !important;
 }
 
 /* Attachments and connector controls remain fully available without changing

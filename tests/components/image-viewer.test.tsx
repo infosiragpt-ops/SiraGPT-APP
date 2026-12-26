@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ImageModal, type ImageViewerAsset } from "@/components/ui/image-modal"
+import { Dictation } from "@/lib/chat/dictation"
 import * as imageTools from "@/lib/image-viewer"
 
 const beach: ImageViewerAsset = { id: "beach", fileId: "beach-file", url: "/beach.png", name: "Playa.png", width: 2000, height: 1200, chatId: "chat-1" }
@@ -227,6 +228,75 @@ describe("image workspace", () => {
     expect(onDelete).not.toHaveBeenCalled()
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Eliminar", exact: true }))
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith(portrait))
+  })
+
+  it("writes what is dictated beside what was written, and Escape cancels only the dictation", async () => {
+    let say = (_text: string) => {}
+    const cancel = vi.fn()
+    const view = { phase: "recording" as const, words: "" }
+    vi.spyOn(Dictation, "start").mockImplementation(async (_read, onText) => {
+      say = onText
+      return { levels: [], since: 0, current: () => view, subscribe: () => () => {}, finish: async () => {}, cancel } as unknown as Dictation
+    })
+    const onClose = vi.fn()
+    render(<ImageModal isOpen onClose={onClose} images={[beach]} onEdit={vi.fn()} />)
+    fireEvent.change(screen.getByRole("textbox", { name: "Describir ediciones" }), { target: { value: "Quita el barco" } })
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Terminar dictado" }), { key: "Escape" })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole("textbox", { name: "Describir ediciones" })).toHaveValue("Quita el barco")
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    await screen.findByRole("button", { name: "Terminar dictado" })
+    expect(screen.queryByRole("textbox")).toBeNull()
+    act(() => say("y pon el cielo de tarde"))
+    expect(screen.getByRole("textbox", { name: "Describir ediciones" })).toHaveValue("Quita el barco y pon el cielo de tarde")
+  })
+
+  it("keeps what is dictated for the picture it was said of, and a key still held sends nothing", async () => {
+    let say = (_text: string) => {}
+    const view = { phase: "recording" as const, words: "" }
+    vi.spyOn(Dictation, "start").mockImplementation(async (_read, onText) => {
+      say = onText
+      return { levels: [], since: 0, current: () => view, subscribe: () => () => {}, finish: async () => {}, cancel: vi.fn() } as unknown as Dictation
+    })
+    const clock = vi.spyOn(performance, "now")
+    const onEdit = vi.fn()
+    const onSelect = vi.fn()
+    render(<ImageModal isOpen onClose={vi.fn()} images={[beach, portrait]} onSelect={onSelect} onEdit={onEdit} />)
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    await screen.findByRole("button", { name: "Terminar dictado" })
+    fireEvent.keyDown(document.body, { key: "ArrowRight" })
+    expect(onSelect).toHaveBeenLastCalledWith(1)
+    clock.mockReturnValue(10_000)
+    act(() => say("Quita el barco"))
+    expect(onSelect).toHaveBeenLastCalledWith(0)
+    const box = screen.getByRole("textbox", { name: "Describir ediciones" })
+    expect(box).toHaveValue("Quita el barco")
+    fireEvent.keyDown(document.body, { key: "ArrowRight" })
+    expect(box).toHaveValue("")
+    fireEvent.keyDown(document.body, { key: "ArrowLeft" })
+    expect(box).toHaveValue("Quita el barco")
+
+    fireEvent.keyDown(box, { key: "Enter" })
+    fireEvent.click(screen.getByRole("button", { name: "Enviar edición" }))
+    clock.mockReturnValue(12_000)
+    fireEvent.keyDown(box, { key: "Enter", repeat: true })
+    expect(onEdit).not.toHaveBeenCalled()
+    fireEvent.keyDown(box, { key: "Enter" })
+    await waitFor(() => expect(onEdit).toHaveBeenCalledOnce())
+  })
+
+  it("closes the microphone that is given after the viewer was closed", async () => {
+    const cancel = vi.fn()
+    let give = (_session: Dictation) => {}
+    vi.spyOn(Dictation, "start").mockReturnValue(new Promise((resolve) => { give = resolve }))
+    const { unmount } = render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={vi.fn()} />)
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    unmount()
+    await act(async () => give({ cancel } as unknown as Dictation))
+    expect(cancel).toHaveBeenCalledOnce()
   })
 
   it("traps/restores focus, closes menus before viewer, and ignores arrows inside the composer", () => {

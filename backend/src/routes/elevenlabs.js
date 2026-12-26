@@ -314,7 +314,7 @@ router.post('/text-to-speech', [
 //                                        cloud rungs included; opt-in)
 //   SIRAGPT_DICTATION_SCRIBE_COOLDOWN_MS skip Scribe this long after a quota /
 //                                        plan / key rejection (default 600000)
-//   ELEVENLABS_STT_MODEL                 Scribe model (default scribe_v1)
+//   ELEVENLABS_STT_MODEL                 Scribe model (default scribe_v2)
 //
 // Admission: the ladder call uses the interactive lane of the transcriber's
 // gate (TRANSCRIBE_INTERACTIVE_LANE_CONCURRENCY, a slot queue jobs never
@@ -415,7 +415,7 @@ function scribeModel(body = {}, env = process.env) {
   const fromEnv = String(env.ELEVENLABS_STT_MODEL || '').trim();
   if (SCRIBE_MODEL_RE.test(fromEnv)) return fromEnv;
   const requested = String(body.model_id || body.model || '').trim();
-  return SCRIBE_MODEL_RE.test(requested) ? requested : 'scribe_v1';
+  return SCRIBE_MODEL_RE.test(requested) ? requested : 'scribe_v2';
 }
 
 // Text patterns, used ONLY when the error carries no HTTP status (the status

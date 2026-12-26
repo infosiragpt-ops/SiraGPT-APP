@@ -302,7 +302,7 @@ const { voices, loading: voicesLoading } = useVoices()
       formData.append('diarize', diarize.toString())
 
       // Use ElevenLabs speech-to-text with options
-      const response = await apiClient.speechToText(audioFile, 'scribe_v1')
+      const response = await apiClient.speechToText(audioFile)
 
       if (response.text) {
         setTranscribedText(response.text)
