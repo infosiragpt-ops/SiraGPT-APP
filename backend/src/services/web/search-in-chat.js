@@ -13,6 +13,7 @@
 
 const { messagesBefore, answerWords } = require('../chat-thread');
 const { detectWebSearchIntent } = require('../web-search-intent');
+const { findPII } = require('../../utils/pii-mask');
 
 const LOOK_BACK = 8;
 const LONGEST_LINE = 500;
@@ -66,6 +67,35 @@ function readReply(reply, longest = LONGEST_SEARCH) {
   return search ? { search, ...(word === 'MORE' ? { others: true } : {}) } : null;
 }
 
+// Telephones, accounts and ID numbers written together, keys, and what follows «mi contraseña es».
+const PRIVATE_KINDS = ['email', 'phone', 'credit_card', 'iban', 'ssn', 'dni_pe', 'passport', 'nino', 'aadhaar', 'ipv4', 'ipv6'];
+const PRIVATE_RE = /(?<![\p{L}\p{N}])(?:(?:contrase[nñ]a|clave|password|pin)\s*(?:es|is|:|=)\s*\S+|\+?\d[\d\s.-]{5,}\d|(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{20,})(?![\p{L}\p{N}])/giu;
+const AMOUNT_RE = /^\d{1,3}(?:[.\s]\d{3})*[.\s]000$/;
+const YEAR_RE = /^(?:19|20)\d\d$/;
+const VERSION_RE = /^(?=.*\.\d{4,})(?:\d{1,2}\.\d{1,2}\.\d+|\d{1,3}\.\d{1,2}\.\d+\.\d+)$/; // «Windows 10.0.19045.3803»
+const ADDRESS_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/; // of a computer
+// Of a work, a flaw, a standard or a trial: «10.1016/j.jbusres.2020.01.001», «CVE-2024-3094», «ISO 9001:2015», «ISBN 978-3-16-148410-0».
+const PUBLIC_ID_RE = /\b(?:10\.\d{4,9}\/\S+|(?:CVE|GHSA|CWE|ISO|IEC|IEEE|ANSI|ASTM|NTP|NTC|NOM|RFC|ISBN|ISSN|PMID|PMC|arXiv|NCT)(?:[\s:/.-]+[A-Z]{2,4}(?=[\s:/.-]))?[\s:/.-]*\d[\w.:-]*)/g;
+// «¿de quién es ese correo?», «busca ese número»
+const LOOKS_UP_RE = /(?<!\p{L})(?:es[eao]s?|est[eao]s?|aquel(?:la|los|las)?|that|this|those|these)\s+(?:(correos?|e-?mails?)|tel[eé]fonos?|celular(?:es)?|n[uú]meros?|dni|ruc|cuentas?|c[oó]digos?|phones?|numbers?|accounts?|codes?)(?!\p{L})/iu;
+
+/** «2020-2025», «12-12-2026», «Ley 27815 2002», «1.500.000»: years, dates and amounts are nobody's number. */
+function isNobodys(said) {
+  if (/[^\d\s.+-]/.test(said) || ADDRESS_RE.test(said)) return false;
+  const groups = said.split(/\D+/).filter((group) => group && !YEAR_RE.test(group));
+  return AMOUNT_RE.test(said) || VERSION_RE.test(said) || (groups.join('').length < 7 && !(said.includes('-') && groups.length === 1 && groups[0].length === 4)); // «2034-5678»
+}
+
+/** What may go out in a search: private data of the conversation does not, unless the message itself says it or asks to look it up. */
+function publicPart(text, prompt) {
+  const [asks, mail] = LOOKS_UP_RE.exec(prompt) || [];
+  const known = text.match(PUBLIC_ID_RE) || [];
+  const stays = (said) => isNobodys(said.trim()) || String(prompt).includes(said) || known.some((id) => id.includes(said))
+    || (asks && (mail ? said.includes('@') : /^\+?[\d\s.-]+$/.test(said)));
+  const found = [...findPII(text, { policy: PRIVATE_KINDS }).map(({ original }) => original), ...(text.match(PRIVATE_RE) || [])];
+  return oneLine(found.filter((said) => !stays(said)).reduce((rest, said) => rest.replaceAll(said, ' '), text));
+}
+
 // «¿y en Lima?», «¿y mañana?», «¿cuánto cuesta ese?», «¿cuál es su población?»
 const LEANS_RE = /^[^\p{L}\p{N}]*(?:y|and|what about|how about)(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])(?:es[eao]s?|sus?|aquel(?:la|los|las)?|ah[ií]|all[ií]|its?|that|those|their|there)(?![\p{L}\p{N}])/iu;
 const leans = (text) => oneLine(text).split(' ').length <= 6 && LEANS_RE.test(text);
@@ -95,10 +125,13 @@ async function searchInChat({ prisma, userId, chatId = null, prompt, again = fal
     const rows = await messagesBefore(prisma, { userId, chatId, prompt, again, take: LOOK_BACK });
     if (!rows.length) return asWritten;
     const read = ask && readReply(await ask({ system: onTheWeb({ always, today: dayOf(timeZone) }), user: question(rows, prompt), timeoutMs: 5000 }));
-    if (read && (read.search || !orders)) return { query: read.search, readBy: 'model' };
+    const search = read && publicPart(read.search, prompt);
+    if (read && (search || !orders)) return { query: search, readBy: 'model' };
     if (aboutTheAnswer && !orders) return { ...asWritten, query: '' };
-    const before = rows.find((row) => !isAnswer(row))?.content;
-    return before && leans(prompt) ? { ...asWritten, query: `${oneLine(before).slice(0, LONGEST_SEARCH)} ${prompt}` } : asWritten;
+    const before = oneLine(rows.find((row) => !isAnswer(row))?.content);
+    // Only a question or a search goes out again with this one: «escríbele a mi paciente…» was never meant for a search engine.
+    const asked = /[¿?]/.test(before) || detectWebSearchIntent(before).needsWebSearch;
+    return asked && leans(prompt) ? { ...asWritten, query: `${publicPart(before, prompt).slice(0, LONGEST_SEARCH)} ${prompt}` } : asWritten;
   } catch { return asWritten; }
 }
 
@@ -109,7 +142,8 @@ async function searchInChat({ prisma, userId, chatId = null, prompt, again = fal
  */
 async function articlesInChat({ prisma, userId, chatId = null, prompt, questionId = null, ask }) {
   const rows = await messagesBefore(prisma, { userId, chatId, prompt, questionId, take: LOOK_BACK }).catch(() => []);
-  return readReply(await ask({ system: inTheIndexes, user: question(rows, prompt), timeoutMs: 6000 }), LONGEST_REQUEST);
+  const read = readReply(await ask({ system: inTheIndexes, user: question(rows, prompt), timeoutMs: 6000 }), LONGEST_REQUEST);
+  return read && { ...read, search: publicPart(read.search, prompt) };
 }
 
-module.exports = { searchInChat, articlesInChat, readReply, leans };
+module.exports = { searchInChat, articlesInChat, readReply, leans, publicPart };

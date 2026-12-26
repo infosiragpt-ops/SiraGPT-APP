@@ -6,7 +6,7 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { generateHttpApp, turn, parseStream } = require('./helpers/generate-http-app');
-const { searchInChat, readReply, leans } = require('../src/services/web/search-in-chat');
+const { searchInChat, articlesInChat, readReply, leans, publicPart } = require('../src/services/web/search-in-chat');
 
 let h;
 let engines;
@@ -117,6 +117,31 @@ test('without its answer, what leans on the last question goes together with it'
       assert.deepEqual(searched, [expected]);
     }
   }
+});
+
+test('private data of the conversation never goes out in a search', async () => {
+  const chat = (said) => ({ message: { findMany: async () => [['ASSISTANT', 'Listo.'], ['USER', said]].map(([role, content], index) => ({ id: `p${index}`, role, content, files: null, metadata: {} })) } });
+  const read = (said, prompt, reply = null) => searchInChat({ prisma: chat(said), userId: 'owner', chatId: 'chat-1', prompt, always: true, ask: async () => reply });
+  const mine = 'soy maria.lopez@empresa.com, 987654321, ¿qué clima hace en Madrid?';
+  // Whoever wrote the search: the last question, or the model.
+  for (const { query } of [await read(mine, '¿y en Lima?'), await read(mine, '¿y en Lima?', 'SEARCH: clima en Lima para maria.lopez@empresa.com 987654321')]) {
+    assert.match(query, /clima/);
+    assert.doesNotMatch(query, /maria|empresa|\d{4}/);
+  }
+  const { search } = await articlesInChat({ prisma: chat(mine), userId: 'owner', chatId: 'chat-1', prompt: '10 artículos sobre eso', ask: async () => 'SEARCH: 10 artículos sobre clima, DNI 45678912' });
+  assert.equal(search, '10 artículos sobre clima, DNI');
+  // What was an order, and no question, does not go out at all.
+  assert.deepEqual(await read('escríbele a mi paciente Juan Pérez que tiene diabetes', '¿y mañana?'), { query: '¿y mañana?', readBy: 'words' });
+  // What the message itself asks to look up does, and so do years, dates and amounts.
+  assert.equal((await read(mine, 'busca quién es dueño de ventas@tienda.com', 'SEARCH: dueño de ventas@tienda.com')).query, 'dueño de ventas@tienda.com');
+  for (const said of ['inflación Perú 2020-2025', 'partido del 12-12-2026', 'casas de 1.500.000 soles', 'iPhone 17 Pro Max 256', 'Ley 27815 2002', 'quién cita 10.1016/j.jbusres.2020.01.001', 'mundial sub 20 2026 2027',
+    'parche CVE-2024-3094', 'ISO/IEC 27001:2022', 'ISBN 978-3-16-148410-0', 'PMID 38123456', 'arXiv 2405.15793', 'Windows 10.0.19045.3803', 'Chrome 120.0.6099.109', 'DS 009-2005-TR']) assert.equal(publicPart(said, ''), said);
+  for (const said of ['mi clave es Rosa2026', 'llama al +51 987 654 321', 'su celular 987 654 321', 'casa 5678-2034', 'fijo 44 55 66 77', 'DNI-45678912', 'tel.987654321', 'en 987654321', 'mi ip 45.0.12.9', 'cuenta 19123456789012', 'entra con ejemplo-a1b2c3d4e5f6g7h8']) assert.doesNotMatch(publicPart(said, ''), /\d/, said);
+  // «ese correo» is asked to be looked up; the telephone that came with it is not.
+  assert.equal(publicPart('dueño de ana@tienda.com 987654321', 'busca en internet de quién es ese correo'), 'dueño de ana@tienda.com');
+  assert.equal(publicPart('de dónde es 987654321, ana@tienda.com', '¿de dónde es ese número?'), 'de dónde es 987654321,');
+  // Nothing is left to search: what the person wrote goes.
+  assert.equal((await read(mine, 'busca en internet a ver qué sale', 'SEARCH: maria.lopez@empresa.com')).query, 'busca en internet a ver qué sale');
 });
 
 test('an answer made again is read with what came before its question', async () => {

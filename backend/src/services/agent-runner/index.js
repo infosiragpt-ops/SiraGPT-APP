@@ -361,6 +361,12 @@ const SOURCE_COPY_RE = /\b(?:copia|versi[oó]n)(?:\s+(?:nueva|corregida|editada|
 
 const { NAMED_COLORS } = require('./tools');
 
+/** «fondo blanco y letras rosadas», «rosado con dorado»: how each one is used is for the model to read. */
+function asksSeveralColours(text) {
+  const { coloursAsked } = require('../document-pipeline/background-color-request');
+  return new Set(coloursAsked(text).map((name) => NAMED_COLORS[name] || name.replace('#', '').toUpperCase())).size > 1;
+}
+
 function inferColorFromText(text) {
   const t = require('../document-pipeline/background-color-request').backgroundColorRequest(text);
   const hex = t.match(/#([0-9a-fA-F]{6})/);
@@ -434,6 +440,20 @@ function isDeckColorRestyleRequest(text) {
   if (CHART_EDIT_TARGET_RE.test(t) || NON_DOC_OBJECT_RE.test(t)) return false;
   if (COLOR_SCOPE_SINGLE_SLIDE_RE.test(raw) && !SLIDE_BACKGROUND_RE.test(raw)) return false;
   return true;
+}
+// «agrega una lámina de gracias al final», «pon otra que diga gracias». «gracias,
+// ahora agrega una lámina de costos» only says thanks.
+const THANKS_SLIDE_RE = /\b(?:de|con|q|que|digan?|dice|diciendo|un|of|says?|saying|(?:agreg|anad|pon|inclu|add)\w*)\s+["'«“]?(?:(?:muchas|las)\s+)?(?:gracias|agradecimientos?|thanks|thank\s+you)\b/;
+/** Whether the closing slide is all that is asked for. */
+function asksOnlyForThanksSlide(text) {
+  const clauses = normalizeIntentText(text).split(/[.,;\n]|\s(?:y|e|and|tambien|ademas|luego|despues)\s/).filter((clause) => clause.trim());
+  const thanks = clauses.filter((clause) => THANKS_SLIDE_RE.test(clause) && /\b(?:laminas?|diapositivas?|slides?|ppt|final|cierre|(?:agreg|anad|pon|inclu|add)\w*)\b/.test(clause));
+  const more = (clause) => {
+    const { about, own } = readDocumentRequest(clause);
+    return about || own.length > 0;
+  };
+  return thanks.length === 1 && clauses.every((clause) => clause === thanks[0] || !more(clause))
+    && readDocumentRequest(thanks[0]).own.every((word) => /^(?:gracias|agradecimientos?|thanks|thank|digan?|dice|diciendo|says?|saying|cierre|despedida)$/.test(word));
 }
 /** The staged pptx carries «SiraDeco[<theme>]» shapes (create_presentation / sira_design). */
 async function isSiraDesignedDeck(sandbox, rel) {
@@ -1764,7 +1784,7 @@ async function runAgentRunner({
     // deck must ALWAYS go through the LLM loop so the slide copy answers the
     // user's actual topic — a "crea una ppt + color" stub with filler bullets
     // is exactly the quality failure Phase 1 removes.
-    const color = inferColorFromText(task);
+    const color = asksSeveralColours(task) ? null : inferColorFromText(task);
     const decks = names.filter((n) => /\.pptx$/i.test(n));
     const [pptxUpload] = decks;
     // «las dos en rosado»: each of them. With a Word among them, the loop does it.
@@ -1786,8 +1806,8 @@ async function runAgentRunner({
     let siraDeck = Boolean(pptxUpload) && !isCreateRequest && !templateFill && asked.every(({ format }) => format === 'pptx');
     for (const name of recoloured) siraDeck = siraDeck && await isSiraDesignedDeck(sandbox, `uploads/${name}`);
     // «en rosado y agrega una lámina de costos» is more than a colour.
-    const onlyLooks = readDocumentRequest(task).looks;
-    if (color && pptxUpload && siraDeck && !isCreateRequest && !designUpgrade && !templateFill && !slideScope && onlyLooks && isDeckColorRestyleRequest(task)) {
+    const { looks: onlyLooks, recolours } = readDocumentRequest(task);
+    if (color && pptxUpload && siraDeck && !isCreateRequest && !designUpgrade && !templateFill && !slideScope && onlyLooks && recolours && isDeckColorRestyleRequest(task)) {
       let restyled = true;
       for (const name of recoloured) {
         restyled = restyled && (await restyleSiraDeckWithColor({
@@ -1804,7 +1824,7 @@ async function runAgentRunner({
     // «pon el fondo azul SOLO en la 2»: one named slide takes the fast path
     // scoped to it; several slides or «la última» go to the loop (office_edit
     // set_slide_background{slides}) — never a whole-deck repaint.
-    if (!fastPathUsed && asked.length < 2 && color && pptxUpload && !isCreateRequest && !designUpgrade && !templateFill && !scopeBlocksFastPath && isSlideBackgroundColorRequest(task)) {
+    if (!fastPathUsed && asked.length < 2 && color && pptxUpload && !isCreateRequest && !designUpgrade && !templateFill && !scopeBlocksFastPath && recolours && isSlideBackgroundColorRequest(task)) {
       onEvent({ type: 'tool_call', tool: 'set_slide_background', label: 'Ejecutando código', preview: scopedOne ? `${color} · lámina ${scopedOne}` : color });
       const painted = await executors.set_slide_background({ path: `uploads/${pptxUpload}`, color: `#${color}`, ...(scopedOne ? { slide_number: scopedOne } : {}) });
       onEvent({
@@ -1821,8 +1841,7 @@ async function runAgentRunner({
       && pptxUpload
       && !designUpgrade
       && !templateFill
-      && /\b(gracias|thanks)\b/i.test(task)
-      && /\b(l[aá]mina|diapositiva|slide|ppt|agrega|a[nñ]ade|pon)\b/i.test(task)
+      && asksOnlyForThanksSlide(task)
     ) {
       onEvent({ type: 'tool_call', tool: 'execute_python', label: 'Ejecutando código', preview: siraDeck ? 'add_slide Gracias' : 'append_text_slide Gracias' });
       try {

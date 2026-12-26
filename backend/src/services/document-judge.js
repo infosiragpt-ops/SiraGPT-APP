@@ -31,13 +31,15 @@ const NAMES = { pptx: 'la presentación', docx: 'el documento Word', xlsx: 'el E
 const ONE_MORE = { pptx: 'otra presentación', docx: 'otro documento Word', xlsx: 'otro Excel', pdf: 'otro PDF' };
 const FILE_NOUN = '(?:ppts?|pptx|power\\s?point|presentacion|diapositivas|word|docx?|documento|archivo|informe|excel|xlsx?|pdf|slides|presentation|deck|spreadsheet)';
 const FILE_NOUN_RE = new RegExp(`\\b${FILE_NOUN}`);
+// «las dos diapositivas», «the last slides» are slides of one presentation, not presentations.
+const WHOLE_FILE = FILE_NOUN.replace('diapositivas|', '').replace('slides|', '');
 // «la primera ppt», «el word anterior», «la otra».
-const PLACE = `(?:la|el|the)\\s+(primer|segund|tercer|ultim|otr|anterior|first|second|third|last|other|previous)[oa]?\\b(?:\\s+${FILE_NOUN}\\b)?`;
-const PLACE_RE = new RegExp(`\\b${PLACE}|\\b(?:la|el)\\s+${FILE_NOUN}\\s+(anterior)\\b`);
+const PLACE = `(?:la|el|the)\\s+(primer|segund|tercer|ultim|otr|anterior|first|second|third|last|other|previous)[oa]?\\b(?:\\s+${WHOLE_FILE}\\b)?`;
+const PLACE_RE = new RegExp(`\\b${PLACE}|\\b(?:la|el)\\s+${WHOLE_FILE}\\s+(anterior)\\b`);
 // «la primera no, la segunda en rosado».
 const NOT_THAT_ONE_RE = new RegExp(`\\bno\\s+(?:es\\s+|a\\s+|en\\s+)?${PLACE}\\s*(?:[,.;]\\s*|$)|\\b${PLACE}\\s+no\\s*(?:[,.;]\\s*|$)`);
 // «las dos», «ambas presentaciones», «todos los archivos».
-const FILE_NOUNS = `(?:archivos|documentos|presentaciones|informes|${FILE_NOUN})`;
+const FILE_NOUNS = `(?:archivos|documentos|presentaciones|informes|${WHOLE_FILE})`;
 const SEVERAL_RE = new RegExp(`\\b(?:(?:amb[oa]s|both|l[oa]s\\s+(dos|tres|cuatro|[2-6]))\\b(?:\\s+${FILE_NOUNS}\\b)?|(tod)[oa]s\\s+l[oa]s\\s+${FILE_NOUNS}\\b)`);
 const HOW_MANY = { dos: 2, tres: 3, cuatro: 4, tod: Infinity };
 const MADE_AT = { primer: -1, first: -1, segund: -2, second: -2, tercer: -3, third: -3 };
@@ -144,7 +146,9 @@ function worksOf(found) {
   found.forEach((made, index) => made.documents.forEach((file) => {
     const key = `${stem(file.name) || file.id}.${file.format}`;
     const work = works.get(key) || { made, versions: [] };
-    work.versions.push(file);
+    // Given again, it is the same version.
+    if (!work.versions.some(({ id }) => id === file.id)) work.versions.push(file);
+    work.original = file;
     work.first = index;
     works.set(key, work);
   }));
@@ -367,8 +371,8 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   let { documents } = view;
   const rule = readDocumentRequest(order, { latest: isLatest, files: documents });
   if (rule.before) {
-    const versions = works.find((work) => work.versions.includes(documents[0]))?.versions || [];
-    const earlier = (THE_FIRST_RE.test(fold(request)) ? versions.slice(1).at(-1) : versions[1]) || (works[1] && !view.named && newest(works[1]));
+    const { versions = [], original } = works.find((work) => work.versions.includes(documents[0])) || {};
+    const earlier = (versions.length > 1 && (THE_FIRST_RE.test(fold(request)) ? original : versions[1])) || (works[1] && !view.named && newest(works[1]));
     if (earlier) return verdict(rule.want, { documents: [earlier] });
   }
   // «explícame más», after an answer about something else, is about that answer.

@@ -12034,8 +12034,11 @@ router.post(
         return res.status(400).json({ error: 'No encontré esa imagen en tus chats. Adjúntala aquí y la uso.', code: 'image_source_required' });
       }
       const material = fromBefore?.isNew ? fromBefore.pictures.map(({ source }) => source) : [];
-      if (material.length) requestedOperation = 'generate';
-      else if (fromBefore?.pictures.length) {
+      if (material.length) {
+        // The picture in view is one of them: nothing is edited.
+        requestedOperation = 'generate';
+        fileId = undefined; referenceFileIds = undefined; editSelection = undefined;
+      } else if (fromBefore?.pictures.length) {
         ({ fileId, referenceFileIds } = fromBefore);
         requestedOperation = 'edit';
       }
