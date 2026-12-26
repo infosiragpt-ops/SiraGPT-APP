@@ -12026,7 +12026,7 @@ router.post(
       // description to draw it again from.
       let historyAnchorSource = null;
       const modelSupportsPixelEdit = Boolean(model) && !grokImageRequested
-        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model) });
+        && imageEngine.canEditImage({ model, provider: engineProviderForPick(grokImageRequested ? 'xAI' : provider, model), pinned: imageModelNamed });
       const canPivotToVisualDnaReply = Boolean(
         isReplyToImage && !maskDataUrl && !editSelection && !background
       );
@@ -12092,7 +12092,7 @@ router.post(
         targets.push({ ...other, canvases: canvasesFor(formatsFor(other.shape), other) });
       }
       // What a model that cannot paint those proportions has to know.
-      const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size }));
+      const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size, pinned: imageModelNamed }));
 
       if (ADMIN_MANAGED_IMAGE_MODEL_NAMES.has(model)) {
         await modelSyncService.ensureStaticCatalogModels({ types: ['IMAGE'], maxAgeMs: modelSyncService.STATIC_CATALOG_MEMO_MS });
@@ -12122,10 +12122,10 @@ router.post(
           return { status: 400, error: 'Este modelo no está disponible para generar imágenes.', code: 'image_model_unverified' };
         }
         if (adminModel && normalizeCatalogModelType(adminModel).type === 'IMAGE' && !adminModel.isActive) return INACTIVE;
-        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background })) {
+        if (background === 'transparent' && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), background, pinned: imageModelNamed })) {
           return { status: 400, error: 'El modelo de imagen disponible ahora no puede dejar el fondo transparente.', code: 'E_PARAMS' };
         }
-        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) {
+        if ((sourceImage || material.length) && !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) {
           return { status: 400, error: 'El modelo de imagen disponible ahora crea imágenes nuevas, pero no puede editar esta.', code: 'image_edit_unsupported' };
         }
         return null;
@@ -12232,7 +12232,7 @@ router.post(
         const all = targets.flatMap((its) => ideas.flatMap((piece) => its.canvases.map((canvas) => ({ target: its, piece, canvas }))));
         jobs = all.slice(0, pictureSet.LARGEST_SET);
         asked = Math.max(all.length, eachFileIds.length, count > 1 ? spokenImageCount || 0 : 0);
-        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick() })) return;
+        if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) return;
         // One design in several formats, or the look of a set: the others are made from the first.
         for (const job of jobs) {
           job.from = job.canvas !== target.canvases[0] ? jobs.find(({ piece }) => piece === job.piece) : alike && job !== jobs[0] ? jobs[0] : null;
@@ -12276,7 +12276,7 @@ router.post(
 
       let ragMeta = null;
       const changePicture = async (spec) => {
-        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), quality, failover: false, signal: requestAbortController.signal });
+        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), pinned: imageModelNamed, quality, signal: requestAbortController.signal });
         if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
@@ -12373,7 +12373,7 @@ router.post(
       const paint = async (canvas, instruction, timeoutMs, seen = material) => {
         const spec = {
           prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n: 1,
-          signal: requestAbortController.signal, timeoutMs, failover: false,
+          pinned: imageModelNamed, signal: requestAbortController.signal, timeoutMs,
         };
         const [used, ...others] = seen;
         const result = used

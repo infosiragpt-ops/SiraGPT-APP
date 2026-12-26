@@ -511,6 +511,15 @@ test('recovered PENDING and RUNNING images resume the same durable provider spec
   }
 });
 
+test('the model that the caller names is the only one that answers, also after a restart', async () => {
+  const app = buildImagesApp();
+  const body = { prompt: 'a cat', provider: 'openai' };
+  assert.equal((await request(app).post('/api/images/jobs').send(body)).status, 201);
+  assert.equal((await request(app).post('/api/images/jobs').send({ ...body, model: 'gpt-image-2' })).status, 201);
+  assert.deepEqual(providerSpecs.map(({ model, pinned }) => [model, pinned]), [['gpt-image-2', undefined], ['gpt-image-2', true]]);
+  assert.deepEqual(attachCalls.map(({ resourceSpec }) => resourceSpec.pinned), [undefined, true]);
+});
+
 test('recovered MODERATED and FAILED images never rerun provider and are refunded', async () => {
   for (const status of ['MODERATED', 'FAILED']) {
     const resourceId = `img_existing_${status.toLowerCase()}`;

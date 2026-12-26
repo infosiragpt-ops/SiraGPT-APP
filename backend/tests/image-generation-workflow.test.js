@@ -182,7 +182,7 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   assert.equal(res.statusCode, 200); assert.ok(!res.body.error, res.body.error);
   // Two versions are two drawings: one that fails does not take the other away.
   assert.deepEqual([calls.generate.length, calls.edit.map(({ n }) => n), calls.saves.length], [0, [1, 1], 2]);
-  const spec = calls.edit[0]; assert.equal(spec.model, 'gpt-image-2'); assert.equal(spec.aspectRatio, '3:4'); assert.equal(spec.quality, '4K'); assert.equal(spec.failover, false);
+  const spec = calls.edit[0]; assert.equal(spec.model, 'gpt-image-2'); assert.equal(spec.aspectRatio, '3:4'); assert.equal(spec.quality, '4K'); assert.equal(spec.pinned, true, 'the request names the model');
   assert.ok(spec.maskBuffer); assert.equal(calls.saves[0].options.preservePixels, true);
   const file = res.body.files[0]; assert.equal(file.parentFileId, 'beach'); assert.equal(file.rootFileId, 'original'); assert.equal(file.version, 3); assert.equal(file.width / file.height, 3 / 4);
   assert.equal(res.body.messageId, 'message-2'); assert.equal(res.body.chatId, 'chat');

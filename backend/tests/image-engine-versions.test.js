@@ -119,6 +119,25 @@ test('what the old one would say too is said at once', async () => {
   }
 });
 
+test('the model that the person names is the only one that answers, and its own failure is the one that is told', async () => {
+  for (const work of [draw, change]) assert.equal((await work({ pinned: true })).model, OLD);
+  answer = () => { throw failed(404, `The model '${OLD}' does not exist`); };
+  const { ok, attempts } = await draw({ pinned: true });
+  assert.deepEqual([ok, attempts.length, attempts[0].model], [false, 1, OLD]);
+  assert.deepEqual(asked, [OLD, OLD, OLD]);
+  assert.equal(engine.canEditImage({ model: 'dall-e-3' }), true, 'its new version edits');
+  assert.equal(engine.canEditImage({ model: 'dall-e-3', pinned: true }), false);
+});
+
+test('the jobs of the API tell a refusal of the words from a failure', async () => {
+  const jobs = require('../src/services/image-provider');
+  for (const [message, code] of [['Your request was rejected as a result of our safety system.', 'MODERATED'], ['Rate limit reached', 'PROVIDER_ERROR']]) {
+    answer = () => { throw failed(400, message, { code: 'content_policy_violation' }); };
+    const result = await jobs.generate({ prompt: 'a cat', provider: 'openai', model: OLD });
+    assert.deepEqual([result.ok, result.code, result.reason], [false, code, message]);
+  }
+});
+
 test('Stop asks nobody else', async () => {
   const stop = new AbortController();
   newSays(() => { stop.abort(); return failed(503, 'overloaded'); });

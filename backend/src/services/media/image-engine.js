@@ -10,10 +10,11 @@
  *
  * The engine routes a model id to its provider (gpt-image-* → OpenAI,
  * gemini-* → Gemini, fal-ai prefixes → fal.ai, grok-* → xAI, any
- * vendor/slug → OpenRouter). A selected model stays pinned to its own API.
- * Failure or missing credentials never substitutes a different model: only
- * the version that its own provider gives in its place answers for it
- * (VERSIONS). Attempts are retained for internal diagnostics.
+ * vendor/slug → OpenRouter). A selected model stays on its own API: failure or
+ * missing credentials never substitutes a different model. When nobody named
+ * it, the version that its provider gives in its place answers (VERSIONS); one
+ * that the person named (`pinned`) is the only one that does. Attempts are
+ * retained for internal diagnostics.
  *
  * Provider quirks honored here (mined from the battle-tested
  * /api/ai/generate-image route):
@@ -68,8 +69,8 @@ const REST_MS = 60 * 60_000;
 const resting = new Map(); // the ones that this account cannot use yet, or that did not answer in time
 
 /** The models that answer for this one, in the order they are tried. fal.ai has its own names, and says itself what each one runs. */
-function versionsOf(model, provider) {
-  const versions = provider !== 'fal' && VERSIONS.find(([named]) => named.test(String(model || '').toLowerCase()))?.[1];
+function versionsOf(model, provider, pinned) {
+  const versions = !pinned && provider !== 'fal' && VERSIONS.find(([named]) => named.test(String(model || '').toLowerCase()))?.[1];
   if (!versions) return [model];
   const ready = versions.filter((version) => !(resting.get(version) > Date.now()));
   return ready.length ? ready : versions.slice(-1);
@@ -269,10 +270,10 @@ const paintedRatio = (provider, model, canvas) => nearestRatio(canvas, ratiosOf(
  * The proportions of what the model will paint for this canvas.
  * @returns {{ width: number, height: number }}
  */
-function paintedShape({ provider, model, canvas }) {
+function paintedShape({ provider, model, canvas, pinned }) {
   const named = String(provider || '').trim().toLowerCase();
   const route = PROVIDERS.includes(named) ? { provider: named, model } : resolveImageModelRoute(model) || {};
-  const ratios = ratiosOf(route.provider, versionsOf(route.model, route.provider)[0]);
+  const ratios = ratiosOf(route.provider, versionsOf(route.model, route.provider, pinned)[0]);
   if (ratios) {
     const [width, height] = nearestRatio(canvas, ratios).split(':').map(Number);
     return { width, height };
@@ -604,8 +605,8 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
 }
 
 /** Runs a request on the model it names or on the version that answers for it. */
-async function runVersions({ provider, model }, { signal, timeoutMs, label }, work) {
-  const versions = versionsOf(model, provider);
+async function runVersions({ provider, model, pinned }, { signal, timeoutMs, label }, work) {
+  const versions = versionsOf(model, provider, pinned);
   const attempts = [];
   if (!isProviderConfigured(provider)) return { ok: false, attempts: [{ provider, model, ok: false, error: 'api key missing' }] };
   for (const version of versions) {
@@ -643,7 +644,7 @@ async function runVersions({ provider, model }, { signal, timeoutMs, label }, wo
  * @param {string} [spec.quality]     '512px'|'1K'|'2K'|'4K' or 'standard'|'hd'
  * @param {number} [spec.n]           1..5 (default 1)
  * @param {AbortSignal} [spec.signal]
- * @param {boolean} [spec.failover]   legacy option; provider substitution is never allowed
+ * @param {boolean} [spec.pinned]     the person named this model: no other version answers for it
  * @returns {Promise<{ok:boolean, images?:Array<{b64:string,mime:string}>, provider?:string, model?:string, attempts:Array, error?:string}>}
  */
 async function generateImage(spec = {}) {
@@ -671,7 +672,7 @@ async function generateImage(spec = {}) {
     };
   }
   const named = route?.model || DEFAULT_MODEL_BY_PROVIDER[provider];
-  const result = await runVersions({ provider, model: named }, { signal: spec.signal, timeoutMs }, async ({ model, signal }) => {
+  const result = await runVersions({ provider, model: named, pinned: Boolean(spec.pinned && spec.model) }, { signal: spec.signal, timeoutMs }, async ({ model, signal }) => {
     const b64s = await attemptProviderImages(provider, { model, prompt, ratio, quality, n, canvas: spec.canvas, signal, timeoutMs });
     if (!b64s?.length) throw new Error('provider returned no image data');
     return b64s;
@@ -809,7 +810,7 @@ function canEditImage(spec = {}) {
   if (!route || !EDITORS[route.provider]) return false;
   if (spec.background === 'transparent' && route.provider !== 'openai') return false;
   // Image generation-only endpoints cannot be repurposed as editors.
-  const [model] = versionsOf(route.model || '', route.provider);
+  const [model] = versionsOf(route.model || '', route.provider, spec.pinned && spec.model);
   if (route.provider === 'openai' && !/^gpt-image/i.test(model)) return false;
   if (route.provider === 'gemini' && !/^gemini.*(?:image|banana)/i.test(model)) return false;
   // Some OpenRouter models only make pictures from words (black-forest-labs/flux-1.1-pro).
@@ -827,6 +828,7 @@ function canEditImage(spec = {}) {
  * @param {string} [spec.mimeType]   default image/png
  * @param {string} [spec.model]      edit model override (routes provider)
  * @param {string} [spec.provider]   explicit provider ('gemini'|'openai')
+ * @param {boolean} [spec.pinned]    the person named this model: no other version answers for it
  */
 async function editImage(spec = {}) {
   const prompt = String(spec.prompt || '').trim();
@@ -855,7 +857,7 @@ async function editImage(spec = {}) {
   const n = Math.min(Math.max(Number.parseInt(spec.n, 10) || 1, 1), MAX_IMAGES_PER_REQUEST);
   const { provider } = route;
   const named = route.model || EDIT_MODEL_BY_PROVIDER[provider];
-  const result = await runVersions({ provider, model: named }, { signal: spec.signal, timeoutMs, label: 'edit' }, async ({ model, signal }) => {
+  const result = await runVersions({ provider, model: named, pinned: Boolean(spec.pinned && spec.model) }, { signal: spec.signal, timeoutMs, label: 'edit' }, async ({ model, signal }) => {
     const b64s = [];
     // All requested variants use the same model and the SAME source.
     while (b64s.length < n) {

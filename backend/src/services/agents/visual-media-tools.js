@@ -251,12 +251,12 @@ async function unsupportedEditMessage(ctx = {}, model) {
  * names none uses the active one of the catalog that can do the job, and the
  * next one when its provider refuses (no credit, key or permission).
  *
- * @param {(imageModel: string|undefined) => Promise<object>} draw one attempt with the image engine
+ * @param {(imageModel: string|undefined, pinned?: boolean) => Promise<object>} draw one attempt with the image engine; `pinned` when the call names the model
  * @returns {Promise<object>} what the engine answered, or that no image model is active
  */
 async function drawWithActiveModel(ctx, { model, ...job }, draw) {
   const named = ctx.imageModel || model;
-  if (named || typeof ctx.prisma?.aiModel?.findMany !== 'function') return draw(named || undefined);
+  if (named || typeof ctx.prisma?.aiModel?.findMany !== 'function') return draw(named || undefined, Boolean(named));
   const { imageModelForTurn, nextImageModel, NO_MODEL } = require('../media/active-image-model');
   const options = { prisma: ctx.prisma, plan: ctx.userPlan, ...job };
   let choice = await imageModelForTurn(options);
@@ -344,10 +344,10 @@ function canvasAsked([person, prompt], hint, read) {
 const upright = (buffer) => require('sharp')(buffer).rotate().png().toBuffer();
 const sizeOf = (format) => (format ? { width: format.width, height: format.height } : undefined);
 /** What the model that paints has to know of the canvas. */
-function canvasNotes(ctx, engine, format, imageModel) {
+function canvasNotes(ctx, engine, format, imageModel, pinned) {
   const fileNote = pictureFormats.fileNote(pictureFormats.readFileTypes(ctx.userQuery));
   if (!format) return fileNote;
-  const painted = engine.paintedShape?.({ provider: ctx.imageProvider, model: imageModel, canvas: sizeOf(format) });
+  const painted = engine.paintedShape?.({ provider: ctx.imageProvider, model: imageModel, canvas: sizeOf(format), pinned });
   return [`Canvas: ${pictureFormats.canvasName(format)}.`, format.note, painted && keepInside(format, painted), fileNote].filter(Boolean).join(' ');
 }
 /** Saves every file of a picture; the chat gets a card for each. */
@@ -445,7 +445,7 @@ const generateImage = {
     if ((hasFreshImage || (wantsNew && picturesInView(ctx).length)) && (withOneFromBefore || startsFromPicture(ctx.userQuery, ctx.pictureIntent))) {
       const engine = getImageEngine();
       const editable = typeof engine.canEditImage !== 'function'
-        || engine.canEditImage({ model: ctx.imageModel || model || undefined, provider: ctx.imageProvider || undefined });
+        || engine.canEditImage({ model: ctx.imageModel || model || undefined, provider: ctx.imageProvider || undefined, pinned: true });
       if (!editable) {
         const msg = `${await unsupportedEditMessage(ctx, model)} O pide una imagen nueva sin adjuntar imágenes.`;
         emitEvent(ctx, 'tool_output', { tool: 'generate_image', ok: false, preview: msg });
@@ -525,11 +525,11 @@ const generateImage = {
       emitEvent(ctx, 'tool_output', { tool: 'generate_image', preview: count > 1 ? `Generando ${count} imágenes…` : 'Generando imagen…', partial: true });
 
       const engine = getImageEngine();
-      const result = await drawWithActiveModel(ctx, { model }, (imageModel) => engine.generateImage({
-        prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
+      const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => engine.generateImage({
+        prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
         model: imageModel,
         provider: ctx.imageProvider || undefined,
-        failover: false,
+        pinned,
         aspectRatio,
         canvas: sizeOf(format),
         quality: ctx.imageQuality || quality,
@@ -733,9 +733,9 @@ const editImage = {
 
       const hasCanEditHook = Object.prototype.hasOwnProperty.call(engine, 'canEditImage')
         && typeof engine.canEditImage === 'function';
-      const canPixelEdit = (imageModel) => !hasCanEditHook
+      const canPixelEdit = (imageModel, pinned) => !hasCanEditHook
         || !imageModel
-        || engine.canEditImage({ model: imageModel, provider: ctx.imageProvider || undefined });
+        || engine.canEditImage({ model: imageModel, provider: ctx.imageProvider || undefined, pinned });
 
       let ragEditMeta = null;
       let canvas = null;
@@ -749,7 +749,7 @@ const editImage = {
       // Generation-only model selected in chat continuation (e.g. FLUX 1.1 Pro,
       // Flux Schnell, Imagen 4, Grok 2 Image): preserve the user's chosen model
       // (AGENTS.md §13) and lock continuity via Multimodal Visual DNA + Cumulative State.
-      const redraw = async (imageModel) => {
+      const redraw = async (imageModel, pinned) => {
         const { directImagePrompt } = require('../media/image-rag-director');
         const effectiveRatio = format ? ratio : source.metadata?.aspectRatio || ratio;
         const lockedRag = await directImagePrompt({
@@ -773,10 +773,10 @@ const editImage = {
         });
         ragEditMeta = lockedRag;
         return engine.generateImage({
-          prompt: [lockedRag.prompt || cleanInstruction, canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
+          prompt: [lockedRag.prompt || cleanInstruction, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
           model: imageModel,
           provider: ctx.imageProvider || undefined,
-          failover: false,
+          pinned,
           aspectRatio: effectiveRatio,
           canvas: sizeOf(format),
           quality: ctx.imageQuality || quality || 'hd',
@@ -814,10 +814,10 @@ const editImage = {
           aspectRatio: format ? pictureFormats.wholeRatio(format) : ratio, selection,
         }) : null;
       };
-      const edit = async (imageModel) => {
+      const edit = async (imageModel, pinned) => {
         if (!prepared) await prepare();
         return engine.editImage({
-          prompt: [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel)].filter(Boolean).join('\n\n'),
+          prompt: [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
           imageBuffer: canvas?.imageBuffer || source.buffer,
           mimeType: canvas?.mimeType || source.mimeType,
           referenceImages: sources.slice(1).map((image) => ({ buffer: image.buffer, mimeType: image.mimeType })),
@@ -827,7 +827,7 @@ const editImage = {
           quality: ctx.imageQuality || quality || undefined,
           background,
           n: count || 1,
-          failover: false,
+          pinned,
           aspectRatio: ratio,
           canvas: format || !canvas ? size : { width: canvas.width, height: canvas.height },
           signal: ctx.callSignal || ctx.signal,
@@ -841,8 +841,8 @@ const editImage = {
         : null;
       const result = cutout || converts
         ? { ok: true, images: [{ b64: (cutout || await upright(source.buffer)).toString('base64') }] }
-        : await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel) => (
-          isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel) ? redraw(imageModel) : edit(imageModel)));
+        : await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel, pinned) => (
+          isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel, pinned) ? redraw : edit)(imageModel, pinned));
 
       if (!result.ok || !result.images?.length) {
         // NO_PROVIDER (missing credentials for a model that CAN edit) keeps

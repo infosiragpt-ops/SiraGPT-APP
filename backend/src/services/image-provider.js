@@ -79,14 +79,17 @@ async function generateOpenAI(spec) {
   }
   const [width, height] = String(spec.size || '').split('x').map(Number);
   const result = await require('./media/image-engine').generateImage({
-    prompt: String(spec.prompt || '').slice(0, 4000), provider: 'openai', model: spec.model,
+    prompt: String(spec.prompt || '').slice(0, 4000), provider: 'openai', model: spec.model, pinned: spec.pinned,
     canvas: width > 0 && height > 0 ? { width, height } : undefined,
     n: Math.min(spec.n || 1, 4), timeoutMs: resolveImageTimeoutMs(), signal: spec.signal,
   });
   if (result.ok) return { ok: true, assets: result.images.map(({ b64 }) => ({ url: `data:image/png;base64,${b64}`, format: 'png' })), providerUsed: 'openai' };
   if (spec?.signal?.aborted) throw spec.signal.reason;
-  const reason = result.attempts.at(-1)?.error || result.error;
-  return { ok: false, code: /content policy|moderation/i.test(reason) ? 'MODERATED' : 'PROVIDER_ERROR', reason, providerUsed: 'openai' };
+  const { isImageSafetyRefusal } = require('./image-error-classifier');
+  return {
+    ok: false, code: isImageSafetyRefusal(result) ? 'MODERATED' : 'PROVIDER_ERROR',
+    reason: result.attempts.at(-1)?.error || result.error, providerUsed: 'openai',
+  };
 }
 
 async function generateNone() {

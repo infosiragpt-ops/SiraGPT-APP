@@ -73,9 +73,9 @@ test('the picker, the admin listing and the composer share the model-aware provi
   assert.match(ai, /require\('\.\.\/services\/media\/image-model-capabilities'\)\.imageModelCapabilities\(m\)/);
   assert.match(ai, /const engineProviderForPick = \(p = provider, m = model\) => \{\s*try \{ return require\('\.\.\/services\/media\/image-model-capabilities'\)\.engineProviderForModel\(p, m\) \|\| toImageEngineProvider\(p\); \}/);
   // Every engine call of the composer handler goes through it.
-  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), background \}\)/);
-  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\) \}\)/);
-  assert.match(ai, /editImage\(\{ \.\.\.spec, n: 1, model, provider: engineProviderForPick\(\), quality,/);
+  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), background, pinned: imageModelNamed \}\)/);
+  assert.match(ai, /canEditImage\(\{ model, provider: engineProviderForPick\(\), pinned: imageModelNamed \}\)/);
+  assert.match(ai, /editImage\(\{ \.\.\.spec, n: 1, model, provider: engineProviderForPick\(\), pinned: imageModelNamed, quality,/);
   const admin = fs.readFileSync(path.join(__dirname, '../src/routes/admin.js'), 'utf8');
   assert.match(admin, /const \{ withImageCapabilities \} = require\('\.\.\/services\/media\/image-model-capabilities'\);\s*res\.json\(\{ models: models\.map\(/);
 });
