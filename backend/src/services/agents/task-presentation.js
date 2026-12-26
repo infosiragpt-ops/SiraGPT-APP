@@ -32,6 +32,7 @@ const policy = item => item && fields(item, 'mode format autoGenerate template c
 const progressKeys = 'percent etaMs etaLabel phase phaseLabel honest';
 const statsKeys = 'steps artifacts durationMs';
 const queueKeys = 'status queue jobId position estimatedWaitMs updatedAt';
+const frameKeys = 'aspectRatio label sourceUrl url';
 const approvalKeys = 'id status tool action reason decision ts';
 const gateKeys = 'id gate label passed score overallScore summary ts';
 const checkpointKeys = 'id label status ts';
@@ -218,6 +219,9 @@ function publicTaskEvent(event) {
     case 'research':
       result.step = event.step; // already only what its card draws (chat-task.js)
       break;
+    case 'pictures':
+      result.pictures = projectList(event.pictures, frameKeys);
+      break;
     case 'cowork_file_changed':
       result.file = fields(event.file, 'id path version mime size artifactId');
       break;
@@ -258,6 +262,7 @@ function publicTaskState(state) {
   };
   if (state.meta) result.meta = meta(state.meta);
   if (state.queue) result.queue = fields(state.queue, queueKeys);
+  if (state.pictures) result.pictures = projectList(state.pictures, frameKeys);
   if (state.progress) result.progress = fields(state.progress, progressKeys);
   if (state.documentPolicy) result.documentPolicy = policy(state.documentPolicy);
   if (state.documentAnalysisIds) result.documentAnalysisIds = strings(state.documentAnalysisIds);

@@ -222,6 +222,7 @@ module.exports = {
   classifyImageGenError,
   isImageBillingError,
   imageFailureCause,
+  imageRetryAfterSeconds,
   isImageModelGone,
   imageCauseMessage,
   imageRateLimitMessage,

@@ -7,6 +7,7 @@ const path = require('node:path');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_REFERENCE_IMAGES = 8;
 const MAX_REFERENCE_BYTES = 40 * 1024 * 1024;
+const LIGHT_SIDE = 2048;
 const artifactIdFrom = (value) => String(value || '').match(/(?:^artifact:|\/api\/agent\/artifact\/)([a-f0-9]{6,64})(?:\b|$)/i)?.[1];
 // Every artifact a message links, in document order: a turn that produced a
 // chart AND an image must still yield the image (the first id alone skipped
@@ -20,7 +21,11 @@ function messageFiles(message) {
   } catch { return []; }
 }
 
-async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}) {
+const readHistory = async ({ prisma, chatId, messageId }) => (!chatId || !prisma?.message?.findMany ? [] : prisma.message.findMany({
+  where: { chatId, deletedAt: null, ...(messageId ? { id: messageId } : {}) }, orderBy: { timestamp: 'desc' }, take: 100, select: { files: true, content: true },
+}));
+
+async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}, history = () => readHistory(ctx)) {
   const { prisma, userId, chatId } = ctx;
   if (!userId) return null;
   if (chatId && prisma?.chat?.findFirst) {
@@ -79,11 +84,6 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}) 
     const record = await prisma.file.findFirst({ where: { filename: match[1], userId, deletedAt: null } });
     return fromRecord(record, metadata);
   };
-  const history = async () => {
-    if (!chatId || !prisma?.message?.findMany) return [];
-    return prisma.message.findMany({ where: { chatId, deletedAt: null, ...(ctx.messageId ? { id: ctx.messageId } : {}) }, orderBy: { timestamp: 'desc' }, take: 100, select: { files: true, content: true } });
-  };
-
   if (fileId) {
     const messages = await history();
     const matches = messages.flatMap(messageFiles).filter((file) => String(file.fileId || file.id) === String(fileId));
@@ -166,6 +166,16 @@ async function resolveImageSource({ fileId, imageUrl, fileIds } = {}, ctx = {}) 
   return null;
 }
 
+/** Ten photos of a phone weigh more than an edit takes: a smaller copy of one shows the same. */
+async function lighten(source) {
+  const picture = require('sharp')(source.buffer, { limitInputPixels: 80 * 1024 * 1024 }).rotate()
+    .resize({ width: LIGHT_SIDE, height: LIGHT_SIDE, fit: 'inside', withoutEnlargement: true });
+  const { hasAlpha } = await picture.metadata();
+  const buffer = await (hasAlpha ? picture.webp({ quality: 92 }) : picture.jpeg({ quality: 90 })).toBuffer();
+  if (buffer.length < source.buffer.length) Object.assign(source, { buffer, mimeType: hasAlpha ? 'image/webp' : 'image/jpeg' });
+}
+const weightOf = (sources) => sources.reduce((total, { buffer }) => total + buffer.length, 0);
+
 const sameSource = (a, b) => Boolean(a && b) && (String(a.fileId || '') === String(b.fileId || '')
   || (artifactIdFrom(a.fileId) && artifactIdFrom(a.fileId) === artifactIdFrom(b.fileId)));
 
@@ -228,11 +238,13 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
   }
   let ids = [...new Set([fileId, ...(referenceFileIds || [])].filter(Boolean))];
   const explicitUrl = !fileId && Boolean(imageUrl);
-  if (ids.length + Number(explicitUrl) > MAX_REFERENCE_IMAGES) {
-    throw Object.assign(new Error(`Puedes usar hasta ${MAX_REFERENCE_IMAGES} imágenes de referencia por edición.`), { code: 'E_PARAMS', status: 400 });
+  const { most = MAX_REFERENCE_IMAGES } = ctx;
+  if (ids.length + Number(explicitUrl) > most) {
+    throw Object.assign(new Error(`Puedes usar hasta ${most} imágenes de referencia por edición.`), { code: 'E_PARAMS', status: 400 });
   }
   const sources = [];
-  let bytes = 0;
+  let messages;
+  const history = () => (messages ??= readHistory(ctx)); // read once for all of them
   let canvasFromHistory = false;
   // An explicit fileId that is NOT one of this turn's attachments (the
   // composer lists its uploads in referenceFileIds too) is a canvas the user
@@ -243,33 +255,31 @@ async function resolveImageSources({ fileId, referenceFileIds, imageUrl, primary
     // An empty `fileIds` bypasses the attachment branch of resolveImageSource;
     // the newest message in the chat wins (upload or generated artifact),
     // skipping the references themselves (already persisted on Regenerar).
-    const previous = await resolveImageSource({}, { ...ctx, fileIds: [], excludeFileIds: ids });
+    const previous = await resolveImageSource({}, { ...ctx, fileIds: [], excludeFileIds: ids }, history);
     if (previous) {
       ids = ids.filter((id) => !sameSource({ fileId: id }, previous));
-      if (ids.length + 1 + Number(explicitUrl) > MAX_REFERENCE_IMAGES) {
-        throw Object.assign(new Error(`Puedes usar hasta ${MAX_REFERENCE_IMAGES} imágenes por edición contando la imagen anterior del chat.`), { code: 'E_PARAMS', status: 400 });
+      if (ids.length + 1 + Number(explicitUrl) > most) {
+        throw Object.assign(new Error(`Puedes usar hasta ${most} imágenes por edición contando la imagen anterior del chat.`), { code: 'E_PARAMS', status: 400 });
       }
       sources.push(previous);
-      bytes += previous.buffer.length;
       canvasFromHistory = true;
     }
   }
   const inputs = [...(explicitUrl ? [{ imageUrl }] : []), ...ids.map((id) => ({ fileId: id }))];
   if (!inputs.length && !sources.length) inputs.push({});
   for (const input of inputs) {
-    const source = await resolveImageSource(input, ctx);
+    const source = await resolveImageSource(input, ctx, history);
     if (!source) {
       if (!ids.length && !explicitUrl) return [];
       throw Object.assign(new Error('No pude abrir una de las imágenes de referencia. Vuelve a adjuntarla para continuar.'), { code: 'image_source_required', status: 400 });
     }
-    bytes += source.buffer.length;
-    if (bytes > MAX_REFERENCE_BYTES) {
+    if (weightOf(sources) + source.buffer.length > MAX_REFERENCE_BYTES) {
+      for (const heavy of [...sources.slice(1), source]) await lighten(heavy).catch(() => {});
+    }
+    if (weightOf(sources) + source.buffer.length > MAX_REFERENCE_BYTES) {
       throw Object.assign(new Error('Las imágenes de referencia superan los 40 MB. Reduce su tamaño para continuar.'), { code: 'E_PARAMS', status: 400 });
     }
     sources.push(source);
-  }
-  if (sources.length > MAX_REFERENCE_IMAGES) {
-    throw Object.assign(new Error(`Puedes usar hasta ${MAX_REFERENCE_IMAGES} imágenes de referencia por edición.`), { code: 'E_PARAMS', status: 400 });
   }
   // Where the canvas came from, for the callers' prompt clause: a history
   // canvas or a user-chosen fileId is certain; upload order is not.

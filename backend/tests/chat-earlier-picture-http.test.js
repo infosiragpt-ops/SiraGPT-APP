@@ -131,6 +131,36 @@ test('the verdict of the chosen model brings the picture, or leaves it', async (
   assert.equal(judged(), 2);
 });
 
+// A message that waited in a chat nobody has open is read and answered here.
+test('to go back to an earlier picture shows it with the answer, and the next message is about it', async (t) => {
+  let verdict = 'AGAIN 2';
+  const h = await generateHttpApp(() => {}, { completion: async () => ({ choices: [{ message: { content: verdict }, finish_reason: 'stop' }] }) });
+  t.after(() => h.close());
+  process.env.OPENAI_API_KEY = 'sk-test';
+  h.control.reply = async ({ send }) => { send('Aquí está de nuevo.'); return 'Aquí está de nuevo.'; };
+  const say = async (prompt, id) => {
+    const res = await h.generate(turn(id, { prompt, pictureIntent: 'ask', webSearchMode: 'auto' }));
+    assert.equal(res.status, 200);
+    const frames = (await res.text()).split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)));
+    return { shown: frames.find(({ type }) => type === 'answer_pictures')?.files, seen: h.generations.at(-1).files };
+  };
+  const ids = [];
+  for (const [index, name] of ['rojo.png', 'azul.png'].entries()) {
+    const file = path.join(h.root, name);
+    fs.writeFileSync(file, await sharp({ create: { width: 48, height: 32, channels: 3, background: 'red' } }).png().toBuffer());
+    const { id } = await h.prisma.file.create({ data: { userId: 'owner', originalName: name, filename: name, mimeType: 'image/png', size: 150, path: file, extractedText: '', processingStage: 'ready', deletedAt: null } });
+    ids.push(id);
+    for (const [role, files] of [['USER', null], ['ASSISTANT', JSON.stringify([{ type: 'image', url: `/uploads/images/${name}`, fileId: id, prompt: `un gato ${name}` }])]]) {
+      h.db.rows.push({ id: `row-${index}-${role}`, chatId: 'chat-1', role, content: role === 'USER' ? 'dibuja' : `/uploads/images/${name}`, files, metadata: {}, timestamp: new Date() });
+    }
+  }
+  const { shown } = await say('vuelve a la primera', 'again-1');
+  assert.deepEqual(shown.map(({ fileId, width, prompt }) => [fileId, width, prompt]), [[ids[0], 48, 'un gato rojo.png']]);
+  assert.deepEqual(JSON.parse(h.db.rows.at(-1).files).map(({ fileId }) => fileId), [ids[0]]);
+  verdict = 'ABOUT';
+  assert.deepEqual((await say('¿qué color tiene?', 'again-2')).seen, ['rojo.png']);
+});
+
 test('a picture drawn inside an answer is seen again when the next message is about it', async (t) => {
   const h = await generateHttpApp();
   t.after(() => h.close());

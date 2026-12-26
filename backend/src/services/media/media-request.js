@@ -68,7 +68,7 @@ const SOME = `(?:(?:un|una|unos|unas|otr[oa]s?|algun|algun[oa]s?|vari[oa]s|much[
 const GLUE = 'de|del|la|el|lo|los|las|con|para|por|en|a|al|sobre|que|y|e|o|u|sin|mi|mis|tu|tus|su|sus|este|esta|estos|estas|esto|ese|esa|esos|esas|eso|como|segun|hacia|desde|entre|contra|cada|of|the|with|for|about|from|to|into|in|on|that|this|my|your|his|her|its|and|or|un|una|is|are|es|son';
 // Up to three plain words between «una» and «imagen»: «una hermosa imagen».
 const ADJ = `(?:(?!(?:${GLUE})\\b)[a-z0-9<>-]+\\s+){0,3}`;
-const KIND_OF = '(?:(?:disenos?|propuestas?|idea|modelos?) de (?:un |una )?)?';
+const KIND_OF = '(?:(?:disenos?|propuestas?|opciones|versiones|variantes|idea|modelos?|packs?|sets?|kits?|series?|coleccion(?:es)?) de (?:un |una )?)?';
 
 const NEW_PICTURE = `${SOME}${ADJ}${KIND_OF}${NOUN}`;
 const AFTER_VERB = '\\s+(?:(?:por favor|porfa(?:vor)?|please|ahora|ya|tambien|solo)\\s+)?';
@@ -288,6 +288,8 @@ const COUNT = `\\d{1,2}|${Object.keys(COUNTS).join('|')}`;
 const COUNTED = `(?:(l[ao]s|est[ao]s|es[ao]s|mis|tus|sus|the|these|those|my|your) )?(${COUNT}) (?:(?!(?:${COUNT}) )[a-z]+ )?`;
 const VERSIONS_RE = new RegExp(`\\b${COUNTED}(?:versiones|variaciones|variantes|opciones|propuestas|versions|variations|options)\\b`);
 const FIRST_PICTURE_RE = new RegExp(`(?:\\b${COUNTED}(?:de )?)?${NOUN}`);
+// Each slide of a carousel and each page of a comic is a picture.
+const PIECE_BY_PIECE_RE = new RegExp(`\\b(?:carrusel|carousel|comic|historieta)\\b.{0,40}? (?:de|en|con|of|with) ()(${COUNT}) (?:laminas|slides|imagenes|fotos|publicaciones|posts|paginas|images|photos|pages)\\b`);
 
 /**
  * How many pictures the message asks for («tres imágenes», «un par de logos»),
@@ -296,7 +298,7 @@ const FIRST_PICTURE_RE = new RegExp(`(?:\\b${COUNTED}(?:de )?)?${NOUN}`);
  */
 function pictureCount(text) {
   const words = clausesOf(fold(text)).join(' ');
-  const [, given, count] = VERSIONS_RE.exec(words) || FIRST_PICTURE_RE.exec(marked(words, PICTURES)) || [];
+  const [, given, count] = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words) || FIRST_PICTURE_RE.exec(marked(words, PICTURES)) || [];
   const pictures = given ? 0 : COUNTS[count] || Number(count);
   return pictures > 1 ? pictures : null;
 }
@@ -390,6 +392,10 @@ const namesExercise = (text) => EXERCISE_RE.test(fold(text));
 
 // «explícame qué es un volcán con una imagen»: the words and a picture.
 const WITH_A_PICTURE_RE = new RegExp(`\\b(?:con|y|mas|with|and|plus) (?:(?:su|sus|una?|unas|unos|algun[oa]s?|an?|some|its|${NUMBER}) )?${ONE_PICTURE}(?:e?s)?\\b`);
+// «cómo plantar un árbol, en 5 imágenes»
+const IN_PICTURES_RE = new RegExp(`\\b(?:en|in) (?:${NUMBER}|vari[oa]s|several) (?:[a-z]+ )?${ONE_PICTURE}e?s\\b`);
+// «ponlas todas en un PDF», «haz un PDF con estas fotos»: one page for each, nothing to write.
+const BOUND_RE = new RegExp(`\\b(?:[a-z]{2,}l[ao]s|tod[ao]s|amb[ao]s|(?:l[ao]s|est[ao]s|mis|the|these) (?:${NUMBER} )?${ONE_PICTURE}e?s)(?: (?:tod[ao]s|amb[ao]s|junt[ao]s))? (?:en|a|into|in) (?:un |una |el |a |one )?(?:solo |mismo |single )?pdf$|\\bpdf (?:con|de|with|of) (?:tod[ao]s|amb[ao]s|(?:tod[ao]s )?(?:l[ao]s|est[ao]s|mis|the|these) (?:${NUMBER} )?(?:${ONE_PICTURE}e?s)?)$`);
 /** A picture is wanted, by itself or next to a text. */
 const wantsPicture = (text) => pictureRequest(text).asks || WITH_A_PICTURE_RE.test(fold(text));
 
@@ -398,7 +404,7 @@ const wantsPicture = (text) => pictureRequest(text).asks || WITH_A_PICTURE_RE.te
 const PIECES = nouns(
   'invitacion(?:es)?', 'tarjet(?:it)?as?', 'letreros?', 'pancartas?', 'gigantografias?', 'etiquetas?', 'comics?', 'historietas?', 'vinetas?', 'caratulas?', 'portadas?', 'personajes?', 'mascotas?', 'uniformes?', 'camisetas?', 'camisas?', 'poleras?', 'polos?',
   'empaques?', 'envases?', 'escudos?', 'emblemas?', 'banderas?', 'banderines', 'sellos?', 'volantes?', 'folletos?', 'infografias?', 'anuncios?', 'publicidad(?:es)?', 'publicacion(?:es)?', 'posts?', 'historias? (?:de|para) \\w+', 'estados? (?:de|para) \\w+', 'menus?', 'calendarios?', 'almanaques?', 'diplomas?', 'certificados?',
-  'fondos?', 'disenos?', 'arte', 'escenas?', 'mockups?', 'fachadas?', 'mapas?', 'postal(?:es)?', 'cuadros?', 'moodboards?', 'colorear', 'silueta', 'robots?', 'monstruos?', 'heroes?', 'casas?',
+  'fondos?', 'disenos?', 'arte', 'escenas?', 'carrusel(?:es)?', 'carousels?', 'laminas?', 'story ?boards?', 'barajas?', 'flash ?cards?', 'mockups?', 'fachadas?', 'mapas?', 'postal(?:es)?', 'cuadros?', 'moodboards?', 'colorear', 'silueta', 'robots?', 'monstruos?', 'heroes?', 'casas?',
   'invitations?', 'cards?', 't ?shirts?', 'signs?', 'labels?', 'covers?', 'characters?', 'comic strips?', 'scenes?', 'designs?', 'brochures?', 'badges?', 'patterns?', 'mascots?', 'postcards?', 'infographics?',
 );
 const HOW_IT_LOOKS_RE = /\bcomo (?:se (?:veria|verian|vera|veran)|quedaria|quedarian|seria|serian|luciria|lucirian)\b|\bwhat would .* look like\b/;
@@ -472,6 +478,7 @@ function pictureDoubt(text, { inView = false } = {}) {
   // «dámela en PDF», «en A4»: the picture itself in another format.
   if (inView === 'picture' && asksOnlyForFormat(text)) return 'any';
   const raw = fold(text);
+  if (inView === 'picture' && clausesOf(raw).some((clause) => BOUND_RE.test(clause))) return 'any';
   // A Word or a presentation, with or without the picture in it, goes to the
   // tools that make files. «cambia el título por Asesoría de Tesis» over a
   // poster only names one.
@@ -482,7 +489,7 @@ function pictureDoubt(text, { inView = false } = {}) {
   const { asks, bare } = pictureRequest(text);
   if (asks) return 'any';
   if (!inView && namesAFile(raw)) return null;
-  if (WITH_A_PICTURE_RE.test(raw)) return 'any';
+  if (WITH_A_PICTURE_RE.test(raw) || IN_PICTURES_RE.test(raw)) return 'any';
   if (!inView && !recalled) return !bare && mayBeVisual(raw) ? 'any' : null;
   const clauses = clausesOf(raw);
   if (!clauses.length || isSmallTalk(clauses.join(' '))) return null;
@@ -492,20 +499,48 @@ function pictureDoubt(text, { inView = false } = {}) {
 
 const ORDINALS = { primer: 0, segund: 1, tercer: 2, cuart: 3, quint: 4, sext: 5, first: 0, second: 1, third: 2, fourth: 3, '1ra': 0, '1era': 0, '2da': 1, '3ra': 2, '3era': 2, '4ta': 3, '5ta': 4 };
 const NOTHING_ELSE = `(?=$| (?:${GLUE}|pero|mas|menos|que|one|opcion|version|propuesta|option|me|pon(?:le)?|quita(?:le)?|cambia(?:le)?|agrega(?:le)?|escribe)\\b| ${NOUN})`;
-const ORDINAL_RE = new RegExp(`(?:^|\\s)(?:(primer|segund|tercer|cuart|quint|sext)[oa]?|(first|second|third|fourth|1ra|1era|2da|3ra|3era|4ta|5ta)|(ultim[oa]|last)|(del medio|de en medio|middle)|(?:${NOUN}|la|el|opcion|numero|nro|version|propuesta|option|number) (?:numero )?(\\d))${NOTHING_ELSE}`);
+const ORDINAL_RE = new RegExp(`(?:^|\\s)(?:(primer|segund|tercer|cuart|quint|sext)[oa]?|(first|second|third|fourth|1ra|1era|2da|3ra|3era|4ta|5ta)|(ultim[oa]|last)|(del medio|de en medio|middle)|(?:${NOUN}|la|el|opcion|numero|nro|version|propuesta|option|number) (?:numero )?(\\d))${NOTHING_ELSE}`, 'g');
+const A_DATE_RE = /\b(?:la|el) \d (?:de|del) (?:la |el )?(?:manana|tarde|noche|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b/g;
+// «las dos primeras», «los 3 últimos», «the last two»
+const ENDS_RE = new RegExp(`\\b(?:(${NUMBER}) (primer|ultim)[ao]s|(primer|ultim)[ao]s (${NUMBER})|(first|last) (${NUMBER}))${NOTHING_ELSE}`);
+// «todas», «ambas», «cada una», «las tres»; «quita todas las letras» and «a las 3» are something else.
+const ALONE = `(?=$| (?!(?:l[ao]s|mis?|tus?|sus?|est[ao]s|the|of|of the) (?!<))(?:${GLUE}|juntas|juntos|menos|excepto|salvo|except|but|pero|mas|side|together|se|me|le|les|(?:pon|haz|cambi|quit|agreg)\\w*|black|white|blue|red|green|bigger|smaller)\\b| (?:(?:l[ao]s|est[ao]s|mis|tus|the|these|of the|of) )?${NOUN})`;
+const EVERY_ONE_RE = new RegExp(`\\b(?:tod[ao]s(?: ell[ao]s)?|amb[ao]s|cada un[ao]|all(?: of them)?|both(?: of them)?|each(?: one)?|every one|(?<!\\ba )l[ao]s (${NUMBER}))${ALONE}`);
+const BUT_RE = /\b(?:menos|excepto|salvo|except|but)\b/;
+
 /**
- * Which of `count` pictures the message means («ponle un sombrero a la
- * segunda», «el logo 3», «la última»); null when it does not say.
- * «La segunda línea» and «el 2 de mayo» are something else.
+ * Which of the `count` pictures in view the message means, by their places:
+ * «ponle un sombrero a la segunda», «el logo 3», «la primera y la última»,
+ * «las dos últimas», «todas menos la primera»; null when it does not say.
+ * «La segunda línea», «todas las letras» and «el 2 de mayo» are something else.
  */
-function pictureOrdinal(text, count) {
+function picturesMeant(text, count) {
   if (!(count > 1)) return null;
-  const said = clausesOf(fold(text)).map((clause) => ORDINAL_RE.exec(marked(clause.replace(/\b(?:la|el) \d (?:de|del) (?:la |el )?(?:manana|tarde|noche|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\b/g, ' '), PICTURES))).find(Boolean);
-  if (!said) return null;
-  const [, word, short, last, middle, digit] = said;
-  const index = last ? count - 1 : middle ? (count === 3 ? 1 : -1) : digit ? Number(digit) - 1 : ORDINALS[word || short];
-  return index >= 0 && index < count ? index : null;
+  const clauses = clausesOf(fold(text)).map((clause) => marked(clause.replace(A_DATE_RE, ' '), PICTURES));
+  const places = [...Array(count).keys()];
+  const numbered = (clause) => [...clause.matchAll(ORDINAL_RE)].map(([, word, short, last, middle, digit]) => (
+    last ? count - 1 : middle ? (count === 3 ? 1 : -1) : digit ? Number(digit) - 1 : ORDINALS[word || short]
+  )).filter((place) => place >= 0 && place < count);
+  const every = clauses.findIndex((clause) => {
+    const said = EVERY_ONE_RE.exec(clause);
+    return said && (!said[1] || (COUNTS[said[1]] || Number(said[1])) === count);
+  });
+  if (every >= 0) {
+    const rest = [clauses[every].split(BUT_RE).slice(1).join(' '), ...clauses.slice(every + 1)];
+    const without = BUT_RE.test(clauses[every]) ? rest.flatMap(numbered) : [];
+    return places.filter((place) => !without.includes(place));
+  }
+  for (const clause of clauses) {
+    const [, before, end, endFirst, after, english, englishCount] = ENDS_RE.exec(clause) || [];
+    const many = COUNTS[before || after || englishCount] || Number(before || after || englishCount);
+    if (many > 0) return /^(?:primer|first)/.test(end || endFirst || english) ? places.slice(0, many) : places.slice(-many);
+  }
+  const named = [...new Set(clauses.flatMap(numbered))];
+  return named.length ? named : null;
 }
+
+/** The one of `count` pictures that is changed. */
+const pictureOrdinal = (text, count) => picturesMeant(text, count)?.[0] ?? null;
 
 // ── The pictures an answer links ──────────────────────────────────────────
 /** Three exchanges: what a person can still mean without naming it. */
@@ -523,4 +558,4 @@ const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jp
 const linkedPictures = (content) => [...String(content || '').matchAll(PICTURE_LINK_RE)]
   .map(([, id, name]) => ({ id: `artifact:${id}`, name, figure: !DRAWN_NAME_RE.test(name) }));
 
-module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, pictureOrdinal, saysHowItShouldBe };
+module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, picturesMeant, pictureOrdinal, saysHowItShouldBe };

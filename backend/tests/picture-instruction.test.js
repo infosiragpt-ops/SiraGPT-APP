@@ -16,12 +16,13 @@ const sizeOf = async ({ image_url }) => {
   const { width, height, format } = await sharp(Buffer.from(image_url.url.split(',')[1], 'base64')).metadata();
   return { width, height, format };
 };
+const NOTHING = { instruction: null, pieces: [], canvas: null, place: null, split: null };
 const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
 
 test('the change is worded by a model that sees the picture', async () => {
   const model = says(`Instruction: ${RENDER}\n`);
   const written = await writePictureInstruction({ ask: model.ask, request: 'quiero que estas zapatillas estén en 3d', pictures: [await picture()] });
-  assert.deepEqual(written, { instruction: RENDER, canvas: null });
+  assert.deepEqual(written, { ...NOTHING, instruction: RENDER });
   const { text, images } = parts(model.questions[0]);
   assert.equal(text, '<request>\nquiero que estas zapatillas estén en 3d\n</request>');
   assert.deepEqual(await sizeOf(images[0]), { width: 1024, height: 512, format: 'jpeg' });
@@ -57,12 +58,45 @@ test('it knows the new format and that nothing goes behind the subject', async (
 test('the model gives the size of a place that the rules do not know, only when it may', async () => {
   const edit = { request: 'para la portada de mi Behance', pictures: [await picture(10, 10)], ask: async () => `CANVAS 1400x788\n${RENDER}` };
   assert.deepEqual(await writePictureInstruction({ ...edit, mayReshape: true }), {
-    instruction: RENDER, canvas: { name: '', width: 1400, height: 788, exact: true },
+    ...NOTHING, instruction: RENDER, canvas: { name: '', width: 1400, height: 788, exact: true },
   });
-  assert.deepEqual(await writePictureInstruction(edit), { instruction: RENDER, canvas: null });
+  assert.deepEqual(await writePictureInstruction(edit), { ...NOTHING, instruction: RENDER });
 
   assert.deepEqual(takeCanvas('**CANVAS 3:2**\nA photo').canvas, { name: '', width: 3, height: 2, exact: false });
   for (const reply of ['A photo of a canvas on an easel', 'CANVAS 40x1', 'CANVAS 90000x90000', '', null]) assert.equal(takeCanvas(reply).canvas, null, String(reply));
+});
+
+test('one photo in three styles is three changes of the same photo', async () => {
+  const styles = ['Nórdico | The same living room with light wood and white walls', 'Industrial | The same living room with exposed brick and black metal', 'Rústico | The same living room with stone and thick beams'];
+  const model = says(`SET: The windows, the camera angle and the size of the room stay.\n${styles.map((style, index) => `${index + 1}. ${style}.`).join('\n')}`);
+  const { pieces, instruction } = await writePictureInstruction({ ask: model.ask, request: 'mi sala en 3 estilos', count: 3, pictures: [await picture(10, 10)] });
+  assert.equal(instruction, null);
+  assert.deepEqual(pieces.map(({ name }) => name), ['Nórdico', 'Industrial', 'Rústico']);
+  assert.equal(pieces[1].prompt, 'The windows, the camera angle and the size of the room stay.\n\nThe same living room with exposed brick and black metal.');
+  assert.match(parts(model.questions[0]).text, /They want 3 pictures\./);
+});
+
+test('the same change to each picture is one instruction that serves for all', async () => {
+  const model = says(`1. Una | ${RENDER}`);
+  const pictures = await Promise.all(Array.from({ length: 6 }, () => picture(20, 20)));
+  const { pieces, place } = await writePictureInstruction({ ask: model.ask, request: 'todas en 3d', pictures, each: true });
+  assert.deepEqual([pieces, place], [[], null]);
+  const { text, images } = parts(model.questions[0]);
+  assert.match(text, /made to each of 6 pictures, one at a time; you see the first 4\./);
+  assert.equal(images.length, 4);
+  assert.doesNotMatch(model.questions[0].system, /PLACE GRID|SPLIT 3x1/);
+});
+
+test('pictures that are only put together or cut are not painted again', async () => {
+  const two = await Promise.all([picture(20, 20), picture(20, 20)]);
+  const asked = (reply, pictures = two, more = {}) => writePictureInstruction({ ask: says(reply).ask, request: 'x', pictures, ...more });
+  assert.deepEqual(await asked('PLACE ROW\nTITLE: «Mi sala»\nLABELS: Antes | Después'), { ...NOTHING, place: { layout: 'row', title: 'Mi sala', labels: ['Antes', 'Después'] } });
+  assert.deepEqual((await asked('**PLACE PAGES**')).place, { layout: 'pages', title: '', labels: [] });
+  assert.deepEqual((await asked('SPLIT 3x1', two.slice(0, 1))).split, { columns: 3, rows: 1 });
+  // Nothing to put together with one picture, nor to cut in a marked zone.
+  assert.equal((await asked('PLACE ROW', two.slice(0, 1))).place, null);
+  assert.equal((await asked('SPLIT 3x1', two.slice(0, 1), { zone: { x: 0, y: 0, width: 10, height: 10 } })).split, null);
+  for (const reply of ['SPLIT 1x1', 'SPLIT 9x9']) assert.equal((await asked(reply, two.slice(0, 1))).split, null, reply);
 });
 
 test('a photo of a phone is looked at the right way up', async () => {

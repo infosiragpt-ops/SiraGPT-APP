@@ -129,6 +129,7 @@ before(async () => {
     provider.asked.push(input);
     await new Promise((resolve, reject) => {
       provider.finish = resolve;
+      provider.each.push(resolve); // the pictures of a set are drawn at the same time
       provider.fail = (code) => reject(Object.assign(new Error('engine sk-secret-value said no'), { code }));
       input.signal.addEventListener('abort', () => { provider.aborted += 1; reject(input.signal.reason); }, { once: true });
       if (provider.instant) resolve();
@@ -186,7 +187,7 @@ beforeEach(async () => {
   await direct.closeDirectTasks({ graceMs: 0 });
   h.db.rows.length = 0;
   [charged, titles, saves] = [[], [], null];
-  provider = { asked: [], aborted: 0, read: [] };
+  provider = { asked: [], aborted: 0, read: [], each: [] };
 });
 
 const requests = {
@@ -317,7 +318,7 @@ test('a failure says what happened without naming a company, and is never charge
     ['music', 'PROMPT_REJECTED', /No se pudo generar la música/],
   ]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the engine at work');
     provider.fail(code);
@@ -375,6 +376,43 @@ test('image: a change shows the picture it starts from, and keeps the request th
   assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]]);
 });
 
+test('image: every picture of a set is seen as soon as it is ready, and a Stop leaves the ones there are', async () => {
+  const { body } = await launch('image', { imageCount: 3, aspectRatio: '16:9' }, 'tres gatos');
+  await until(() => provider.each.length === 3, 'the three at work');
+  const frames = async () => (await task(body.taskId)).streamState.pictures;
+  assert.deepEqual((await frames()).map(({ aspectRatio, url }) => [aspectRatio, url]), Array(3).fill(['16:9', undefined]));
+  provider.each[1]();
+  const [, ready] = await until(async () => { const seen = await frames(); return seen[1].url && seen; }, 'the second one');
+  assert.match(ready.url, /\/uploads\/images\/generated-/);
+  // Whoever reads the events of the task sees the same.
+  const { events } = await (await h.api(`/api/agent/task/${body.taskId}/events?sinceSeq=0`)).json();
+  assert.equal(events.filter(({ type }) => type === 'pictures').at(-1).pictures[1].url, ready.url);
+
+  assert.equal((await stop(body.taskId)).ok, true);
+  await until(() => reply().metadata.status === 'cancelled', 'the closed answer');
+  const later = await opened();
+  assert.equal(later.content, 'Salieron 1 de 3. Pídeme las que faltan y las dibujo.');
+  assert.deepEqual(JSON.parse(later.files).map(({ url, index, count }) => [url, index, count]), [[ready.url, 1, 1]]);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]], 'only what was drawn');
+});
+
+test('image: an earlier one comes back as it was, without drawing or charging', async () => {
+  const fileId = await shown();
+  say('USER', 'en azul');
+  say('ASSISTANT', '/uploads/images/blue.png', [{ type: 'image', url: '/uploads/images/blue.png', fileId: 'blue', prompt: 'en azul', operation: 'edit' }]);
+  const { status, body } = await launch('image', { fileId, operation: 'again' }, 'vuelve a la anterior');
+  assert.equal(status, 202);
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  const later = await opened();
+  const [file] = JSON.parse(later.files);
+  assert.match(later.content, /Lo que pidas ahora será sobre esta imagen/);
+  assert.deepEqual([file.type, file.fileId, file.url, file.prompt, file.width, file.height], ['image', fileId, '/uploads/images/generated-shoes.png', 'unas zapatillas', 82, 31]);
+  assert.deepEqual([provider.asked.length, charged], [0, []]);
+  const lost = await launch('image', { fileId: 'nobody', operation: 'again' }, 'vuelve a la anterior');
+  assert.deepEqual([lost.status, lost.body.code], [400, 'image_source_required']);
+});
+
 test('image: drawn again from its own question, without writing it twice', async () => {
   const row = say('USER', 'un gato astronauta');
   provider.instant = true;
@@ -403,7 +441,7 @@ test('image: a failure names the model and why, without the text of its provider
     ['engine sk-secret-value said no', /No se pudo crear la imagen/],
   ]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [], says: message };
+    provider = { asked: [], aborted: 0, read: [], each: [], says: message };
     const { body } = await launch('image');
     const end = await ended(body.taskId);
     assert.equal(end.status, 'error');
@@ -442,7 +480,7 @@ test('research: whoever opens the chat sees how far it is, and later its report 
 test('research: without a report there is no answer, and nobody reads the cause', async () => {
   for (const end of [() => provider.fail(), () => { provider.report = ' '; provider.finish(); }]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch('research');
     await until(() => provider.finish, 'the indexes at work');
     end();
@@ -457,7 +495,7 @@ test('research: without a report there is no answer, and nobody reads the cause'
 test('a reply that its chat could not keep is never called finished', async () => {
   for (const kind of ['research', 'image']) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     let refused = 0;
     saves = (row, data) => { if (data.metadata.status === 'completed') { refused += 1; throw new Error('database sk-secret-value'); } };
     const { body } = await launch(kind);
@@ -542,7 +580,7 @@ test('a question that is sent again is answered with what came before it', async
 test('when the chosen model cannot make it, the reply names that model and why, and nothing is charged', async () => {
   for (const [kind, status, why] of [['viz', 402, /DeepSeek V4 Flash no pudo responder: .*saldo/], ['plan', 401, /DeepSeek V4 Flash no pudo responder/], ['math', 500, /DeepSeek V4 Flash no pudo responder/]]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the model at work');
     provider.fail(status);
@@ -609,7 +647,7 @@ test('a server that restarts closes the card instead of leaving it working for e
 
   // What is almost ready is let finish.
   h.db.rows.length = 0;
-  provider = { asked: [], aborted: 0, read: [] };
+  provider = { asked: [], aborted: 0, read: [], each: [] };
   const second = await launch('music');
   await until(() => provider.finish, 'the engine at work');
   setTimeout(() => provider.finish(), 30);

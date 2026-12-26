@@ -1,0 +1,138 @@
+'use strict';
+
+/**
+ * What is done with pictures without painting them again: several on one sheet
+ * (a collage, one beside the other, before and after), one cut into parts, or
+ * all of them in one PDF. Every photo stays as it is.
+ */
+
+const sharp = require('sharp');
+
+const MOST_ON_SHEET = 24;
+const SHEET_WIDTH = 2400;
+const LONGEST_SHEET = 6000;
+const MARGIN = 0.02; // of the longest side of the sheet
+const TITLE = 0.075;
+const LABEL = 0.032;
+
+// What the words ask for, when no model reads them.
+const SHEETS = [
+  ['pages', /\b(?:en|a|como|in|into|as)\s+(?:(?:un|una|el|mismo|solo|unico|a|one|single)\s+)*(?:archivo\s+)?pdf\b/],
+  ['row', /\b(?:lado a lado|una? al lado (?:de la|del) otr[ao]|en (?:una )?fila|side by side|antes y despues|before and after)\b/],
+  ['column', /\b(?:una? (?:debajo|encima|arriba) (?:de la|del) otr[ao]|en (?:una )?columna|one above the other)\b/],
+  ['grid', /\b(?:collages?|mosaicos?|cuadricula|grid|(?:en|a) (?:una?|la|el) (?:sol[ao]|mism[ao]|unic[ao]) (?:hoja|imagen|lamina|foto|pagina)|(?:en|a) una (?:hoja|lamina|pagina)|(?:one|single) (?:sheet|picture|image|page)|junta(?:las|los)?|une(?:las|los)?)\b/],
+];
+
+/**
+ * «haz un collage», «ponlas lado a lado», «todas en un pdf»
+ * @returns {{ layout: string, title: string, labels: string[] }|null}
+ */
+function askedSheet(request) {
+  const words = String(request || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const layout = SHEETS.find(([, said]) => said.test(words))?.[0];
+  if (!layout) return null;
+  const labels = /\bantes y despues\b/.test(words) ? ['Antes', 'Después'] : /\bbefore and after\b/.test(words) ? ['Before', 'After'] : [];
+  return { layout, title: '', labels };
+}
+
+const read = (buffer) => sharp(buffer, { limitInputPixels: 80 * 1024 * 1024 });
+const upright = (buffer) => read(buffer).rotate().png().toBuffer({ resolveWithObject: true });
+
+/** The pictures in rows of the same width, in their order, so that the sheet comes out nearest to `shape`. */
+function inRows(ratios, layout, shape) {
+  if (layout === 'row') return [ratios.map((_, index) => index)];
+  if (layout === 'column') return ratios.map((_, index) => [index]);
+  let best = null;
+  for (let count = 1; count <= ratios.length; count += 1) {
+    // Rows that weigh the same: none is left with one tiny or one huge picture.
+    const each = ratios.reduce((sum, ratio) => sum + ratio, 0) / count;
+    const rows = [[]];
+    let width = 0;
+    ratios.forEach((ratio, index) => {
+      const row = rows.at(-1);
+      const left = ratios.length - index;
+      if (row.length && rows.length < count && (width + ratio / 2 > each || left <= count - rows.length)) {
+        rows.push([]);
+        width = 0;
+      }
+      rows.at(-1).push(index);
+      width += ratio;
+    });
+    const height = rows.reduce((sum, row) => sum + 1 / row.reduce((all, index) => all + ratios[index], 0), 0);
+    const far = Math.abs(Math.log(1 / height / shape));
+    if (!best || far < best.far) best = { rows, far };
+  }
+  return best.rows;
+}
+
+const escaped = (text) => String(text).replace(/[&<>"']/g, (sign) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[sign]);
+
+/** One line of text centred in a band; a long one is made smaller to fit. */
+function writing(text, { width, height, weight = 400 }) {
+  const size = Math.min(height * 0.62, (width * 0.94) / Math.max(1, text.length * 0.56));
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><text x="50%" y="${height / 2 + size * 0.35}" text-anchor="middle" font-family="Liberation Sans, Noto Sans, Arial, sans-serif" font-size="${size}" font-weight="${weight}" fill="#111111">${escaped(text)}</text></svg>`);
+}
+
+/**
+ * Several pictures on one white sheet, whole and in their order.
+ *
+ * @param {Buffer[]} pictures
+ * @param {{ layout?: 'grid'|'row'|'column', title?: string, labels?: string[], format?: { width: number, height: number, exact?: boolean }|null }} [asked]
+ *   `labels`: what goes under each one. `format`: the sheet, when a size or a proportion was asked for.
+ * @returns {Promise<Buffer>} a PNG
+ */
+async function placeTogether(pictures, { layout = 'grid', title = '', labels = [], format = null } = {}) {
+  const opened = await Promise.all(pictures.map(upright));
+  const ratios = opened.map(({ info }) => info.width / info.height);
+  const width = format?.exact ? format.width : SHEET_WIDTH;
+  const shape = format ? format.width / format.height : 1;
+  const gap = Math.round(width * MARGIN);
+  const captions = labels.some(Boolean) ? Math.round(width * LABEL) : 0;
+  const heading = title ? Math.round(width * TITLE) : 0;
+  const rows = inRows(ratios, layout, shape);
+  const heights = rows.map((row) => (width - gap * (row.length + 1)) / row.reduce((sum, index) => sum + ratios[index], 0));
+  const height = Math.round(gap + heading + heights.reduce((sum, high) => sum + high + captions + gap, 0));
+  // A long column of pictures would make a sheet that no phone opens.
+  const scale = Math.min(1, LONGEST_SHEET / height, format ? width / shape / height : 1);
+  const fit = (length) => Math.max(1, Math.round(length * scale));
+
+  const placed = [];
+  const across = Math.round((width - width * scale) / 2);
+  let top = gap;
+  if (heading) {
+    placed.push({ input: writing(title, { width: fit(width - 2 * gap), height: fit(heading), weight: 700 }), left: across + fit(gap), top: fit(gap / 2) });
+    top += heading;
+  }
+  for (const [at, row] of rows.entries()) {
+    let left = gap;
+    for (const index of row) {
+      const size = { width: fit(heights[at] * ratios[index]), height: fit(heights[at]) };
+      placed.push({ input: await read(opened[index].data).resize({ ...size, fit: 'fill', kernel: 'lanczos3' }).png().toBuffer(), left: across + fit(left), top: fit(top) });
+      if (captions && labels[index]) placed.push({ input: writing(labels[index], { width: size.width, height: fit(captions) }), left: across + fit(left), top: fit(top + heights[at]) });
+      left += heights[at] * ratios[index] + gap;
+    }
+    top += heights[at] + captions + gap;
+  }
+  const sheet = format
+    ? { width, height: format.exact ? format.height : Math.round(width / shape) }
+    : { width: scale < 1 ? fit(width) : width, height: fit(height) };
+  const down = Math.max(0, Math.round((sheet.height - height * scale) / 2));
+  const aside = format ? 0 : across; // without a format the sheet shrinks with what it holds
+  return sharp({ create: { ...sheet, channels: 3, background: '#ffffff' } })
+    .composite(placed.map((piece) => ({ ...piece, left: piece.left - aside, top: piece.top + down })))
+    .png().toBuffer();
+}
+
+/**
+ * One picture cut into equal parts, from left to right and from top to bottom.
+ * @returns {Promise<Buffer[]>}
+ */
+async function cutInParts(picture, { columns, rows }) {
+  const { data, info } = await upright(picture);
+  const width = Math.floor(info.width / columns);
+  const height = Math.floor(info.height / rows);
+  return Promise.all(Array.from({ length: columns * rows }, (_, index) => read(data)
+    .extract({ left: (index % columns) * width, top: Math.floor(index / columns) * height, width, height }).png().toBuffer()));
+}
+
+module.exports = { MOST_ON_SHEET, askedSheet, placeTogether, cutInParts };

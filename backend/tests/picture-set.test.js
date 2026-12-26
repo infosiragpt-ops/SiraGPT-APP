@@ -1,0 +1,51 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { LARGEST_SET, readSet, inLanes, patiently, whatIsMissing } = require('../src/services/media/picture-set');
+
+test('one paragraph is one picture; a list is a set of at most twelve', () => {
+  assert.equal(readSet('Photorealistic close-up of a burger. 1. is not a list.'), null);
+  assert.equal(readSet('SET: everything in gold'), null);
+  const many = readSet(`SET: gold\n${Array.from({ length: 20 }, (_, index) => `${index + 1}. Pieza ${index + 1} | what the picture number ${index + 1} shows`).join('\n')}`);
+  assert.equal(many.pieces.length, LARGEST_SET);
+  // A name that is a whole sentence is not a name.
+  const [{ name, text }] = readSet('OPTIONS\n1. a warm watercolour of a cup of coffee by the window').pieces;
+  assert.deepEqual([name, text], ['', 'a warm watercolour of a cup of coffee by the window']);
+});
+
+test('a few at a time, in order, and one that fails does not end the others', async () => {
+  let working = 0; let most = 0; const started = [];
+  const ends = await inLanes([1, 2, 3, 4, 5, 6], async (job) => {
+    started.push(job);
+    working += 1; most = Math.max(most, working);
+    await new Promise((resolve) => { setTimeout(resolve, 5); });
+    working -= 1;
+    if (job === 3) throw new Error('refused');
+    return job * 10;
+  }, 2);
+  assert.deepEqual([most, started], [2, [1, 2, 3, 4, 5, 6]]);
+  assert.deepEqual(ends.map(({ value, error }) => value ?? error.message), [10, 20, 'refused', 40, 50, 60]);
+});
+
+test('a busy provider is asked again when it says, while there is time', async () => {
+  const busy = (message = '429 Too Many Requests') => Object.assign(new Error(message), { status: 429 });
+  let clock = 0; const waits = [];
+  const limits = { until: 200_000, now: () => clock, sleep: async (ms) => { waits.push(ms); clock += ms; } };
+  let turns = 0;
+  assert.equal(await patiently(async () => { turns += 1; if (turns < 4) throw busy(turns === 2 ? 'Rate limit reached. Try again in 20 seconds' : undefined); return 'drawn'; }, limits), 'drawn');
+  assert.deepEqual(waits, [8000, 20_000, 32_000]);
+  // Without time for it, and for any other failure, it says so at once.
+  clock = 170_000;
+  await assert.rejects(patiently(async () => { throw busy(); }, limits), /429/);
+  await assert.rejects(patiently(async () => { throw new Error('refused'); }, { ...limits, until: Infinity }), /refused/);
+  assert.equal(waits.length, 3);
+});
+
+test('an answer that is not whole says what is missing', () => {
+  assert.equal(whatIsMissing({ ready: 12, asked: 12, names: [] }), null);
+  assert.equal(whatIsMissing({ ready: 10, asked: 12, names: ['Libra', 'Piscis'] }), 'Salieron 10 de 12: faltan Libra y Piscis. Pídeme las que faltan y las dibujo.');
+  assert.equal(whatIsMissing({ ready: 2, asked: 3, names: ['Insignia'] }), 'Salieron 2 de 3: falta Insignia. Pídeme la que falta y la dibujo.');
+  assert.equal(whatIsMissing({ ready: 2, asked: 3, names: [''] }), 'Salieron 2 de 3. Pídeme la que falta y la dibujo.');
+  assert.equal(whatIsMissing({ ready: 12, asked: 20, names: [] }), 'Van las primeras 12 de 20. Pídeme las que faltan y sigo.');
+});

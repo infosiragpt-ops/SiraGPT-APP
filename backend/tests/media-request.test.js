@@ -6,7 +6,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { pictureRequest, pictureDoubt, pictureCount, recordingRequest, asksForWords, turnsIntoText, askedPicture } = require('../src/services/media/media-request')
+const { pictureRequest, pictureDoubt, pictureCount, recordingRequest, asksForWords, turnsIntoText, askedPicture, picturesMeant } = require('../src/services/media/media-request')
 
 const list = (text) => text.split('|').map((phrase) => phrase.trim()).filter(Boolean)
 const each = (text, check) => assert.deepEqual(list(text).filter((phrase) => !check(phrase)), [])
@@ -294,4 +294,36 @@ test('a picture from before is looked at when something is made with it, and jus
   // A document that carries the logo is a document.
   for (const text of ['crea una presentación con mi logo', 'pon mi logo en el encabezado del word', 'agrega mi logo a la portada del informe', 'mi mascota está enferma']) assert.equal(pictureDoubt(text), null, text);
   assert.equal(pictureDoubt('¿qué decía la pizarra que te mandé el lunes?'), null, 'a question is answered in the chat');
+});
+
+// Luis, 2026-12-26: sets, several at once, and all of them in one PDF.
+test('a set of pictures is asked about, and all of them in one PDF are not a document', () => {
+  each(`
+  carrusel de 5 láminas sobre el café | cómic de 4 páginas de un gato | storyboard de 6 escenas | una lámina por cada mes |
+  pack de stickers de perros | set de iconos de comida | paso a paso en 5 imágenes de cómo plantar |
+  explícame la fotosíntesis en 4 imágenes | cuéntame un cuento en 3 ilustraciones | haz una baraja con 10 animales
+  `, (phrase) => pictureDoubt(phrase) === 'any');
+  each(`
+  ponlas todas en un pdf | haz un pdf con todas | crea un pdf con estas fotos | júntalas en un solo pdf |
+  pon las 3 fotos en un pdf | dámelas en pdf | pásala a pdf
+  `, (phrase) => pictureDoubt(phrase, { inView: 'picture' }) === 'any');
+  each(`
+  crea un informe en pdf | convierte el word a pdf | haz un pdf con un resumen de las fotos | haz un pdf de la tarea |
+  ponlas en un word | crea una ppt con estas fotos
+  `, (phrase) => pictureDoubt(phrase, { inView: 'picture' }) === null);
+  each('crea un código qr para mi web | haz una ppt de 10 láminas | los 12 signos del zodiaco', (phrase) => pictureDoubt(phrase) === null);
+  assert.deepEqual(['carrusel de 5 láminas', 'un cómic de 4 páginas', 'un cómic de 4 viñetas', '8 logos para mi café'].map(pictureCount), [5, 4, null, 8]);
+});
+
+test('which of the pictures in view the words mean', () => {
+  for (const [text, count, places] of [
+    ['ponle un sombrero a la segunda', 3, [1]], ['el logo 3 en negro', 3, [2]], ['la del medio', 3, [1]], ['la última', 5, [4]],
+    ['la primera y la tercera en azul', 3, [0, 2]], ['las dos últimas en azul', 4, [2, 3]], ['los 3 primeros en rojo', 5, [0, 1, 2]], ['the last two in red', 4, [2, 3]],
+    ['todas en blanco y negro', 3, [0, 1, 2]], ['a cada una ponle su nombre', 3, [0, 1, 2]], ['une las dos', 2, [0, 1]], ['make both black and white', 2, [0, 1]],
+    ['todas menos la segunda', 3, [0, 2]], ['todas menos la primera y la tercera', 4, [1, 3]], ['haz un collage con todas las imágenes', 3, [0, 1, 2]],
+    ['quita el gato de la segunda y ponlo en la primera', 2, [1, 0]],
+    // Two of three, another thing that is counted, an hour, a date.
+    ['une las dos', 3, null], ['quita todas las letras', 3, null], ['los dos perros más grandes', 2, null], ['nos vemos a las 3 de la tarde', 3, null], ['el 2 de mayo', 3, null],
+    ['la segunda línea', 3, null], ['ahora en azul', 3, null], ['ponle un sombrero a la segunda', 1, null], ['la quinta', 3, null],
+  ]) assert.deepEqual(picturesMeant(text, count), places, text);
 });

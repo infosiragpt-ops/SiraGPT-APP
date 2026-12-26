@@ -42,7 +42,8 @@ function picturesOf(message, files) {
   const pictures = files.filter(isImageEntry).map((file) => ({
     id: fileIdOf(file),
     drawn,
-    about: oneLine(drawn ? file.prompt : file.name || file.originalName),
+    // «Aries», of the twelve signs that were asked for at once.
+    about: oneLine(drawn ? [file.title, file.prompt].filter(Boolean).join(' · ') : file.name || file.originalName),
     text: drawn ? '' : oneLine(file.extractedText),
   }));
   if (drawn) {
