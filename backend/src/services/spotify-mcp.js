@@ -31,11 +31,16 @@ async function verifyState(state) {
   }
 }
 
-const spotifyApi = new SpotifyWebApi({
-  clientId: process.env.SPOTIFY_CLIENT_ID,
-  clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
-  redirectUri: getSpotifyCallbackURL(),
-});
+/** A client keeps the tokens of its account inside: each request has its own. */
+function spotifyFor(tokens = {}) {
+  return new SpotifyWebApi({
+    clientId: process.env.SPOTIFY_CLIENT_ID,
+    clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
+    redirectUri: getSpotifyCallbackURL(),
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+  });
+}
 
 // Defensive read for User.spotifyTokens. New writes are AES-CBC
 // encrypted (format `<iv_hex>:<ciphertext_hex>`). Pre-fix rows were
@@ -152,13 +157,13 @@ const spotifyService = {
       'user-modify-playback-state',
       'user-read-recently-played'
     ];
-    const authorizeURL = spotifyApi.createAuthorizeURL(scopes, await signState(userId));
+    const authorizeURL = spotifyFor().createAuthorizeURL(scopes, await signState(userId));
     return authorizeURL;
   },
 
   async handleCallback(code) {
     try {
-      const data = await spotifyApi.authorizationCodeGrant(code);
+      const data = await spotifyFor().authorizationCodeGrant(code);
       const { access_token, refresh_token } = data.body;
       return { access_token, refresh_token };
     } catch (error) {
@@ -167,23 +172,22 @@ const spotifyService = {
     }
   },
 
-  async makeSpotifyApiCall(apiCall, userId, tokens) {
+  async makeSpotifyApiCall(client, apiCall, userId) {
     try {
       return await apiCall();
     } catch (error) {
       if (error.statusCode === 401) {
         console.log("Access token expired. Refreshing now...");
         try {
-          spotifyApi.setRefreshToken(tokens.refresh_token);
-          const data = await spotifyApi.refreshAccessToken();
+          const data = await client.refreshAccessToken();
           const newAccessToken = data.body['access_token'];
           console.log("New access token obtained.");
 
-          spotifyApi.setAccessToken(newAccessToken);
+          client.setAccessToken(newAccessToken);
 
           const updatedTokens = {
             access_token: newAccessToken,
-            refresh_token: tokens.refresh_token,
+            refresh_token: client.getRefreshToken(),
           };
           await prisma.user.update({
             where: { id: userId },
@@ -202,34 +206,34 @@ const spotifyService = {
     }
   },
 
-  async searchTracks(query, limit = 5) {
-    const data = await spotifyApi.searchTracks(query, { limit });
+  async searchTracks(client, query, limit = 5) {
+    const data = await client.searchTracks(query, { limit });
     return { tracks: data.body.tracks.items };
   },
 
-  async searchArtists(query, limit = 5) {
-    const data = await spotifyApi.searchArtists(query, { limit });
+  async searchArtists(client, query, limit = 5) {
+    const data = await client.searchArtists(query, { limit });
     return { artists: data.body.artists.items };
   },
 
-  async searchPlaylists(query, limit = 5) {
-    const data = await spotifyApi.searchPlaylists(query, { limit });
+  async searchPlaylists(client, query, limit = 5) {
+    const data = await client.searchPlaylists(query, { limit });
     return { playlists: data.body.playlists.items };
   },
 
-  async getRecommendations(seedArtist, limit = 5) {
-    const artistSearch = await spotifyApi.searchArtists(seedArtist, { limit: 1 });
+  async getRecommendations(client, seedArtist, limit = 5) {
+    const artistSearch = await client.searchArtists(seedArtist, { limit: 1 });
     if (!artistSearch.body.artists.items.length) {
       return { tracks: [] };
     }
     const artistId = artistSearch.body.artists.items[0].id;
 
-    const data = await spotifyApi.getRecommendations({ seed_artists: [artistId], limit });
+    const data = await client.getRecommendations({ seed_artists: [artistId], limit });
     return { tracks: data.body.tracks };
   },
 
-  async getRecentlyPlayed(limit = 20) {
-    const data = await spotifyApi.getMyRecentlyPlayedTracks({ limit });
+  async getRecentlyPlayed(client, limit = 20) {
+    const data = await client.getMyRecentlyPlayedTracks({ limit });
     return { tracks: data.body.items.map(item => item.track) };
   },
 
@@ -238,25 +242,23 @@ const spotifyService = {
     if (!user || !user.spotifyTokens) {
       return { requiresConnection: true };
     }
-    const tokens = readSpotifyTokens(user.spotifyTokens);
-    spotifyApi.setAccessToken(tokens.access_token);
-    spotifyApi.setRefreshToken(tokens.refresh_token);
+    const client = spotifyFor(readSpotifyTokens(user.spotifyTokens));
 
     const intent = await analyzeIntent(prompt);
 
-    const apiCallWrapper = (apiCall) => this.makeSpotifyApiCall(apiCall, userId, tokens);
+    const apiCallWrapper = (apiCall) => this.makeSpotifyApiCall(client, apiCall, userId);
 
     switch (intent.type) {
       case 'search_tracks':
-        return await apiCallWrapper(() => this.searchTracks(intent.query, intent.limit));
+        return await apiCallWrapper(() => this.searchTracks(client, intent.query, intent.limit));
       case 'search_artists':
-        return await apiCallWrapper(() => this.searchArtists(intent.query, intent.limit));
+        return await apiCallWrapper(() => this.searchArtists(client, intent.query, intent.limit));
       case 'search_playlists':
-        return await apiCallWrapper(() => this.searchPlaylists(intent.query, intent.limit));
+        return await apiCallWrapper(() => this.searchPlaylists(client, intent.query, intent.limit));
       case 'get_recommendations':
-        return await apiCallWrapper(() => this.getRecommendations(intent.query, intent.limit));
+        return await apiCallWrapper(() => this.getRecommendations(client, intent.query, intent.limit));
       case 'get_history':
-        return await apiCallWrapper(() => this.getRecentlyPlayed(intent.limit));
+        return await apiCallWrapper(() => this.getRecentlyPlayed(client, intent.limit));
       case 'general':
       default:
         const response = await generateResponse(prompt);
