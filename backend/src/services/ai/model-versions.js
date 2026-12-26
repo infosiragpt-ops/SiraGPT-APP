@@ -14,6 +14,7 @@
 
 const { AsyncLocalStorage } = require('async_hooks');
 const { acceptedPayload } = require('./openai-sampling-params');
+const { confirmRetry } = require('./request-retry-check');
 
 const DATED = '(?:-20\\d\\d-\\d\\d-\\d\\d|-\\d{4})?(?:-preview)?$';
 const named = (names) => new RegExp(`^(?:${names})${DATED}`);
@@ -64,11 +65,19 @@ function versionsOf(model, host) {
 
 const statusOf = (err) => Number(err?.status ?? err?.statusCode) || 0;
 
-/** The provider no longer has this model. */
+/** «It does not exist or you do not have access to it»: most say both at once, and only they know which. */
+const mayLackAccess = (err) => /\bhave access\b/i.test(String(err?.message || ''));
+
+/** The provider no longer has this model: it says so, or it is one of those that end and it does not find it. */
 function isGone(err) {
+  const message = String(err?.message || '');
+  if (mayLackAccess(err)) {
+    const [, model = ''] = /\bmodel[\s`'":]+([\w./:-]+)/i.exec(message) || [];
+    return Object.values(NEXT).flat().some(([rule, , vendor = '']) => model.startsWith(vendor) && rule.test(model.slice(vendor.length).toLowerCase()));
+  }
   const { isImageModelGone } = require('../image-error-classifier');
   return ['model_not_found', 'model_decommissioned'].includes(err?.code)
-    || /model not exist|is not a valid model id|no endpoints found for|not_found_error[^}]*\bmodel: /i.test(String(err?.message || ''))
+    || /model not exist|is not a valid model id|no endpoints found for|not_found_error[^}]*\bmodel: /i.test(message)
     || isImageModelGone(err);
 }
 
@@ -107,11 +116,15 @@ async function askVersion(model, host, work) {
 }
 
 /** The body for another model than the one it was written for. */
-function bodyFor(body, model) {
+function bodyFor(body, model, host) {
   if (model === body.model) return body;
   const next = acceptedPayload({ ...body, model });
-  // A short answer leaves no room for reasoning: the limit counts it too.
-  if (/^gpt-6/.test(model) && next.messages && next.reasoning_effort === undefined) next.reasoning_effort = 'none';
+  // The limit of a short answer counts what is reasoned too: who was asked did not reason, unless it was made for that.
+  const asked = ['reasoning', 'reasoning_effort', 'thinking'].some((field) => next[field] !== undefined);
+  if (!next.messages || asked || /^(?:o[134]|deepseek-reasoner)\b/.test(bare(body.model))) return next;
+  if (host === 'openrouter.ai') next.reasoning = { effort: 'none' };
+  else if (/^gpt-6/.test(model)) next.reasoning_effort = 'none';
+  else if (/^deepseek-v4/.test(model)) next.thinking = { type: 'disabled' };
   return next;
 }
 
@@ -124,13 +137,18 @@ function installModelVersions(OpenAI = require('openai').OpenAI) {
     const model = options?.body?.model;
     // A retry of the SDK is for the version that it was made with.
     if (typeof model !== 'string' || retryOf !== undefined) return makeRequest.call(this, options, retries, retryOf);
-    return askVersion(model, hostOf(this.baseURL), (version) => (
-      makeRequest.call(this, { ...options, body: bodyFor(options.body, version) }, retries, retryOf)));
+    const host = hostOf(this.baseURL);
+    let tries = 0;
+    return askVersion(model, host, async (version) => {
+      // Whoever sends what a person wrote may have to ask again before it is sent again.
+      if (tries++) await confirmRetry(options);
+      return makeRequest.call(this, { ...options, body: bodyFor(options.body, version, host) }, retries, retryOf);
+    });
   };
   OpenAI.prototype.makeRequest.versions = true;
 }
 
-module.exports = {
-  askVersion, asPicked, installModelVersions, isGone, isRetired, versionsOf,
-  _forget: () => { resting.clear(); gone.clear(); },
-};
+/** Another key may have what the one before did not. */
+const forget = () => { resting.clear(); gone.clear(); };
+
+module.exports = { askVersion, asPicked, forget, installModelVersions, isGone, isRetired, mayLackAccess, versionsOf };

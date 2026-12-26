@@ -3260,11 +3260,14 @@ OpenAI apaga GPT-4o, GPT-4o mini y GPT-4.1 el 14 de enero de 2027; Google apagó
 archivos y el `.env` los nombran para trabajos propios de SiraGPT: leer qué pide un mensaje, un título, una memoria.
 - `backend/src/services/ai/model-versions.js` dice quién responde por cada uno, en la misma API y con la misma clave.
   Todo cliente del SDK de OpenAI pasa por ahí (`installModelVersions`, al arrancar): responde la versión nueva y,
-  mientras viva, la nombrada queda detrás. El pedido se adapta (`acceptedPayload`, sin razonar si no se dijo). La clave,
-  el saldo o Detener no pasan a la otra. Una llamada con `fetch` usa `askVersion(modelo, host, trabajo)`.
+  mientras viva, la nombrada queda detrás. El pedido se adapta (`acceptedPayload`, y sin razonar cuando el retirado no
+  razonaba: el límite de una respuesta corta también cuenta lo que piensa). La clave, el saldo o Detener no pasan a la
+  otra, y antes de enviar otra vez lo que escribió la persona se vuelve a pedir el permiso que llevaba el pedido
+  (`request-retry-check`). Una llamada con `fetch` usa `askVersion(modelo, host, trabajo)`.
 - **El modelo que eligió la persona nunca se cambia** (`asPicked`: el `model` de cada pedido y el de su tarea en la
   nube). Si su proveedor lo retiró, el mensaje lo dice («ya no está disponible: su proveedor lo retiró») y un día no
-  sale en el selector.
+  sale en el selector. «No existe o no tienes acceso» solo cuenta como retirado si está en la tabla; si no, el proveedor
+  no lo permite a esta cuenta y sigue en el selector. Una clave nueva en Admin → Conexiones lo vuelve a preguntar todo.
 - Al retirarse otro: una línea en la tabla. No decidas por la fecha: solo cuenta lo que contesta el proveedor.
 - Pendiente: `whisper-1` y `gpt-4o-transcribe` terminan el 26 de febrero de 2027 (la escalera de voz sigue con las demás).
 - Tests: `backend/tests/model-versions.test.js` (con el cliente real de OpenAI).

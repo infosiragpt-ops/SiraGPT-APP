@@ -250,6 +250,8 @@ async function applyAdminConnections() {
         break;
       }
       if (chosen) {
+        // Another key may have the models that the one before did not.
+        if (envVars.some((name) => process.env[name] !== chosen)) require('./ai/model-versions').forget();
         for (const name of envVars) process.env[name] = chosen;
         applied.push(providerKey);
         try { require('../utils/provider-key-health').clear(providerKey); } catch (_) { /* optional */ }

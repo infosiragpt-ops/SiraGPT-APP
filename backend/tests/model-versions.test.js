@@ -9,6 +9,7 @@ const OpenAI = require('openai');
 const versions = require('../src/services/ai/model-versions');
 const { wrapOpenAIChatClient } = require('../src/services/ai/openai-sampling-params');
 const { failureCauseFor, buildFailureMessage } = require('../src/services/ai/billing-failover');
+const { guardedRetryOptions, isPermissionDenial } = require('../src/services/ai/request-retry-check');
 const { makeGeminiJudge, makeGeminiCorefJudge } = require('../src/services/agents/intent-triage-judge');
 const { defaultLlmTurn } = require('../src/services/codex/llm-turn');
 
@@ -40,7 +41,7 @@ after(() => {
   OpenAI.OpenAI.prototype.makeRequest = original;
   server.close();
 });
-beforeEach(() => { asked = []; says = null; versions._forget(); });
+beforeEach(() => { asked = []; says = null; versions.forget(); });
 
 /** A client of the real SDK whose provider is the server of this test. */
 const client = (host = HOST) => new OpenAI({
@@ -50,7 +51,7 @@ const client = (host = HOST) => new OpenAI({
 const say = async (body, one = client()) => (await one.chat.completions.create({ messages: [{ role: 'user', content: 'hola' }], ...body })).choices[0].message.content;
 const models = () => asked.map(({ model }) => model);
 const refuses = (model, status, answer) => { says = (body) => (body.model === model ? [status, answer] : null); };
-const GONE = { message: 'The model `x` does not exist or you do not have access to it.', code: 'model_not_found' };
+const missing = (model) => ({ message: `The model \`${model}\` does not exist or you do not have access to it.`, code: 'model_not_found' });
 
 test('each retired model has who answers for it, at its own provider', () => {
   const next = {
@@ -89,6 +90,23 @@ test('a call that names a retired model is answered, in the words that its next 
   assert.equal(await say({ model: 'gpt-6-luna' }), 'gpt-6-luna');
 });
 
+test('who answered at once does not think first in the room of a short answer, unless it was made to think', async () => {
+  const sent = async (model, host, more = {}) => {
+    asked = [];
+    await say({ model, max_tokens: 60, ...more }, client(host));
+    const [{ thinking, reasoning, reasoning_effort: effort }] = asked;
+    return JSON.parse(JSON.stringify({ thinking, reasoning, effort }));
+  };
+  assert.deepEqual(await sent('deepseek-chat', 'api.deepseek.com'), { thinking: { type: 'disabled' } });
+  assert.deepEqual(await sent('deepseek-reasoner', 'api.deepseek.com'), {});
+  assert.deepEqual(await sent('deepseek-chat', 'api.deepseek.com', { thinking: { type: 'enabled' } }), { thinking: { type: 'enabled' } });
+  assert.deepEqual(await sent('gpt-4o-mini', HOST), { effort: 'none' });
+  assert.deepEqual(await sent('o3-mini', HOST), {});
+  assert.deepEqual(await sent('gpt-5-mini', HOST, { reasoning_effort: 'low' }), { effort: 'low' });
+  for (const model of ['openai/gpt-4o-mini', 'deepseek/deepseek-chat', 'google/gemini-2.5-flash']) assert.deepEqual(await sent(model, 'openrouter.ai'), { reasoning: { effort: 'none' } }, model);
+  assert.deepEqual(await sent('deepseek/deepseek-reasoner', 'openrouter.ai'), {});
+});
+
 test('an answer that is written little by little, and the raw one, come the same', async () => {
   says = () => ['stream', ['ho', 'la']];
   let text = '';
@@ -102,7 +120,7 @@ test('an answer that is written little by little, and the raw one, come the same
 
 test('while the named model lives, it answers when the next one cannot, and nobody asks that one again for an hour', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-26T12:00:00Z') });
-  refuses('gpt-6-luna', 404, GONE);
+  refuses('gpt-6-luna', 404, missing('gpt-6-luna'));
   assert.equal(await say({ model: 'gpt-4o-mini', temperature: 0.2, max_tokens: 60 }), 'gpt-4o-mini');
   assert.deepEqual([asked[1].temperature, asked[1].max_tokens, asked[1].reasoning_effort], [0.2, 60, undefined], 'as it was written');
   assert.equal(await say({ model: 'gpt-4o-mini' }), 'gpt-4o-mini');
@@ -120,6 +138,17 @@ test('while the named model lives, it answers when the next one cannot, and nobo
   }
 });
 
+test('what a person wrote is not sent again to the version before without asking again', async () => {
+  const ask = (allowed) => client().chat.completions.create({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hola' }] }, guardedRetryOptions({}, allowed));
+  refuses('gpt-6-luna', 503, { message: 'overloaded' });
+  assert.equal((await ask(async () => true)).choices[0].message.content, 'gpt-4o-mini');
+  assert.deepEqual(models(), ['gpt-6-luna', 'gpt-4o-mini']);
+  asked = [];
+  // The person turned the memory off meanwhile.
+  await assert.rejects(ask(async () => false), (err) => isPermissionDenial(err) && err.code === 'LLM_FAILOVER_DENIED');
+  assert.deepEqual(models(), ['gpt-6-luna']);
+});
+
 test('the key, the credit and Stop end both', async () => {
   for (const [status, answer] of [[401, { message: 'Incorrect API key provided' }], [429, { message: 'You exceeded your current quota', code: 'insufficient_quota' }]]) {
     asked = [];
@@ -135,7 +164,7 @@ test('the key, the credit and Stop end both', async () => {
 });
 
 test('once the provider switches it off, only the next one is asked, and its own failure is the one that is told', async () => {
-  says = ({ model }) => (model === 'gpt-4o-mini' ? [404, GONE] : [503, { message: 'overloaded' }]);
+  says = ({ model }) => (model === 'gpt-4o-mini' ? [404, missing(model)] : [503, { message: 'overloaded' }]);
   await assert.rejects(say({ model: 'gpt-4o-mini' }), { status: 503 });
   assert.equal(versions.isRetired('gpt-4o-mini'), true);
   says = null;
@@ -157,6 +186,21 @@ test('a model that another provider no longer has is told the same way', () => {
   assert.equal(says(401, 'Incorrect API key provided'), 'auth');
 });
 
+test('a model that this account may just not have is not called retired', async () => {
+  const picked = (model) => versions.asPicked(model, () => say({ model })).catch((err) => err);
+  for (const model of ['gpt-6-sol', 'gpt-5.5']) {
+    refuses(model, 404, missing(model));
+    assert.equal(failureCauseFor(await picked(model)), 'forbidden', model);
+    assert.equal(versions.isRetired(model), false, 'the picker goes on offering it');
+  }
+  refuses('gpt-4.1', 404, missing('gpt-4.1'));
+  assert.equal(failureCauseFor(await picked('gpt-4.1')), 'gone');
+  assert.equal(versions.isRetired('gpt-4.1'), true);
+  versions.forget(); // with another key it is asked again
+  assert.equal(versions.isRetired('gpt-4.1'), false);
+  assert.equal(failureCauseFor(Object.assign(new Error('Model llama-3.3-70b does not exist or you do not have access to it.'), { status: 404 })), 'gone');
+});
+
 test('the model that the person picked is never changed for another: they are told that it is gone', async () => {
   const picked = wrapOpenAIChatClient(client(), { provider: 'OpenAI' });
   const turn = (work) => versions.asPicked('gpt-4o', work);
@@ -164,7 +208,7 @@ test('the model that the person picked is never changed for another: they are to
   assert.equal(await versions.asPicked('openai/gpt-4o', () => say({ model: 'gpt-4o' }, picked)), 'gpt-4o', 'its name without the vendor');
   // What SiraGPT itself asks in that turn has who answers for it.
   assert.equal(await turn(() => say({ model: 'gpt-4o-mini' }, picked)), 'gpt-6-luna');
-  refuses('gpt-4o', 404, GONE);
+  refuses('gpt-4o', 404, missing('gpt-4o'));
   const failure = await turn(() => say({ model: 'gpt-4o' }, picked)).catch((err) => err);
   assert.equal(failureCauseFor(failure), 'gone');
   assert.equal(buildFailureMessage({ modelLabel: 'GPT-4o', reason: 'gone' }), 'GPT-4o ya no está disponible: su proveedor lo retiró. No cambié de modelo; elige otro en el selector.');

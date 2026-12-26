@@ -562,8 +562,10 @@ function failureCauseFor(err) {
   const reason = failoverReasonFor(err);
   if (reason === 'billing' && isShortQuotaWindow(err)) return 'rate_limit';
   if (reason === 'unfunded_memo') return 'billing';
-  if (reason !== 'auth' && require('./model-versions').isGone(err)) return 'gone';
+  const { isGone, mayLackAccess } = require('./model-versions');
+  if (reason !== 'auth' && isGone(err)) return 'gone';
   if (reason) return reason;
+  if (mayLackAccess(err)) return 'forbidden';
   const status = statusOf(err);
   const text = errorText(err);
   if (status === 429 || /rate[_ ]?limit|too many requests|RESOURCE_EXHAUSTED|resource has been exhausted/i.test(text)) return 'rate_limit';

@@ -603,7 +603,7 @@ test('beforeFailover is local to the request and must approve each extra provide
   const sent = [];
   const client = rt.createFailoverClient(['first', 'second', 'third'].map(provider => ({ provider })), {
     createClient: candidate => ({ chat: { completions: { create: async (_, opts) => {
-      sent.push({ provider: candidate.provider, opts });
+      sent.push({ provider: candidate.provider, opts: Object.fromEntries(Object.entries(opts)) });
       return { ok: candidate.provider === 'third' };
     } } } }),
   });
