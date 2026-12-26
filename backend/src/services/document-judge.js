@@ -56,6 +56,10 @@ const GIVES_UP_RE = new RegExp(`\\b(?:no\\s+(?:l[oa]\\s+)?(?:quiero|necesito|hag
 const AGAIN_RE = /\b(?:otra vez|de nuevo|nuevamente|reintent\w*|intent\w*|vuelve a (?:hacer|intentar|generar|crear)\w*|continua|sigue|again|retry)\b/;
 // «otra igual pero de marketing»: one more, with the look of that one.
 const LIKE_THAT_ONE_RE = /\b(?:igual(?:es)?|mism[oa]s?|parecid[oa]s?|similar(?:es)?|same|like\s+(?:that|this|the))\b/;
+// «ponlo en una tabla», «hazme un cuadro con eso»: a way to show it, in the answer itself.
+const SHOWN_IN_THE_CHAT_RE = /\b(?:tablas?|cuadros?|tables?)\b/;
+// «hazme un informe con eso», «ponlo en una tabla de excel»: what was said gives the topic.
+const POINTS_BACK_RE = /\b(?:es[oea]|est[oe]|lo\s+(?:que|anterior|mismo|dicho)|that|this|(?:pon|haz|pas|conviert|met|arm|cre|gener|escrib|guard|export)\w*l[oa]s?)\b/;
 const THE_FIRST_RE = /\b(?:primera|original|inicial|first)\b/;
 const ALL_OF_THEM_RE = /\b(?:amb[oa]s|(?:l[oa]s|en)\s+dos|tod[oa]s|both|all)\b|\b(?:cambi|pon|haz|pint|pas|conviert|traduc|mejor|corrig|dej)[a-z]{0,6}l[oa]s\b/;
 
@@ -348,10 +352,12 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
     if (!bringsNothing || sent.names.length || said.want === 'words' || said.theirs) return null;
     // «pásalo a word», «haz un resumen en pdf», «crea la ppt»: what was said, as a file.
     if (!said.another && said.formats.length && said.want !== 'same' && (said.from || said.into.length || said.makes) && rows.some(saysSomething)) return ofWhatIsThere;
-    if (attachedIds.length || !said.another) return null;
+    const answered = rows.some(saysSomething);
+    if (attachedIds.length || !said.another || (answered && !said.formats.length && SHOWN_IN_THE_CHAT_RE.test(fold(request)))) return null;
     // «dame una ppt» after «me interesa la fotosíntesis» is about that; after «hola», about what?
     const spoken = rows.some((row) => !isAnswer(row) && !isTrivialPhrase(row.content));
-    const explained = rows.some((row) => (isAnswer(row) ? answerWords(row) : oneLine(row.content)).length > 160);
+    const explained = rows.some((row) => (isAnswer(row) ? answerWords(row) : oneLine(row.content)).length > 160)
+      || (answered && POINTS_BACK_RE.test(fold(request)));
     return (spoken || explained ? await readWithTheChat() : null)
       || (explained ? ofWhatIsThere : verdict('ask', { question: '¿Sobre qué tema lo hago?', options: [] }));
   }

@@ -55,6 +55,7 @@ const BOOLEAN_FIELDS = new Set([
   'regenerate',
   'resume',
   'retryable',
+  'searches',
   'success',
   'deferred',
 ]);
@@ -68,7 +69,7 @@ const ENUM_VALUES = Object.freeze({
     'unknown',
   ]),
   // What a message asks about the documents of its chat, and who read it.
-  documentTurn: new Set(['change', 'new', 'words', 'ask']),
+  documentTurn: new Set(['change', 'new', 'same', 'words', 'ask']),
   readBy: new Set(['words', 'model']),
   detectedLanguage: new Set([
     'ar', 'cs', 'da', 'de', 'en', 'es', 'fi', 'fr', 'he', 'hi', 'hu', 'id',
@@ -347,6 +348,7 @@ const ALLOWED_EVENTS = new Set([
   'usage.trailer_write_failed',
   'vision.images_stripped',
   'vision.runtime_selected',
+  'web_search.read_in_chat',
   'web_search.unavailable',
   'invalid_event',
   'telemetry_failed',

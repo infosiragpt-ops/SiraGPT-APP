@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import {
   isAcademicResearchPrompt,
+  namesItsTopic,
+  readArticlesTurn,
   shouldUseDedicatedAcademicSearch,
 } from "../lib/academic-search-intent"
 
@@ -39,6 +41,45 @@ describe("academic search intent", () => {
     assert.equal(isAcademicResearchPrompt("necesito referencias bibliográficas sobre liderazgo"), true)
     assert.equal(isAcademicResearchPrompt("busca papers sobre transformers"), true)
     assert.equal(isAcademicResearchPrompt("busca artículos en arxiv sobre el precio del bitcoin hoy"), true, "an explicit index wins over the live-data veto")
+  })
+
+  it("searches at once what says its topic, and nothing else", async () => {
+    const never = async () => { throw new Error("nobody has to be asked") }
+    for (const text of ["busca 10 artículos científicos sobre gestión administrativa", "dame papers sobre transformers",
+      "necesito 15 artículos indexados en Scopus sobre liderazgo en docentes, publicados entre 2020 y 2025", "Necesito una revisión sistemática sobre diabetes tipo 2",
+      "find 10 recent papers about nursing burnout", "necesito artículos científicos para mi tesis sobre clima laboral"]) {
+      assert.deepEqual([isAcademicResearchPrompt(text), await readArticlesTurn(text, { ask: never })], [true, {}], text)
+    }
+    // Of the chat, of others than those it gave, with something else to make, or with no topic.
+    for (const text of ["busca 10 artículos científicos sobre eso", "busca artículos sobre este tema", "necesito 5 artículos más sobre clima laboral", "busca artículos en scielo",
+      "dame los artículos en formato APA 7", "dame el DOI del segundo", "redacta el estado del arte con esos artículos", "busca artículos para mi tesis",
+      "busca 10 artículos sobre liderazgo y haz una tabla comparativa", "Busca artículos científicos, verifica DOI y crea Word y PDF"]) assert.equal(namesItsTopic(text), false, text)
+    // Their own work is not in an index.
+    for (const text of ["quiero hacer mi tesis", "necesito ayuda con mi tesis sobre gestión administrativa", "dame ideas de títulos para mi tesis", "quiero que corrijas mi artículo"]) {
+      assert.equal(isAcademicResearchPrompt(text), false, text)
+    }
+  })
+
+  it("the picked model says what is searched, or that the chat answers", async () => {
+    const read = (text: string, said: { search: string | null; others?: boolean } | null, command = false) => readArticlesTurn(text, { command, ask: async () => said })
+    assert.deepEqual(await read("busca 10 artículos sobre eso", { search: "10 artículos sobre fotosíntesis" }), { topic: "10 artículos sobre fotosíntesis" })
+    assert.deepEqual(await read("necesito 5 artículos más", { search: "5 artículos sobre fotosíntesis", others: true }), { topic: "5 artículos sobre fotosíntesis", others: true })
+    assert.equal(await read("dame los artículos en formato APA", { search: "" }), null)
+    // It did not say: only an order that needs nothing from the chat is searched.
+    for (const said of [null, { search: null }]) {
+      assert.deepEqual(await read("busca artículos científicos de gestión administrativa", said), {})
+      for (const text of ["busca 10 artículos sobre eso", "dame los artículos en formato APA", "necesito un artículo de opinión sobre el aborto"]) assert.equal(await read(text, said), null, text)
+    }
+    // /research is a search whatever its words say.
+    assert.deepEqual(await read("eso", { search: "fotosíntesis" }, true), { topic: "fotosíntesis" })
+    assert.deepEqual(await read("eso", { search: "" }, true), {})
+    assert.deepEqual(await readArticlesTurn("energía solar", { command: true, ask: async () => { throw new Error("not asked") } }), {})
+  })
+
+  it("reads a long message at once", () => {
+    const from = Date.now()
+    for (const text of ["busca " + "uno ".repeat(20_000), "hola ".repeat(20_000), "busca artículos " + "sobre ".repeat(20_000), "necesito " + "los mejores ".repeat(10_000)]) namesItsTopic(text)
+    assert.ok(Date.now() - from < 1000)
   })
 
   it("lets a custom GPT own academic research and artifact delivery", () => {
