@@ -110,6 +110,20 @@ test('in a new light, who stays takes it with every detail', async () => {
   assert.ok(red > r + 18 && blue < b - 12, `warmer: ${before.at(450, 300)} → ${after.at(450, 300)}`);
 });
 
+test('a new light reaches the last row of who fills the picture down to its edge', async () => {
+  const dusk = clouds(99, WIDTH, HEIGHT).linear([0.4, 0.8, 1.2], [0, 20, 60]).png().toBuffer()
+    .then((base) => sharp(base).composite([{ input: svg(CAT) }]).removeAlpha().png().toBuffer());
+  const portrait = async (picture) => sharp(await picture).extract({ left: 250, top: 60, width: 220, height: 270 }).resize(770, 945).png().toBuffer();
+  const [picture, scene] = [await portrait(photo), await portrait(dusk)];
+  const result = await editExactly({
+    picture, part: { stays: [{ x: 0, y: 28, width: 100, height: 72 }] }, shapeFor: anySize, mayRepeat: false,
+    paint: async () => answer(repainted(scene, { gain: [1, 0.92, 0.8], shift: [34, 0, -14] })),
+  });
+  assert.equal(result.exact, true);
+  const [before, after] = [await pixels(picture), await pixels(Buffer.from(result.images[0].b64, 'base64'))];
+  for (const y of [520, 640, 690]) assert.ok(after.at(300, y)[0] > before.at(300, y)[0] + 18, `at ${y}: ${before.at(300, y)} → ${after.at(300, y)}`);
+});
+
 test('a small part of a large picture is painted close up, at its real size', async () => {
   const [large, hat] = await Promise.all([photo, withHat].map(async (picture) => sharp(await picture).resize(2700, 2100).png().toBuffer()));
   const views = [];
@@ -135,6 +149,28 @@ test('what does not fit close up is painted whole, and what does not fit whole i
   assert.deepEqual([second.views.length, second.result.exact, second.views[1].note], [2, true, '']);
   const { result, views } = await edit({ part: { only: HAT }, paint: async () => answer(other) });
   assert.deepEqual([views.length, result.exact, result.images[0].b64], [1, undefined, other.toString('base64')]);
+});
+
+test('what is painted beyond a close up, in its margins, does not come back cut', async () => {
+  const [large, hat] = await Promise.all([photo, withHat].map(async (picture) => sharp(await picture).resize(2700, 2100).png().toBuffer()));
+  const only = [{ x: 41, y: 40, width: 18, height: 5 }];
+  const at = closeUp(only, { width: 2700, height: 2100 });
+  const margin = (at.width - at.height) / 2;
+  const bar = (from, to) => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${at.width}" height="${at.width}"><rect x="450" y="${from}" width="160" height="${to - from}" fill="#1f5fd0"/></svg>`);
+  const ask = async (from, to) => {
+    const views = [];
+    const result = await editExactly({
+      picture: large, part: { only }, shapeFor: () => ({ width: 1, height: 1 }),
+      paint: async (view) => {
+        views.push(view.canvas);
+        return views.length > 1 ? answer(sharp(await repainted(hat)).extend({ top: 300, bottom: 300, extendWith: 'mirror' }).png().toBuffer())
+          : answer(sharp(view.imageBuffer).composite([{ input: bar(from, to) }]).png().toBuffer());
+      },
+    });
+    return [views.length, result.exact];
+  };
+  assert.deepEqual(await ask(margin + 120, margin + 320), [1, true], 'all of it is inside');
+  assert.deepEqual(await ask(margin - 60, margin + 240), [2, true], 'it goes on above the part: the whole picture is painted');
 });
 
 test('after three close ups that did not fit, the whole picture is painted at once for a while', async () => {

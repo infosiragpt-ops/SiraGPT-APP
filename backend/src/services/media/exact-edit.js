@@ -71,7 +71,7 @@ const closeUpNote = (part, { width, height }) => `The first image is a part of a
 /**
  * Takes from `painted` only what changed.
  * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], trust?: boolean, cutAt?: object, signal?: AbortSignal }} edit
- *   `trust`: what is in the zone is taken as it came, with whatever else changed. `cutAt`: the sides where the picture goes on beyond `original`.
+ *   `trust`: what is in the zone is taken as it came, with whatever else changed. `cutAt`: where it is cut, from 0 to 1, on each side where the picture goes on.
  * @returns {Promise<{ data: Uint8Array, width: number, height: number, taken: number }|null>}  null when both do not fit
  */
 async function takeChange({ original, painted, signal, ...edit }) {
@@ -83,7 +83,7 @@ async function takeChange({ original, painted, signal, ...edit }) {
     signal, limitMs: LIMIT_MS, transferList: [copy.data.buffer, seen.data.buffer],
   }), { signal });
   const fits = Boolean(found?.data);
-  console.log(`[images] exact edit: ${fits ? 'fits' : 'does not fit'}, ${found ? `${(found.taken * 100).toFixed(1)} % is new, seam ${found.seam}` : 'nothing is the same'}${Object.values(edit.cutAt || {}).some(Boolean) ? ', close up' : ''}`);
+  console.log(`[images] exact edit: ${fits ? 'fits' : 'does not fit'}, ${found ? `${(found.taken * 100).toFixed(1)} % is new, seam ${found.seam}` : 'nothing is the same'}${Object.values(edit.cutAt || {}).some((at) => at !== null) ? ', close up' : ''}`);
   return fits ? { data: found.data, width, height, taken: found.taken } : null;
 }
 
@@ -127,7 +127,13 @@ async function editExactly({ picture, part, shapeFor, paint, trust = false, mayR
     const changed = await takeChange({
       original: { ...canvas, data: seen }, painted: Buffer.from(result.images[0].b64, 'base64'), trust, signal,
       ...(stays ? { stays: boxes(stays) } : { only: part.only?.length ? boxes(part.only) : null }),
-      cutAt: { left: view.left > 0, top: view.top > 0, right: view.left + view.width < size.width, bottom: view.top + view.height < size.height },
+      // What is beyond those sides, also in the margins, does not go back to the picture.
+      cutAt: {
+        left: view.left > 0 ? margins.left / canvas.width : null,
+        right: view.left + view.width < size.width ? (margins.left + view.width) / canvas.width : null,
+        top: view.top > 0 ? margins.top / canvas.height : null,
+        bottom: view.top + view.height < size.height ? (margins.top + view.height) / canvas.height : null,
+      },
     }).catch((error) => {
       signal?.throwIfAborted();
       console.warn('[images] exact edit failed:', error?.message || error);

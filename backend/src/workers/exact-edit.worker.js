@@ -452,7 +452,7 @@ function compose({ original, painted, size, mask, matrix, tone, light: { gain, s
       if (column < box.left) box.left = column;
       if (column > box.right) box.right = column;
       if (row < box.top) box.top = row;
-      box.bottom = row;
+      if (row > box.bottom) box.bottom = row;
     }
   }
   const { data } = original;
@@ -497,15 +497,15 @@ async function start() {
   if (!cv.Mat) await new Promise((resolve) => { cv.onRuntimeInitialized = () => resolve(); });
 }
 
-/** Whether what is taken goes on beyond a side where the picture does too. */
+/** Whether what is taken goes on beyond a side where the picture does too. `cutAt`: where each of those sides is, from 0 to 1. */
 function isCut(mask, { width, height }, cutAt) {
-  const sides = {
-    left: (i) => i * width, right: (i) => i * width + width - 1, top: (i) => i, bottom: (i) => (height - 1) * width + i,
-  };
-  return Object.entries(sides).some(([side, at]) => {
-    const long = side === 'left' || side === 'right' ? height : width;
+  return Object.entries(cutAt).some(([side, place]) => {
+    if (place === null) return false;
+    const upright = side === 'left' || side === 'right';
+    const [size, long] = upright ? [width, height] : [height, width];
+    const at = between(0, Math.round(place * size) - (side === 'right' || side === 'bottom' ? 1 : 0), size - 1);
     let on = 0;
-    if (cutAt[side]) for (let i = 0; i < long; i += 1) if (mask[at(i)]) on += 1;
+    for (let i = 0; i < long; i += 1) if (mask[upright ? i * width + at : at * width + i]) on += 1;
     return on > long * 0.02;
   });
 }
