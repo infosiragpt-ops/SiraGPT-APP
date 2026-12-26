@@ -281,7 +281,7 @@ function publicationTime(text) {
   const rest = `${before} ${text.slice(found.index + found[0].length)}`;
   const saidApart = RECENT_RE.test(rest) || ['since', 'until', 'only', 'lastYears', 'thisYear'].some((when) => rest.search(TIMES[when]) >= 0);
   const last = Math.max(...years) - new Date().getFullYear();
-  const ofTheTopic = !TIED_RE.test(before) && (saidApart || last < -LONG_AGO || last > 0);
+  const ofTheTopic = !TIED_RE.test(before.replace(/\s+/g, ' ').slice(-200)) && (saidApart || last < -LONG_AGO || last > 0);
   return ofTheTopic ? { said: rest, range: null, topicYears: found[0] } : { said: text, range: years };
 }
 const yearsIn = (text, re) => {

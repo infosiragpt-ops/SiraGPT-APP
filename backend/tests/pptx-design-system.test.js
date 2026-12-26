@@ -146,4 +146,8 @@ test('the colour is the one that is asked for, and not the one it leaves behind'
   // Both of these are asked for: whoever makes it reads how.
   for (const prompt of ['fondo blanco y letras rosadas', 'rosado con dorado', 'degradado de rosado a azul', 'fondo #1E3A8A y letras #FFFFFF']) assert.equal(coloursAsked(prompt).length, 2, prompt);
   assert.deepEqual(coloursAsked('sácala en rosado pastel'), ['rosado']);
+  // Words that repeat are read at once, whatever the length.
+  const start = performance.now();
+  for (const text of [`no ${'el color '.repeat(5000)}x rosado`, `no ${'me gusta el color '.repeat(5000)}x rosado`, `cambia el rosado a ${'el color '.repeat(5000)}x azul`]) coloursAsked(text);
+  assert.ok(performance.now() - start < 1000);
 });
