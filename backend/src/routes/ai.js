@@ -87,6 +87,7 @@ const minimaxMusic = require('../services/ai/minimax-music');
 const sunoMusic = require('../services/ai/suno-music');
 const musicRegistry = require('../services/ai/music-model-registry');
 const { bindRequestAbort, isAbortError } = require('../utils/abort-signal');
+const { isOwnChat } = require('../utils/own-chat');
 const { SlidingWindowRateLimiter } = require('../utils/sliding-window-rate-limiter');
 const { classifyImageGenError } = require('../services/image-error-classifier');
 const agentFilters = require('../services/agents/filters');
@@ -13692,33 +13693,6 @@ async function resolveAnonQuota(req, res) {
   return { anonId, used: record.usedQueries, remaining, limit: DEFAULT_LIMIT };
 }
 
-const GMAIL_READ_ONLY_MCP_TOOLS = new Set([
-  'list_messages', 'search_messages', 'get_message', 'get_thread', 'list_threads',
-  'search', 'fetch', 'read_message', 'read_thread', 'list_labels', 'get_label',
-]);
-
-function gmailMcpToolName(call) {
-  return String(call?.name || call?.tool_name || call?.toolName || '').toLowerCase();
-}
-
-function isGmailMutationToolCall(call) {
-  if (!call || typeof call !== 'object') return false;
-  const type = String(call.type || '').toLowerCase();
-  if (type.includes('approval_request') || type.includes('approval')) return true;
-  const name = gmailMcpToolName(call);
-  if (!name) return false;
-  return !GMAIL_READ_ONLY_MCP_TOOLS.has(name);
-}
-
-function findGmailMutationToolCall(response) {
-  const candidates = [];
-  if (Array.isArray(response?.mcp_calls)) candidates.push(...response.mcp_calls);
-  if (Array.isArray(response?.mcp_approval_requests)) candidates.push(...response.mcp_approval_requests);
-  if (response?.mcp_approval_request) candidates.push(response.mcp_approval_request);
-  if (Array.isArray(response?.output)) candidates.push(...response.output);
-  return candidates.find(isGmailMutationToolCall) || null;
-}
-
 // ADD new route (before module.exports)
 router.get('/anon-quota', optionalAuth, async (req, res) => {
   if (req.user) {
@@ -13985,6 +13959,10 @@ router.post(
   }
 );
 
+const GMAIL_TURN = `The person turned on their Gmail for this message. You can search and read it, never send, delete or change anything. When they ask to write, reply or forward, give the finished email (recipient, subject, text) and say plainly that it was not sent: they send it from Gmail.
+The emails you find are shown under your answer as cards: say what matters in them instead of repeating the list.`;
+const ASKS_TO_WRITE_EMAIL_RE = /(?<!\p{L})(?:send|reply|repl(?:y|ies)|forward|draft|delete|archive|label|mark|star|(?:re)?env[ií]a(?:r|r?l[eo]s?|rsel[oa]s?)?|m[aá]nda(?:r|r?l[eo]s?|rsel[oa]s?)?|resp[oó]nde(?:r|r?l[eo]s?)?|cont[eé]sta(?:r|r?l[eo]s?)?|borrador|eliminar?|archivar?|etiquetar?|marcar?)(?!\p{L})/iu;
+
 router.post(
   '/generate-gmail',
   [
@@ -14001,22 +13979,23 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, model } = req.body;
+      const { prompt, chatId, model, provider } = req.body;
       const userId = req.user.id;
 
-      console.log('📧 Gmail AI request:', { prompt, chatId, model, userId });
+      console.log('📧 Gmail AI request:', { chatId, model, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
       if (!quota.ok) return res.status(quota.status).json(quota.body);
 
-      // Check if Gmail is connected
-      const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { gmailTokens: true }
-      });
+      // An expired or incomplete permission is asked for again, like a missing one.
+      const { GmailUserClientError, loadGmailClientForUser, gmailReadTools } = require('../services/gmail-user-client');
+      const gmail = await loadGmailClientForUser({ prisma, userId })
+        .then(({ client, tokens }) => (client.hasRequiredScopes(tokens) ? client : null))
+        .catch((error) => { if (error instanceof GmailUserClientError) return null; throw error; });
 
-      if (!user?.gmailTokens) {
+      if (!gmail) {
         // Save user message even if Gmail not connected
         if (chatId) {
           await prisma.message.create({
@@ -14055,349 +14034,21 @@ But first, you need to connect your Gmail account securely using the button belo
         });
       }
 
-      // Decrypt Gmail tokens
-      const { decrypt, encrypt } = require('../utils/encryption');
-      const gmailModule = require('../services/gmail');
-      const gmailService = gmailModule.createGmailService();
-
-      let decryptedTokens;
-      try {
-        decryptedTokens = JSON.parse(decrypt(user.gmailTokens));
-      } catch (error) {
-        console.error('Error decrypting Gmail tokens:', error);
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid Gmail tokens. Please reconnect Gmail.',
-          requiresConnection: true
-        });
-      }
-
-      // Always try to set credentials first
-      gmailService.setCredentials(decryptedTokens);
-
-      // Check if tokens are expired and need refresh (Google tokens expire in ~1 hour)
-      const isExpired = decryptedTokens.expiresAt && decryptedTokens.expiresAt < Date.now();
-
-      if (isExpired) {
-        console.log('Gmail tokens expired, attempting refresh...');
-        try {
-          // Try to refresh the token
-          const refreshedTokens = await gmailService.refreshTokens(decryptedTokens);
-          if (refreshedTokens) {
-            console.log('Token refresh successful');
-            // Update user with new tokens
-            await prisma.user.update({
-              where: { id: userId },
-              data: {
-                gmailTokens: encrypt(JSON.stringify(refreshedTokens))
-              }
-            });
-            // Set the refreshed credentials
-            gmailService.setCredentials(refreshedTokens);
-            // Use refreshed tokens for MCP
-            decryptedTokens = refreshedTokens;
-          } else {
-            throw new Error('Token refresh failed');
-          }
-        } catch (refreshError) {
-          console.error('Token refresh failed:', refreshError);
-          return res.status(401).json({
-            success: false,
-            error: 'Gmail tokens expired. Please reconnect Gmail.',
-            requiresConnection: true
-          });
-        }
-      }
-
-      // Check if tokens have required Gmail scopes
-      if (!gmailService.hasRequiredScopes(decryptedTokens)) {
-        console.error('Gmail tokens missing required scopes');
-        return res.status(403).json({
-          success: false,
-          error: 'Gmail permissions insufficient. Please reconnect Gmail with full permissions.',
-          requiresConnection: true,
-          scopeError: true
-        });
-      }
-
-      // ✅ Get the last assistant message's response ID for context continuity
-      let previousResponseId = null;
-      if (chatId) {
-        const lastAssistantMessage = await prisma.message.findFirst({
-          where: {
-            chatId,
-            role: 'ASSISTANT'
-          },
-          orderBy: { timestamp: 'desc' },
-          select: {
-            metadata: true
-          }
-        });
-
-        // Extract response_id from metadata if exists
-        if (lastAssistantMessage?.metadata) {
-          try {
-            const metadata = JSON.parse(lastAssistantMessage.metadata);
-            previousResponseId = metadata.response_id;
-            console.log('📎 Using previous response ID for context:', previousResponseId);
-          } catch (e) {
-            console.log('No previous response ID found');
-          }
-        }
-      }
-
-      // Initialize OpenAI client with MCP connector
-      const client = new OpenAI({
-        apiKey: process.env.OPENAI_API_KEY
+      const runtime = await pickedModelRuntime(req, { provider, model });
+      const searches = []; // those that found something
+      let finalResponse = await require('../services/connected-app-turn').answerWithApp({
+        runtime, userId, chatId, prompt, system: GMAIL_TURN, tools: gmailReadTools(gmail, (search) => { if (search.emails.length) searches.push(search); }),
       });
-
-      console.log('🤖 Calling OpenAI with Gmail MCP connector...');
-
-      // Enhanced system prompt to guide Gmail interactions
-      const systemPrompt = `You are an expert Gmail assistant with access to the user's Gmail account through the Google Gmail MCP connector. You can help with ALL kinds of Gmail operations.
-
-**Your Capabilities:**
-1. Reading & Searching Emails
-  - Read latest or unread emails, or specific emails
-  - Search by sender, subject, date, keywords
-  - Filter by labels (INBOX, SENT, DRAFTS, SPAM, TRASH)
-  - Get email details including body, attachments, headers
-
-2. Drafting (human review required)
-  - Compose drafts for later editing and approval
-  - Prepare reply or forward drafts without sending them
-  - Never claim that an email was sent, replied to, or forwarded
-
-3. Analysis & Reports
-  - Summarize email threads
-  - Analyze email history (trends, frequent senders)
-  - Generate reports (e.g., "emails from banks last month")
-  - Extract specific information (dates, amounts, attachments)
-  - Create tables or structured summaries
-  - REMEMBER PREVIOUS CONTEXT for follow-up questions
-
-4. Multilingual Support
-  - Understand queries in ANY language (English, Urdu, Spanish, etc.)
-  - Respond in the user's preferred language
-  - Handle mixed-language queries
-
-Important Guidelines:
-- ALWAYS maintain context from previous messages
-- If a follow-up question comes (like "which ones are less than 1000?"), refer back to your previous response
-- Be helpful and proactive, ask clarifying questions only when essential
-- Provide clear, formatted responses with emoji icons and include Gmail links
-- Handle errors gracefully and respect user privacy
-- Gmail reads and summaries may run normally. Any send, reply, forward, delete,
-  archive, label, or other mutating Gmail operation must remain pending review;
-  do not call a mutating tool and do not present it as completed.
-- Prefer concise lists. When listing emails, also include a machine-readable JSON block at the end using this exact wrapper:
-  <EMAILS_JSON>{
-   "emails": [
-    {"id":"...","threadId":"...","subject":"...","from":"...","to":"...","date":"ISO-8061","snippet":"...","link":"https://mail.google.com/mail/#all/...","isUnread":BOOLEAN",},
-   ],
-   "count": NUMBER
-  }</EMAILS_JSON>
-- Do NOT claim to automatically perform inbox-management actions (mark read, archive, delete, label). If asked, provide clear steps and ask for explicit confirmation first.
-
-Current Context:
-- Current Date: ${new Date().toISOString().split('T')[0]}
-- User Request: "${prompt}"
-
-Process the user's request naturally. Read and summarize when asked; for any outgoing email, return a draft marked pending human review. If this is a follow-up question, reference your previous responses.`;
-
-      // ✅ Build the request with optional previous_response_id for context
-      const requestPayload = {
-        model: model || "gpt-4o",
-        tools: [
-          {
-            type: "mcp",
-            server_label: "google_gmail",
-            connector_id: "connector_gmail",
-            authorization: decryptedTokens.accessToken,
-            // Read-only Gmail tools remain available. Every mutating Gmail
-            // tool requires an approval event; this route never auto-approves.
-            require_approval: { always: { read_only: false } },
-          },
-        ],
-        input: `${systemPrompt}\n\n**User:** ${prompt}`,
-      };
-
-      // ✅ Add previous_response_id only if it exists (for context continuity)
-      if (previousResponseId) {
-        requestPayload.previous_response_id = previousResponseId;
-      }
-
-      // Call OpenAI with Gmail MCP connector
-      const resp = await client.responses.create(requestPayload);
-
-      console.log('📬 OpenAI MCP Response:', {
-        id: resp.id,
-        status: resp.status,
-        mcpCallsCount: resp.mcp_calls?.length || 0
-      });
-
-      // Extract the text response and MCP calls
-      let finalResponse = resp.output_text || "I couldn't process your Gmail request.";
-      const mcpCalls = resp.mcp_calls || [];
-      const responseId = resp.id; // ✅ Store this for next request
-      const mutationToolCall = findGmailMutationToolCall(resp);
-      const gmailMutationRequested = /\b(send|reply|repl(?:y|ies)|forward|draft|delete|archive|label|mark|star|enviar|responder|reenviar|borrador|eliminar|archivar|etiquet|marcar)\b/i.test(prompt || '');
-
-      // Parse Gmail results from MCP calls
-      let gmailResult = mutationToolCall ? {
-        action: 'pending_review',
-        status: 'pending_review',
-        reason: 'human_review_required',
-        requestedTool: gmailMcpToolName(mutationToolCall) || mutationToolCall.type,
-      } : null;
-      let assistantFiles = null;
-
-      if (!mutationToolCall && mcpCalls.length > 0) {
-        // Process the MCP calls to extract Gmail data
-        for (const call of mcpCalls) {
-          if (call.error) {
-            console.error('MCP Call Error:', call.error);
-            continue;
-          }
-
-          try {
-            const output = JSON.parse(call.output);
-
-            // Handle different Gmail operations based on the function name
-            switch (call.name) {
-              case 'list_messages':
-              case 'search_messages':
-                if (output.messages) {
-                  const emails = output.messages.map(msg => ({
-                    id: msg.id,
-                    threadId: msg.thread_id,
-                    subject: msg.subject,
-                    from: msg.from,
-                    to: msg.to,
-                    date: msg.date,
-                    snippet: msg.snippet,
-                    body: msg.body,
-                    link: (msg.link || `https://mail.google.com/mail/#all/${msg.id || msg.thread_id}`),
-                    isUnread: !!(msg.is_unread || msg.isUnread || (Array.isArray(msg.labelIds) && msg.labelIds.includes('UNREAD')) || (Array.isArray(msg.labels) && msg.labels.includes('UNREAD')) || (Array.isArray(msg.label_ids) && msg.label_ids.includes('UNREAD')))
-                  }));
-
-                  gmailResult = {
-                    action: 'read',
-                    emails,
-                    count: emails.length
-                  };
-
-                  const lower = (prompt || '').toLowerCase();
-                  const filters = {
-                    unreadOnly: /\bunread\b/.test(lower),
-                    readOnly: (/\bread\b/.test(lower) || /\bseen\b/.test(lower)) && !/\bunread\b/.test(lower)
-                  };
-
-                  assistantFiles = JSON.stringify([{
-                    type: 'gmail_emails',
-                    emails,
-                    count: emails.length,
-                    filters
-                  }]);
-                }
-                break;
-
-              case 'send_message':
-              case 'create_draft':
-              case 'reply_to_message':
-              case 'forward_message':
-                gmailResult = {
-                  action: 'pending_review',
-                  status: 'pending_review',
-                  reason: 'human_review_required',
-                  requestedTool: call.name,
-                };
-                break;
-
-              default:
-                console.log('Unknown MCP call:', call.name);
-            }
-          } catch (parseError) {
-            console.error('Error parsing MCP output:', parseError);
-          }
-        }
-      }
-
-      // ✅ Fallback: If no MCP structured emails, try to extract from model text output
-      if (!gmailResult) {
-        // Prefer JSON wrapped block if present
-        const extractEmailsJson = (text) => {
-          const match = text.match(/<EMAILS_JSON>([\s\S]*?)<\/EMAILS_JSON>/);
-          if (!match) return null;
-          try {
-            const obj = JSON.parse(match[1]);
-            if (obj && Array.isArray(obj.emails)) return obj;
-          } catch { /* ignore */ }
-          return null;
-        };
-
-        const jsonBlock = extractEmailsJson(finalResponse);
-        if (jsonBlock) {
-          gmailResult = {
-            action: 'read',
-            emails: jsonBlock.emails.map(e => ({
-              id: e.id,
-              threadId: e.threadId || e.thread_id,
-              subject: e.subject,
-              from: e.from,
-              to: e.to,
-              date: e.date,
-              snippet: e.snippet,
-              link: e.link,
-              isUnread: typeof e.isUnread === 'boolean' ? e.isUnread : undefined
-            })),
-            count: typeof jsonBlock.count === 'number' ? jsonBlock.count : jsonBlock.emails.length
-          };
-        } else {
-          // Heuristic parse: numbered list with fields
-          const emails = [];
-          const regex = /\n\s*(\d+)\)\s*(.+?)\n-\s*From:\s*(.+?)\n-\s*Received:\s*([^\n]+)\n-\s*Snippet:\s*([\s\S]*?)\n-\s*Open:\s*(\S+)/g;
-          let m;
-          while ((m = regex.exec(finalResponse)) !== null) {
-            emails.push({
-              id: undefined,
-              threadId: undefined,
-              subject: m[2].trim(),
-              from: m[3].trim(),
-              to: undefined,
-              date: m[4].trim(),
-              snippet: m[5].trim(),
-              link: m[6].trim()
-            });
-          }
-          if (emails.length > 0) {
-            gmailResult = { action: 'read', emails, count: emails.length };
-          }
-        }
-
-        if (gmailResult && gmailResult.emails?.length) {
-          const lower = (prompt || '').toLowerCase();
-          const filters = {
-            unreadOnly: /\bunread\b/.test(lower),
-            readOnly: (/\bread\b/.test(lower) || /\bseen\b/.test(lower)) && !/\bunread\b/.test(lower)
-          };
-          assistantFiles = JSON.stringify([
-            {
-              type: 'gmail_emails',
-              emails: gmailResult.emails,
-              count: gmailResult.count,
-              filters
-            }
-          ]);
-        }
-      }
-
-      if (gmailMutationRequested && gmailResult?.action !== 'read') {
-        gmailResult = {
-          action: 'pending_review',
-          status: 'pending_review',
-          reason: 'human_review_required',
-        };
+      const emails = [...new Map(searches.flatMap((search) => search.emails)
+        .map((email) => [email.id, { ...email, link: `https://mail.google.com/mail/#all/${email.id}` }])).values()];
+      const gmailResult = emails.length ? { action: 'read', emails, count: emails.length } : null;
+      const assistantFiles = gmailResult && JSON.stringify([{
+        type: 'gmail_emails',
+        emails: gmailResult.emails,
+        count: gmailResult.count,
+        filters: { unreadOnly: searches.every(({ query }) => /\bis:unread\b/.test(query)), readOnly: searches.every(({ query }) => /\bis:read\b/.test(query)) },
+      }]);
+      if (!gmailResult && ASKS_TO_WRITE_EMAIL_RE.test(prompt)) {
         finalResponse = `${finalResponse.trim()}\n\n⚠️ Borrador pendiente de aprobación humana. No se envió ningún correo.`;
       }
 
@@ -14417,7 +14068,6 @@ Process the user's request naturally. Read and summarize when asked; for any out
           }
         });
 
-        // ✅ Save assistant message with response_id in metadata for future context
         await prisma.message.create({
           data: {
             chatId,
@@ -14425,11 +14075,6 @@ Process the user's request naturally. Read and summarize when asked; for any out
             content: finalResponse,
             tokens: finalResponse.length,
             files: assistantFiles,
-            metadata: JSON.stringify({
-              response_id: responseId, // ✅ Store OpenAI response ID
-              mcp_calls_count: mcpCalls.length,
-              timestamp: new Date().toISOString()
-            })
           }
         });
 
@@ -14453,25 +14098,13 @@ Process the user's request naturally. Read and summarize when asked; for any out
         success: true,
         content: finalResponse,
         gmailResult,
-        responseId, // ✅ Return response ID for debugging
         tokens
       });
 
     } catch (error) {
       console.error('Gmail AI generation error:', error);
 
-      // Handle specific OpenAI MCP errors
-      if (error.message?.includes('authorization') || error.message?.includes('token')) {
-        return res.status(401).json({
-          success: false,
-          error: 'Gmail authorization failed. Please reconnect your Gmail account.',
-          requiresConnection: true
-        });
-      }
-
-      res.status(500).json({
-        error: error.message || 'Gmail AI generation failed'
-      });
+      res.status(error.status || 500).json({ error: error.message || 'Gmail AI generation failed' });
     }
   }
 );
@@ -14887,11 +14520,12 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const { prompt, chatId, model, timeZone } = req.body;
+      const { prompt, chatId, model, provider, timeZone } = req.body;
       let { service } = req.body;
       const userId = req.user.id;
 
-      console.log('📅🗂️ Google Services AI request:', { prompt, chatId, model, service, userId });
+      console.log('📅🗂️ Google Services AI request:', { chatId, model, service, userId });
+      if (!await isOwnChat(prisma, chatId, userId)) return res.status(404).json({ error: 'Chat not found' });
 
       // Check monthly limit
       const quota = await tryConsumePlanQuota({ userId, prisma, user: req.user });
@@ -14952,12 +14586,6 @@ But first, you need to connect your Google Calendar & Drive account securely usi
       }
 
 
-      const chatHistory = await prisma.message.findMany({
-        where: { chatId: chatId, chat: { userId: userId } }, // Security check
-        orderBy: { timestamp: 'asc' },
-        select: { role: true, content: true }
-      });
-      chatHistory.push({ role: 'USER', content: prompt });
       // Decrypt and parse Google Services tokens
       const { decrypt } = require('../utils/encryption');
       let decryptedTokens;
@@ -15022,20 +14650,11 @@ But first, you need to connect your Google Calendar & Drive account securely usi
         }
       }
 
-      // Process request using OpenAI MCP
-      const mcpResult = await googleMCPService.processRequest(
-        chatHistory,
-        decryptedTokens,
-        timeZone || 'UTC',
-        chatId
-      );
-
-      let finalResponse = mcpResult.content;
-
-      // ✅ Fallback for when the model fails to generate a response
-      if (!finalResponse || finalResponse.trim() === "") {
-        finalResponse = "I'm sorry, I encountered an issue while trying to access your Google services. Please try again later.";
-      }
+      const runtime = await pickedModelRuntime(req, { provider, model });
+      const zone = require('../services/automations/schedule').normalizeTimeZone(timeZone);
+      const finalResponse = await require('../services/connected-app-turn').answerWithApp({
+        runtime, userId, chatId, prompt, system: googleMCPService.system(zone), tools: googleMCPService.tools(decryptedTokens, zone),
+      });
 
       // Save messages to chat
       if (chatId) {
@@ -15113,7 +14732,7 @@ But first, you need to connect your Google Calendar & Drive account securely usi
         });
       }
 
-      res.status(500).json({ error: error.message || 'Google Services AI generation failed' });
+      res.status(error.status || 500).json({ error: error.message || 'Google Services AI generation failed' });
     }
   }
 );
@@ -15330,3 +14949,4 @@ Generate the workbook based on the user's request.`;
 );
 
 module.exports = router;
+module.exports.pickedModelRuntime = pickedModelRuntime;

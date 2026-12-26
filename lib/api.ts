@@ -4013,9 +4013,12 @@ class ApiClient {
     });
   }
 
-  async generateGmailResponse(data: { prompt: string; chatId?: string; model: string; type: string }) {
+  // A turn with an app reads, thinks and acts: it takes its time, and sent twice it would create the same event twice.
+  private readonly appTurn = { method: 'POST', timeoutMs: 100_000, maxRetries: 0 } as const;
+
+  async generateGmailResponse(data: { prompt: string; chatId?: string; model: string; provider?: string; type: string }) {
     const response = await this.request('/ai/generate-gmail', {
-      method: 'POST',
+      ...this.appTurn,
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model }),
     });
@@ -5655,7 +5658,7 @@ class ApiClient {
     });
   }
 
-  async generateGoogleServicesResponse(data: { prompt: string; chatId?: string; model: string }) {
+  async generateGoogleServicesResponse(data: { prompt: string; chatId?: string; model: string; provider?: string }) {
     const userTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
     const payload = {
@@ -5664,7 +5667,7 @@ class ApiClient {
     };
 
     return this.request('/ai/generate-google-services', {
-      method: 'POST',
+      ...this.appTurn,
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify({ ...payload, model: clampDeepSeekModel(payload.model) || payload.model }),
     });
@@ -5675,9 +5678,9 @@ class ApiClient {
     return this.request('/spotify/connect');
   }
 
-  async processSpotifyCommand(data: { prompt: string; chatId?: string }) {
+  async processSpotifyCommand(data: { prompt: string; chatId?: string; model: string; provider?: string }) {
     return this.request('/spotify/command', {
-      method: 'POST',
+      ...this.appTurn,
       body: JSON.stringify(data),
     });
   }

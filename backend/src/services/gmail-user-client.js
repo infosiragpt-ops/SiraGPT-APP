@@ -67,7 +67,39 @@ async function loadGmailClientForUser({
   return { client, tokens };
 }
 
+/**
+ * What a model can do with the Gmail of the person: search and read. Nothing
+ * here writes, sends or deletes.
+ * @param {(search: { query: string, emails: object[] }) => void} [onEmails]  what the last search found, for the cards of the answer
+ */
+function gmailReadTools(client, onEmails = () => {}) {
+  return [
+    {
+      name: 'search_emails',
+      description: 'Searches the Gmail of the person, newest first. `query` takes the operators of Gmail: from:, to:, subject:, after:2026/12/01, before:, is:unread, has:attachment, in:sent, label:. Empty for the latest.',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 25 } } },
+      execute: async ({ query = '', limit = 10 }) => {
+        const emails = await client.getEmails({ query, maxResults: limit });
+        onEmails({ query, emails });
+        return emails.map(({ id, threadId, subject, from, to, date, body, snippet, isUnread }) => (
+          { id, threadId, subject, from, to, date, isUnread, text: (body || snippet || '').slice(0, 300) }));
+      },
+    },
+    {
+      name: 'read_thread',
+      description: 'The whole conversation of an email, by the threadId that search_emails gave.',
+      parameters: { type: 'object', properties: { threadId: { type: 'string' } }, required: ['threadId'] },
+      execute: async ({ threadId }) => {
+        const { messages } = await client.getThread({ threadId });
+        const room = Math.floor(6000 / Math.max(1, messages.length));
+        return messages.map(({ subject, from, to, date, body, snippet }) => ({ subject, from, to, date, text: (body || snippet || '').slice(0, room) }));
+      },
+    },
+  ];
+}
+
 module.exports = {
   GmailUserClientError,
   loadGmailClientForUser,
+  gmailReadTools,
 };

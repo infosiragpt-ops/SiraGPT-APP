@@ -4390,3 +4390,18 @@ Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerl
   largo, el servidor atiende a los demás cada 40 ms (`document-professional-analyzer.js`).
 - **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
 - Test: `backend/tests/long-texts-are-read-at-once.test.js`.
+
+## Apps del chat: Gmail, Calendar, Drive y Spotify (added 2026-12-26)
+
+Un mensaje con una app encendida («+ → Apps») tenía un camino aparte en cada una: Gmail solo recordaba sus propias
+respuestas y solo funcionaba con un modelo de OpenAI, Spotify leía el último mensaje con `gpt-3.5-turbo` y Calendar con
+Drive usaban `gpt-4o`. Ahora las cuatro son un solo turno (`backend/src/services/connected-app-turn.js`): el modelo que la
+persona eligió (`pickedModelRuntime`), la conversación completa (`chat-thread.js`) y las herramientas de esa app, en el
+mismo bucle del chat (`react-agent.js`).
+- **Herramientas**: `gmailReadTools` (buscar y leer; en Gmail nada se envía ni se borra desde el chat), `google-mcp.tools`
+  y `spotify-mcp.tools`. Un evento se cambia o se borra solo por el id de la lista, nunca «el primero».
+- Las tarjetas (correos y canciones, de todas las búsquedas del mensaje) las cuenta `deliveriesOf` con su orden: «resume el
+  segundo» o «más de la segunda» saben cuál es.
+- La página envía estos pedidos una sola vez (`appTurn` en `lib/api.ts`): repetidos crearían el evento dos veces.
+- Un modelo que no se puede usar: 503 con el motivo en palabras. Permiso ausente, vencido o incompleto: la tarjeta para conectar.
+- Tests: `backend/tests/connected-apps-turn.test.js`, `tests/lib/connected-app-turn.test.ts`.
