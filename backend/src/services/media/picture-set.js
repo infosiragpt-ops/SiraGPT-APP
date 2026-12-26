@@ -72,6 +72,12 @@ async function inLanes(jobs, work, lanes = LANES) {
   return done;
 }
 
+/** How many times the work of one picture: the first one that the others follow, and then a lane each. */
+function turnsOf(jobs) {
+  const first = jobs.filter(({ leads }) => leads).length;
+  return Math.ceil(first / LANES) + Math.ceil((jobs.length - first) / LANES);
+}
+
 /** «Libra y Piscis», «Libra, Escorpio y Piscis» */
 const listed = (names) => [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(' y ');
 
@@ -108,4 +114,4 @@ function inTurns({ until, signal, now = Date.now, sleep = (ms) => pause(ms, unde
   };
 }
 
-module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, several, readSet, inLanes, inTurns, whatIsMissing };
+module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, several, readSet, inLanes, inTurns, turnsOf, whatIsMissing };

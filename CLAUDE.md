@@ -4436,3 +4436,21 @@ mismo bucle del chat (`react-agent.js`).
 - La página envía estos pedidos una sola vez (`appTurn` en `lib/api.ts`): repetidos crearían el evento dos veces.
 - Un modelo que no se puede usar: 503 con el motivo en palabras. Permiso ausente, vencido o incompleto: la tarjeta para conectar.
 - Tests: `backend/tests/connected-apps-turn.test.js`, `tests/lib/connected-app-turn.test.ts`.
+
+## Cuánto falta: porcentaje y tiempo de cada trabajo (added 2026-12-26)
+
+Pedido de Luis («como Uber: que el cliente sepa cuánto tiempo va a esperar… y así en todos los procesos»). Las tarjetas
+decían «Creando» o «Render en progreso» con una barra que no medía nada. Ahora dicen «42 % · faltan 18 s».
+- **De dónde sale** (`backend/src/services/wait-times.js`): los tiempos reales de los últimos 20 trabajos iguales que
+  terminaron bien, de lo general a lo exacto (`image` → `image/edit` → `image/edit/gpt-image-2`). Se dice el tiempo en que
+  terminan tres de cada cuatro. Viven en `<UPLOAD_DIR>/.wait-times.json`; antes de medir hay un valor usual por tipo.
+- **En la nube**: `startDirectTask` (`spec.wait: { names, units }`, o `false` para lo que sale al instante) guarda
+  `state.wait = { startedAt, expectedMs }` con la tarjeta y mide al terminar. `units` es cuántas veces el trabajo de uno
+  (`picture-set.turnsOf`: cuatro imágenes a la vez; un video de 24 s son tres). Los videos lo llevan en su línea
+  (`takesTime`, `video.js`) y los documentos en el turno del agente (`['document', 'create'|'edit', formato, modelo]`).
+  Lo que falla o se detiene no enseña nada.
+- **En la página** (`lib/chat/time-left.ts` `howFar`, `components/chat/time-left.tsx` `TimeLeft` y `ProgressBar`): sube
+  parejo hasta el 90 % en el tiempo usual y luego cada vez más lento; el 100 % es solo el resultado. De una serie cuentan
+  las que ya salieron. La hora es la del servidor (`lib/server-clock.ts`), porque el reloj del teléfono puede estar mal.
+- Tests: `backend/tests/wait-times.test.js`, `tests/lib/time-left.test.ts`, casos en `direct-task-http`,
+  `video-ends-in-chat`, `agent-task-recent-artifact-edit`, las dos tarjetas y `e2e/chat-media-cloud-reload.spec.ts`.

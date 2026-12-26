@@ -119,6 +119,8 @@ import { quoteSource, splitQuoteMessage } from "@/lib/agentes-coding/quote-messa
 import { documentRevision, isDocumentReply, type RevisionDispatch } from "@/lib/document-revisions"
 import { contentWithoutHiddenImages, parseMessageFilesForRender } from "@/lib/chat/message-rendering"
 import { pictureInProgress } from "@/lib/chat/cloud-picture"
+import { readWait } from "@/lib/chat/time-left"
+import { ProgressBar, TimeLeft } from "@/components/chat/time-left"
 import { imageAssetForRenderedFile, imageAssetsFromMessages, type WorkspaceImage } from "@/lib/image-workspace"
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
 import { getAudioMediaMeta, isAudioComposerFile, isVideoComposerFile, resolveComposerMediaSrc } from "@/lib/chat/composer-files"
@@ -2496,6 +2498,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         ].filter(Boolean).join(' / ')
         const modelLabel = asGif ? 'SiraGPT' : videoEntry.modelDisplayName || videoEntry.model || 'SiraGPT Video'
         const isProcessing = status === 'processing' || status === 'in_progress' || status === 'queued'
+        const wait = readWait(videoEntry.wait)
         const isCancelled = status === 'cancelled'
         const terminalError = typeof videoEntry.error === 'string' && videoEntry.error.trim()
             ? videoEntry.error.trim()
@@ -2544,16 +2547,14 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                         </div>
                         <div className="mt-3 flex items-center justify-between gap-3">
                             <div className="min-w-0">
-                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">{asGif ? 'Tarda unos segundos' : 'Render en progreso'}</div>
+                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">{wait ? <TimeLeft wait={wait} /> : 'En marcha'}</div>
                                 <div className="mt-0.5 truncate text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                                    {asGif ? 'Convirtiendo el video' : sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Interpretando el prompt'}
+                                    {asGif ? 'Convirtiendo el video' : sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Preparando la escena'}
                                 </div>
                             </div>
                             <span className="video-liquid-pulse" aria-hidden="true" />
                         </div>
-                        <div className="video-liquid-progress mt-3" aria-hidden="true">
-                            <span />
-                        </div>
+                        {wait && <ProgressBar wait={wait} className="mt-3" />}
                         {sourceImageUrls.length > 0 ? (
                             <div className="mt-3 flex items-center gap-1.5">
                                 {sourceImageUrls.slice(0, 4).map((url: string, index: number) => (
@@ -2942,7 +2943,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     // File display logic - optimized for images
     const FileDisplay = () => {
         if (picture) {
-            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} url={picture.url} />;
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} url={picture.url} wait={picture.wait} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {

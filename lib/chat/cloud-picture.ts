@@ -1,6 +1,7 @@
 import { normalizeBackendAssetUrl } from "@/lib/attachment-url"
 import { stateInProgress } from "@/lib/chat/cloud-task"
 import { turnMetadata } from "@/lib/chat/linked-prompts"
+import { readWait, type Wait } from "@/lib/chat/time-left"
 import { imageAssetsFromMessages, type PictureTarget, type WorkspaceImage } from "@/lib/image-workspace"
 import type { PictureVerdict } from "@/lib/api"
 import { pictureCount } from "../../backend/src/services/media/media-request"
@@ -125,7 +126,7 @@ export function savedPicture(message?: { metadata?: unknown }): PictureCard | nu
 }
 
 /** The picture that a card is waiting for, with the ones of its set that are ready: null once it arrived, failed or was stopped. */
-export function pictureInProgress(message: { content?: string; metadata?: unknown }): PictureCard | null {
+export function pictureInProgress(message: { content?: string; metadata?: unknown }): PictureCard & { wait: Wait | null } | null {
   const state = stateInProgress(message.content)
   const picture = state && savedPicture(message)
   if (!picture) return null
@@ -135,5 +136,5 @@ export function pictureInProgress(message: { content?: string; metadata?: unknow
   })
   const drawn = Array.isArray(state.pictures) ? state.pictures as PictureFrame[] : []
   const formats = drawn.length ? drawn : picture.formats
-  return { ...seen(picture), ...(formats ? { formats: formats.map(seen) } : {}) }
+  return { ...seen(picture), ...(formats ? { formats: formats.map(seen) } : {}), wait: readWait(state.wait) }
 }

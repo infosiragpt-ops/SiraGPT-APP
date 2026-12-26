@@ -53,7 +53,6 @@ interface VideoOperation {
     width?: number;
     height?: number;
   };
-  estimatedTime?: string;
   createdAt: string;
   updatedAt?: string;
   queuePosition?: number;
@@ -210,7 +209,6 @@ export default function VideoGenerationComponent() {
           prompt: response.prompt || prompt,
           duration: response.duration || "8s",
           aspect_ratio: response.aspect_ratio || aspectRatio,
-          estimatedTime: response.estimatedTime,
           createdAt: new Date().toISOString()
         })
 
@@ -501,12 +499,7 @@ export default function VideoGenerationComponent() {
           <CardContent className="space-y-4">
             {currentOperation.status === 'processing' && (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm">Generating video...</span>
-                  <span className="text-sm text-muted-foreground">
-                    Est. {currentOperation.estimatedTime}
-                  </span>
-                </div>
+                <span className="text-sm">Generating video...</span>
                 <Progress value={undefined} className="w-full" />
                 {currentOperation.queuePosition !== undefined && (
                   <p className="text-xs text-muted-foreground">

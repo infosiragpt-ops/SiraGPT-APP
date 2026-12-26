@@ -283,6 +283,79 @@ for (const [kind, running, finished] of [
   });
 }
 
+test('the card says from the start when it began and how long the last ones like it took', async (t) => {
+  const { waitTimes } = require('../src/services/wait-times');
+  const learned = t.mock.method(waitTimes, 'measured');
+  t.mock.method(waitTimes, 'expected', (names, units = 1) => 1000 * names.length * units);
+  const named = { image: ['new', 'gpt-image-2'], music: ['Suno V4', '20s'], webdev: ['deepseek-v4-flash'], viz: ['deepseek-v4-flash'] };
+  for (const kind of Object.keys(requests)) {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+    learned.mock.resetCalls();
+    const before = Date.now();
+    const { body } = await launch(kind);
+    await until(() => provider.finish, 'the engine at work');
+    const { wait: said } = card(await opened());
+    assert.ok(said.startedAt >= before && said.startedAt <= Date.now(), kind);
+    assert.ok(said.expectedMs > 0, kind);
+    assert.deepEqual((await task(body.taskId)).streamState.wait, said, 'the page that follows it reads the same');
+    provider.finish();
+    await ended(body.taskId);
+    const [[names, ms, units]] = learned.mock.calls.map((call) => call.arguments);
+    assert.equal(names[0], kind);
+    if (named[kind]) assert.deepEqual(names.slice(1, 1 + named[kind].length), named[kind]);
+    assert.ok(ms > 0 && units === 1, kind);
+  }
+
+  // Nine pictures are three turns of the engine: what they took is worth three.
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [], instant: true };
+  learned.mock.resetCalls();
+  const { body } = await launch('image', { imageCount: 9 }, 'nueve logos de una cafetería');
+  await ended(body.taskId);
+  assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [3]);
+
+  // The first ones that come out say how long the whole takes.
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const nine = await launch('image', { imageCount: 9 }, 'nueve logos de una cafetería');
+  await until(() => provider.each.length === 4, 'the first four at work');
+  const { wait: guessed } = (await task(nine.body.taskId)).streamState;
+  assert.equal(guessed.expectedMs % 3000, 0);
+  await wait(50);
+  provider.each[0]();
+  const told = await until(async () => {
+    const { wait: now } = (await task(nine.body.taskId)).streamState;
+    return now.expectedMs !== guessed.expectedMs && now;
+  }, 'the time that the first one says');
+  assert.equal(told.startedAt, guessed.startedAt);
+  assert.ok(told.expectedMs >= 150 && told.expectedMs < guessed.expectedMs, `${told.expectedMs}`);
+  await stop(nine.body.taskId);
+  await ended(nine.body.taskId);
+
+  // One that fails, is stopped or comes out in part teaches nothing.
+  learned.mock.resetCalls();
+  h.db.rows.length = 0;
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const half = await launch('image', { imageCount: 2 }, 'dos logos de una cafetería');
+  await until(() => provider.each.length === 2, 'both at work');
+  provider.each[0]();
+  provider.fail();
+  await ended(half.body.taskId);
+  assert.equal(JSON.parse(reply().files).length, 1);
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
+  const failing = await launch('speech');
+  await until(() => provider.fail, 'the engine at work');
+  provider.fail('API_ERROR');
+  await ended(failing.body.taskId);
+  provider.finish = null;
+  const stopped = await launch('speech');
+  await until(() => provider.finish, 'the engine at work');
+  await stop(stopped.body.taskId);
+  await ended(stopped.body.taskId);
+  assert.equal(learned.mock.callCount(), 0);
+});
+
 test('Stop reaches the engine at once, from any page, and the chat says so', async () => {
   for (const kind of Object.keys(requests)) {
     h.db.rows.length = 0;
@@ -790,7 +863,8 @@ test('a change of a song is made from all that was asked for it, and each one re
   assert.equal(provider.questions[2].includes('mucho más alegre'), true);
 });
 
-test('a voice says what it is told to say, never the order', async () => {
+test('a voice says what it is told to say, never the order, and takes as long as that', async (t) => {
+  const learned = t.mock.method(require('../src/services/wait-times').waitTimes, 'measured');
   provider.instant = true;
   const hears = async (goal, fields = {}) => {
     const { body } = await launch('speech', fields, goal);
@@ -805,6 +879,9 @@ test('a voice says what it is told to say, never the order', async () => {
   // A text to be read is read as it is, and nobody is asked about it.
   assert.equal(await hears('Hola, bienvenidos a mi canal.', model), 'Hola, bienvenidos a mi canal.');
   assert.equal(provider.questions.length, 1);
+  provider.whole = `AGAIN\n${'Había una vez un faro. '.repeat(110)}`;
+  await hears('ahora en francés', model);
+  assert.deepEqual(learned.mock.calls.map((call) => call.arguments[2]), [1, 1, 1, 3]);
 });
 
 test('Stop while the request is being read asks no engine for it', async () => {

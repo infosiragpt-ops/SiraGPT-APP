@@ -158,6 +158,7 @@ test("simulated API: a video goes on without its page, Stop ends it and nothing 
   const state = await installSimulatedMediaApi(page)
   const asked: string[] = []
   let status = "processing"
+  const startedAt = Date.now() - 60_000
   const reply = (route: Route, payload: unknown) => route.fulfill({ contentType: "application/json", body: JSON.stringify(payload) })
   await page.route(`**/api/chats/${CHAT_ID}`, route => reply(route, { chat: {
     id: CHAT_ID, userId: user.id, title: "Video · prueba simulada", model: "deepseek-v4-flash",
@@ -167,7 +168,10 @@ test("simulated API: a video goes on without its page, Stop ends it and nothing 
       {
         id: "cloud-video-line", chatId: CHAT_ID, role: "ASSISTANT", timestamp: "2026-12-24T12:00:01.000Z",
         content: `${status === "processing" ? "Creando video" : "Video detenido"}: «Un gato en la playa»`,
-        files: JSON.stringify([{ type: "video", operationId: "cloud-video", status, filename: "gato.mp4", originalPrompt: "Un gato en la playa" }]),
+        files: JSON.stringify([{
+          type: "video", operationId: "cloud-video", status, filename: "gato.mp4", originalPrompt: "Un gato en la playa",
+          wait: { startedAt, expectedMs: 120_000 },
+        }]),
       },
     ],
   } }))
@@ -181,6 +185,12 @@ test("simulated API: a video goes on without its page, Stop ends it and nothing 
   await page.goto(`/agentes?id=${CHAT_ID}`, { waitUntil: "domcontentloaded", timeout: 120_000 })
   await expect(page.getByText("Creando video", { exact: true })).toBeVisible({ timeout: 90_000 })
   await expect.poll(() => asked, { timeout: 15_000 }).toContain(`video-status ${CHAT_ID}`)
+  // It says how far it is and what is left, and both go on.
+  const bar = page.getByRole("progressbar", { name: "Avance" })
+  await expect(page.getByText(/^\d+ % · (faltan \d+ s|falta 1 s|casi listo|tarda más de lo normal)$/)).toBeVisible()
+  const first = Number(await bar.getAttribute("aria-valuenow"))
+  expect(first).toBeGreaterThanOrEqual(45)
+  await expect.poll(async () => Number(await bar.getAttribute("aria-valuenow")), { timeout: 15_000 }).toBeGreaterThan(first)
   await page.screenshot({ path: info.outputPath("simulated-cloud-video.png"), animations: "disabled" })
 
   await page.getByRole("button", { name: "Detener generación" }).click()

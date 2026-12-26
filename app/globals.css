@@ -2595,15 +2595,6 @@ details[open] > summary .think-chevron,
   }
 }
 
-@keyframes video-liquid-progress {
-  0% {
-    transform: translateX(-72%);
-  }
-  100% {
-    transform: translateX(112%);
-  }
-}
-
 @keyframes video-liquid-breathe {
   0%,
   100% {
@@ -2810,22 +2801,6 @@ details[open] > summary .think-chevron,
   background: hsl(0 0% 38%);
   box-shadow: 0 0 0 0.25rem hsl(0 0% 38% / 0.12);
   animation: video-liquid-breathe 1.8s ease-in-out infinite;
-}
-
-.video-liquid-progress {
-  height: 0.25rem;
-  overflow: hidden;
-  border-radius: 999px;
-  background: hsl(0 0% 34% / 0.12);
-}
-
-.video-liquid-progress > span {
-  display: block;
-  width: 46%;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, hsl(0 0% 40% / 0.12), hsl(0 0% 34% / 0.82), hsl(0 0% 42% / 0.24));
-  animation: video-liquid-progress 1.65s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .video-liquid-thumb,
