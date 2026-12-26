@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ImageModal, type ImageViewerAsset } from "@/components/ui/image-modal"
+import { Dictation } from "@/lib/chat/dictation"
 import * as imageTools from "@/lib/image-viewer"
 
 const beach: ImageViewerAsset = { id: "beach", fileId: "beach-file", url: "/beach.png", name: "Playa.png", width: 2000, height: 1200, chatId: "chat-1" }
@@ -227,6 +228,30 @@ describe("image workspace", () => {
     expect(onDelete).not.toHaveBeenCalled()
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Eliminar", exact: true }))
     await waitFor(() => expect(onDelete).toHaveBeenCalledWith(portrait))
+  })
+
+  it("writes what is dictated beside what was written, and Escape cancels only the dictation", async () => {
+    let say = (_text: string) => {}
+    const cancel = vi.fn()
+    const view = { phase: "recording" as const, words: "" }
+    vi.spyOn(Dictation, "start").mockImplementation(async (_read, onText) => {
+      say = onText
+      return { levels: [], since: 0, current: () => view, subscribe: () => () => {}, finish: async () => {}, cancel } as unknown as Dictation
+    })
+    const onClose = vi.fn()
+    render(<ImageModal isOpen onClose={onClose} images={[beach]} onEdit={vi.fn()} />)
+    fireEvent.change(screen.getByRole("textbox", { name: "Describir ediciones" }), { target: { value: "Quita el barco" } })
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Terminar dictado" }), { key: "Escape" })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.getByRole("textbox", { name: "Describir ediciones" })).toHaveValue("Quita el barco")
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictar edición" }))
+    await screen.findByRole("button", { name: "Terminar dictado" })
+    expect(screen.queryByRole("textbox")).toBeNull()
+    act(() => say("y pon el cielo de tarde"))
+    expect(screen.getByRole("textbox", { name: "Describir ediciones" })).toHaveValue("Quita el barco y pon el cielo de tarde")
   })
 
   it("traps/restores focus, closes menus before viewer, and ignores arrows inside the composer", () => {

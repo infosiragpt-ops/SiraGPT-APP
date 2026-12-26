@@ -46,6 +46,7 @@ export function ChatComposerSurface({
   textarea,
   toolbar,
   footer = null,
+  dictation = null,
   agentToggle = null,
   layout = "row",
   expanded = false,
@@ -59,6 +60,8 @@ export function ChatComposerSurface({
   textarea: React.ReactNode
   toolbar: React.ReactNode
   footer?: React.ReactNode
+  /** While it is dictated, in place of the box and its buttons: nothing there can send. */
+  dictation?: React.ReactNode
   agentToggle?: React.ReactNode
   layout?: "row" | "stacked"
   expanded?: boolean
@@ -82,7 +85,8 @@ export function ChatComposerSurface({
           {contextTray}
         </div>
         <TooltipProvider>
-          <div className="composer-input-row">
+          {dictation}
+          <div className="composer-input-row" hidden={Boolean(dictation)}>
             <div className="composer-leading-controls">
               {leading}
             </div>

@@ -5118,16 +5118,15 @@ class ApiClient {
     });
   }
 
-  async speechToText(audioFile: File, model_id?: string) {
+  /** The words of a recording. `draft`: one attempt only, because a whole reading comes after it. */
+  async speechToText(audioFile: File, { signal, draft = false }: { signal?: AbortSignal; draft?: boolean } = {}) {
     const formData = new FormData();
     formData.append('audio', audioFile);
-    if (model_id) {
-      formData.append('model_id', model_id);
-    }
-
     return this.request('/elevenlabs/speech-to-text', {
       method: 'POST',
       body: formData,
+      signal,
+      ...(draft && { maxRetries: 0, suppressFailureLog: true }),
     });
   }
 
