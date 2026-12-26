@@ -47,7 +47,10 @@ test('each model that was or will be switched off has who answers for it, on its
     const provider = model.includes('/') ? 'openrouter' : engine.resolveImageModelRoute(model).provider;
     for (const one of engine.versionsOf(model)) assert.equal(engine.resolveImageModelRoute(one).provider, provider, one);
   }
-  for (const model of [NEW, 'gpt-image-2.6-flare', 'gemini-nano-banana-3', 'gemini-3.1-flash-image', 'grok-2-image', 'fal-ai/flux/schnell', 'bytedance-seed/seedream-4.5', 'openai/gpt-5.4-image-2']) {
+  for (const [model, before] of Object.entries({ [NEW]: OLD, [`openai/${NEW}`]: `openai/${OLD}`, 'gemini-nano-banana-3': 'gemini-3.1-flash-image', 'google/gemini-nano-banana-2.1': 'google/gemini-3.1-flash-image' })) {
+    assert.deepEqual(engine.versionsOf(model), [model, before]);
+  }
+  for (const model of ['gpt-image-2.6-flare', 'gemini-3.1-flash-image', 'grok-2-image', 'fal-ai/flux/schnell', 'bytedance-seed/seedream-4.5', 'openai/gpt-5.4-image-2']) {
     assert.deepEqual(engine.versionsOf(model), [model], 'the one that was named');
   }
   assert.deepEqual(engine.versionsOf('openai/gpt-image-2', 'fal'), ['openai/gpt-image-2'], 'fal.ai has its own names');
@@ -90,6 +93,26 @@ test('a new version that does not answer in time leaves the work to the old one'
   assert.equal((await draw({ timeoutMs: 20 })).model, OLD);
   assert.equal((await draw({ timeoutMs: 20 })).model, OLD);
   assert.deepEqual(asked, [NEW, OLD, OLD]);
+});
+
+test('the new version has who takes over from it too, when nobody named it', async () => {
+  newSays(failed(503, 'overloaded'));
+  assert.equal((await draw({ model: NEW })).model, OLD);
+  assert.equal((await change({ model: NEW })).model, OLD);
+  const { ok, attempts } = await draw({ model: NEW, pinned: true });
+  assert.deepEqual([ok, attempts[0].error], [false, 'overloaded']);
+  assert.deepEqual(asked, [NEW, OLD, NEW, OLD, NEW]);
+});
+
+test('once the old one is switched off, what failed is the new one, and the old one is not asked again', async () => {
+  answer = ({ model }) => { throw model === NEW ? failed(503, 'overloaded') : failed(404, `The model '${OLD}' has been deprecated`); };
+  for (let i = 0; i < 2; i += 1) {
+    const { attempts } = await draw();
+    assert.deepEqual(attempts, [{ provider: 'openai', model: NEW, ok: false, error: 'overloaded' }]);
+  }
+  assert.deepEqual(asked, [NEW, OLD, NEW]);
+  answer = null;
+  assert.equal((await draw()).model, NEW);
 });
 
 test('what only happened this time does not send the new version away', async () => {

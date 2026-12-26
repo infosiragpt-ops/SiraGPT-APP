@@ -31,6 +31,7 @@
  */
 
 const { nearestRatio } = require('./picture-format');
+const { isImageSafetyRefusal, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.IMAGE_GEN_TIMEOUT_MS) || 120_000;
 
@@ -55,14 +56,14 @@ const EDIT_MODEL_BY_PROVIDER = {
 // API and with the same key: DALL-E, GPT Image 1, Imagen and the previews are
 // gone, and OpenAI ends GPT Image 2 on 10 February 2027.
 const VERSIONS = [
-  [/^(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?)|chatgpt-image-latest|dall-e-[23])$/, ['gpt-image-2.6-sunburst', 'gpt-image-2']],
+  [/^(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?|2\.6-sunburst)|chatgpt-image-latest|dall-e-[23])$/, ['gpt-image-2.6-sunburst', 'gpt-image-2']],
   [/^gemini-2\.5-flash-image(?:-preview)?$/, ['gemini-nano-banana-3', 'gemini-2.5-flash-image']],
-  [/^(?:gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['gemini-nano-banana-3', 'gemini-3.1-flash-image']],
+  [/^(?:gemini-nano-banana-3|gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['gemini-nano-banana-3', 'gemini-3.1-flash-image']],
   [/^gemini-3-pro-image-preview$/, ['gemini-3-pro-image']],
   [/^google\/gemini-2\.5-flash-image(?:-preview)?$/, ['google/gemini-nano-banana-2.1', 'google/gemini-2.5-flash-image']],
-  [/^google\/(?:gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['google/gemini-nano-banana-2.1', 'google/gemini-3.1-flash-image']],
+  [/^google\/(?:gemini-nano-banana-2\.1|gemini-3\.1-flash-image-preview|imagen-[34][\w.-]*)$/, ['google/gemini-nano-banana-2.1', 'google/gemini-3.1-flash-image']],
   [/^google\/gemini-3-pro-image-preview$/, ['google/gemini-3-pro-image']],
-  [/^openai\/(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?)|dall-e-[23])$/, ['openai/gpt-image-2.6-sunburst', 'openai/gpt-image-2']],
+  [/^openai\/(?:gpt-image-(?:1[\w.-]*|2(?:-[\d-]+)?|2\.6-sunburst)|dall-e-[23])$/, ['openai/gpt-image-2.6-sunburst', 'openai/gpt-image-2']],
   [/^grok-imagine-image-(?:quality|pro)[\w.-]*$/, ['grok-imagine-image-2.0']],
 ];
 const REST_MS = 60 * 60_000;
@@ -72,8 +73,9 @@ const resting = new Map(); // the ones that this account cannot use yet, or that
 function versionsOf(model, provider, pinned) {
   const versions = !pinned && provider !== 'fal' && VERSIONS.find(([named]) => named.test(String(model || '').toLowerCase()))?.[1];
   if (!versions) return [model];
-  const ready = versions.filter((version) => !(resting.get(version) > Date.now()));
-  return ready.length ? ready : versions.slice(-1);
+  const until = (version) => resting.get(version) || 0;
+  const ready = versions.filter((version) => until(version) <= Date.now());
+  return ready.length ? ready : [...versions].sort((a, b) => until(a) - until(b)).slice(0, 1);
 }
 
 /** It does not take a setting that every picture is asked with (the words and the pictures are the person's). */
@@ -87,7 +89,6 @@ const refusesSetting = (err) => (err?.param ? !/^(?:prompt|image)/.test(err.para
  * credit) is said at once: nobody else is asked (AGENTS.md §10.1).
  */
 function givesWay({ provider, model }, err, late) {
-  const { isImageSafetyRefusal, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
   if (isImageSafetyRefusal(err) || isImageBillingError(err)) return false;
   const status = Number(err?.status ?? err?.statusCode) || 0;
   const unusable = late || status === 403 || status === 404 || isImageModelGone(err) || (status === 400 && refusesSetting(err));
@@ -615,6 +616,7 @@ async function attemptProviderImages(provider, { model, prompt, ratio, quality, 
 async function runVersions({ provider, model, pinned }, { signal, timeoutMs, label }, work) {
   const versions = versionsOf(model, provider, pinned);
   const attempts = [];
+  let first;
   if (!isProviderConfigured(provider)) return { ok: false, attempts: [{ provider, model, ok: false, error: 'api key missing' }] };
   for (const version of versions) {
     const attempt = createAttemptSignal(signal, timeoutMs, `${provider}:${label || version}`);
@@ -627,8 +629,14 @@ async function runVersions({ provider, model, pinned }, { signal, timeoutMs, lab
         attempts.push({ provider, model: version, ok: false, error: 'aborted' });
         return { ok: false, code: 'ABORTED', error: 'aborted', attempts };
       }
-      if (version !== versions.at(-1) && givesWay({ provider, model: version }, err, attempt.signal.aborted)) continue;
-      attempts.push({ provider, model: version, ok: false, error: (err && err.message) || String(err) });
+      if (version !== versions.at(-1) && givesWay({ provider, model: version }, err, attempt.signal.aborted)) {
+        first ??= { version, err };
+        continue;
+      }
+      // That the older one was switched off explains nothing: what failed is the new one.
+      const failed = first && isImageModelGone(err) ? first : { version, err };
+      if (failed === first) resting.set(version, Date.now() + REST_MS);
+      attempts.push({ provider, model: failed.version, ok: false, error: failed.err?.message || String(failed.err) });
       break;
     } finally {
       attempt.cleanup();
