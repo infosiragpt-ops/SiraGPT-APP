@@ -1273,6 +1273,28 @@ test('a few words reach the image model as the art direction of a studio', async
   assert.equal(several.calls.edit.length, 0, 'options do not look alike');
 });
 
+test('a new picture follows the notes of how they like them, and a change keeps what the picture is', async (t) => {
+  const fs = require('node:fs');
+  process.env.SIRAGPT_USER_SKILLS_DIR = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'styles-'));
+  t.after(() => {
+    fs.rmSync(process.env.SIRAGPT_USER_SKILLS_DIR, { recursive: true, force: true });
+    delete process.env.SIRAGPT_USER_SKILLS_DIR;
+  });
+  await require('../src/services/style-notes').keepStyle({ userId: 'owner', kind: 'images', add: ['Fondo blanco liso'] });
+  const { questions, writer } = writes();
+  const { request } = await harness({ source: false, writer });
+  assert.ok(!(await request({ prompt: 'crea una imagen de una taza', ...chatModel })).body.error);
+  const asked = JSON.stringify(questions[0]);
+  assert.match(asked, /how they like their pictures\. Their message always wins/);
+  assert.match(asked, /- Fondo blanco liso\./);
+  assert.doesNotMatch(asked, /BASE NEW/);
+
+  const { reader, asked: seen } = sees();
+  const change = await harness({ reader });
+  assert.ok(!(await change.request({ operation: 'edit', prompt: 'quiero que estas zapatillas estén en 3d', ...chatModel })).body.error);
+  assert.match(JSON.stringify(seen.writes[0].user), /- Fondo blanco liso\.[^]*They are for a new picture \(BASE NEW\)\. A change keeps what the picture already is\./);
+});
+
 test('the model picks the canvas when nobody named one, and the person when they did', async () => {
   const picks = () => writes(`CANVAS 1500x600\n${BRIEF}`).writer;
   const { request, calls } = await harness({ source: false, writer: picks() });

@@ -102,17 +102,17 @@ function readReply(reply, kind) {
 }
 
 /**
- * @param {{ kind: 'video'|'music'|'speech', prompt: string, messages?: object[], withPicture?: boolean,
+ * @param {{ kind: 'video'|'music'|'speech', prompt: string, messages?: object[], withPicture?: boolean, style?: string,
  *   ask?: ((question: { system: string, user: string, timeoutMs: number, maxTokens: number }) => Promise<string|null>)|null }} turn
  *   `messages`: the chat before the request, newest first (chat-pictures.js readChat). `withPicture`: what moves is a picture given now.
- *   `ask` puts the question to the picked model.
+ *   `style`: how the person likes them (style-notes.js). `ask` puts the question to the picked model.
  * @returns {Promise<{ text: string, again: boolean, last: object|null, read: boolean }>}
  *   text   what the generator gets
  *   again  it is the last one with a change, or what comes next in it
  *   last   the last one of its kind (chat-pieces.js clipOf)
  *   read   the model read the message: nothing of the last one is missing in the text, or wrongly in it
  */
-async function wholeRequest({ kind, prompt, messages = [], withPicture = false, ask = null }) {
+async function wholeRequest({ kind, prompt, messages = [], withPicture = false, style = '', ask = null }) {
   const at = messages.findIndex(({ clip }) => clip?.kind === kind);
   // One from before this was kept is what its question says.
   const last = at < 0 ? null : { ...messages[at].clip, asked: messages[at].clip.asked || wordsOf(messages[at + 1] || {}) };
@@ -122,7 +122,7 @@ async function wholeRequest({ kind, prompt, messages = [], withPicture = false, 
   if (kind === 'video' && last && !withPicture && onlyAsksGif(prompt)) return together();
   const given = kind === 'speech' ? wordsToRead(prompt, messages) : prompt;
   // Nothing was said before, or the text came whole with the message.
-  const whole = kind === 'speech' ? given !== prompt && given.length > LONG_ENOUGH : !messages.length || (!last && prompt.length > LONG_ENOUGH);
+  const whole = style ? false : kind === 'speech' ? given !== prompt && given.length > LONG_ENOUGH : !messages.length || (!last && prompt.length > LONG_ENOUGH);
   if (!whole && ask) {
     const conversation = conversationText(messages, { room: 12_000 });
     const reply = readReply(await ask({
@@ -130,6 +130,7 @@ async function wholeRequest({ kind, prompt, messages = [], withPicture = false, 
       user: [
         conversation && `Chat so far, the oldest message first:\n${conversation}`,
         withPicture && 'A picture goes with this message: it is what moves, and you do not see it, so say only what the person says of it. An earlier video may have shown something else: AGAIN only if the message changes that video or asks for the same as in it.',
+        style && `${style}\nWrite them into a NEW one, as far as they fit it. SAME is only for when none of them does.`,
         quoted(prompt),
       ].filter(Boolean).join('\n\n'),
       timeoutMs: 15_000,

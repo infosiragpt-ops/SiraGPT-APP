@@ -372,6 +372,7 @@ const LIVE_DECISION_VERBS = {
   retranscribe_range: ['volver a transcribir un tramo', (n) => `volver a transcribir ${n} tramos`],
   rename_speaker: ['renombrar un hablante', (n) => `renombrar ${n} hablantes`],
   automations: ['programar una automatización', (n) => `gestionar ${n} automatizaciones`],
+  my_style: ['revisar tu estilo', (n) => `revisar tu estilo ${n} veces`],
   search_skills_marketplace: ['buscar skills en el marketplace', (n) => `hacer ${n} búsquedas en el marketplace de skills`],
   install_skill: ['instalar una skill', (n) => `instalar ${n} skills`],
   web_extract: ['extraer una página', (n) => `extraer ${n} páginas`],
@@ -2763,7 +2764,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           userId,
           excludeNames: req?.body?.skills || [],
         });
-        skillsPolicyLine = 'Skills: antes de crear o editar un Word, PowerPoint, Excel, PDF o CSV, o si la tarea encaja con una skill del usuario (las suyas o las que instaló en Ajustes → Skills), carga su playbook con `use_skill` (sin nombre lista las disponibles) y sigue sus instrucciones. No la cargues si ya está activa en este turno. Si el usuario quiere convertir un procedimiento repetible en una skill, redáctala con él y, cuando la apruebe, guárdala con `save_skill`. Marketplace: si pregunta si existe una skill para algo, quiere explorar o añadir skills de la comunidad (ClawHub), o pega un enlace de ClawHub/GitHub/SKILL.md para instalarla, busca con `search_skills_marketplace` y, solo cuando lo pida, instala con `install_skill` (pide confirmación; las skills bloqueadas por el marketplace se rechazan). Nunca afirmes que una skill quedó instalada sin haber llamado a la herramienta.' + catalogHint;
+        skillsPolicyLine = 'Skills: antes de crear o editar un Word, PowerPoint, Excel, PDF o CSV, o si la tarea encaja con una skill del usuario (las suyas o las que instaló en Ajustes → Skills), carga su playbook con `use_skill` (sin nombre lista las disponibles) y sigue sus instrucciones. No la cargues si ya está activa en este turno. Si el usuario quiere convertir un procedimiento repetible en una skill, redáctala con él y, cuando la apruebe, guárdala con `save_skill`. Si dice cómo quiere todas sus imágenes, documentos u otros trabajos de ahora en adelante, pregunta qué sabes de su estilo o quiere cambiarlo, usa `my_style`. Marketplace: si pregunta si existe una skill para algo, quiere explorar o añadir skills de la comunidad (ClawHub), o pega un enlace de ClawHub/GitHub/SKILL.md para instalarla, busca con `search_skills_marketplace` y, solo cuando lo pida, instala con `install_skill` (pide confirmación; las skills bloqueadas por el marketplace se rechazan). Nunca afirmes que una skill quedó instalada sin haber llamado a la herramienta.' + catalogHint;
       }
     } catch (_) { skillsPolicyLine = ''; }
     const codingDocuments = codingWorkspace && attachedDocuments

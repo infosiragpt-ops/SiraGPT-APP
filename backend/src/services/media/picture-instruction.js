@@ -135,13 +135,13 @@ const labelOf = (index, name, colours) => ({
  * @param {{ ask: (question: { system: string, user: object[], timeoutMs: number, maxTokens: number }) => Promise<string|null>,
  *   request: string, pictures: Buffer[], names?: string[], base?: number|null, sure?: boolean,
  *   zone?: { x: number, y: number, width: number, height: number }|null,
- *   canvas?: string|null, cutOut?: boolean, before?: string[], mayReshape?: boolean, note?: string, count?: number, each?: boolean, material?: Buffer[] }} edit
+ *   canvas?: string|null, cutOut?: boolean, before?: string[], mayReshape?: boolean, note?: string, style?: string, count?: number, each?: boolean, material?: Buffer[] }} edit
  *   `pictures`: in the order that the person sees them, and `names`, the ones of their files. `base`: the number of the one
  *   that seems to change, or of the one that the person pointed at when it is `sure`.
  *   `canvas`: the new format, by name. `cutOut`: the result has no background.
  *   `before`: what the person asked for earlier in the chat, oldest first.
  *   `mayReshape`: the model may name the size of a place that the rules do not know.
- *   `note`: where a picture comes from and what it is for (picture-memory.js).
+ *   `note`: where a picture comes from and what it is for (picture-memory.js). `style`: how the person likes new ones (style-notes.js).
  *   `count`: how many results the words ask for. `each`: every picture changes by itself, in the same way, with
  *   the same `material` («ponle este logo a todas»).
  * @returns {Promise<{ instruction: string|null, pieces: Array<{ name: string, text: string, prompt: string, base?: number, part?: object }>, canvas: object|null,
@@ -152,7 +152,7 @@ const labelOf = (index, name, colours) => ({
  *   `given`: with several pictures, which one changes and what the others give (picture-material.js).
  */
 async function writePictureInstruction({
-  ask, request, pictures, names = [], base = null, sure = false, zone = null, canvas = null, cutOut = false, before = [], mayReshape = false, note = '', count = 1, each = false, material = [],
+  ask, request, pictures, names = [], base = null, sure = false, zone = null, canvas = null, cutOut = false, before = [], mayReshape = false, note = '', style = '', count = 1, each = false, material = [],
 }) {
   const together = pictures.length > 1 && !each;
   const others = material.slice(0, MOST_PICTURES - 1);
@@ -180,6 +180,7 @@ async function writePictureInstruction({
         each && EACH(pictures.length, seen, others.length),
         together && `They are ${pictures.length} pictures.${base && !sure ? ` The one that changes seems to be picture ${base}: say another one when the words or the pictures do.` : ''}`,
         note,
+        style && `${style}\nThey are for a new picture (BASE NEW). A change keeps what the picture already is.`,
         !together && palettes[0] && `The colours of the picture, measured in it: ${palettes[0]}.`,
         count > 1 && `They want ${count} pictures.`,
         quoted(request),

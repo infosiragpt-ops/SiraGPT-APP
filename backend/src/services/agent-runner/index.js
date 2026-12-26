@@ -2205,6 +2205,19 @@ function prepareDelivery({ instruction, sourceFiles = [], conversationContext = 
   } };
 }
 
+/** The notes of how the person likes documents of this kind, for a new one, and what this request adds to them. */
+function documentStyle({ prisma, userId, sourceFiles = [], conversationContext, asked, learns }) {
+  const styles = require('../style-notes');
+  const formats = sourceFiles.map((file) => officeFamily(file?.name)).filter(Boolean);
+  const { asks = null } = conversationContext || {};
+  const creates = asks ? asks === 'new' : !formats.length || isCreateDocumentRequest(asked, formats);
+  const kind = styles.KIND_OF[(creates && requestedCreateFormat(asked)) || formats[0]];
+  return {
+    style: creates ? styles.styleNote(userId, kind) : '',
+    noted: learns ? styles.learn({ prisma, userId, kind, asked, goesOn: !creates }) : null,
+  };
+}
+
 async function deliverChatTurn({
   prisma,
   userId,
@@ -2235,6 +2248,7 @@ async function deliverChatTurn({
   const { withholdCompletion, persistenceOutcome, rememberDelivery } = require('./delivery-confirmation');
   const completion = withholdCompletion(onEvent);
   const runnerEvent = completion.observe;
+  const { style, noted } = documentStyle({ prisma, userId, sourceFiles, conversationContext, asked: routingPrompt || instruction, learns: persistMemory });
   const run = await runAgentRunner({
     files: sourceFiles,
     instruction,
@@ -2259,7 +2273,7 @@ async function deliverChatTurn({
     // injectables default to the real stores when absent.
     prisma,
     // Picked skills ride the runner's system prompt for this turn.
-    systemAppend: require('../chat-skills').selectedSkillsSuffix({ userId, names: skills }),
+    systemAppend: [require('../chat-skills').selectedSkillsSuffix({ userId, names: skills }), style].filter(Boolean).join('\n\n'),
   });
   // A structurally readable OOXML file is not a verified deliverable when the
   // loop exhausted or could not run its verification gate. Never publish a
@@ -2316,6 +2330,7 @@ async function deliverChatTurn({
     ...(saved.partial ? { partial: true } : {}),
     summary,
     artifacts,
+    styleNoted: complete ? await require('../../utils/within').within(2000, noted) : null,
     steps: run.steps || [],
     iterations: run.iterations,
     driver: run.driver,

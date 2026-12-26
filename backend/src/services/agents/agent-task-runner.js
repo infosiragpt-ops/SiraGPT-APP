@@ -4241,7 +4241,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
           stoppedReason: 'agent_runner',
           steps: stepIdCounter,
           artifactsList: artifacts,
-          metadata: { servedBy: 'agent_runner' },
+          metadata: { servedBy: 'agent_runner', ...(ran.styleNoted ? { styleNoted: ran.styleNoted } : {}) },
         });
       }
       if (currentStepId) emit({ type: 'step_done', id: currentStepId, ok: false });

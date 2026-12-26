@@ -29,6 +29,8 @@ const { previewText, validateAgentArtifactBuffer } = INTERNAL;
 
 const imageDirective = require('./image-directive');
 const { gifOfVideo, wantsGif } = require('../media/gif-request');
+const { learn, WAIT_MS } = require('../style-notes');
+const { within } = require('../../utils/within');
 
 // ── Lazy imports (avoid circular deps / unnecessary loads) ─────────────
 
@@ -484,6 +486,8 @@ const generateImage = {
       ? Math.min(5, Math.max(1, parsedCount))
       : directive.count;
     emitEvent(ctx, 'tool_call', { tool: 'generate_image', preview: prompt });
+    // What they say of how they like their pictures is read while this one is drawn.
+    const noted = learn({ prisma: ctx.prisma, userId: ctx.userId, kind: 'images', asked: ctx.userQuery });
 
     try {
       // Enhance prompt with Two-Tier Image Generation RAG (document/chat RAG
@@ -575,6 +579,7 @@ const generateImage = {
 
       await chargePictures(ctx, result.model, artifacts.length);
       const first = artifacts[0];
+      const styleNoted = await within(WAIT_MS, noted);
       const totalKB = artifacts.reduce((sum, a) => sum + (a.sizeBytes || 0), 0) / 1024;
       emitEvent(ctx, 'tool_output', {
         tool: 'generate_image',
@@ -600,6 +605,7 @@ const generateImage = {
         requestedImages: count,
         deliveredImages: artifacts.length,
         images: artifacts,
+        ...(styleNoted ? { noted: `Kept in «${styleNoted.title}» (Ajustes → Skills), for every new picture: ${styleNoted.notes.join(' ')} Tell the person in one sentence.` } : {}),
       };
     } catch (err) {
       const msg = err?.message || String(err);

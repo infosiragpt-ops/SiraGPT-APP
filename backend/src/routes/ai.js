@@ -596,6 +596,7 @@ async function requestInChat(req, { kind, prompt, chatId, questionId = null, wit
   const messages = await require('../services/media/chat-pictures').readChat(prisma, { userId: req.user.id, chatId, before: questionId, take: 24 });
   return (signal) => require('../services/media/whole-request').wholeRequest({
     kind, prompt, messages, withPicture,
+    style: require('../services/style-notes').styleNote(req.user.id, { video: 'videos', music: 'music' }[kind]),
     ask: model ? askPickedModel(req, { provider, model, signal }) : null,
   });
 }
@@ -8280,7 +8281,10 @@ router.post(
                     .filter((b) => b.text);
                   const isPriority = (b) => b.kind !== 'extra-block' || b.text.startsWith('## PREFERENCIAS APRENDIDAS');
                   return {
-                    priority: blocks.filter(isPriority).map((b) => b.text).join('\n\n').slice(0, 8000),
+                    priority: [
+                      blocks.filter(isPriority).map((b) => b.text).join('\n\n').slice(0, 8000),
+                      require('../services/style-notes').everyStyle(userId),
+                    ].filter(Boolean).join('\n\n'),
                     support: blocks.filter((b) => !isPriority(b)).map((b) => b.text).join('\n\n').slice(0, 6000),
                   };
                 })();
@@ -10784,12 +10788,14 @@ router.post(
 
     const editedQuestion = String(req.body.userMessageId || '').trim();
     let readRequest;
+    let changesTheLast;
     const readBefore = async () => {
       readRequest = await requestInChat(req, { kind: 'music', prompt: text, chatId, questionId: editedQuestion || null });
-      return {};
+      return { goesOn: new Promise((resolve) => { changesTheLast = resolve; }) };
     };
     const makeMusic = async (signal) => {
-      const { text: whole } = await readRequest(signal);
+      const { text: whole, again } = await readRequest(signal);
+      changesTheLast(again);
       signal.throwIfAborted();
       // The composer's visible settings go in the prompt, so Style / Mood /
       // Effect / Prompt-influence shape the track (displayed prompt = text).
@@ -12164,6 +12170,7 @@ router.post(
       const { writePicturePrompts } = require('../services/media/picture-prompt');
       const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
       const { withExactColours } = require('../services/media/picture-colors');
+      const { styleNote } = require('../services/style-notes');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
@@ -12203,6 +12210,7 @@ router.post(
               before: earlier.filter((message) => message.role === 'USER' && message.text).slice(0, 4).map((message) => message.text).reverse(),
               mayReshape: !formats.length && !keepsCanvas,
               note: fromBefore?.note,
+              style: styleNote(userId, 'images'),
             });
             written = change?.instruction || null;
             part = change?.part || null;
@@ -12223,6 +12231,7 @@ router.post(
             request: prompt,
             count,
             canvas: formats.length ? pictureFormats.canvasName(formats[0]) : null,
+            style: styleNote(userId, 'images'),
             note: [
               formats[0]?.note, fileNote, fromBefore?.note,
               formats.length > 1 && `The same picture is then adapted to ${formats.slice(1).map((format) => pictureFormats.canvasName(format)).join(' and ')}: those are not pictures of a set, write only this one.`,
@@ -12774,6 +12783,7 @@ router.post(
           wait: { names: likeThis },
           chatId,
           goal: question,
+          goesOn: operation !== 'generate',
           questionId: req.body.userMessageId,
           tool: operation === 'generate' ? 'generate_image' : 'edit_image',
           labels: ['Creando la imagen', 'Imagen lista'],
@@ -13174,6 +13184,7 @@ router.post(
         ? { text: prompt, again: false, last: null, read: true }
         : await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
       const brief = requested.text === prompt ? null : requested.text;
+      const noted = require('../services/style-notes').learn({ prisma, userId, kind: 'videos', asked: prompt, goesOn: requested.again });
       // «más lento» after «anímala»: the same picture moves again.
       const sameSource = requested.again && !withPicture;
       if (sameSource) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);
@@ -13383,11 +13394,13 @@ router.post(
           });
 
           // Save assistant message with video operation data
+          const styleNoted = await require('../utils/within').within(2000, noted);
           const assistantMessage = await prisma.message.create({
             data: {
               chatId,
               role: 'ASSISTANT',
               content: videoOperations.startedText(prompt),
+              ...(styleNoted ? { metadata: { styleNoted } } : {}),
               tokens: 1000, // Fixed token count for video generation
               // Store video data in files field as JSON
               files: JSON.stringify([{
@@ -14160,7 +14173,7 @@ Every element should feel intentionally designed, polished, and premium. The use
 
       const webDevSystemMessage = {
         role: 'system',
-        content: getWebDevSystemMessage(provider)
+        content: [getWebDevSystemMessage(provider), require('../services/style-notes').styleNote(userId, 'web')].filter(Boolean).join('\n\n')
       };
 
       // Prepare messages array

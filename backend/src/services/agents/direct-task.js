@@ -9,6 +9,8 @@ const crypto = require('node:crypto');
 const taskStore = require('./task-store');
 const { adoptQuestion, ensureTaskMessages, saveTaskAnswer } = require('./task-message-store');
 const { waitTimes } = require('../wait-times');
+const styles = require('../style-notes');
+const { within } = require('../../utils/within');
 
 const STEP = 'direct';
 const PULSE_MS = 15_000; // the watchdog closes a task after two minutes of silence
@@ -39,6 +41,7 @@ const database = () => require('../../config/database');
  *        times the work of one it is: the page says how long it takes (wait-times.js). `false` for what is ready at once
  * @param {object} [spec.metadata]   saved with the card and with the reply
  * @param {string[]} [spec.asked]    what the request says besides the question, saved for the same to be made again
+ * @param {boolean|Promise<boolean>} [spec.goesOn]  it changes something that is there, instead of making another one; `prepare` may say it
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
  * @param {(signal: AbortSignal, report: (event: object) => void) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply;
@@ -107,7 +110,9 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
       ...turn, controller, model: spec.model, modelPinned: true,
       maxSteps: 1, maxRuntimeMs: spec.maxRuntimeMs, streamState: state,
     });
-    const ended = work({ db, tasks, spec, turn, pair, task, controller, startedAt })
+    // What it says of how they like these is read while it is made.
+    const noted = spec.wait && styles.learn({ prisma: db, userId, kind: styles.KIND_OF[spec.kind], asked: turn.displayGoal, goesOn: prepared.goesOn ?? spec.goesOn });
+    const ended = work({ db, tasks, spec, turn, pair, task, controller, startedAt, noted })
       .catch((err) => console.error(`[direct-task] ${spec.kind} could not close its task:`, err?.message || err))
       .finally(() => running.delete(taskId));
     running.set(taskId, { ended, interrupt: (code) => controller.abort(interruption(code)) });
@@ -120,7 +125,7 @@ const waitEvent = ({ kind, wait: { names, units } }, startedAt, done) => ({ type
   startedAt, expectedMs: done ? Math.round((Date.now() - startedAt) * units / done) : waitTimes.expected([kind, ...names], units),
 } });
 
-async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }) {
+async function work({ db, tasks, spec, turn, pair, task, controller, startedAt, noted }) {
   const { taskId, userId } = turn;
   const { signal } = controller;
   let state = task.streamState;
@@ -193,12 +198,14 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }
     failure = null;
   }
   if (!failure) {
+    task.cancelClaimed = true;
+    const styleNoted = await within(styles.WAIT_MS, noted);
     const content = await finish('completed', [
       { type: 'step.updated', id: STEP, label: spec.labels[1] },
       { type: 'step_done', id: STEP, ok: true },
       ...(made.artifact ? [{ type: 'file_artifact', artifact: made.artifact }] : []),
       { type: 'done', stoppedReason: 'finalized' },
-    ], made);
+    ], styleNoted ? { ...made, metadata: { ...made.metadata, styleNoted } } : made);
     // What was cut short, or came out in part, says nothing of what a whole one takes.
     if (spec.wait && made !== kept && !made.partial) waitTimes.measured([spec.kind, ...spec.wait.names], Date.now() - startedAt, spec.wait.units);
     if (content !== null) return spec.settle?.(made, content);
@@ -227,9 +234,7 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt }
  */
 async function closeDirectTasks({ graceMs = 3000 } = {}) {
   const ends = () => Promise.allSettled([...running.values()].map((task) => task.ended));
-  let timer;
-  await Promise.race([ends(), new Promise((resolve) => { timer = setTimeout(resolve, graceMs); })]);
-  clearTimeout(timer);
+  await within(graceMs, ends());
   for (const task of running.values()) task.interrupt('E_SERVER_RESTART');
   await ends();
 }

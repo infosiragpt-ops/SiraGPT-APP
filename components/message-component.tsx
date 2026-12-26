@@ -3,6 +3,7 @@
 import * as React from "react"
 import NextImage from "next/image"
 import { RequestBriefLine, extractRequestBrief } from "@/components/chat/request-brief-line";
+import { StyleNotedLine } from "@/components/chat/style-noted-line"
 import { answerSource, type AnswerSource } from "@/lib/chat/answer-source"
 import { extractMemory, extractWebSources } from "@/lib/chat/message-sources"
 import { RichUserText } from "@/components/chat/rich-user-text";
@@ -3518,6 +3519,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                             </>
                         )}
 
+
+                        {isAssistant && !isStreaming && !message.error ? <StyleNotedLine metadata={message.metadata} /> : null}
 
                         {/* Premium message action rail — every button is
                             a real, instrumented action. Visibility is

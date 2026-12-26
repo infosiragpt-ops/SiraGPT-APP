@@ -854,6 +854,26 @@ test('an independent orchestration passes only new work between its steps and pe
   assert.deepEqual(deliveries, [{ userId: 'user-fixture', chatId: 'chat-fixture', name: 'nuevo.md', bytes: '# Total 37' }]);
 });
 
+test('every specialist has the skills that were picked and the notes of how the person likes their works', async (t) => {
+  const { mkdtempSync, rmSync } = require('node:fs');
+  process.env.SIRAGPT_USER_SKILLS_DIR = mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'styles-'));
+  t.after(() => {
+    rmSync(process.env.SIRAGPT_USER_SKILLS_DIR, { recursive: true, force: true });
+    delete process.env.SIRAGPT_USER_SKILLS_DIR;
+  });
+  await require('../src/services/style-notes').keepStyle({ userId: 'user-fixture', kind: 'documents', add: ['Letra Arial 12'] });
+  const client = roleDispatchClient({ data_analyst: [{ content: 'Total 37.' }] }, { defaults: { data_analyst: 'Total 37.' } });
+  await runOrchestratorForChat({
+    userId: 'user-fixture', chatId: 'chat-fixture', skills: ['docx'], client, driver: 'local',
+    instruction: 'Suma 10 y 27 y luego redacta un informe',
+    plannerFn: async () => ({ nodes: [{ id: 'sum', role: 'data_analyst', goal: 'Suma los valores', dependsOn: [], budget: budgetOf(4) }] }),
+    persist: async () => [],
+  });
+  const [{ messages }] = client.calls;
+  assert.match(messages[0].content, /written documents:\n- Letra Arial 12\./);
+  assert.ok(messages[0].content.includes(require('../src/services/chat-skills').selectedSkillsSuffix({ userId: 'user-fixture', names: ['docx'] })));
+});
+
 test('a requested SAV and Excel creation stays on the atomic path even after analysis', () => {
   assert.equal(shouldOrchestrate('Analiza los datos y luego crea un archivo SPSS .sav y un Excel .xlsx con las mismas filas.'), false);
 });
