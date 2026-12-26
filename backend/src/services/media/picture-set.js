@@ -83,26 +83,29 @@ function whatIsMissing({ ready, asked, names }) {
   return `Salieron ${ready} de ${asked}${called}. Pídeme ${asked - ready === 1 ? 'la que falta y la dibujo' : 'las que faltan y las dibujo'}.`;
 }
 
-const FIRST_WAIT_MS = 8_000;
-const LONGEST_WAIT_MS = 45_000;
+const BUSY_FOR_MS = 20_000;
 const TO_DRAW_MS = 30_000;
 
 /**
- * Asks again a provider that is busy, when it says or a little later each time.
- * @param {() => Promise<any>} draw
+ * Each picture is sent once. When the provider says that it is busy, the ones
+ * that were not sent yet wait for as long as it says; the refused one is not sent again.
  * @param {{ until: number, signal?: AbortSignal, now?: () => number, sleep?: (ms: number) => Promise<void> }} limits
- *   `until`: when the picture has to be done.
+ *   `until`: when the pictures have to be done.
+ * @returns {(draw: () => Promise<any>) => Promise<any>}
  */
-async function patiently(draw, { until, signal, now = Date.now, sleep = (ms) => pause(ms, undefined, { signal }) }) {
-  for (let wait = FIRST_WAIT_MS; ; wait = Math.min(LONGEST_WAIT_MS, wait * 2)) {
-    try { return await draw(); } catch (error) {
-      if (signal?.aborted || imageFailureCause(error) !== 'rate_limit') throw error;
-      const told = (imageRetryAfterSeconds(error) || 0) * 1000;
-      const longest = Math.max(told, wait);
-      if (now() + longest + TO_DRAW_MS > until) throw error;
-      await sleep(longest);
+function inTurns({ until, signal, now = Date.now, sleep = (ms) => pause(ms, undefined, { signal }) }) {
+  let busy = { end: 0 };
+  return async (draw) => {
+    while (busy.end > now()) {
+      if (busy.end + TO_DRAW_MS > until) throw busy.error;
+      await sleep(busy.end - now());
     }
-  }
+    try { return await draw(); } catch (error) {
+      const end = now() + ((imageRetryAfterSeconds(error) || 0) * 1000 || BUSY_FOR_MS);
+      if (imageFailureCause(error) === 'rate_limit' && end > busy.end) busy = { end, error };
+      throw error;
+    }
+  };
 }
 
-module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, several, readSet, inLanes, patiently, whatIsMissing };
+module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, several, readSet, inLanes, inTurns, whatIsMissing };

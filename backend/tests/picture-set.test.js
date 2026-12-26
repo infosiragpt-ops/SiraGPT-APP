@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { LARGEST_SET, readSet, inLanes, patiently, whatIsMissing } = require('../src/services/media/picture-set');
+const { LARGEST_SET, readSet, inLanes, inTurns, whatIsMissing } = require('../src/services/media/picture-set');
 
 test('one paragraph is one picture; a list is a set of at most twelve', () => {
   assert.equal(readSet('Photorealistic close-up of a burger. 1. is not a list.'), null);
@@ -28,18 +28,24 @@ test('a few at a time, in order, and one that fails does not end the others', as
   assert.deepEqual(ends.map(({ value, error }) => value ?? error.message), [10, 20, 'refused', 40, 50, 60]);
 });
 
-test('a busy provider is asked again when it says, while there is time', async () => {
+test('a busy provider gets each picture once: the ones still to be sent wait for as long as it says', async () => {
   const busy = (message = '429 Too Many Requests') => Object.assign(new Error(message), { status: 429 });
-  let clock = 0; const waits = [];
-  const limits = { until: 200_000, now: () => clock, sleep: async (ms) => { waits.push(ms); clock += ms; } };
-  let turns = 0;
-  assert.equal(await patiently(async () => { turns += 1; if (turns < 4) throw busy(turns === 2 ? 'Rate limit reached. Try again in 20 seconds' : undefined); return 'drawn'; }, limits), 'drawn');
-  assert.deepEqual(waits, [8000, 20_000, 32_000]);
-  // Without time for it, and for any other failure, it says so at once.
-  clock = 170_000;
-  await assert.rejects(patiently(async () => { throw busy(); }, limits), /429/);
-  await assert.rejects(patiently(async () => { throw new Error('refused'); }, { ...limits, until: Infinity }), /refused/);
-  assert.equal(waits.length, 3);
+  let clock = 0; const waits = []; const sent = [];
+  const inTurn = inTurns({ until: 200_000, now: () => clock, sleep: async (ms) => { waits.push(ms); clock += ms; } });
+  const draw = (name, error) => inTurn(async () => { sent.push(name); if (error) throw error; return name; });
+  assert.equal(await draw('one'), 'one');
+  await assert.rejects(draw('two', busy('Rate limit reached. Try again in 35 seconds')), /35 seconds/);
+  assert.equal(await draw('three'), 'three');
+  await assert.rejects(draw('four', busy()), /429/);
+  assert.equal(await draw('five'), 'five');
+  await assert.rejects(draw('six', new Error('refused')), /refused/);
+  assert.equal(await draw('seven'), 'seven');
+  assert.deepEqual([waits, sent], [[35_000, 20_000], ['one', 'two', 'three', 'four', 'five', 'six', 'seven']]);
+  // Without time for them, they say it at once.
+  clock = 160_000;
+  await assert.rejects(draw('eight', busy()), /429/);
+  await assert.rejects(draw('nine'), /429/);
+  assert.deepEqual([sent.at(-1), waits.length], ['eight', 2]);
 });
 
 test('an answer that is not whole says what is missing', () => {

@@ -12471,15 +12471,14 @@ router.post(
       }, userId);
       const timeLeft = () => __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
       const drawingTime = () => Math.min(imageProviderAttemptTimeoutMs(quality), timeLeft());
+      const inTurn = pictureSet.inTurns({ until: Date.now() + timeLeft(), signal: requestAbortController.signal });
 
       // What is wrong in a picture is drawn once more, when the ones that are
       // still waiting have time too. Whoever looks at it also foresees what
       // they will ask of it next.
       const drawChecked = async ({ draw, instruction, request, original = null, looks }) => {
         const startedAt = Date.now();
-        const attempt = (words) => (asTask
-          ? pictureSet.patiently(() => draw(words, drawingTime()), { until: Date.now() + timeLeft(), signal: requestAbortController.signal })
-          : draw(words, drawingTime()));
+        const attempt = (words) => inTurn(() => draw(words, drawingTime()));
         const result = await attempt(instruction);
         if (!looks) return result;
         const took = Date.now() - startedAt;
