@@ -273,7 +273,8 @@ test('reading the presentation and changing it is a change of it, whoever answer
       assert.deepEqual([kind, engine, talk.asked.length], ['change', true, 0], prompt);
     }
   }
-  assert.equal(await chat(MADE).says('hazme un resumen y agrega ejemplos'), 'words Gestion_administrativa.pptx');
+  for (const prompt of ['hazme un resumen y agrega ejemplos', '¿está bien?', 'revisa si hay errores', 'dime si el fondo cambia a rosado']) assert.equal(await chat(MADE).says(prompt), 'words Gestion_administrativa.pptx', prompt);
+  assert.equal(await chat(MADE).read('está bien'), null);
 });
 
 test('what the model says is taken only when it says one of the words', () => {

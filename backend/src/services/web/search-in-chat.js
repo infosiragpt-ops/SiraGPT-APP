@@ -72,7 +72,9 @@ const PRIVATE_KINDS = ['email', 'phone', 'credit_card', 'iban', 'ssn', 'dni_pe',
 const PRIVATE_RE = /(?<![\p{L}\p{N}])(?:(?:contrase[nñ]a|clave|password|pin)\s*(?:es|is|:|=)\s*\S+|\+?\d[\d\s.-]{5,}\d|(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{20,})(?![\p{L}\p{N}])/giu;
 const AMOUNT_RE = /^\d{1,3}(?:[.\s]\d{3})*[.\s]000$/;
 const YEAR_RE = /^(?:19|20)\d\d$/;
-const DOI_RE = /\b10\.\d{4,9}\/\S+/g;
+const VERSION_RE = /^(?=.*(?:\.0\.|\.\d{4,}))\d{1,2}\.\d{1,2}(?:\.\d+){1,2}$/; // «Windows 10.0.19045.3803»
+// Of a work, a flaw, a standard or a trial: «10.1016/j.jbusres.2020.01.001», «CVE-2024-3094», «ISO 9001:2015», «ISBN 978-3-16-148410-0».
+const PUBLIC_ID_RE = /\b(?:10\.\d{4,9}\/\S+|(?:CVE|GHSA|CWE|ISO|IEC|IEEE|ANSI|ASTM|NTP|NTC|NOM|RFC|ISBN|ISSN|PMID|PMC|arXiv|NCT)(?:[\s:/.-]+[A-Z]{2,4}(?=[\s:/.-]))?[\s:/.-]*\d[\w.:-]*)/g;
 // «¿de quién es ese correo?», «busca ese número»
 const LOOKS_UP_RE = /(?<!\p{L})(?:es[eao]s?|est[eao]s?|aquel(?:la|los|las)?|that|this|those|these)\s+(?:(correos?|e-?mails?)|tel[eé]fonos?|celular(?:es)?|n[uú]meros?|dni|ruc|cuentas?|c[oó]digos?|phones?|numbers?|accounts?|codes?)(?!\p{L})/iu;
 
@@ -80,14 +82,14 @@ const LOOKS_UP_RE = /(?<!\p{L})(?:es[eao]s?|est[eao]s?|aquel(?:la|los|las)?|that
 function isNobodys(said) {
   if (/[^\d\s.+-]/.test(said)) return false;
   const groups = said.split(/\D+/).filter((group) => group && !YEAR_RE.test(group));
-  return AMOUNT_RE.test(said) || (groups.join('').length < 7 && !(said.includes('-') && groups.length === 1 && groups[0].length === 4)); // «2034-5678»
+  return AMOUNT_RE.test(said) || VERSION_RE.test(said) || (groups.join('').length < 7 && !(said.includes('-') && groups.length === 1 && groups[0].length === 4)); // «2034-5678»
 }
 
 /** What may go out in a search: private data of the conversation does not, unless the message itself says it or asks to look it up. */
 function publicPart(text, prompt) {
   const [asks, mail] = LOOKS_UP_RE.exec(prompt) || [];
-  const works = text.match(DOI_RE) || [];
-  const stays = (said) => isNobodys(said.trim()) || String(prompt).includes(said) || works.some((doi) => doi.includes(said))
+  const known = text.match(PUBLIC_ID_RE) || [];
+  const stays = (said) => isNobodys(said.trim()) || String(prompt).includes(said) || known.some((id) => id.includes(said))
     || (asks && (mail ? said.includes('@') : /^\+?[\d\s.-]+$/.test(said)));
   const found = [...findPII(text, { policy: PRIVATE_KINDS }).map(({ original }) => original), ...(text.match(PRIVATE_RE) || [])];
   return oneLine(found.filter((said) => !stays(said)).reduce((rest, said) => rest.replaceAll(said, ' '), text));

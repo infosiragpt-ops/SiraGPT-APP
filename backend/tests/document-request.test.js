@@ -101,8 +101,11 @@ test('a question, a summary or an opinion is answered in words', () => {
 test('a change that comes with something asked in words is a change', () => {
   const about = { 'change?': [
     'lee la presentación y cambia el fondo a rosado', 'analiza la ppt y corrige los errores', 'léela y hazla más corta', 'quiero que la leas y la cambies a rosado', '¿puedes leer la ppt y cambiar el fondo a rosado?', 'analiza la ppt y tradúcela al inglés',
-    'cambia el fondo a rosado y dime cómo quedó', 'corrige los errores y explícame qué cambiaste', 'necesito que analices la ppt y que corrijas los errores', 'explícame la diapositiva 3 y cambia su título', 'read the presentation and change the background to pink',
-  ], change: ['resúmela en 5 diapositivas'], 'words?': ['hazme un resumen y agrega ejemplos', 'explícame la ppt y agrega ejemplos'], words: [
+    'dime si está bien y cambia el fondo a rosado', 'lee la presentación cambia el fondo a rosado', 'dime si falta algo y agrégalo', 'dime qué errores tiene y corrígelos', 'explícame la ppt y mejórala', 'revisa la ppt y corrige la ortografía', 'revísala y ponla en rosado',
+    'quiero que cambies el fondo a rosado y me digas cómo quedó', 'cambia el fondo a rosado y dime cómo quedó', 'corrige los errores y explícame qué cambiaste', 'necesito que analices la ppt y que corrijas los errores', 'explícame la diapositiva 3 y cambia su título', 'read the presentation and change the background to pink',
+  ], change: ['resúmela en 5 diapositivas'], 'words?': ['hazme un resumen y agrega ejemplos', 'explícame la ppt y agrega ejemplos', 'resúmela y tradúcela', 'revisa si hay errores', 'revisa la ortografía'], words: [
+    'dime si el fondo cambia a rosado', 'analiza la ppt y dime si el título cambia', 'dime si al final mejora el diseño', 'dime cuánto mejora la ppt si la pongo en rosado', 'tell me if the background changes to pink', 'revisa la ppt', 'revísala y dime qué falta',
+    'necesito que la leas y me digas si está bien', 'verifica si está completa', '¿está bien?', '¿quedó bien?',
     'analiza la ppt y recomienda cambios', 'analiza la ppt y dime qué mejorarías', 'lee la ppt y sugiere mejoras en el diseño', 'explícame cómo cambiar el fondo', 'dime cómo analizar la ppt y corregir los errores', 'explícame qué cambia si la pongo en rosado',
     'mejora el resumen', 'cuéntame cómo quedó y qué cambiaste', 'dame 3 mejoras para la ppt', 'lee la ppt y dime si está bien',
   ] };
@@ -111,8 +114,15 @@ test('a change that comes with something asked in words is a change', () => {
 
 test('how it looks is all that it says only when nothing else is asked', () => {
   const looks = (prompt) => readDocumentRequest(prompt, deck).looks;
-  for (const prompt of ['ponla en rosado', 'la verdad ponla en rosado', 'en teoría debería cambiar la PPT a color rosado', 'al final ponla en rosado', 'agrega un fondo rosado', 'mejora el diseño y ponla en rosado', 'lee la presentación y cambia el fondo a rosado']) assert.equal(looks(prompt), true, prompt);
+  for (const prompt of ['ponla en rosado', 'ponla en #1E3A8A', 'la verdad ponla en rosado', 'en teoría debería cambiar la PPT a color rosado', 'al final ponla en rosado', 'agrega un fondo rosado', 'mejora el diseño y ponla en rosado', 'lee la presentación y cambia el fondo a rosado']) assert.equal(looks(prompt), true, prompt);
   for (const prompt of ['ponla en rosado y agrega la teoría', 'agrega la teoría en rosado', 'el final en rosado', 'ponla en rosado y complétala', 'hazla rosada y corrígela', 'hazla rosada y más completa', 'explícame la ppt y ponla en azul', 'make it blue and improve it']) assert.equal(looks(prompt), false, prompt);
+});
+
+test('another colour is all that it orders only when nothing else is asked', () => {
+  const recolours = (prompt) => readDocumentRequest(prompt, deck).recolours;
+  for (const prompt of ['ponla en rosado', 'ponlas todas rosadas', 'cambia el fondo de la segunda diapositiva a rosado', 'pon el fondo azul de mi marca', 'ponla en azul oscuro', 'cambia el fondo de las láminas a #1E3A8A', 'cambia el diseño a rosado', 'ponla rosada porfa que se vea bonita']) assert.equal(recolours(prompt), true, prompt);
+  for (const prompt of ['ponlas rosadas y agrega la teoría', 'ponlas rosadas y ponle un índice', 'en azul y agrega animaciones', 'en rosado y en formato vertical', 'en rosado y con márgenes más grandes', 'ponla rosada y en mayúsculas', 'en azul con otra tipografía', 'en rosado y más profesional',
+    'cámbiale el diseño y ponla en rosado', 'ponla en rosado y pásala a word', 'ponla en rosado y ponle fuentes APA', 'ponlas en rosado y más cortas', 'agrega ejemplos']) assert.equal(recolours(prompt), false, prompt);
 });
 
 test('the same file is given again, and how it was before a change', () => {

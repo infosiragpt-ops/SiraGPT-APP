@@ -262,8 +262,9 @@ const TIMES = {
   lastYears: new RegExp(`(?<![\\p{L}\\p{N}])(?:de\\s+)?(?:l[oa]s\\s+)?(?:[uú]ltim[oa]s?|last|past)\\s+(\\d{1,2}|${COUNT_WORDS.join('|')})\\s+(?:a[nñ]os|years)(?![\\p{L}\\p{N}])`, 'giu'),
   thisYear: /(?<![\p{L}\p{N}])(?:de\s+)?(?:este\s+a[nñ]o|this\s+year)(?![\p{L}\p{N}])/giu,
 };
-// «artículos de 2020 a 2025», «publicados entre 2020 y 2025»: when they came out.
-const TIED_RE = new RegExp(`(?:publicad[oa]s?|published|\\b${PUBLICATIONS}(?:\\s+(?:recientes?|nuev[oa]s|indexad[oa]s|publicad[oa]s|recent|published|(?:en|in)\\s+(?:espa[nñ]ol|ingl[eé]s|spanish|english)))*)\\s*$`, 'i');
+// «artículos de 2020 a 2025», «publicados en revistas entre 1990 y 2000», «artículos (1990-2000)»: when they came out.
+const TIED_RE = new RegExp(`(?:\\b(?:publicad[oa]s?|publicaron|salieron|aparecid[oa]s?|editad[oa]s?|escrit[oa]s?|published|written)(?:\\s+(?!(?:sobre|acerca|respecto|about|on)\\s)[^\\s,.;:()]+){0,6}`
+  + `|\\b${PUBLICATIONS}(?:\\s+(?:recientes?|nuev[oa]s|indexad[oa]s|recent|(?:de|en|in|from)\\s+(?:espa[nñ]ol|ingl[eé]s|spanish|english|(?:las\\s+)?revistas?|journals?|scielo|scopus|pubmed|redalyc|latindex)))*)\\s*\\(?\\s*$`, 'i');
 const RECENT_RE = /\brecientes?\b|\brecent\b|\b[uú]ltimamente\b/i;
 const LONG_AGO = 10; // years: nobody asks for what came out until 2000; «el conflicto de 1980 a 2000» is a topic, and so is «el plan 2025-2030»
 

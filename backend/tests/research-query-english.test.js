@@ -151,5 +151,7 @@ test('the years of a request filter the search and are not part of its topic', (
     assert.deepEqual([a, b], [from, to], text);
     assert.match(topic, years, text);
   }
-  assert.deepEqual(asked('artículos científicos de 1990 a 2000 sobre anemia').slice(0, 2), [1990, 2000]);
+  for (const text of ['artículos científicos de 1990 a 2000 sobre anemia', 'artículos sobre anemia publicados en revistas entre 1990 y 2000', 'artículos sobre anemia publicados (1990-2000)', 'artículos (1990-2000) sobre anemia', 'artículos de revistas indexadas de 1990 a 2000 sobre anemia',
+    'artículos sobre anemia que se publicaron entre 1990 y 2000']) assert.deepEqual(asked(text).slice(0, 2), [1990, 2000], text);
+  assert.deepEqual(asked('artículos publicados sobre la guerra de 1980 a 2000').slice(0, 2), [null, null]);
 });

@@ -134,3 +134,16 @@ test('dark and light themes keep readable contrast pairings', () => {
     assert.notEqual(theme.palette.sectionInk, theme.palette.sectionBg, `${theme.id} section contrast`);
   }
 });
+
+test('the colour is the one that is asked for, and not the one it leaves behind', () => {
+  const { coloursAsked } = require('../src/services/document-pipeline/background-color-request');
+  const blue = inferRequestedHex('ponla en azul');
+  for (const prompt of ['cambia el rosado por azul', 'cambia rosado por azul', 'cámbiala de rosado a azul', 'ya no rosado, mejor azul', 'no la quiero rosada, la quiero azul', 'azul y no rosado', 'en vez de rosado ponla azul', 'ponla azul en lugar de rosada',
+    'quita el rosado y pon azul', 'reemplaza el rosado con azul', 'cambia el fondo rosado por uno azul', 'que no sea rosada sino azul']) {
+    assert.deepEqual([inferRequestedHex(prompt), coloursAsked(prompt).length], [blue, 1], prompt);
+  }
+  for (const prompt of ['no tan rosado', 'quita el rosado', 'sin fondo azul']) assert.deepEqual([inferRequestedHex(prompt), coloursAsked(prompt)], [null, []], prompt);
+  // Both of these are asked for: whoever makes it reads how.
+  for (const prompt of ['fondo blanco y letras rosadas', 'rosado con dorado', 'degradado de rosado a azul', 'fondo #1E3A8A y letras #FFFFFF']) assert.equal(coloursAsked(prompt).length, 2, prompt);
+  assert.deepEqual(coloursAsked('sácala en rosado pastel'), ['rosado']);
+});
