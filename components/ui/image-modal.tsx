@@ -6,7 +6,9 @@ import * as React from "react"
 import { createPortal } from "react-dom"
 import { ArrowUp, Check, ChevronDown, Download, Eraser, MessageSquarePlus, Mic, MoreHorizontal, Paintbrush, Pencil, RotateCcw, Scan, Share2, Square, Trash2, Undo2, X } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { getSpeechRecognitionCtor, resolveDictationLanguage } from "@/lib/chat/composer-dictation"
+import { DictationPanel } from "@/components/chat/dictation-panel"
+import { spaced } from "@/lib/chat/dictation"
+import { useDictation } from "@/lib/chat/use-dictation"
 import { annotationEditPrompt, clampImagePan, commentsEditPrompt, imageBrushMask, imageFitScale, imagePoint, imageSelection, imageSelectionMask, maskBoundingBox, rasterizeImageAnnotations, readImageViewerBlob, type ImageViewerAsset, type ImageViewerComment, type ImageViewerEditRequest, type ImageViewerOperation, type ImageViewerPoint, type ImageViewerQuality, type ImageViewerSelection, type ImageViewerStroke } from "@/lib/image-viewer"
 
 export type { ImageViewerAsset, ImageViewerComment, ImageViewerEditRequest, ImageViewerOperation, ImageViewerQuality, ImageViewerSelection, ImageViewerStroke } from "@/lib/image-viewer"
@@ -76,7 +78,6 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
   const [busy, setBusy] = React.useState(false)
   const [feedback, setFeedback] = React.useState<{ text: string; error?: boolean } | null>(null)
   const [imageError, setImageError] = React.useState(false)
-  const [recording, setRecording] = React.useState(false)
   const [comments, setComments] = React.useState<Record<string, ImageViewerComment[]>>({})
   const [annotationColor, setAnnotationColor] = React.useState("#898989")
   const dialogRef = React.useRef<HTMLDivElement>(null)
@@ -87,7 +88,6 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
   const imageRef = React.useRef<HTMLImageElement>(null)
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const gesture = React.useRef<{ kind: "pan" | "erase" | "mask-brush" | "annotate"; start: ImageViewerPoint; pan: ImageViewerPoint; pointerId: number } | null>(null)
-  const speechRef = React.useRef<SpeechRecognition | null>(null)
   const busyRef = React.useRef(false)
   const mounted = React.useRef(true)
   const titleId = React.useId()
@@ -97,10 +97,10 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
   const displayedHeight = naturalSize.height * scale
   const savedComments = comments[asset.id] || asset.comments || []
 
-  const updateDraft = React.useCallback((update: Partial<Draft> | ((previous: Draft) => Draft)) => {
+  const updateDraft = React.useCallback((update: Partial<Draft> | ((previous: Draft) => Draft), id = asset.id) => {
     setDrafts(previous => {
-      const current = previous[asset.id] || EMPTY_DRAFT
-      return { ...previous, [asset.id]: typeof update === "function" ? update(current) : { ...current, ...update } }
+      const current = previous[id] || EMPTY_DRAFT
+      return { ...previous, [id]: typeof update === "function" ? update(current) : { ...current, ...update } }
     })
   }, [asset.id])
 
@@ -113,7 +113,6 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     return () => {
       mounted.current = false
       document.body.style.overflow = previousOverflow
-      speechRef.current?.abort()
       // Back to the picture's button without moving the conversation.
       previousFocus?.focus?.({ preventScroll: true })
     }
@@ -138,7 +137,6 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     setImageError(false)
     setConfirmDelete(false)
     gesture.current = null
-    speechRef.current?.abort()
   }, [asset.id, asset.url, asset.width, asset.height, initialMode, initialEraseTool])
 
   React.useEffect(() => { setQuality(qualityForAsset(asset.quality, initialQuality)) }, [asset.id, asset.quality, initialQuality])
@@ -322,30 +320,15 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     else updateDraft(previous => ({ ...previous, strokes: previous.strokes.map((stroke, i) => i === previous.strokes.length - 1 ? { ...stroke, points: [...stroke.points, point] } : stroke) }))
   }
 
+  // What is said is for the picture that was on screen when it began: that one comes back with its text.
+  const [spokenOf, setSpokenOf] = React.useState(asset.id)
+  const { dictation, starting, start: startDictation, cancel: cancelDictation, justWrote } = useDictation(textareaRef, (text) => {
+    updateDraft((previous) => ({ ...previous, prompt: previous.prompt + spaced(previous.prompt, text, "") }), spokenOf)
+    if (spokenOf !== asset.id) select(images.findIndex(({ id }) => id === spokenOf))
+  })
   const dictate = () => {
-    if (recording) { speechRef.current?.stop(); return }
-    const Ctor = getSpeechRecognitionCtor(window as unknown as Parameters<typeof getSpeechRecognitionCtor>[0])
-    if (!Ctor) { setFeedback({ text: "El dictado no está disponible en este navegador. Puedes escribir la edición.", error: true }); return }
-    try {
-      const recognition = new Ctor() as SpeechRecognition
-      const targetId = asset.id
-      recognition.lang = resolveDictationLanguage({ language: navigator.language, languages: navigator.languages })
-      recognition.interimResults = false
-      recognition.onresult = event => {
-        const transcript = Array.from(event.results).map(result => result[0].transcript).join(" ").trim()
-        if (!transcript || !mounted.current) return
-        setDrafts(previous => { const current = previous[targetId] || EMPTY_DRAFT; return { ...previous, [targetId]: { ...current, prompt: [current.prompt, transcript].filter(Boolean).join(" ") } } })
-      }
-      recognition.onend = () => { if (mounted.current) setRecording(false) }
-      recognition.onerror = event => {
-        if (!mounted.current || event.error === "aborted") return
-        setRecording(false)
-        setFeedback({ text: event.error === "not-allowed" ? "Permite el micrófono en tu navegador para dictar una edición." : "No se pudo escuchar el dictado. Vuelve a intentarlo o escribe la edición.", error: true })
-      }
-      speechRef.current = recognition
-      recognition.start()
-      setRecording(true)
-    } catch { setFeedback({ text: "No se pudo iniciar el micrófono. Puedes escribir la edición.", error: true }) }
+    setSpokenOf(asset.id)
+    void startDictation()
   }
 
   const download = () => runAction(async () => {
@@ -443,13 +426,16 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
       {viewOnly ? (feedback && !confirmDelete ? <p role={feedback.error ? "alert" : "status"} className={cn("mx-auto px-4 pb-4 pt-2 text-center text-sm", feedback.error ? "text-red-300" : "text-zinc-300")}>{feedback.text}</p> : null) : <footer className="shrink-0 px-3 pb-3 pt-2 sm:px-6 sm:pb-6" style={{ paddingBottom: "max(12px, env(safe-area-inset-bottom))" }}>
         {feedback && !confirmDelete && <p role={feedback.error ? "alert" : "status"} className={cn("mx-auto mb-2 max-w-3xl text-center text-sm", feedback.error ? "text-red-700" : "text-zinc-600")}>{feedback.text}</p>}
         {busy && <p role="status" className="mb-2 text-center text-xs text-zinc-500">Aplicando a esta imagen…</p>}
-        <form className="mx-auto flex max-w-4xl items-center gap-1 rounded-[28px] border border-zinc-200 bg-white px-2 py-2 shadow-[0_3px_18px_rgba(0,0,0,0.05)] transition-colors focus-within:border-zinc-400 sm:gap-2 sm:px-3" onSubmit={event => { event.preventDefault(); void submit() }}>
+        {/* These colours are those of the light bar, also with the dark theme. */}
+        {dictation ? <div className="mx-auto max-w-4xl rounded-[28px] border border-zinc-200 bg-white px-1.5 py-1 shadow-[0_3px_18px_rgba(0,0,0,0.05)]" style={{ "--foreground": "0 0% 4%", "--background": "0 0% 100%", "--muted-foreground": "0 0% 40%" } as React.CSSProperties}>
+          <DictationPanel dictation={dictation} before={drafts[spokenOf]?.prompt || ""} after="" onCancel={cancelDictation} />
+        </div> : <form className="mx-auto flex max-w-4xl items-center gap-1 rounded-[28px] border border-zinc-200 bg-white px-2 py-2 shadow-[0_3px_18px_rgba(0,0,0,0.05)] transition-colors focus-within:border-zinc-400 sm:gap-2 sm:px-3" onSubmit={event => { event.preventDefault(); if (!justWrote()) void submit() }}>
           {onAddReference && <button type="button" className={iconButton} disabled={busy} aria-label="Añadir imagen de referencia" onClick={() => onAddReference(asset)}><span className="text-2xl leading-none">+</span></button>}
-          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe qué cambiar en lo marcado (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describe el cambio: «para portada de Facebook», «cambia el título»…"} rows={1} disabled={busy} className="no-default-focus-ring min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() } }} />
+          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe qué cambiar en lo marcado (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describe el cambio: «para portada de Facebook», «cambia el título»…"} rows={1} disabled={busy} className="no-default-focus-ring min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!event.repeat && !justWrote()) void submit() } }} />
           <select aria-label="Calidad de imagen" value={quality} disabled={busy} className="h-10 max-w-24 rounded-lg bg-transparent px-1 text-xs text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-sky-500 sm:max-w-32 sm:text-sm" onChange={event => setQuality(event.target.value as ImageViewerQuality)}><option value="1K">Estándar</option><option value="2K">Alta</option><option value="4K">Muy alta</option></select>
-          <button type="button" className={cn(iconButton, recording && "bg-red-50 text-red-600")} disabled={busy} aria-label={recording ? "Detener dictado" : "Dictar edición"} aria-pressed={recording} onClick={dictate}><Mic className="h-5 w-5" /></button>
+          <button type="button" className={iconButton} disabled={busy} aria-label="Dictar edición" aria-busy={starting} onClick={dictate}><Mic className="h-5 w-5" /></button>
           <button type="submit" aria-label={modeLabel} title={modeLabel} disabled={busy || ((mode === "edit" || mode === "comment") && !draft.prompt.trim())} className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white transition hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:bg-zinc-200 disabled:text-zinc-400"><ArrowUp className="h-5 w-5" /></button>
-        </form>
+        </form>}
       </footer>}
 
       {confirmDelete && <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/20 p-5" onClick={() => { if (!busy) { setConfirmDelete(false); moreRef.current?.focus() } }}><div ref={deleteRef} role="alertdialog" aria-modal="true" aria-labelledby={`${titleId}-delete`} className="w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl" onClick={event => event.stopPropagation()}><h3 id={`${titleId}-delete`} className="text-lg font-semibold">Eliminar imagen</h3><p className="mt-2 text-sm text-zinc-500">Se eliminará «{asset.name}» de la biblioteca. El original se conserva.</p>{feedback?.error && <p role="alert" className="mt-3 text-sm text-red-700">{feedback.text}</p>}<div className="mt-5 flex justify-end gap-2"><button type="button" autoFocus className={actionButton} disabled={busy} onClick={() => { setConfirmDelete(false); moreRef.current?.focus() }}>Cancelar</button><button type="button" disabled={busy} className="rounded-full bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50" onClick={() => void runAction(async () => { await onDelete?.(asset); if (mounted.current) { setConfirmDelete(false); moreRef.current?.focus() } })}>Eliminar</button></div></div></div>}

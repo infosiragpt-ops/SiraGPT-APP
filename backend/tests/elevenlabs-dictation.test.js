@@ -254,12 +254,12 @@ describe('dictation: shared ladder, Scribe for paid plans, typed errors', () => 
 
   it('paid plan: Scribe answers, events off, usage tracked, ladder untouched', async () => {
     process.env.ELEVENLABS_API_KEY = 'xi-key';
-    const res = await post({ plan: 'paid', fields: { model_id: 'scribe_v1' } }).expect(200);
-    assert.deepEqual(res.body, { success: true, text: SCRIBE_TEXT, provider: 'elevenlabs', model: 'scribe_v1', language: 'spa' });
+    const res = await post({ plan: 'paid' }).expect(200);
+    assert.deepEqual(res.body, { success: true, text: SCRIBE_TEXT, provider: 'elevenlabs', model: 'scribe_v2', language: 'spa' });
     assert.equal(state.transcribeCalls.length, 0);
     assert.equal(state.scribeCalls.length, 1);
     const { req, opts } = state.scribeCalls[0];
-    assert.equal(req.modelId, 'scribe_v1');
+    assert.equal(req.modelId, 'scribe_v2');
     assert.equal(req.tagAudioEvents, false);
     assert.ok(!('languageCode' in req));
     assert.equal(opts.maxRetries, 0);
@@ -500,7 +500,7 @@ describe('dictation: shared ladder, Scribe for paid plans, typed errors', () => 
     assert.equal(d.dictationLanguage('es; rm -rf'), undefined);
     assert.equal(d.dictationLanguage(undefined), undefined);
     assert.equal(d.scribeModel({ model_id: 'scribe_v1' }, {}), 'scribe_v1');
-    assert.equal(d.scribeModel({ model_id: '../evil' }, {}), 'scribe_v1');
+    assert.equal(d.scribeModel({ model_id: '../evil' }, {}), 'scribe_v2');
     assert.equal(d.scribeModel({ model_id: 'scribe_v1' }, { ELEVENLABS_STT_MODEL: 'scribe_v2' }), 'scribe_v2');
     assert.equal(d.scribeText({}), '');
     assert.equal(d.scribeText(null), '');

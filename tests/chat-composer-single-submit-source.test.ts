@@ -28,8 +28,8 @@ describe("chat composer single-submit source contract", () => {
     )
     assert.match(
       handleKeyDown,
-      /e\.key === \"Enter\"[\s\S]{0,140}handleSend\(\)/,
-      "Enter submit should remain on keydown, where preventDefault reliably stops newline insertion"
+      /e\.key === \"Enter\"[\s\S]{0,240}if \(!e\.repeat\) handleSend\(\)/,
+      "Enter submit should remain on keydown, where preventDefault reliably stops newline insertion, and a held key sends once"
     )
 
     const keyPressStart = source.indexOf("const handleKeyPress = (e: React.KeyboardEvent) => {")

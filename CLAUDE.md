@@ -4391,6 +4391,24 @@ Buscar algo en un mensaje, una respuesta o un documento tarda lo mismo que leerl
 - **Una vez por mensaje**: lo que varias reglas miran (el texto sin acentos, una palabra mal escrita) se calcula una vez.
 - Test: `backend/tests/long-texts-are-read-at-once.test.js`.
 
+## Dictado del chat: una sola grabación, sin cortes ni envíos (added 2026-12-26)
+
+Reporte de Luis: el dictado «no capta, como que se hace doble clic, se entrecorta, se manda el texto antes que termine».
+Usaba el reconocimiento del navegador, que se apaga en cada pausa: se perdían palabras al reiniciarlo, en el teléfono las
+repetía y el botón de enviar quedaba al lado del micrófono.
+- **`lib/chat/dictation.ts`** (`Dictation`): una grabación continua (`MediaRecorder`) desde el primer toque hasta «Listo».
+  La frase dicha desde la última pausa se graba además aparte y se lee enseguida: las palabras aparecen mientras se habla.
+  Al final se lee la grabación entera, con todo su contexto, y ese es el texto que queda; un dictado largo se lee por
+  tramos de 45 s o más, siempre cortados en una pausa. Si la lectura falla, la grabación sigue ahí («Reintentar»). Si otra
+  app toma el micrófono, lo dicho queda. La pantalla del teléfono no se apaga mientras se dicta.
+- **`components/chat/dictation-panel.tsx`** ocupa el lugar del cuadro y de sus botones: mientras se dicta no existe un botón
+  de enviar. «Cancelar» (Esc) deja el cuadro como estaba; «Listo» (⏎) pone el texto donde estaba el cursor, y solo la
+  persona lo envía. Un segundo toque donde estaba «Listo» no envía (600 ms). El alto del cuadro no cambia.
+- El micrófono del editor de imágenes usa lo mismo (`lib/chat/use-dictation.ts`).
+- El servidor lee con `scribe_v2` en los planes de pago (`ELEVENLABS_STT_MODEL`); el plan gratuito, con su propio motor.
+- Tests: `tests/lib/dictation.test.ts`, `tests/components/image-viewer.test.tsx` y `e2e/chat-dictation.spec.ts` (un
+  micrófono simulado que habla con pausas: mide que ninguna voz se pierda).
+
 ## Apps del chat: Gmail, Calendar, Drive y Spotify (added 2026-12-26)
 
 Un mensaje con una app encendida («+ → Apps») tenía un camino aparte en cada una: Gmail solo recordaba sus propias

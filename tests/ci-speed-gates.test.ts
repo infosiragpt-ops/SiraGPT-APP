@@ -35,6 +35,7 @@ const CRITICAL_SPECS = [
   "e2e/chat-media-cloud-reload.spec.ts",
   "e2e/chat-picture-editor.spec.ts",
   "e2e/chat-writing-corrector.spec.ts",
+  "e2e/chat-dictation.spec.ts",
   "e2e/document-creation-cloud.spec.ts",
   "e2e/chat-articles-in-chat.spec.ts",
 ]

@@ -92,13 +92,9 @@ import {
   type ComputerNavigateDetail,
 } from "@/lib/computer-navigate"
 import { browserUrlFromPrompt } from "@/lib/computer-navigate-client"
-import {
-  getSpeechRecognitionCtor,
-  isIgnorableSpeechError,
-  isSpeechPermissionError,
-  resolveDictationLanguage,
-  shouldRestartNativeDictation,
-} from "@/lib/chat/composer-dictation"
+import { DictationPanel } from "@/components/chat/dictation-panel"
+import { spaced } from "@/lib/chat/dictation"
+import { hasMouse, useDictation } from "@/lib/chat/use-dictation"
 import { motion, AnimatePresence } from "framer-motion"
 import { dedupeMessages, mergeChatPreservingUserMessages } from "@/lib/message-preservation"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -4861,18 +4857,7 @@ function ChatInterfaceContent() {
   const { loadInitial: loadChatDraft } = chatDraft
   const draftScope = JSON.stringify([user?.id, currentChatId])
   const lastRestoredDraftScopeRef = React.useRef(draftScope)
-  const [isRecording, setIsRecording] = React.useState(false)
-  const [isDictationTranscribing, setIsDictationTranscribing] = React.useState(false)
   const inputRef = React.useRef("")
-  const dictationBaseRef = React.useRef("")
-  const dictationFinalRef = React.useRef("")
-  const dictationInterimRef = React.useRef("")
-  const dictationAudioChunksRef = React.useRef<Blob[]>([])
-  const dictationMediaRecorderRef = React.useRef<MediaRecorder | null>(null)
-  const dictationModeRef = React.useRef<"idle" | "native" | "recorder">("idle")
-  const dictationWantListeningRef = React.useRef(false)
-  const dictationNativeFallbackStartedRef = React.useRef(false)
-  const dictationShouldTranscribeRecordingRef = React.useRef(false)
   const { cards: researchCards, active: activeSearchActivity, setActive: setActiveSearchActivityId, follow: followSearchTask } =
     useAcademicSearch(String(user?.id || ""), currentChat)
 
@@ -6180,8 +6165,6 @@ function ChatInterfaceContent() {
   const [loginHandoffKind, setLoginHandoffKind] = React.useState("");
 
   // Speech-to-Text states
-  const [isSpeechSupported, setIsSpeechSupported] = React.useState(false);
-  const recognitionRef = React.useRef<SpeechRecognition | null>(null);
 
   const [isWebSearching, setIsWebSearching] = React.useState(false)
   const [isWorkModeActive, setIsWorkModeActiveState] = React.useState(false);
@@ -7591,7 +7574,7 @@ But first, you need to connect your Spotify account securely using the button be
   // the draft, internal scroll position and caret position consistent.
   // Used by the universal paste router for orchestrated (non-native)
   // insertions: markdown from rich HTML, link URLs, multi-item pastes.
-  const insertTextAtCaret = React.useCallback((snippet: string) => {
+  const insertTextAtCaret = React.useCallback((snippet: string, { focus = true } = {}) => {
     if (!snippet) return;
     const ta = textareaRef.current;
     if (!ta) {
@@ -7608,7 +7591,7 @@ But first, you need to connect your Spotify account securely using the button be
       resizeComposerTextarea();
       const caret = start + snippet.length;
       try { ta.setSelectionRange(caret, caret); } catch { /* old Safari */ }
-      ta.focus();
+      if (focus) ta.focus();
     });
   }, [chatDraft, resizeComposerTextarea]);
 
@@ -7822,285 +7805,17 @@ But first, you need to connect your Spotify account securely using the button be
     }
   };
 
-  const normalizeDictationText = React.useCallback((value: string) => {
-    return value.replace(/\s+/g, " ").trim();
-  }, []);
-
-  const buildDictationDraft = React.useCallback((interimTranscript = "") => {
-    return [
-      dictationBaseRef.current,
-      dictationFinalRef.current,
-      interimTranscript,
-    ].map(normalizeDictationText).filter(Boolean).join(" ");
-  }, [normalizeDictationText]);
-
-  const appendDictationText = React.useCallback((text: string) => {
-    const normalizedText = normalizeDictationText(text);
-    if (!normalizedText) return;
-
-    setInput(prev => {
-      const nextInput = normalizeDictationText(`${prev} ${normalizedText}`);
-      inputRef.current = nextInput;
-      return nextInput;
-    });
-  }, [normalizeDictationText]);
-
-  const resetDictationTranscript = React.useCallback(() => {
-    dictationBaseRef.current = "";
-    dictationFinalRef.current = "";
-    dictationInterimRef.current = "";
-  }, []);
-
-  const showMicrophonePermissionError = React.useCallback((error?: any) => {
-    const errorName = String(error?.name || error?.message || "");
-    const isDenied = /denied|notallowed|not-allowed|permission/i.test(errorName);
-    toast.error(
-      isDenied
-        ? "El micrófono está bloqueado. Actívalo en los permisos del navegador y vuelve a intentarlo."
-        : "No se pudo acceder al micrófono. Revisa que esté conectado y permitido.",
-    );
-  }, []);
-
-  const transcribeRecordedDictation = React.useCallback(async (audioBlob: Blob) => {
-    if (!audioBlob.size) {
-      setIsRecording(false);
-      return;
-    }
-
-    setIsRecording(false);
-    setIsDictationTranscribing(true);
-
-    try {
-      const audioFile = new globalThis.File([audioBlob], "dictation.webm", {
-        type: audioBlob.type || "audio/webm",
-      });
-      const response: any = await apiClient.speechToText(audioFile, "scribe_v1");
-
-      if (response?.fallback) {
-        toast.error("La transcripción del backend no está disponible con la configuración actual.");
-        return;
-      }
-
-      if (response?.text) {
-        appendDictationText(response.text);
-        toast.success("Dictado insertado en el chat.");
-      } else {
-        toast.error("No se detectó texto en el audio grabado.");
-      }
-    } catch (error: any) {
-      console.error("Dictation transcription error:", error);
-      toast.error(error?.message || "No se pudo transcribir el dictado.");
-    } finally {
-      setIsDictationTranscribing(false);
-      dictationModeRef.current = "idle";
-      dictationMediaRecorderRef.current = null;
-      dictationAudioChunksRef.current = [];
-    }
-  }, [appendDictationText]);
-
-  const startRecorderDictation = React.useCallback(async () => {
-    if (!window.MediaRecorder) {
-      toast.error("Este navegador no soporta grabación de audio para dictado.");
-      setIsRecording(false);
-      dictationModeRef.current = "idle";
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      const supportedMimeType = [
-        "audio/webm;codecs=opus",
-        "audio/webm",
-        "audio/mp4",
-      ].find(type => MediaRecorder.isTypeSupported(type));
-      const mediaRecorder = supportedMimeType
-        ? new MediaRecorder(stream, { mimeType: supportedMimeType })
-        : new MediaRecorder(stream);
-
-      dictationAudioChunksRef.current = [];
-      dictationMediaRecorderRef.current = mediaRecorder;
-      dictationModeRef.current = "recorder";
-      dictationShouldTranscribeRecordingRef.current = true;
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          dictationAudioChunksRef.current.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(dictationAudioChunksRef.current, {
-          type: mediaRecorder.mimeType || "audio/webm",
-        });
-        stream.getTracks().forEach(track => track.stop());
-        if (!dictationShouldTranscribeRecordingRef.current) {
-          setIsRecording(false);
-          dictationModeRef.current = "idle";
-          dictationAudioChunksRef.current = [];
-          return;
-        }
-        void transcribeRecordedDictation(audioBlob);
-      };
-
-      mediaRecorder.start();
-      setIsRecording(true);
-      toast.info("Dictado activado. Habla y pulsa detener para insertar el texto.");
-    } catch (error) {
-      console.error("Recorder dictation start error:", error);
-      dictationModeRef.current = "idle";
-      setIsRecording(false);
-      showMicrophonePermissionError(error);
-    }
-  }, [showMicrophonePermissionError, transcribeRecordedDictation]);
-
-  React.useEffect(() => {
-    const SpeechRecognition = getSpeechRecognitionCtor(window as any);
-
-    if (SpeechRecognition) {
-      setIsSpeechSupported(true);
-      const recognition = new (SpeechRecognition as any)();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = resolveDictationLanguage({
-        languages: navigator.languages,
-        language: navigator.language,
-        documentLang: document.documentElement.lang,
-      });
-
-      recognition.onresult = (event: SpeechRecognitionEvent) => {
-        let finalTranscript = '';
-        let interimTranscript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          const transcript = event.results[i][0].transcript || "";
-          if (event.results[i].isFinal) {
-            finalTranscript += ` ${transcript}`;
-          } else {
-            interimTranscript += ` ${transcript}`;
-          }
-        }
-
-        if (finalTranscript) {
-          dictationFinalRef.current = normalizeDictationText(`${dictationFinalRef.current} ${finalTranscript}`);
-        }
-        dictationInterimRef.current = normalizeDictationText(interimTranscript);
-        setInput(buildDictationDraft(dictationInterimRef.current));
-      };
-
-      recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
-        console.error("Speech recognition error:", event.error);
-        if (isIgnorableSpeechError(event.error)) {
-          return;
-        }
-
-        if (
-          (isSpeechPermissionError(event.error) || event.error === "network")
-          && !dictationNativeFallbackStartedRef.current
-        ) {
-          dictationNativeFallbackStartedRef.current = true;
-          dictationWantListeningRef.current = false;
-          toast.info("El dictado nativo no se activó. Usaré grabación y transcripción al detener.");
-          void startRecorderDictation();
-          return;
-        }
-
-        if (isSpeechPermissionError(event.error)) {
-          toast.error("El micrófono está bloqueado. Actívalo en los permisos del navegador y vuelve a intentarlo.");
-        } else {
-          toast.error("No se pudo iniciar el dictado. Inténtalo de nuevo.");
-        }
-        dictationWantListeningRef.current = false;
-        dictationModeRef.current = "idle";
-        setIsRecording(false);
-      };
-
-      recognition.onend = () => {
-        if (dictationModeRef.current === "recorder") return;
-
-        if (shouldRestartNativeDictation(dictationModeRef.current, dictationWantListeningRef.current)) {
-          try {
-            recognition.start();
-            return;
-          } catch (error: any) {
-            if (error?.name === "InvalidStateError") return;
-          }
-        }
-
-        const committedDraft = buildDictationDraft(dictationInterimRef.current);
-        if (committedDraft) {
-          setInput(committedDraft);
-          inputRef.current = committedDraft;
-        }
-        resetDictationTranscript();
-        dictationWantListeningRef.current = false;
-        dictationModeRef.current = "idle";
-        setIsRecording(false);
-      };
-
-      recognitionRef.current = recognition;
-    }
-
-    return () => {
-      dictationWantListeningRef.current = false;
-      if (recognitionRef.current) {
-        recognitionRef.current.stop();
-      }
-      if (dictationMediaRecorderRef.current?.state === "recording") {
-        dictationShouldTranscribeRecordingRef.current = false;
-        dictationMediaRecorderRef.current.stop();
-      }
-    };
-  }, [buildDictationDraft, normalizeDictationText, resetDictationTranscript, startRecorderDictation]);
-
-  const handleMicClick = () => {
-    const recognition = recognitionRef.current;
-
-    if (isDictationTranscribing) return;
-
-    if (isRecording) {
-      dictationWantListeningRef.current = false;
-      if (dictationModeRef.current === "recorder") {
-        dictationShouldTranscribeRecordingRef.current = true;
-        dictationMediaRecorderRef.current?.stop();
-      } else {
-        recognition?.stop();
-      }
-      return;
-    }
-
-    dictationBaseRef.current = inputRef.current;
-    dictationFinalRef.current = "";
-    dictationInterimRef.current = "";
-    dictationNativeFallbackStartedRef.current = false;
-
-    if (!recognition) {
-      void startRecorderDictation();
-      return;
-    }
-
-    try {
-      dictationModeRef.current = "native";
-      dictationWantListeningRef.current = true;
-      recognition.start();
-      setIsRecording(true);
-    } catch (error: any) {
-      if (error?.name === "InvalidStateError") {
-        dictationWantListeningRef.current = true;
-        setIsRecording(true);
-        return;
-      }
-
-      console.error("Speech recognition start error:", error);
-      dictationWantListeningRef.current = false;
-      toast.info("El dictado nativo no inició. Usaré grabación y transcripción al detener.");
-      void startRecorderDictation();
-    }
-  };
+  // Dictated text enters at the caret and stays in the box: only the person sends it.
+  const dictationPlace = () => {
+    const box = textareaRef.current
+    const value = box?.value ?? inputRef.current
+    const start = box?.selectionStart ?? value.length
+    return { before: value.slice(0, start), after: value.slice(box?.selectionEnd ?? start) }
+  }
+  const { dictation, starting: isDictationStarting, start: startDictation, cancel: cancelDictation, justWrote } = useDictation(textareaRef, (text) => {
+    const { before, after } = dictationPlace()
+    insertTextAtCaret(spaced(before, text, after), { focus: false })
+  })
 
   // Composer model selector (Claude-style), rendered inline in the right action
   // cluster next to the mic.
@@ -8123,9 +7838,6 @@ But first, you need to connect your Spotify account securely using the button be
     )
   }
 
-  // No `title` on the button: the Radix tooltip below is the hover affordance
-  // and carries richer copy (it warns when the browser has no speech support).
-  // A native title would race it and win with weaker, contradictory text.
   const renderDictationButton = () => (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -8133,56 +7845,22 @@ But first, you need to connect your Spotify account securely using the button be
           type="button"
           variant="ghost"
           size="icon"
-          onClick={handleMicClick}
-          disabled={isDictationTranscribing}
-          aria-label={isDictationTranscribing ? "Transcribiendo dictado" : isRecording ? "Detener dictado" : "Dictar al chat"}
-          aria-pressed={isRecording}
+          onClick={() => void startDictation()}
+          aria-label="Dictar al chat"
+          aria-busy={isDictationStarting}
           className={cn(
             "composer-dictation-button relative h-9 w-9 rounded-full p-0 transition-all duration-fast ease-smooth active:scale-[0.96]",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-            isRecording
-              ? "bg-red-500/10 text-red-500 hover:bg-red-500/15 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
-              : "text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground",
+            "text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground",
           )}
         >
-          {/* Active-state halo — two concentric pulses around the icon
-              so the user has unambiguous feedback that the mic is hot.
-              The outer ring uses Tailwind `animate-ping` (decays to
-              transparent) and the inner ring is a static red border so
-              the resting affordance is also tinted, not just animated.
-              Hidden via aria-hidden so screen readers only announce the
-              button label, not the decoration. */}
-          {isRecording && (
-            <>
-              <span
-                aria-hidden
-                className="composer-mic-pulse pointer-events-none absolute inset-0 rounded-full bg-red-500/30 animate-ping"
-              />
-              <span
-                aria-hidden
-                className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-red-500/45"
-              />
-            </>
-          )}
-          {isDictationTranscribing ? (
-            <ThinkingIndicator size="sm" className="h-[17px] w-[17px] relative" />
-          ) : isRecording ? (
-            <Square className="h-[14px] w-[14px] fill-current relative" strokeWidth={0} />
-          ) : (
-            <Mic className="h-[17px] w-[17px]" strokeWidth={1.75} />
-          )}
+          {isDictationStarting
+            ? <ThinkingIndicator size="sm" className="h-[17px] w-[17px]" />
+            : <Mic className="h-[17px] w-[17px]" strokeWidth={1.75} />}
         </Button>
       </TooltipTrigger>
       <TooltipContent side="top">
-        <p>
-          {isDictationTranscribing
-            ? "Transcribiendo dictado"
-            : isRecording
-            ? "Escuchando · toca para detener"
-            : isSpeechSupported
-              ? "Dictar al chat"
-              : "Dictado no soportado por este navegador"}
-        </p>
+        <p>Dictar al chat</p>
       </TooltipContent>
     </Tooltip>
   );
@@ -8191,6 +7869,7 @@ But first, you need to connect your Spotify account securely using the button be
     <ChatComposerSurface
       layout="stacked"
       expanded={composerExpanded}
+      dictation={dictation && <DictationPanel dictation={dictation} {...dictationPlace()} onCancel={cancelDictation} />}
       overlayVisible={pasteCapture.overlayVisible}
       overlay={pasteCapture.Overlay}
       slashMenu={
@@ -8463,8 +8142,7 @@ But first, you need to connect your Spotify account securely using the button be
               void handleSend();
               // Keep the caret in the composer after a mouse send (pointer
               // devices only, so phones don't pop the keyboard back up).
-              if (typeof window === "undefined") return;
-              if (!window.matchMedia?.("(hover: hover) and (pointer: fine)").matches) return;
+              if (!hasMouse()) return;
               window.requestAnimationFrame(() => {
                 const active = document.activeElement as HTMLElement | null;
                 // Only reclaim focus if it was dropped (body) or is still on the
@@ -10359,6 +10037,8 @@ But first, you need to connect your Spotify account securely using the button be
     const queuedSend = queuedComposerSendRef.current;
     queuedComposerSendRef.current = null;
     if (queuedSend && (queuedSend.chatId !== currentChatId || (queueOwnerId && queuedSend.ownerId !== queueOwnerId))) return
+    // «Send» comes back where «Listo» of the dictation was: its second tap is no order to send.
+    if (!queuedSend && justWrote()) return
     // Decision replies also borrow the send routine but have no durable
     // queue entry. Never allocate a lease or keep results for those replies.
     const tracked = queuedSend && queueDrainClaimsRef.current.has(queuedSend.id) &&
@@ -12988,7 +12668,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     // until the prior response is persisted, preserving its context.
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
-      handleSend()
+      // A key that is still held from «Listo» of the dictation is no order to send.
+      if (!e.repeat) handleSend()
     } else if (
       e.key === "ArrowUp" &&
       !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
@@ -13538,7 +13219,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (visit === null || visit?.aborted) return
     const editor = textareaRef.current
     if (!editor || editor.disabled || editor.readOnly || editor.value || input || inputRef.current ||
-        attachedFiles().length || isRecording || isDictationTranscribing ||
+        attachedFiles().length || dictation ||
         codingView || codingQuote.quote || replyImageTarget || studio || chatDecisionRequest || sourcesSwitch.current.blocked ||
         activeComposerTools() || chatType !== "text" || isWorkModeActive || selectedMentionIds.length ||
         composerSkills.selectedNames.length || appPins.pinnedAppIds.length || isSendingForCurrentChat ||
