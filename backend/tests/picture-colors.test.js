@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -48,6 +49,19 @@ test('an answer about colours has the exact ones of the pictures of its message'
   assert.equal(await coloursNote([], '¿qué colores tiene?'), '');
 });
 
+test('a picture that is kept in the object storage is measured too', async () => {
+  const storage = require('../src/services/object-storage');
+  const asked = [];
+  storage.__setStorageForTests({ getObject: async (key) => { asked.push(key); return { Body: Readable.from([await LOGO()]) }; } });
+  try {
+    const note = await coloursNote([{ path: 'r2:uploads/p1/logo.png', mimeType: 'image/png', name: 'logo.png' }], '¿qué colores tiene mi logo?');
+    assert.match(note, /«logo\.png»: white #FFFFFF/);
+    assert.deepEqual(asked, ['uploads/p1/logo.png']);
+  } finally {
+    storage.__setStorageForTests(null);
+  }
+});
+
 test('the colours that were asked for are read by their word or their code, in lines of their own', () => {
   const { colours, text } = takeColours('CANVAS 3:2\n**COLOURS ONLY** #1f62d6 blue, burgundy and #FFD90F\n- COLORS NOT: red | light grey\nA flat poster, colours that glow.');
   assert.deepEqual(colours.only, [{ family: 'blue', hex: '#1F62D6' }, { family: 'red', hex: null }, { family: 'yellow', hex: '#FFD90F' }]);
@@ -65,8 +79,21 @@ test('what a picture has and should not is measured; black, white and grey are n
   assert.deepEqual(await read('COLOURS NOT white'), [['white (89 %)'], []]);
   assert.ok((await read('COLOURS ONLY black, white', await PHOTO()))[0].length > 0);
   // Between two names, it may be either of them.
-  const tomato = await svg('<rect width="800" height="600" fill="#FF6347"/>');
+  const all = (colour) => svg(`<rect width="800" height="600" fill="${colour}"/>`);
+  const tomato = await all('#FF6347');
   assert.deepEqual([await read('COLOURS ONLY red', tomato), await read('COLOURS ONLY orange', tomato)], [[[], []], [[], []]]);
+  // One that is ruled out by its code is that colour, not all of its family.
+  const [red, other, blue, sky] = await Promise.all(['#E4002B', '#D6202F', '#1F62D6', '#7FC5F4'].map(all));
+  const whole = [['red (100 %)'], ['red (100 %)']];
+  for (const [line, buffer, expected] of [
+    ['COLOURS ONLY #E4002B red\nCOLOURS NOT #D6202F red', red, [[], []]],
+    ['COLOURS ONLY #E4002B red\nCOLOURS NOT #D6202F red', other, whole],
+    ['COLOURS NOT #D6202F red\nThe wall is a clean red #E4002B.', red, [[], []]],
+    ['COLOURS NOT red\nOnly the logo keeps its own red #E4002B.', red, [[], []]],
+    ['COLOURS NOT red\nIt has no #E4002B.', red, whole],
+    ['COLOURS NOT #1F62D6 blue', blue, [['blue (100 %)'], ['blue (100 %)']]],
+    ['COLOURS NOT #1F62D6 blue', sky, [[], []]],
+  ]) assert.deepEqual(await read(line, buffer), expected, line);
 });
 
 test('a colour that was given by its code is that one, and what is far from it stays', async () => {

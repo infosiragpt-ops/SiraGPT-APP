@@ -55,7 +55,7 @@ test('the colours that the picture may have, or must not have, are said apart', 
   const written = await writePictureInstruction({ ask: model.ask, request: 'solo con los colores de mi logo, sin rojo', pictures: [await picture()] });
   assert.deepEqual(written, {
     ...NOTHING, instruction: RENDER, part: { only: [{ x: 10, y: 10, width: 20, height: 20 }] },
-    colours: { only: [{ family: 'blue', hex: '#14234B' }, { family: 'white', hex: '#FFFFFF' }], not: [{ family: 'red', hex: null }], said: 'COLOURS ONLY #14234B navy blue, #FFFFFF white; COLOURS NOT red' },
+    colours: { only: [{ family: 'blue', hex: '#14234B' }, { family: 'white', hex: '#FFFFFF' }], not: [{ family: 'red', hex: null }], asked: ['#14234B', '#FFFFFF'], said: 'COLOURS ONLY #14234B navy blue, #FFFFFF white; COLOURS NOT red' },
   });
   assert.match(model.questions[0].system, /no tomes en cuenta estos colores/);
 });

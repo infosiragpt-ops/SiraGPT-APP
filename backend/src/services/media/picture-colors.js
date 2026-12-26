@@ -12,6 +12,7 @@
 const sharp = require('sharp');
 const { inThread } = require('../../utils/in-thread');
 const { foldRequest, negatedRanges } = require('../request-negation');
+const storage = require('../object-storage');
 
 const SIDE = 128; // enough to count what each colour covers
 const MOST = 6;
@@ -122,6 +123,16 @@ const measured = (pictures) => Promise.all(pictures.map((picture) => paletteOf(p
 
 const ABOUT_COLOURS_RE = /\bcolou?r|\bpal[ei]t|\btono|\bhex|\b(?:mi|la|su|de|nuestra)\s+marca\b|\bbrand|\blogo|#[0-9a-f]{6}\b/i;
 
+/** The colours of a file of the chat, wherever it is kept. */
+async function coloursIn({ path }) {
+  const file = await storage.toLocalTemp(await storage.resolveReadableRef(path));
+  try {
+    return inWords(await paletteOf(file.path));
+  } finally {
+    await file.cleanup();
+  }
+}
+
 /**
  * «logo.png»: white #FFFFFF (80 %), red #E4002B (20 %). «photo.jpg»: …
  * @param {Array<{ path?: string, mimeType?: string, name?: string }>} files
@@ -129,7 +140,7 @@ const ABOUT_COLOURS_RE = /\bcolou?r|\bpal[ei]t|\btono|\bhex|\b(?:mi|la|su|de|nue
  */
 async function coloursOf(files) {
   const pictures = files.filter(({ path, mimeType }) => path && /^image\//.test(mimeType || ''));
-  const palettes = await measured(pictures.map(({ path }) => path));
+  const palettes = await Promise.all(pictures.map((picture) => coloursIn(picture).catch(() => '')));
   return palettes.flatMap((palette, index) => (palette ? [`«${pictures[index].name}»: ${palette}`] : [])).join('. ');
 }
 
@@ -157,7 +168,8 @@ const listed = (list) => String(list).split(/[,;|/]| and /i).flatMap((item) => {
 
 /**
  * The colours that a reply says, and the rest of it.
- * @returns {{ colours: { only: Array<{ family: string, hex: string|null }>, not: Array<{ family: string, hex: string|null }>, said: string }|null, text: string }}
+ * @returns {{ colours: { only: Array<{ family: string, hex: string|null }>, not: Array<{ family: string, hex: string|null }>, asked: string[], said: string }|null, text: string }}
+ *   `asked`: the codes that the picture has to have, of the list or of the rest of the text.
  */
 function takeColours(reply) {
   const colours = { only: [], not: [] };
@@ -168,31 +180,43 @@ function takeColours(reply) {
     lines.push(line.replace(/[*`_]/g, '').trim());
     colours[word === 'ONLY' ? 'only' : 'not'].push(...found);
   }
-  return { colours: lines.length ? { ...colours, said: lines.join('; ') } : null, text: String(reply || '').replace(COLOURS_RE, ' ') };
+  const text = String(reply || '').replace(COLOURS_RE, ' ');
+  if (!lines.length) return { colours: null, text };
+  const codes = (list) => list.flatMap(({ hex }) => hex || []);
+  const asked = [...new Set([...codes(colours.only), ...codesIn(text)])].filter((code) => !codes(colours.not).includes(code));
+  return { colours: { ...colours, asked, said: lines.join('; ') }, text };
 }
 
 const TRACE = 0.012; // the edge between two colours can look like a third one
 const PLAIN = 0.05;
 const VIVID = 0.13; // skin and wood are never this strong
+const SHADES = 0.15; // a colour in the light and in the shade
 
 /**
  * What the pixels say of the colours that were asked for.
  * @param {Buffer} buffer
- * @param {{ only: Array<{ family: string }>, not: Array<{ family: string }> }} colours
+ * @param {{ only: Array<{ family: string, hex?: string|null }>, not: Array<{ family: string, hex?: string|null }>, asked?: string[] }} colours
  * @returns {Promise<{ measured: string, extra: string[], plain: string[] }>}
  *   `extra`: what is there and should not, for whoever sees the picture to judge: skin, food or a plant have their own.
  *   `plain`: only what cannot be anything else, for when nobody sees it.
  */
-async function check(buffer, { only, not }) {
-  const [may, mustNot] = [only, not].map((list) => new Set(list.map(({ family }) => family)));
+async function check(buffer, { only, not, asked = [] }) {
+  const may = new Set(only.map(({ family }) => family));
+  const mustNot = new Set(not.flatMap(({ family, hex }) => (hex ? [] : family)));
+  // One that is ruled out by its code is that colour, not all of its family; a code that was asked for is always right.
+  const [right, wrong] = [asked, not.flatMap(({ hex }) => hex || [])].map((codes) => codes.map((code) => lab(...rgbOf(code))));
+  const farFrom = (at, codes) => Math.min(...codes.map((code) => apart(at, code)));
   const shares = new Map();
   for (const { share, at } of await cellsOf(buffer)) {
     const families = familiesAt(at);
     const [family] = families;
     const its = shares.get(family) || shares.set(family, { all: 0, extra: 0, plain: 0 }).get(family);
     its.all += share;
-    if (mustNot.has(family) || (may.size > 0 && !NEUTRAL.has(family) && !families.some((one) => may.has(one)))) its.extra += share;
-    if (mustNot.has(family) && chromaOf(at) >= VIVID) its.plain += share;
+    const [toRight, toWrong] = [farFrom(at, right), farFrom(at, wrong)];
+    if (toRight < ALIKE && toRight <= toWrong) continue;
+    const ruledOut = mustNot.has(family) || (toWrong < SHADES && toWrong < toRight);
+    if (ruledOut || (may.size > 0 && !NEUTRAL.has(family) && !families.some((one) => may.has(one)))) its.extra += share;
+    if (ruledOut && chromaOf(at) >= VIVID) its.plain += share;
   }
   const there = [...shares].sort(([, a], [, b]) => b.all - a.all);
   const say = (of, least) => there.filter(([, share]) => share[of] >= least).map(([family, share]) => `${family} (${Math.round(share[of] * 100)} %)`);
