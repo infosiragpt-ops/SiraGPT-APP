@@ -429,6 +429,13 @@ async function shown(width = 82, height = 31) {
   return id;
 }
 
+test('web page: what has to match a picture gets its exact colours', async () => {
+  provider.instant = true;
+  const { body } = await launch('webdev', { files: [await shown()] }, 'una web para mi tienda, como esta imagen');
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  assert.match(h.generations.at(-1).context, /como esta imagen\\n\\nThe colours of the pictures, measured in them: «zapatillas»: red #FF0000 \(100 %\)\. What has to match/);
+});
+
 test('image: a change shows the picture it starts from, and keeps the request that draws it again', async () => {
   const fileId = await shown();
   const edit = { fileId, operation: 'edit', replyToImage: true, chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };

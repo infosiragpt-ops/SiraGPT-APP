@@ -40,7 +40,9 @@ test('a question about an earlier picture reaches the chosen model with that pic
 
   assert.deepEqual(await ask('de la imagen qie te di cual es la respuesta correcta?'), ['ejercicio.png']);
   assert.deepEqual(await ask('resuelve el ejercicio de la imagen'), ['ejercicio.png']);
+  assert.doesNotMatch(h.generations.at(-1).context, /measured in their pixels/);
   assert.deepEqual(await ask('que color tiene el gato de la imagen que creaste?'), ['dibujo.png']);
+  assert.match(h.generations.at(-1).context, /measured in their pixels[^:]*: «dibujo\.png»: blue #0000FF \(100 %\)\. An answer about the colours/);
   assert.deepEqual(await ask('q dice la imgen'), ['dibujo.png']);
   assert.deepEqual((await ask('compara las dos imágenes')).sort(), ['dibujo.png', 'ejercicio.png']);
   // Any other message leaves both alone, and none is saved as an attachment of the question.

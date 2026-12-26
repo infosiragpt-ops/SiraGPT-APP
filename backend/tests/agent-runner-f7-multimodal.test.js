@@ -159,8 +159,9 @@ test('F7(a): an attached image rides into the first LLM call as vision content b
     // describe_image needs a vision-capable client (the ladder in production;
     // a fake here) — without one the tool is not offered (see the test below).
     const visionClient = scriptedClient([finalMsg('un logo')]);
+    const logo = await require('sharp')({ create: { width: 32, height: 32, channels: 3, background: '#E4002B' } }).png().toBuffer();
     const result = await runAgentRunner({
-      files: [{ name: 'captura.png', buffer: TINY_PNG }],
+      files: [{ name: 'logo.png', buffer: logo }],
       instruction: 'Describe la imagen adjunta',
       client,
       visionClient,
@@ -175,6 +176,8 @@ test('F7(a): an attached image rides into the first LLM call as vision content b
     assert.ok(toolNames.includes('execute_python'));
     assert.ok(toolNames.includes('describe_image'));
     assert.ok(toolNames.includes('computer_screenshot'));
+    // a document that has to match a picture has its exact colours
+    assert.match(payload.messages[0].content, /- logo\.png {2}<- its colours, measured: red #E4002B \(100 %\)\. What has to match it uses exactly these codes/);
     // the user message became a multimodal content array
     const userMsg = payload.messages.find((m) => m.role === 'user');
     assert.ok(Array.isArray(userMsg.content), 'user content must be an array of blocks');

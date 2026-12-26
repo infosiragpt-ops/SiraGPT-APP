@@ -1515,6 +1515,7 @@ async function runAgentRunner({
 
     const names = [];
     const priorNames = [];
+    const pictures = {};
     // Each staged upload with its File: transcribe_audio reuses that File
     // (and its queued job) instead of copying the recording into a new one.
     const stagedUploads = [];
@@ -1529,6 +1530,7 @@ async function runAgentRunner({
       }
       await sandbox.putFile(`uploads/${name}`, f.buffer);
       names.push(name);
+      if (/\.(?:png|jpe?g|webp|gif|avif|svg)$/i.test(name)) pictures[name] = f.buffer;
       if (verifying && i >= verificationStart) reviewTargets.push('uploads/' + name);
       // For one more document it is only the look to follow.
       if (f.isPriorArtifact && asks !== 'new') priorNames.push(name);
@@ -1680,8 +1682,10 @@ async function runAgentRunner({
     // A retry or a later step cannot re-attach facts after the user cleared
     // memory. The provider-only block never enters the persisted transcript.
     const getTurnNotes = () => memoryLease.current() ? f8.memoryBlock : '';
+    const palettes = await require('../media/picture-colors').measured(Object.values(pictures));
     const baseSystem = buildAgentRunnerPrompt({
       fileNames: names,
+      colours: Object.fromEntries(Object.keys(pictures).map((name, index) => [name, palettes[index]])),
       priorArtifactNames: priorNames,
       creatingNewFile,
       designUpgrade,

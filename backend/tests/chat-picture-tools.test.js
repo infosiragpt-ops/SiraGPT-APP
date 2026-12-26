@@ -243,6 +243,20 @@ test('a change made inside an answer takes only what changed, and the rest is th
   assert.match(JSON.stringify(questions[0].user), /escríbeme un poema/, 'with what the whole message asks for');
 });
 
+test('a colour that is given by its code is exactly that one, in a new picture and in a change', async () => {
+  const sharp = require('sharp');
+  const flat = (red) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="#ffffff"/><circle cx="512" cy="512" r="260" fill="${red}"/></svg>`)).png().toBuffer();
+  engine.generateImage = async (spec) => ({ ok: true, images: [{ b64: (await flat('#D6202F')).toString('base64'), mime: 'image/png' }], provider: 'test', model: spec.model, attempts: [] });
+  const made = await run('generate_image', { prompt: 'un círculo plano #E4002B sobre blanco' }, context());
+  assert.deepEqual((await delivered(made)).at(512, 512), [228, 0, 43]);
+
+  const { questions, pictureReader } = seenBy('COLOURS ONLY #14234B navy blue\nThe circle is now navy blue #14234B over the same white, redrawn whole in the same flat style.');
+  paints(flat('#0C2A5E'));
+  const changed = await run('edit_image', { instruction: 'pásalo todo al azul de mi marca, #14234B', imageUrl: await urlOf(flat('#E4002B')) }, context({ pictureReader }));
+  assert.deepEqual((await delivered(changed)).at(512, 512), [20, 35, 75]);
+  assert.match(questions[1].user[0].text, /COLOURS ONLY #14234B navy blue\. These were measured in the result/);
+});
+
 test('the part that was said apart is known to who words the change, to who paints it and to who looks at it', async () => {
   const { questions, pictureReader } = seenBy('ONLY 44,26,14,8\nThe eyes are now bright blue; everything else stays exactly as it is.');
   const specs = paints(repainted(await photo));

@@ -14,7 +14,7 @@ const says = (reply) => {
 
 test('a few words become the art direction of a studio', async () => {
   const model = says(BURGER);
-  assert.deepEqual(await writePicturePrompts({ ask: model.ask, request: 'una hamburguesa' }), { pieces: [{ name: '', text: BURGER, prompt: BURGER }], alike: false, canvas: null });
+  assert.deepEqual(await writePicturePrompts({ ask: model.ask, request: 'una hamburguesa' }), { pieces: [{ name: '', text: BURGER, prompt: BURGER }], alike: false, canvas: null, colours: null });
   const [{ system, user, temperature, maxTokens }] = model.questions;
   assert.ok(system.includes(ART_DIRECTION));
   assert.match(system, /CANVAS 3:2/); // nobody named a format: the model picks it
@@ -45,6 +45,14 @@ test('the canvas that suits the picture, when nobody named one', async () => {
   const ask = async () => `CANVAS 1500x600\n${BURGER}`;
   assert.deepEqual((await writePicturePrompts({ ask, request: 'un banner para mi Twitch' })).canvas, { name: '', width: 1500, height: 600, exact: true });
   assert.equal((await writePicturePrompts({ ask, request: 'x', canvas: 'vertical 9:16' })).canvas, null, 'the one of the person wins');
+});
+
+test('it knows the colours of what the picture is made with, and says which ones it may have', async () => {
+  const logo = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="400" height="400" fill="#fff"/><circle cx="200" cy="200" r="100" fill="#E4002B"/></svg>')).png().toBuffer();
+  const model = says(`COLOURS ONLY #E4002B red, white\nCANVAS 4:5\n${BURGER}`);
+  const { pieces, colours, canvas } = await writePicturePrompts({ ask: model.ask, request: 'un afiche solo con los colores de mi logo', material: [logo] });
+  assert.match(model.questions[0].user[0].text, /The colours measured in it: white #FFFFFF \(80 %\), red #E4002B \(20 %\)\./);
+  assert.deepEqual([pieces[0].text, canvas.height, colours.only[0]], [BURGER, 5, { family: 'red', hex: '#E4002B' }]);
 });
 
 test('three options are three ideas that share nothing', async () => {
@@ -79,6 +87,6 @@ test('it knows which pictures of the conversation are drawn already', async () =
 
 test('without an answer that can be painted, the rules write it', async () => {
   for (const reply of [null, '', 'NO', 'Claro, aquí tienes el prompt.', '<think>the person wants a burger that looks fresh']) {
-    assert.deepEqual(await writePicturePrompts({ ask: async () => reply, request: 'una hamburguesa' }), { pieces: [], alike: false, canvas: null }, String(reply));
+    assert.deepEqual(await writePicturePrompts({ ask: async () => reply, request: 'una hamburguesa' }), { pieces: [], alike: false, canvas: null, colours: null }, String(reply));
   }
 });

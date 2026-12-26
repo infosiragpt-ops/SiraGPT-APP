@@ -13,6 +13,7 @@
 const sharp = require('sharp');
 const { several, readSet } = require('./picture-set');
 const { severalPictures, readBoxes, takeMaterial, usesOf } = require('./picture-material');
+const { SAY_COLOURS, measured, takeColours } = require('./picture-colors');
 const { MOST_PARTS } = require('./picture-sheet');
 
 const LONGEST_SIDE = 1024; // enough to see the scene and read its text
@@ -126,7 +127,9 @@ function takeOwn(piece, count) {
   return { ...piece, base, text, prompt: `${piece.prompt.slice(0, piece.prompt.length - piece.text.length)}${text}`, ...(part ? { part } : {}) };
 }
 
-const labelOf = (index, name) => ({ type: 'text', text: `Picture ${index + 1}${name ? ` («${name.replace(/[«»\s]+/g, ' ').trim().slice(0, 60)}»)` : ''}:` });
+const labelOf = (index, name, colours) => ({
+  type: 'text', text: `Picture ${index + 1}${name ? ` («${name.replace(/[«»\s]+/g, ' ').trim().slice(0, 60)}»)` : ''}${colours ? `, whose colours are ${colours}` : ''}:`,
+});
 
 /**
  * @param {{ ask: (question: { system: string, user: object[], timeoutMs: number, maxTokens: number }) => Promise<string|null>,
@@ -142,9 +145,9 @@ const labelOf = (index, name) => ({ type: 'text', text: `Picture ${index + 1}${n
  *   `count`: how many results the words ask for. `each`: every picture changes by itself, in the same way, with
  *   the same `material` («ponle este logo a todas»).
  * @returns {Promise<{ instruction: string|null, pieces: Array<{ name: string, text: string, prompt: string, base?: number, part?: object }>, canvas: object|null,
- *   part: object|null, place: object|null, split: object|null, given: { base: number|'new', uses: object[] }|null }>}
+ *   colours: object|null, part: object|null, place: object|null, split: object|null, given: { base: number|'new', uses: object[] }|null }>}
  *   no instruction when only the format changes or nobody could write it: the rules do. `pieces`: one for each result when
- *   they want several. `part`: what changes or what stays, when the rest has to keep every pixel (exact-edit.js).
+ *   they want several. `colours`: the ones it may have or must not have (picture-colors.js). `part`: what changes or what stays, when the rest has to keep every pixel (exact-edit.js).
  *   `place` and `split`: how the pictures are put together or cut, as they are (picture-sheet.js).
  *   `given`: with several pictures, which one changes and what the others give (picture-material.js).
  */
@@ -156,15 +159,16 @@ async function writePictureInstruction({
   const seen = MOST_PICTURES - others.length;
   const side = together ? sideFor(pictures.length) : LONGEST_SIDE;
   const shown = [];
+  const palettes = each ? [] : await measured(pictures);
   for (const [index, buffer] of (together ? pictures : [...pictures.slice(0, seen), ...others]).entries()) {
-    if (together) shown.push(labelOf(index, names[index]));
+    if (together) shown.push(labelOf(index, names[index], palettes[index]));
     shown.push(await smallCopy(buffer, side));
   }
   const exact = !zone && !canvas && !cutOut && count === 1;
-  const answer = withoutThoughts(await ask({
+  const { colours, text: answer } = takeColours(withoutThoughts(await ask({
     system: [
       WRITE(together), together && severalPictures({ sure: sure ? base : null }), together && PLACE, pictures.length === 1 && !zone && SPLIT,
-      mayReshape && !canvas && RESHAPE, exact && (each ? PART_OF_EACH : PART(together)),
+      mayReshape && !canvas && RESHAPE, exact && (each ? PART_OF_EACH : PART(together)), SAY_COLOURS,
     ].filter(Boolean).join('\n\n'),
     user: [{
       type: 'text',
@@ -176,19 +180,20 @@ async function writePictureInstruction({
         each && EACH(pictures.length, seen, others.length),
         together && `They are ${pictures.length} pictures.${base && !sure ? ` The one that changes seems to be picture ${base}: say another one when the words or the pictures do.` : ''}`,
         note,
+        !together && palettes[0] && `The colours of the picture, measured in it: ${palettes[0]}.`,
         count > 1 && `They want ${count} pictures.`,
         quoted(request),
       ].filter(Boolean).join('\n\n'),
     }, ...shown],
     timeoutMs: shown.length > 8 ? 60_000 : 25_000,
     maxTokens: together || count > 1 ? 8000 : 3000,
-  }));
+  })));
   const told = together ? takeMaterial(answer, pictures.length) : { base: null, uses: [], text: answer };
   const on = (sure ? null : told.base) ?? base ?? 1;
   const reply = takeCanvas(told.text);
   const { part, text } = takePart(reply.text);
   const done = {
-    instruction: null, pieces: [], canvas: mayReshape || (on === 'new' && !canvas) ? reply.canvas : null,
+    instruction: null, pieces: [], colours, canvas: mayReshape || (on === 'new' && !canvas) ? reply.canvas : null,
     part: null, place: together ? readPlace(text) : null, split: null, given: null,
   };
   if (done.place) return done;

@@ -132,7 +132,7 @@ async function harness({ source = true, picture = null, painted = null, catalog 
       generateImage: async (spec) => {
         calls.generate.push(spec);
         if (refusal(spec)) return { ok: false, error: refusal(spec), code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refusal(spec) }] };
-        const bytes = await sizedBytesFor(spec.aspectRatio, '#92400e');
+        const bytes = painted ? await painted(spec) : await sizedBytesFor(spec.aspectRatio, '#92400e');
         return { ok: true, images: [{ b64: bytes.toString('base64') }], model: spec.model, provider: spec.provider || 'openai' };
       },
       editImage: async (spec) => {
@@ -425,7 +425,7 @@ test('«ponle a la segunda el sombrero de la primera»: the second one changes, 
   const [{ parentFileId, referenceFileIds }] = res.body.files;
   assert.deepEqual([parentFileId, [...referenceFileIds]], ['two', ['two', 'one']]);
   // It read them in the order they were sent, with the name of each, and whoever looks at the result sees the hat too.
-  assert.deepEqual(questions[0].user.filter(({ text }) => /^Picture/.test(text)).map(({ text }) => text), ['Picture 1 («one.png»):', 'Picture 2 («two.png»):', 'Picture 3 («three.png»):']);
+  assert.deepEqual(questions[0].user.filter(({ text }) => /^Picture/.test(text)).map(({ text }) => text), ['1 («one.png»), whose colours are red #FF0000', '2 («two.png»), whose colours are lime green #00FF00', '3 («three.png»), whose colours are blue #0000FF'].map((its) => `Picture ${its} (100 %):`));
   assert.ok(questions[1].user.some(({ text }) => text === 'the straw hat:'));
 });
 
@@ -1291,6 +1291,28 @@ test('a new picture is looked at before it is delivered, and drawn again when a 
   assert.ok(!res.body.error, res.body.error);
   assert.deepEqual([seen.length, calls.generate.length, calls.saves.length], [1, 2, 1]);
   assert.match(calls.generate[1].prompt, /the word «Cafetería» is misspelled\./);
+});
+
+test('«solo azul marino y blanco»: the colours are measured, what has another is drawn again, and each one is its exact code', async () => {
+  const svg = (bar) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="#FBF9F6"/><rect x="200" y="300" width="624" height="300" fill="#0C2A5E"/>${bar}</svg>`)).png().toBuffer();
+  const words = `COLOURS ONLY #14234B navy blue, #FFFFFF white\nFlat poster with a navy blue #14234B block over pure white #FFFFFF, ${Array.from({ length: 30 }, (_, index) => `detail${index}`).join(' ')}.`;
+  const at = async (buffer, x, y) => [...(await sharp(buffer).removeAlpha().extract({ left: x, top: y, width: 1, height: 1 }).raw().toBuffer())];
+  const made = async (reader, prompt = 'un afiche solo azul marino #14234B y blanco') => {
+    let times = 0;
+    const { request, calls } = await harness({ source: false, writer: writes(words).writer, reader, painted: () => svg((times += 1) === 1 ? '<rect y="900" width="1024" height="124" fill="#E4002B"/>' : '') });
+    const res = await request({ prompt, ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    return calls;
+  };
+  const seen = [];
+  const calls = await made(async (question) => { seen.push(question.user[0].text); return 'NO: the band at the bottom is red; it has to be navy blue.'; });
+  assert.match(seen[0], /They said which colours it may have: COLOURS ONLY #14234B navy blue, #FFFFFF white\. These were measured in the result: white \(6\d %\), blue \(1\d %\), red \(1\d %\)\. It has red \(1\d %\), which should not be there/);
+  assert.doesNotMatch(calls.generate[0].prompt, /COLOURS ONLY/);
+  assert.deepEqual([calls.generate.length, calls.saves.length], [2, 1]);
+  assert.match(calls.generate[1].prompt, /the band at the bottom is red/);
+  assert.deepEqual([await at(calls.saves[0].buffer, 500, 450), await at(calls.saves[0].buffer, 20, 20)], [[20, 35, 75], [255, 255, 255]]);
+  // Nobody sees it: only a colour that must not be there is enough.
+  assert.equal((await made(null)).generate.length, 1);
 });
 
 test('the document they sent is the subject of the picture', async () => {

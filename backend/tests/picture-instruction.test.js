@@ -16,7 +16,7 @@ const sizeOf = async ({ image_url }) => {
   const { width, height, format } = await sharp(Buffer.from(image_url.url.split(',')[1], 'base64')).metadata();
   return { width, height, format };
 };
-const NOTHING = { instruction: null, pieces: [], canvas: null, part: null, place: null, split: null, given: null };
+const NOTHING = { instruction: null, pieces: [], colours: null, canvas: null, part: null, place: null, split: null, given: null };
 const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
 
 test('the change is worded by a model that sees the picture', async () => {
@@ -24,7 +24,7 @@ test('the change is worded by a model that sees the picture', async () => {
   const written = await writePictureInstruction({ ask: model.ask, request: 'quiero que estas zapatillas estén en 3d', pictures: [await picture()] });
   assert.deepEqual(written, { ...NOTHING, instruction: RENDER });
   const { text, images } = parts(model.questions[0]);
-  assert.equal(text, '<request>\nquiero que estas zapatillas estén en 3d\n</request>');
+  assert.equal(text, 'The colours of the picture, measured in it: black #111111 (100 %).\n\n<request>\nquiero que estas zapatillas estén en 3d\n</request>');
   assert.deepEqual(await sizeOf(images[0]), { width: 1024, height: 512, format: 'jpeg' });
 });
 
@@ -46,8 +46,18 @@ test('it knows the marked zone, the other pictures and what was asked before', a
   assert.match(text, /<request>\nahora con este logo\n<\/request>\n/);
   // Every one of them is seen, each after its number and the name of its file.
   assert.equal(images.length, 5);
-  assert.deepEqual(user.filter(({ type }) => type === 'text').slice(1).map((part) => part.text), ['Picture 1 («zapatillas.jpg»):', 'Picture 2:', 'Picture 3 («mi logo .png»):', 'Picture 4:', 'Picture 5:']);
+  assert.deepEqual(user.filter(({ type }) => type === 'text').slice(1).map((part) => part.text), ['Picture 1 («zapatillas.jpg»)', 'Picture 2', 'Picture 3 («mi logo .png»)', 'Picture 4', 'Picture 5'].map((its) => `${its}, whose colours are black #111111 (100 %):`));
   assert.match(system, /Here it is BASE 1: the person chose it\./);
+});
+
+test('the colours that the picture may have, or must not have, are said apart', async () => {
+  const model = says(`COLOURS ONLY #14234B navy blue, #FFFFFF white\n**COLOURS NOT** red\nONLY 10,10,20,20\n${RENDER}`);
+  const written = await writePictureInstruction({ ask: model.ask, request: 'solo con los colores de mi logo, sin rojo', pictures: [await picture()] });
+  assert.deepEqual(written, {
+    ...NOTHING, instruction: RENDER, part: { only: [{ x: 10, y: 10, width: 20, height: 20 }] },
+    colours: { only: [{ family: 'blue', hex: '#14234B' }, { family: 'white', hex: '#FFFFFF' }], not: [{ family: 'red', hex: null }], said: 'COLOURS ONLY #14234B navy blue, #FFFFFF white; COLOURS NOT red' },
+  });
+  assert.match(model.questions[0].system, /no tomes en cuenta estos colores/);
 });
 
 test('several pictures in one: which one changes, what each of the others gives and where the change is', async () => {
