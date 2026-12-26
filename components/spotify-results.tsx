@@ -144,5 +144,12 @@ function SpotifyResultsImpl({ data }: SpotifyResultsProps) {
 // memo this component re-renders on every parent re-render even when
 // `data` didn't change (MessageComponent itself is memo'd but this
 // child sits inside an inline JSX expression).
-const SpotifyResults = React.memo(SpotifyResultsImpl)
+const SpotifyResults = React.memo(({ data }: SpotifyResultsProps) => (
+    <div className="space-y-4">
+        {["tracks", "artists", "playlists"].filter((kind) => data?.[kind]?.length).map((kind) => (
+            <SpotifyResultsImpl key={kind} data={{ type: data.type, [kind]: data[kind] }} />
+        ))}
+    </div>
+))
+SpotifyResults.displayName = "SpotifyResults"
 export default SpotifyResults

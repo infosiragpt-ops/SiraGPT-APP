@@ -70,6 +70,12 @@ before(async () => {
   h = await generateHttpApp(undefined, {
     // The model that the person picked, asked by the generators of pieces.
     completion: async (params, { signal }) => {
+      // What a song or a voice takes from the chat (media/whole-request.js).
+      if (/knows nothing of the chat/.test(params.messages[0].content)) {
+        provider.questions.push(params.messages[1].content);
+        await provider.reading;
+        return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
+      }
       provider.asked.push(params);
       await new Promise((resolve, reject) => {
         provider.finish = resolve;
@@ -129,6 +135,7 @@ before(async () => {
     provider.asked.push(input);
     await new Promise((resolve, reject) => {
       provider.finish = resolve;
+      provider.each.push(resolve); // the pictures of a set are drawn at the same time
       provider.fail = (code) => reject(Object.assign(new Error('engine sk-secret-value said no'), { code }));
       input.signal.addEventListener('abort', () => { provider.aborted += 1; reject(input.signal.reason); }, { once: true });
       if (provider.instant) resolve();
@@ -186,7 +193,7 @@ beforeEach(async () => {
   await direct.closeDirectTasks({ graceMs: 0 });
   h.db.rows.length = 0;
   [charged, titles, saves] = [[], [], null];
-  provider = { asked: [], aborted: 0, read: [] };
+  provider = { asked: [], aborted: 0, read: [], each: [], questions: [] };
 });
 
 const requests = {
@@ -317,7 +324,7 @@ test('a failure says what happened without naming a company, and is never charge
     ['music', 'PROMPT_REJECTED', /No se pudo generar la música/],
   ]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the engine at work');
     provider.fail(code);
@@ -375,6 +382,45 @@ test('image: a change shows the picture it starts from, and keeps the request th
   assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]]);
 });
 
+test('image: every picture of a set is seen as soon as it is ready, and a Stop leaves the ones there are', async () => {
+  const { body } = await launch('image', { imageCount: 3, aspectRatio: '16:9' }, 'tres gatos');
+  await until(() => provider.each.length === 3, 'the three at work');
+  const frames = async () => (await task(body.taskId)).streamState.pictures;
+  assert.deepEqual((await frames()).map(({ aspectRatio, url }) => [aspectRatio, url]), Array(3).fill(['16:9', undefined]));
+  provider.each[1]();
+  const [, ready] = await until(async () => { const seen = await frames(); return seen[1].url && seen; }, 'the second one');
+  assert.match(ready.url, /\/uploads\/images\/generated-/);
+  // Whoever reads the events of the task sees the same.
+  const { events } = await (await h.api(`/api/agent/task/${body.taskId}/events?sinceSeq=0`)).json();
+  assert.equal(events.filter(({ type }) => type === 'pictures').at(-1).pictures[1].url, ready.url);
+
+  assert.equal((await stop(body.taskId)).ok, true);
+  await until(() => reply().metadata.status === 'cancelled', 'the closed answer');
+  const later = await opened();
+  assert.equal(later.content, 'Salieron 1 de 3. Pídeme las que faltan y las dibujo.');
+  assert.deepEqual(JSON.parse(later.files).map(({ url, index, count }) => [url, index, count]), [[ready.url, 1, 1]]);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]], 'only what was drawn');
+});
+
+test('image: an earlier one comes back as it was, without drawing or charging', async () => {
+  const fileId = await shown();
+  say('USER', 'en azul');
+  say('ASSISTANT', '/uploads/images/blue.png', [{ type: 'image', url: '/uploads/images/blue.png', fileId: 'blue', prompt: 'en azul', operation: 'edit' }]);
+  const { status, body } = await launch('image', { fileId, operation: 'again' }, 'vuelve a la anterior');
+  assert.equal(status, 202);
+  // Its card is the picture, not a place where one is being drawn.
+  assert.deepEqual([body.metadata.picture.url, body.metadata.picture.sourceUrl], ['/uploads/images/generated-shoes.png', undefined]);
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  const later = await opened();
+  const [file] = JSON.parse(later.files);
+  assert.match(later.content, /Lo que pidas ahora será sobre esta imagen/);
+  assert.deepEqual([file.type, file.fileId, file.url, file.prompt, file.width, file.height], ['image', fileId, '/uploads/images/generated-shoes.png', 'unas zapatillas', 82, 31]);
+  assert.deepEqual([provider.asked.length, charged], [0, []]);
+  const lost = await launch('image', { fileId: 'nobody', operation: 'again' }, 'vuelve a la anterior');
+  assert.deepEqual([lost.status, lost.body.code], [400, 'image_source_required']);
+});
+
 test('image: drawn again from its own question, without writing it twice', async () => {
   const row = say('USER', 'un gato astronauta');
   provider.instant = true;
@@ -403,7 +449,7 @@ test('image: a failure names the model and why, without the text of its provider
     ['engine sk-secret-value said no', /No se pudo crear la imagen/],
   ]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [], says: message };
+    provider = { asked: [], aborted: 0, read: [], each: [], says: message };
     const { body } = await launch('image');
     const end = await ended(body.taskId);
     assert.equal(end.status, 'error');
@@ -463,7 +509,7 @@ test('research: «5 artículos más sobre eso» looks for the topic of the chat,
 test('research: without a report there is no answer, and nobody reads the cause', async () => {
   for (const end of [() => provider.fail(), () => { provider.report = ' '; provider.finish(); }]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch('research');
     await until(() => provider.finish, 'the indexes at work');
     end();
@@ -478,7 +524,7 @@ test('research: without a report there is no answer, and nobody reads the cause'
 test('a reply that its chat could not keep is never called finished', async () => {
   for (const kind of ['research', 'image']) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     let refused = 0;
     saves = (row, data) => { if (data.metadata.status === 'completed') { refused += 1; throw new Error('database sk-secret-value'); } };
     const { body } = await launch(kind);
@@ -563,7 +609,7 @@ test('a question that is sent again is answered with what came before it', async
 test('when the chosen model cannot make it, the reply names that model and why, and nothing is charged', async () => {
   for (const [kind, status, why] of [['viz', 402, /DeepSeek V4 Flash no pudo responder: .*saldo/], ['plan', 401, /DeepSeek V4 Flash no pudo responder/], ['math', 500, /DeepSeek V4 Flash no pudo responder/]]) {
     h.db.rows.length = 0;
-    provider = { asked: [], aborted: 0, read: [] };
+    provider = { asked: [], aborted: 0, read: [], each: [] };
     const { body } = await launch(kind);
     await until(() => provider.fail, 'the model at work');
     provider.fail(status);
@@ -630,7 +676,7 @@ test('a server that restarts closes the card instead of leaving it working for e
 
   // What is almost ready is let finish.
   h.db.rows.length = 0;
-  provider = { asked: [], aborted: 0, read: [] };
+  provider = { asked: [], aborted: 0, read: [], each: [] };
   const second = await launch('music');
   await until(() => provider.finish, 'the engine at work');
   setTimeout(() => provider.finish(), 30);
@@ -707,6 +753,73 @@ for (const [kind, chosen] of [
   assert.equal(question()[0].content, 'Buenas tardes, equipo.');
   assert.match(JSON.stringify(provider.asked[0]), /Buenas tardes, equipo\./);
   assert.deepEqual(publicTaskMetadata(h.db.rows[1].metadata).request, chosen);
+});
+
+// Luis, 2026-12-25: «no puede perder el contexto de nuestro hilo de conversación».
+test('a change of a song is made from all that was asked for it, and each one remembers it', async () => {
+  const model = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  const sing = async (goal, whole = null) => {
+    provider.whole = whole;
+    const { body } = await launch('music', model, goal);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return [provider.asked.at(-1).prompt, card(reply()).artifacts[0]];
+  };
+  provider.instant = true;
+  const [first] = await sing('crea una canción triste sobre el mar');
+  assert.match(first, /^crea una canción triste sobre el mar/);
+  assert.deepEqual(provider.questions, [], 'nothing was said before');
+
+  const [second, happier] = await sing('más alegre', 'AGAIN\nUna canción alegre sobre el mar, en español.');
+  assert.match(second, /^Una canción alegre sobre el mar, en español\./);
+  // The chat keeps the person's own words, and the song all that it was asked to be.
+  assert.deepEqual([question().at(-1).content, happier.brief], ['más alegre', 'Una canción alegre sobre el mar, en español.']);
+  assert.match(provider.questions[0], /\[song: «crea una canción triste sobre el mar»\]/);
+  assert.equal(provider.questions[0].split('más alegre').length, 2, 'its own question is not what was said before');
+
+  // «más alegre» twice in a row, and with a model that says nothing.
+  const [third] = await sing('más alegre', 'no lo sé');
+  assert.match(third, /^Una canción alegre sobre el mar, en español\.\nmás alegre/);
+  assert.match(provider.questions[1], /\[song: «Una canción alegre sobre el mar, en español\.»\]/);
+
+  // The question of the second one, edited: it is read with what came before it.
+  const [, , , , edited] = h.db.rows;
+  provider.whole = 'AGAIN\nUna canción muy alegre sobre el mar.';
+  const { body } = await launch('music', { ...model, userMessageId: edited.id }, 'mucho más alegre');
+  await ended(body.taskId);
+  assert.match(provider.asked.at(-1).prompt, /^Una canción muy alegre sobre el mar\./);
+  assert.equal(provider.questions[2].includes('mucho más alegre'), true);
+});
+
+test('a voice says what it is told to say, never the order', async () => {
+  provider.instant = true;
+  const hears = async (goal, fields = {}) => {
+    const { body } = await launch('speech', fields, goal);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return provider.asked.at(-1).text;
+  };
+  assert.equal(await hears('crea un audio que diga: Hola a todos'), 'Hola a todos');
+  provider.whole = 'AGAIN\nHello everyone';
+  const model = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  assert.equal(await hears('ahora en inglés', model), 'Hello everyone');
+  assert.match(provider.questions[0], /\[audio: «Hola a todos»\]/);
+  // A text to be read is read as it is, and nobody is asked about it.
+  assert.equal(await hears('Hola, bienvenidos a mi canal.', model), 'Hola, bienvenidos a mi canal.');
+  assert.equal(provider.questions.length, 1);
+});
+
+test('Stop while the request is being read asks no engine for it', async () => {
+  provider.instant = true;
+  await ended((await launch('music', {}, 'crea una canción sobre el mar')).body.taskId);
+  let read;
+  provider.reading = new Promise((resolve) => { read = resolve; });
+  provider.whole = 'AGAIN\nUna canción alegre sobre el mar.';
+  const { body } = await launch('music', { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' }, 'más alegre');
+  await until(() => provider.questions.length, 'the question');
+  assert.equal((await stop(body.taskId)).ok, true);
+  read();
+  await until(() => reply().metadata.status === 'cancelled', 'the closed card');
+  await wait(30);
+  assert.equal(provider.asked.length, 1);
 });
 
 test('the engine receives the whole text', async () => {

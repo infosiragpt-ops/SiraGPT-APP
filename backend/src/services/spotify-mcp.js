@@ -6,6 +6,7 @@ const {
   verifyOAuthState,
 } = require('./oauth-state');
 const { getSpotifyCallbackURL } = require('../config/oauth-url-policy');
+const { answerWithApp } = require('./connected-app-turn');
 
 // OAuth `state` must be a SIGNED token, not the bare userId — otherwise an
 // attacker who completes the consent flow can tamper `state` to a victim's id
@@ -31,11 +32,16 @@ async function verifyState(state) {
   }
 }
 
-const spotifyApi = new SpotifyWebApi({
-  clientId: process.env.SPOTIFY_CLIENT_ID,
-  clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
-  redirectUri: getSpotifyCallbackURL(),
-});
+/** A client keeps the tokens of its account inside: each request has its own. */
+function spotifyFor(tokens = {}) {
+  return new SpotifyWebApi({
+    clientId: process.env.SPOTIFY_CLIENT_ID,
+    clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
+    redirectUri: getSpotifyCallbackURL(),
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+  });
+}
 
 // Defensive read for User.spotifyTokens. New writes are AES-CBC
 // encrypted (format `<iv_hex>:<ciphertext_hex>`). Pre-fix rows were
@@ -52,93 +58,13 @@ function readSpotifyTokens(stored) {
   return JSON.parse(decrypt(stored));
 }
 
-// Helper function to analyze user intent using OpenAI
-async function analyzeIntent(message) {
-  const systemPrompt = `You are a Spotify assistant. Analyze the user's message and determine their intent.
-    
-    Respond with a JSON object containing:
-    - type: one of 'search_tracks', 'search_artists', 'search_playlists', 'get_recommendations', 'get_history', or 'general'
-    - query: the search query or artist name (empty string if not applicable)
-    - limit: the number of items to return (default to 5 if not specified, 20 for history)
-    - confidence: a number between 0 and 1 indicating how confident you are about the intent
-    
-    Examples:
-    - "Show me 10 songs by The Weeknd" -> {"type": "search_tracks", "query": "The Weeknd", "limit": 10, "confidence": 0.95}
-    - "Find 3 playlists for workout" -> {"type": "search_playlists", "query": "workout", "limit": 3, "confidence": 0.9}
-    - "Show me songs by The Weeknd" -> {"type": "search_tracks", "query": "The Weeknd", "limit": 5, "confidence": 0.95}
-    - "Show my listening history" -> {"type": "get_history", "query": "", "limit": 20, "confidence": 0.98}
-    - "What have I been listening to?" -> {"type": "get_history", "query": "", "limit": 20, "confidence": 0.95}
-    - "What's your favorite color?" -> {"type": "general", "query": "", "limit": null, "confidence": 0.8}`;
+const SPOTIFY_TURN = `The person turned on their Spotify for this message. You can search it and see what they played lately; you cannot play, save or change anything.
+What you find is shown under your answer as cards: present it in one short sentence instead of repeating the list.`;
 
-  try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "gpt-3.5-turbo",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: message },
-        ],
-        temperature: 0.3,
-        max_tokens: 200,
-      }),
-      // Bound the call so a stalled OpenAI socket can't hang the Spotify
-      // chat request forever; the catch below degrades gracefully on abort.
-      signal: AbortSignal.timeout(Number(process.env.SPOTIFY_MCP_OPENAI_TIMEOUT_MS) || 15000),
-    });
-
-    const data = await response.json();
-    const content = data.choices[0].message.content;
-
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
-    }
-
-    return { type: "general", query: "", confidence: 0.5 };
-  } catch (error) {
-    console.error("OpenAI Intent Analysis Error:", error);
-    return { type: "general", query: "", confidence: 0 };
-  }
-}
-
-// Helper function to generate a general response using OpenAI
-async function generateResponse(message, conversationHistory = []) {
-  try {
-    const messages = [
-      ...conversationHistory.map((msg) => ({
-        role: msg.role,
-        content: msg.content,
-      })),
-      { role: "user", content: message },
-    ];
-
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "gpt-3.5-turbo",
-        messages,
-        temperature: 0.7,
-        max_tokens: 500,
-      }),
-      signal: AbortSignal.timeout(Number(process.env.SPOTIFY_MCP_OPENAI_TIMEOUT_MS) || 15000),
-    });
-
-    const data = await response.json();
-    return data.choices[0].message.content;
-  } catch (error) {
-    console.error("OpenAI Response Generation Error:", error);
-    return "Sorry, I encountered an error while processing your request.";
-  }
-}
+/** What a model reads of the songs, artists and playlists that were found; the cards carry the rest. */
+const named = (found) => Object.fromEntries(Object.entries(found).map(([kind, items]) => [kind, items.filter(Boolean).map(({ name, artists, album, genres }) => ({
+  name, artists: artists?.map((artist) => artist.name), album: album?.name, genres,
+}))]));
 
 const spotifyService = {
   async connect(userId) {
@@ -152,13 +78,13 @@ const spotifyService = {
       'user-modify-playback-state',
       'user-read-recently-played'
     ];
-    const authorizeURL = spotifyApi.createAuthorizeURL(scopes, await signState(userId));
+    const authorizeURL = spotifyFor().createAuthorizeURL(scopes, await signState(userId));
     return authorizeURL;
   },
 
   async handleCallback(code) {
     try {
-      const data = await spotifyApi.authorizationCodeGrant(code);
+      const data = await spotifyFor().authorizationCodeGrant(code);
       const { access_token, refresh_token } = data.body;
       return { access_token, refresh_token };
     } catch (error) {
@@ -167,23 +93,22 @@ const spotifyService = {
     }
   },
 
-  async makeSpotifyApiCall(apiCall, userId, tokens) {
+  async makeSpotifyApiCall(client, apiCall, userId) {
     try {
       return await apiCall();
     } catch (error) {
       if (error.statusCode === 401) {
         console.log("Access token expired. Refreshing now...");
         try {
-          spotifyApi.setRefreshToken(tokens.refresh_token);
-          const data = await spotifyApi.refreshAccessToken();
+          const data = await client.refreshAccessToken();
           const newAccessToken = data.body['access_token'];
           console.log("New access token obtained.");
 
-          spotifyApi.setAccessToken(newAccessToken);
+          client.setAccessToken(newAccessToken);
 
           const updatedTokens = {
             access_token: newAccessToken,
-            refresh_token: tokens.refresh_token,
+            refresh_token: client.getRefreshToken(),
           };
           await prisma.user.update({
             where: { id: userId },
@@ -202,66 +127,82 @@ const spotifyService = {
     }
   },
 
-  async searchTracks(query, limit = 5) {
-    const data = await spotifyApi.searchTracks(query, { limit });
+  async searchTracks(client, query, limit = 5) {
+    const data = await client.searchTracks(query, { limit });
     return { tracks: data.body.tracks.items };
   },
 
-  async searchArtists(query, limit = 5) {
-    const data = await spotifyApi.searchArtists(query, { limit });
+  async searchArtists(client, query, limit = 5) {
+    const data = await client.searchArtists(query, { limit });
     return { artists: data.body.artists.items };
   },
 
-  async searchPlaylists(query, limit = 5) {
-    const data = await spotifyApi.searchPlaylists(query, { limit });
+  async searchPlaylists(client, query, limit = 5) {
+    const data = await client.searchPlaylists(query, { limit });
     return { playlists: data.body.playlists.items };
   },
 
-  async getRecommendations(seedArtist, limit = 5) {
-    const artistSearch = await spotifyApi.searchArtists(seedArtist, { limit: 1 });
+  async getRecommendations(client, seedArtist, limit = 5) {
+    const artistSearch = await client.searchArtists(seedArtist, { limit: 1 });
     if (!artistSearch.body.artists.items.length) {
       return { tracks: [] };
     }
     const artistId = artistSearch.body.artists.items[0].id;
 
-    const data = await spotifyApi.getRecommendations({ seed_artists: [artistId], limit });
+    const data = await client.getRecommendations({ seed_artists: [artistId], limit });
     return { tracks: data.body.tracks };
   },
 
-  async getRecentlyPlayed(limit = 20) {
-    const data = await spotifyApi.getMyRecentlyPlayedTracks({ limit });
+  async getRecentlyPlayed(client, limit = 20) {
+    const data = await client.getMyRecentlyPlayedTracks({ limit });
     return { tracks: data.body.items.map(item => item.track) };
   },
 
-  async processCommand(prompt, userId) {
+  /** What a model can do with this account; `onFound` receives what the answer shows. */
+  tools(client, userId, onFound) {
+    const tool = (name, description, fields, action, usual = 5) => ({
+      name,
+      description,
+      parameters: {
+        type: 'object',
+        properties: { ...fields, limit: { type: 'integer', minimum: 1, maximum: 50, description: `How many; ${usual} unless the person says.` } },
+        required: Object.keys(fields),
+      },
+      execute: async ({ query, limit = usual }) => {
+        const found = await this.makeSpotifyApiCall(client, () => action(query, limit), userId);
+        if (Object.values(found).some(({ length }) => length)) onFound(found);
+        return named(found);
+      },
+    });
+    const query = { type: 'string', description: 'Names of songs, artists, albums or a mood, as they are written in Spotify.' };
+    return [
+      tool('search_tracks', 'Songs.', { query }, (words, limit) => this.searchTracks(client, words, limit)),
+      tool('search_artists', 'Artists.', { query }, (words, limit) => this.searchArtists(client, words, limit)),
+      tool('search_playlists', 'Playlists.', { query }, (words, limit) => this.searchPlaylists(client, words, limit)),
+      tool('songs_like', 'Songs like those of an artist.', { query: { type: 'string', description: 'The artist.' } }, (artist, limit) => this.getRecommendations(client, artist, limit)),
+      tool('recently_played', 'What the person played lately, the newest first.', {}, (_words, limit) => this.getRecentlyPlayed(client, limit), 20),
+    ];
+  },
+
+  /** @param {{ chatId?: string|null, runtime: { client: object, provider: string, model: string }|null }} turn  its chat, and where the picked model runs */
+  async processCommand(prompt, userId, { chatId, runtime }) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user || !user.spotifyTokens) {
       return { requiresConnection: true };
     }
-    const tokens = readSpotifyTokens(user.spotifyTokens);
-    spotifyApi.setAccessToken(tokens.access_token);
-    spotifyApi.setRefreshToken(tokens.refresh_token);
-
-    const intent = await analyzeIntent(prompt);
-
-    const apiCallWrapper = (apiCall) => this.makeSpotifyApiCall(apiCall, userId, tokens);
-
-    switch (intent.type) {
-      case 'search_tracks':
-        return await apiCallWrapper(() => this.searchTracks(intent.query, intent.limit));
-      case 'search_artists':
-        return await apiCallWrapper(() => this.searchArtists(intent.query, intent.limit));
-      case 'search_playlists':
-        return await apiCallWrapper(() => this.searchPlaylists(intent.query, intent.limit));
-      case 'get_recommendations':
-        return await apiCallWrapper(() => this.getRecommendations(intent.query, intent.limit));
-      case 'get_history':
-        return await apiCallWrapper(() => this.getRecentlyPlayed(intent.limit));
-      case 'general':
-      default:
-        const response = await generateResponse(prompt);
-        return { generalResponse: response };
-    }
+    const client = spotifyFor(readSpotifyTokens(user.spotifyTokens));
+    // What every search found, each thing once: «canciones de Shakira y de Rosalía» takes two.
+    const shown = {};
+    const onFound = (found) => {
+      for (const [kind, items] of Object.entries(found)) {
+        const before = shown[kind] || [];
+        shown[kind] = [...before, ...items.filter((item) => item && !before.some(({ uri }) => uri === item.uri))];
+      }
+    };
+    const generalResponse = await answerWithApp({
+      runtime, userId, chatId, prompt, system: SPOTIFY_TURN, tools: this.tools(client, userId, onFound),
+    });
+    return { ...shown, generalResponse };
   },
 };
 

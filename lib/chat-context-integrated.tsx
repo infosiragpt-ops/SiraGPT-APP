@@ -44,7 +44,7 @@ import {
 } from "./chat/composer-effort"
 import { getLastModel, getPinnedModel } from "./chat/model-preference"
 import { setComposerPrefill } from "./chat/chat-actions"
-import { hasCompletedAgentTaskAssistantContent, mergeChatPreservingUserMessages, parseAgentTaskContent } from "./message-preservation"
+import { mergeChatPreservingUserMessages, pageIsAhead, parseAgentTaskContent } from "./message-preservation"
 import { toast } from "sonner"
 import { useBackgroundStreams } from "./background-streams-context"
 import {
@@ -607,12 +607,15 @@ type VideoGenerationOptions = {
   duration?: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
   targetDuration?: number
   audio?: boolean
+  /** The settings above that the message or the menu chose; a change of the last video keeps the others. */
+  chosen?: string[]
   model?: string
   sourceImageUrls?: string[]
   sourceImageFiles?: any[]
-  // Optional cancel signal so the composer can abort the kickoff request,
-  // mirroring the dedicated AbortController image generation already uses.
+  // Stop. The request itself is never cut: what the server started has to be known to be stopped.
   signal?: AbortSignal
+  /** The request is on its way: from here on the message belongs to the chat. */
+  onSent?: () => void
   onOperationStarted?: (operationId: string) => void
   onGenerationSettled?: (status: VideoGenerationTerminalStatus, payload?: any) => void
 }
@@ -1211,6 +1214,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, isAuthenticated])
 
+  // The video tool has its own model. The conversation keeps the one the person
+  // picked: it reads what comes after the video, and answers it.
+  const catalogType = chatType === 'video' ? 'text' : chatType
+
   const initializeChat = async () => {
     if (hasInitialized) return
 
@@ -1221,12 +1228,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const modelsResponse = await apiClient.getAIModels(
-        chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+        catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
       )
       devLog("modelsResponse", modelsResponse);
 
       const catalogModels = Array.isArray(modelsResponse?.models) ? modelsResponse.models : []
-      const activeModels = chatType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels
+      const activeModels = catalogType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels
       setAvailableModels(activeModels)
 
       const preferred = pickPreferredCatalogModel(activeModels, {
@@ -1245,7 +1252,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       // Transient catalog failure (deploy, 5xx, network blip): initialization
       // still completes so refreshModels (focus / picker open / online) and
-      // the chatType effect can retry the catalog later.
+      // the catalogType effect can retry the catalog later.
       console.error("Failed to initialize chat models:", error)
     }
 
@@ -1258,15 +1265,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       // Skip until the initial setup is complete.
       if (!hasInitialized) return;
 
-      devLog(`chat type changed, fetching models for: ${chatType.toUpperCase()}`);
+      devLog(`chat type changed, fetching models for: ${catalogType.toUpperCase()}`);
 
       try {
         const modelsResponse = await apiClient.getAIModels(
-          chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+          catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
         );
 
         const catalogModels = Array.isArray(modelsResponse?.models) ? modelsResponse.models : [];
-        const activeModels = chatType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels;
+        const activeModels = catalogType === 'text' ? filterTextCatalogModels(catalogModels) : catalogModels;
         setAvailableModels(activeModels);
         const preferred = pickPreferredCatalogModel(activeModels, {
           current: selectedModelRef.current,
@@ -1280,15 +1287,15 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         } else {
           setSelectedModel("");
           setSelectedProivder("");
-          console.warn(`>>> Is type (${chatType}) ke liye koi models nahi mile.`);
+          console.warn(`>>> Is type (${catalogType}) ke liye koi models nahi mile.`);
         }
       } catch (e) {
-        console.error(">>> Models load karte waqt error:", chatType, e);
+        console.error(">>> Models load karte waqt error:", catalogType, e);
       }
     };
 
     loadModelsForType();
-  }, [chatType, hasInitialized]);
+  }, [catalogType, hasInitialized]);
 
   // Re-fetch the available models on demand (used when the picker opens and
   // when the tab regains focus) so admin changes show up WITHOUT a full page
@@ -1298,10 +1305,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     if (!hasInitialized) return;
     try {
       const r = await apiClient.getAIModels(
-        chatType.toString().toUpperCase() as 'TEXT' | 'IMAGE' | 'VIDEO'
+        catalogType.toUpperCase() as 'TEXT' | 'IMAGE'
       );
       if (Array.isArray(r?.models)) {
-        const activeModels = chatType === 'text' ? filterTextCatalogModels(r.models) : r.models;
+        const activeModels = catalogType === 'text' ? filterTextCatalogModels(r.models) : r.models;
         setAvailableModels(activeModels);
         const preferred = pickPreferredCatalogModel(activeModels, {
           current: selectedModelRef.current,
@@ -1315,7 +1322,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       /* best-effort: keep the existing list on a transient failure */
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatType, hasInitialized]);
+  }, [catalogType, hasInitialized]);
 
   // Pick up admin model changes when the user tabs back to the app.
   useEffect(() => {
@@ -1520,7 +1527,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         throw new Error("Cambiaron los permisos o el modo rápido. Revisa el mensaje antes de volver a enviarlo.")
       }
       const follow = options?.follow
-      if (!follow && chatType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
+      if (!follow && catalogType === 'text' && !isActiveCatalogSelection(selectedModel, availableModels)) {
         toast.error('No hay modelos activos. Activa uno desde Administración e inténtalo de nuevo.');
         return false;
       }
@@ -2646,6 +2653,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 prompt: initialContent,
                 chatId: newChat.id,
                 model: selectedModel,
+                provider: selectProvider,
                 type: 'gmail',
               });
               break;
@@ -2659,6 +2667,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 prompt: initialContent,
                 chatId: newChat.id,
                 model: selectedModel,
+                provider: selectProvider,
               });
               break;
             case 'spotify':
@@ -2667,6 +2676,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               await apiClient.processSpotifyCommand({
                 prompt: initialContent,
                 chatId: newChat.id,
+                model: selectedModel,
+                provider: selectProvider,
               });
               break;
             case 'computer-use':
@@ -2832,19 +2843,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           // NEVER overwrite a local chat that has more assistant content
           // than the server returned — the backend may not have persisted
           // the last turn yet (common with document uploads).
-          const prevAssistantContent = prev.messages
-            ?.filter((m: any) => m?.role?.toUpperCase() !== 'USER' && m?.content)
-            .reduce((sum: number, m: any) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) || 0
-          const serverAssistantContent = (chat.messages || [])
-            .filter((m: any) => m?.role?.toUpperCase() !== 'USER' && m?.content)
-            .reduce((sum: number, m: any) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) || 0
-
-          if (
-            prevAssistantContent > serverAssistantContent &&
-            !hasCompletedAgentTaskAssistantContent(chat.messages || [])
-          ) {
-            return prev
-          }
+          if (pageIsAhead(prev.messages, chat.messages)) return prev
 
           return mergeChatPreservingUserMessages(chat, prev)
         })
@@ -3922,6 +3921,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const audio = options?.audio ?? true;
     const videoCatalog = resolveCatalogModel(options?.model || selectedModel, availableModels, selectProvider);
     const model = videoCatalog.name;
+    // The model of the conversation completes «más lento» with what was asked before.
+    const talk = resolveCatalogModel(selectedModel, availableModels, selectProvider);
 
     setMediaLoading(true);
     try {
@@ -3961,7 +3962,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const targetDuration = options?.targetDuration && options.targetDuration > duration
         ? Math.min(300, Math.round(options.targetDuration))
         : undefined
-      const videoResponse = await apiClient.generateVideo({
+      if (options?.signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+      const stopped = new Promise<null>(resolve => options?.signal?.addEventListener('abort', () => resolve(null), { once: true }));
+      const sending = apiClient.generateVideo({
         prompt,
         aspect_ratio: aspectRatio,
         duration,
@@ -3972,8 +3975,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         files: fileIds,
         ...(imageUrl && { image_url: imageUrl }),
         ...(imageUrls.length > 0 && { image_urls: imageUrls }),
-        model
-      }, { signal: options?.signal });
+        model,
+        chosen: options?.chosen,
+        chatProvider: talk.provider,
+        chatModel: talk.name,
+      });
+      options?.onSent?.();
+      const videoResponse = await Promise.race([sending, stopped]);
+      if (!videoResponse) {
+        // Stop came first: the video that the server says it started is stopped too.
+        void sending.then(async ({ operationId }) => {
+          await apiClient.cancelVideoGeneration(operationId, activeChat.id)
+            .catch(() => toast.error('No se pudo detener el video. Vuelve a intentarlo.'));
+          if (currentChatRef.current?.id === activeChat.id) await selectChat(activeChat.id);
+        }).catch(error => console.warn('No video was started:', error));
+        throw new DOMException('Stopped', 'AbortError');
+      }
 
       devLog(' Video generation response:', videoResponse);
 
@@ -3983,11 +4000,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         onSettled: options?.onGenerationSettled,
       });
 
-      //  Refresh chat to get the updated messages from backend
-      await selectChat(activeChat.id);
+      //  Refresh chat to get the updated messages from backend, unless the person went to another one
+      if (currentChatRef.current?.id === activeChat.id) await selectChat(activeChat.id);
 
     } catch (error) {
-      console.error("❌ Failed to generate video:", error);
+      if (!options?.signal?.aborted) console.error("❌ Failed to generate video:", error);
       throw error;
     } finally {
       setMediaLoading(false);

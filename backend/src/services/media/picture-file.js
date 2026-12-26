@@ -77,15 +77,17 @@ async function icon(buffer) {
   return Buffer.concat([header, ...pictures]);
 }
 
-/** One page of the size of the paper, or of the screen when no paper was named. */
-async function page(buffer, dpi) {
+/** A page for each picture, of the size of the paper, or of the screen when no paper was named. */
+async function pagesOf(buffers, dpi) {
   const { PDFDocument } = require('pdf-lib');
-  const { width, height } = await read(buffer).metadata();
   const pdf = await PDFDocument.create();
-  const picture = await pdf.embedJpg(await onWhite(read(buffer)).jpeg({ quality: 94, chromaSubsampling: '4:4:4' }).toBuffer());
   const points = 72 / (dpi || 96);
-  const size = [width * points, height * points];
-  pdf.addPage(size).drawImage(picture, { x: 0, y: 0, width: size[0], height: size[1] });
+  for (const buffer of buffers) {
+    const { data, info } = await onWhite(read(buffer).rotate()).jpeg({ quality: 94, chromaSubsampling: '4:4:4' }).toBuffer({ resolveWithObject: true });
+    const picture = await pdf.embedJpg(data);
+    const size = [info.width * points, info.height * points];
+    pdf.addPage(size).drawImage(picture, { x: 0, y: 0, width: size[0], height: size[1] });
+  }
   return Buffer.from(await pdf.save());
 }
 
@@ -123,7 +125,7 @@ const TYPES = {
   gif: { mimeType: 'image/gif', shown: true, make: (buffer) => read(buffer).gif({ effort: 3 }).toBuffer() },
   tif: { mimeType: 'image/tiff', make: (buffer, dpi) => withDensity(read(buffer), dpi).tiff({ compression: 'lzw' }).toBuffer() },
   ico: { mimeType: 'image/x-icon', make: icon },
-  pdf: { mimeType: 'application/pdf', make: page },
+  pdf: { mimeType: 'application/pdf', make: (buffer, dpi) => pagesOf([buffer], dpi) },
   svg: { mimeType: 'image/svg+xml', make: vector },
 };
 
@@ -170,10 +172,11 @@ async function pictureFiles(buffer, { format = null, types = [] } = {}) {
 
 const slug = (text) => String(text).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
-/** «miniatura-de-youtube-1280x720.png» */
-function pictureName({ format, width, height, type, index = 0 }) {
+/** «miniatura-de-youtube-1280x720.png», «aries.png» */
+function pictureName({ title = '', format, width, height, type, index = 0 }) {
+  if (slug(title)) return `${slug(title)}.${type}`;
   const name = [slug(format?.name || '') || 'imagen', format?.exact && `${width}x${height}`, index && index + 1].filter(Boolean).join('-');
   return `${name}.${type}`;
 }
 
-module.exports = { keepInside, shapeOf, fitPicture, savePictureAs, pictureFiles, pictureName };
+module.exports = { keepInside, shapeOf, fitPicture, savePictureAs, pictureFiles, pictureName, pagesOf };

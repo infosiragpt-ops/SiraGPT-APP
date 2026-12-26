@@ -1,3 +1,4 @@
+import { anotherPart, gifOfVideo, ownVideoInView } from "../../backend/src/services/media/gif-request"
 import { isActiveProcessingStage, type FileProcessingStage } from "../file-processing-vocab"
 import { getLongPasteMetadata, type LongPasteMetadata } from "../long-paste"
 import { getAttachmentRelativePath } from "../attachments/folder-selection"
@@ -191,7 +192,7 @@ function isMediaAttachment(file: unknown): boolean {
  */
 export function isMediaUnderstandingTurn(prompt: string, files: readonly unknown[] = []): boolean {
   const list = Array.isArray(files) ? files : []
-  if (!list.some(isMediaAttachment)) return false
+  if (!list.some(isMediaAttachment) || gifOfVideo(prompt)) return false
   return isMediaUnderstandingPrompt(prompt)
 }
 
@@ -688,6 +689,8 @@ function turnsSinceStop(messages: readonly unknown[]): { all: number; unrelated:
 }
 
 export function resolveMediaFollowupFiles(prompt: string, messages: readonly unknown[] = []): unknown[] {
+  // «mejor del segundo 5 al 8» after a GIF of the person's video is about the GIF.
+  if (anotherPart(prompt) && ownVideoInView(messages as object[])) return []
   let kind = classifyMediaFollowupPrompt(prompt)
   if (!kind) {
     const resume = isResumePrompt(prompt)

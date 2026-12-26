@@ -349,13 +349,22 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 
 /**
  * What a message wants with a picture: a new one, a change of the one in view,
- * both a picture and words, words about it, or nothing to do with it. Beside a
- * chart, a plan or an app: a change of that one, or another.
+ * several made into one, an earlier one again, one that moves, both a picture
+ * and words, words about it, or nothing to do with it. Beside a chart, a plan
+ * or an app: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "both" | "about" | "words" | "change" | "another"
+export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another" | "make"
+/** A tool of the composer that stays on: what is only described is made with it. */
+export type MediaTool = "video" | "music" | "speech"
 /** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
 export type PieceKind = "viz" | "plan" | "artifact"
-export type PictureVerdict = { kind: PictureIntent; pictureId?: string | null; piece?: PieceKind }
+export type PictureVerdict = {
+  kind: PictureIntent
+  pictureId?: string | null
+  /** The ones that the message names («todas», «la segunda»), when there are several. To join them, the first one is the base. */
+  pictureIds?: string[]
+  piece?: PieceKind
+}
 
 export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
@@ -3949,7 +3958,7 @@ class ApiClient {
   }
   /** What a message wants with a picture, read by the model the person picked. Null when it did not answer. */
   async pictureIntent(
-    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string },
+    data: { prompt: string; provider: string; model: string; chatId?: string; repliedId?: string; attachedIds?: string[]; questionId?: string; tool?: MediaTool },
     signal?: AbortSignal,
   ): Promise<PictureVerdict | null> {
     try {
@@ -4004,9 +4013,12 @@ class ApiClient {
     });
   }
 
-  async generateGmailResponse(data: { prompt: string; chatId?: string; model: string; type: string }) {
+  // A turn with an app reads, thinks and acts: it takes its time, and sent twice it would create the same event twice.
+  private readonly appTurn = { method: 'POST', timeoutMs: 100_000, maxRetries: 0 } as const;
+
+  async generateGmailResponse(data: { prompt: string; chatId?: string; model: string; provider?: string; type: string }) {
     const response = await this.request('/ai/generate-gmail', {
-      method: 'POST',
+      ...this.appTurn,
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify({ ...data, model: clampDeepSeekModel(data.model) || data.model }),
     });
@@ -5026,6 +5038,9 @@ class ApiClient {
     regenerate?: boolean;
     /** With regenerate: the edited question, already in the chat. */
     userMessageId?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
     voiceSettings?: {
       stability?: number;
       similarity_boost?: number;
@@ -5100,6 +5115,9 @@ class ApiClient {
     effect?: string;
     influence?: number;
     model?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
     background?: boolean;
   }): Promise<{
     ok?: boolean;
@@ -5220,6 +5238,11 @@ class ApiClient {
     audio_url?: string;
     audio_urls?: string[];
     model?: string;
+    /** The model of the conversation, that completes the request with what came before. */
+    chatProvider?: string;
+    chatModel?: string;
+    /** The settings that this message or the menu chose: a change of the last video keeps the others. */
+    chosen?: string[];
   }, opts?: { signal?: AbortSignal }) {
     return this.request('/ai/generate-video', {
       method: 'POST',
@@ -5634,7 +5657,7 @@ class ApiClient {
     });
   }
 
-  async generateGoogleServicesResponse(data: { prompt: string; chatId?: string; model: string }) {
+  async generateGoogleServicesResponse(data: { prompt: string; chatId?: string; model: string; provider?: string }) {
     const userTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
     const payload = {
@@ -5643,7 +5666,7 @@ class ApiClient {
     };
 
     return this.request('/ai/generate-google-services', {
-      method: 'POST',
+      ...this.appTurn,
       headers: { ...freshGenerateHeaders() },
       body: JSON.stringify({ ...payload, model: clampDeepSeekModel(payload.model) || payload.model }),
     });
@@ -5654,9 +5677,9 @@ class ApiClient {
     return this.request('/spotify/connect');
   }
 
-  async processSpotifyCommand(data: { prompt: string; chatId?: string }) {
+  async processSpotifyCommand(data: { prompt: string; chatId?: string; model: string; provider?: string }) {
     return this.request('/spotify/command', {
-      method: 'POST',
+      ...this.appTurn,
       body: JSON.stringify(data),
     });
   }

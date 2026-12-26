@@ -22,12 +22,13 @@ export function localTaskCard(label: string, error?: string): string {
   }) + "\n```"
 }
 
-/** Whether a message is still the card of its task: false once its result arrived, or it failed or was stopped. */
-export function cardInProgress(content = ""): boolean {
+/** What the task of a message has done so far: null once its result arrived, or it failed or was stopped. */
+export function stateInProgress(content = ""): Record<string, unknown> | null {
   const card = /^```agent-task-state\n([\s\S]*?)\n```/.exec(content)
   try {
-    return Boolean(card && !JSON.parse(card[1]).error)
-  } catch { return false }
+    const state = card && JSON.parse(card[1])
+    return state && !state.error ? state : null
+  } catch { return null }
 }
 
 type Row = { id: string; role: string; content: string; metadata?: unknown }

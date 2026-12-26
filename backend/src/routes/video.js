@@ -629,6 +629,8 @@ const {
   STOPPED,
   LOST,
 } = require('../services/media/video-operations');
+const { endsAsGif, onlyAsksGif, videoInView } = require('../services/media/gif-request');
+const { asPicture, gifOfFile, gifPicture } = require('../services/media/video-gif');
 const router = express.Router();
 const prisma = require('../config/database');
 
@@ -705,6 +707,10 @@ router.post('/generate', [
   body('chatId').optional().isString(),
   body('history').optional().isArray({ max: 5 }).withMessage('History must be an array'),
   body('continuation').optional().isBoolean().withMessage('Continuation must be a boolean'),
+  // The pictures are those of the last video, not given with this message.
+  body('same_source').optional().isBoolean(),
+  // A video of the person, to be made a GIF.
+  body('source_file').optional().isString(),
   body('professionalize').optional().isBoolean().withMessage('Professionalize must be a boolean')
 ], authenticateToken, requirePaidPlan({ feature: 'video_generation' }), async (req, res) => {
   try {
@@ -712,6 +718,9 @@ router.post('/generate', [
     if (!errors.isEmpty()) {
       return res.status(400).json({ errors: errors.array() });
     }
+
+    const same = await sameVideoAsGif(req);
+    if (same) return res.json(same);
 
     const { apiKey: falApiKey, source: falKeySource } = await resolveFalApiKey({ prisma });
     if (!falApiKey) {
@@ -732,8 +741,11 @@ router.post('/generate', [
       model = 'veo-fast', // Default model
       history: providedHistory = null,
       continuation = null,
-      professionalize = true
+      professionalize = true,
+      brief: wholeRequest = null,
     } = req.body;
+    // «más lento», with all that the chat asked for before (media/whole-request.js).
+    const brief = typeof wholeRequest === 'string' ? wholeRequest.trim().slice(0, 4000) || null : null;
 
     const inputImageUrls = [
       ...(Array.isArray(image_urls) ? image_urls : []),
@@ -786,7 +798,7 @@ router.post('/generate', [
     let direction = null;
     try {
       direction = videoPromptDirector.directVideoPrompt({
-        prompt,
+        prompt: brief || prompt,
         aspectRatio: aspect_ratio,
         durationSeconds: numericDuration,
         resolution,
@@ -818,7 +830,7 @@ router.post('/generate', [
       });
     }
 
-    const directedPrompt = direction ? direction.prompt : prompt;
+    const directedPrompt = direction ? direction.prompt : brief || prompt;
     const effectiveNegativePrompt = negative_prompt || (direction ? direction.negativePrompt : null);
     const continuityMode = direction ? direction.continuityMode : 'none';
     const settingsLocked = direction ? direction.settingsLocked : [];
@@ -885,6 +897,7 @@ router.post('/generate', [
         filename,
         prompt: directedPrompt,
         originalPrompt: prompt,
+        brief,
         enhancedPrompt: directedPrompt,
         continuityMode,
         settingsLocked,
@@ -1043,6 +1056,61 @@ async function endVideo(operation, end) {
   await keepLine(operation);
 }
 
+const NO_GIF = 'No se pudo convertir el video en GIF. Inténtalo de nuevo.';
+
+/** Its end, as it was asked for: «conviértela en gif» gives a GIF, and the video itself when one cannot be made. */
+async function completeVideo(operation, bytes, result) {
+  let picture = null;
+  if (endsAsGif(operation)) {
+    picture = await gifPicture(bytes, { userId: operation.userId, prompt: operation.originalPrompt }).catch((error) => {
+      console.error(`[video] gif_failed operation=${operation.operationId}: ${error?.message || error}`);
+      return null;
+    });
+  }
+  await endVideo(operation, operation.sameVideo && !picture
+    ? { status: 'failed', error: NO_GIF, errorDetails: { code: 'gif_failed' } }
+    : { status: 'completed', result: { ...result, ...(picture ? { picture } : {}) } });
+}
+
+/** «pásalo a gif» after a video: that same video, so nothing is rendered nor paid. Null for any other request, and with a picture given now, which is what moves. */
+async function sameVideoAsGif(req) {
+  const { prompt, chatId, image_url: picture, image_urls: pictures, same_source: sameSource, source_file: ownVideo } = req.body;
+  if (ownVideo) {
+    return gifHere(req, { ownVideo }, (operation) => gifOfFile({ fileId: ownVideo, prompt }, { userId: req.user.id, prisma }).then((made) => asPicture(made, { userId: req.user.id, prompt })).then(
+      (picture) => endVideo(operation, { status: 'completed', result: { picture } }),
+      (error) => {
+        console.error(`[video] gif_failed operation=${operation.operationId}: ${error?.message || error}`);
+        return endVideo(operation, { status: 'failed', error: error.forPerson || NO_GIF, errorDetails: { code: error.forPerson ? error.code : 'gif_failed' } });
+      },
+    ));
+  }
+  if (!chatId || !onlyAsksGif(prompt) || (!sameSource && (picture || pictures?.length))) return null;
+  const rows = await prisma.message.findMany({
+    where: { chatId, deletedAt: null, chat: { userId: req.user.id } },
+    orderBy: { timestamp: 'desc' },
+    take: 12,
+    select: { role: true, content: true, files: true },
+  });
+  const shown = videoInView(rows.reverse());
+  if (!shown || !(await videoExists(shown.filename))) return null;
+  return gifHere(req, shown, (operation) => readVideo(shown.filename).catch(() => null).then((bytes) => completeVideo(operation, bytes, {})));
+}
+
+/** Starts a GIF that is made in this server. */
+function gifHere(req, { filename, model, modelDisplayName, usingPairedEndpoint, ownVideo }, make) {
+  const { prompt, chatId } = req.body;
+  const operation = {
+    operationId: generateOperationId(), filename, prompt, originalPrompt: prompt, sameVideo: true,
+    userId: req.user.id, chatId, status: 'processing', createdAt: now(), updatedAt: now(),
+  };
+  activeOperations.set(operation.operationId, operation);
+  void make(operation);
+  return {
+    success: true, free: true, operationId: operation.operationId, filename, status: 'processing', prompt,
+    model, modelDisplayName, usingPairedEndpoint, ownVideo, checkUrl: `/video/status/${operation.operationId}`,
+  };
+}
+
 /** Asks the provider to drop a render nobody wants. One that already started may still finish there. */
 function dropRender(request) {
   if (request) fal.queue.cancel(request.endpoint, { requestId: request.id }).catch(() => {});
@@ -1133,6 +1201,16 @@ async function videoExists(rawFilename) {
   if (!objectStorage.enabled()) return false;
   const meta = await objectStorage.stat(objectStorage.refFromKey(objectStorage.videoKey(resolved.filename)));
   return meta?.size != null;
+}
+
+/** The bytes of a video that is kept here or in R2. */
+async function readVideo(rawFilename) {
+  const { filename, filePath } = resolveVideoFile(rawFilename);
+  if (fs.existsSync(filePath)) return fs.promises.readFile(filePath);
+  const { stream } = await objectStorage.readStream(objectStorage.refFromKey(objectStorage.videoKey(filename)));
+  const parts = [];
+  for await (const part of stream) parts.push(part);
+  return Buffer.concat(parts);
 }
 
 function finishedVideo(filename, clip, bytes, facts = {}) {
@@ -1328,29 +1406,26 @@ async function generateVideoAsync(operationId, prompt, aspectRatio, duration, ne
         return;
       }
       await storeVideo(filename, videoBytes);
-      await endVideo(operation, {
-        status: 'completed',
-        result: finishedVideo(filename, clip, videoBytes, {
-          duration: achievedDurationLabel,
-          ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
-          resolution,
-          aspect_ratio: aspectRatio,
-          audio: Boolean(audio),
-          sourceImageUrl: sourceImageUrls[0] || null,
-          sourceImageUrls,
-          processedImageUrl,
-          processedImageUrls,
-          imageCount: sourceImageUrls.length,
-          generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
-          requestedModel: model,
-          model: endpoint,
-          prompt,
-          originalPrompt: directionMeta.originalPrompt,
-          enhanced_prompt: prompt,
-          continuityMode: directionMeta.continuityMode || operation.continuityMode || 'none',
-          settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operation.settingsLocked || []),
-        }),
-      });
+      await completeVideo(operation, videoBytes, finishedVideo(filename, clip, videoBytes, {
+        duration: achievedDurationLabel,
+        ...(achievedSegments > 1 ? { segments: achievedSegments, targetDurationSeconds } : {}),
+        resolution,
+        aspect_ratio: aspectRatio,
+        audio: Boolean(audio),
+        sourceImageUrl: sourceImageUrls[0] || null,
+        sourceImageUrls,
+        processedImageUrl,
+        processedImageUrls,
+        imageCount: sourceImageUrls.length,
+        generationType: sourceImageUrls.length > 1 ? 'reference-to-video' : (sourceImageUrls.length === 1 ? 'image-to-video' : 'text-to-video'),
+        requestedModel: model,
+        model: endpoint,
+        prompt,
+        originalPrompt: directionMeta.originalPrompt,
+        enhanced_prompt: prompt,
+        continuityMode: directionMeta.continuityMode || operation.continuityMode || 'none',
+        settingsLocked: directionMeta.settingsLocked.length ? directionMeta.settingsLocked : (operation.settingsLocked || []),
+      }));
 
       console.log(`🎉 Video generation completed successfully for ${operationId}`);
       break; // Success, exit retry loop
@@ -1414,7 +1489,7 @@ async function resumeVideo(operation, attempt = 1) {
     }));
     if (isFinal(operation)) return;
     await storeVideo(filename, clip.bytes);
-    await endVideo(operation, { status: 'completed', result: finishedVideo(filename, clip, clip.bytes) });
+    await completeVideo(operation, clip.bytes, finishedVideo(filename, clip, clip.bytes));
   } catch (error) {
     if (isFinal(operation)) return;
     const failure = classifyFalVideoError(error, { endpoint });
@@ -1439,8 +1514,16 @@ async function findOperation({ operationId, userId, chatId }) {
   const saved = await restoreVideoOperation({ prisma, userId, chatId, operationId });
   if (!saved || isFinal(saved)) return saved || known;
   if (await videoExists(saved.filename)) {
-    await endVideo(saved, { status: 'completed' });
-    return saved;
+    if (saved.copied || !endsAsGif(saved)) {
+      await endVideo(saved, { status: 'completed' });
+      return saved;
+    }
+    // The server stopped while it made the GIF. Another page may have asked meanwhile.
+    if (!activeOperations.has(operationId)) {
+      activeOperations.set(operationId, saved);
+      await completeVideo(saved, await readVideo(saved.filename));
+    }
+    return activeOperations.get(operationId);
   }
   // Another page may have asked meanwhile, and a copied chat shows the render of another one.
   const again = activeOperations.get(operationId);

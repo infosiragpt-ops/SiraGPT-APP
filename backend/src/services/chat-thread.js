@@ -88,7 +88,22 @@ function deliveriesOf(message) {
     const kind = kindOf(file);
     const name = oneLine(file.filename || file.name || file.originalName || (kind === 'document' ? file.title : ''));
     if (!name && !file.prompt && !id && !file.url) continue;
-    found.push({ kind, id, name, format: formatOf(file), about: kind === 'document' ? '' : oneLine(file.prompt || file.title, 300) });
+    found.push({ kind, id, name, format: formatOf(file), about: kind === 'document' ? '' : oneLine(file.brief || file.prompt || file.title, 300) });
+  }
+  // The cards of an app (emails, songs): the words of their answer do not repeat them.
+  const { type, data } = message.metadata || {};
+  const songs = (type === 'spotify_results' && data) || {};
+  const byName = ({ name, artists }) => `${name}${artists?.length ? `, de ${artists.map((artist) => artist?.name).join(' y ')}` : ''}`;
+  for (const [name, items, told] of [
+    ['Correos de Gmail', fileList(message).find((file) => file?.emails)?.emails,
+      (email) => `«${oneLine(email.subject, 120)}», de ${oneLine(email.from, 120)}, ${oneLine(email.date, 60)} (threadId ${email.threadId})`],
+    ['Canciones de Spotify', songs.tracks, byName],
+    ['Artistas de Spotify', songs.artists, byName],
+    ['Listas de Spotify', songs.playlists, byName],
+  ]) {
+    const text = (Array.isArray(items) ? items : []).filter((item) => item?.name || item?.threadId)
+      .map((item, index) => `${index + 1}. ${told(item)}`).join('; ');
+    if (text) found.push({ kind: 'piece', id: null, name, format: '', about: '', text });
   }
   return found;
 }

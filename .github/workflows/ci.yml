@@ -489,6 +489,13 @@ jobs:
       - name: Compile document sandbox (strict TypeScript)
         run: npm run build:doc-sandbox
 
+      # Only shard 1 has ffmpeg: on the others the GIF cases of this file skip.
+      - name: A video that ends as an animated GIF (ffmpeg)
+        if: matrix.shard == 1
+        env:
+          NODE_ENV: test
+        run: node --test tests/video-ends-in-chat.test.js
+
       - name: Document sandbox migration rehearsal guards (no production connection)
         if: matrix.shard == 1
         run: node --test ../tests/phase1-migration-rehearsal.test.cjs

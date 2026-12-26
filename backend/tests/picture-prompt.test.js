@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { ART_DIRECTION, writePicturePrompts, flawInPicture } = require('../src/services/media/picture-prompt');
+const { ART_DIRECTION, writePicturePrompts } = require('../src/services/media/picture-prompt');
 
 const words = (start, count = 60) => `${start} ${Array.from({ length: count }, (_, index) => `detail${index}`).join(' ')}.`;
 const BURGER = words('Photorealistic close-up of a burger for a menu,');
@@ -14,7 +14,7 @@ const says = (reply) => {
 
 test('a few words become the art direction of a studio', async () => {
   const model = says(BURGER);
-  assert.deepEqual(await writePicturePrompts({ ask: model.ask, request: 'una hamburguesa' }), { prompts: [BURGER], canvas: null });
+  assert.deepEqual(await writePicturePrompts({ ask: model.ask, request: 'una hamburguesa' }), { pieces: [{ name: '', text: BURGER, prompt: BURGER }], alike: false, canvas: null });
   const [{ system, user, temperature, maxTokens }] = model.questions;
   assert.ok(system.includes(ART_DIRECTION));
   assert.match(system, /CANVAS 3:2/); // nobody named a format: the model picks it
@@ -47,22 +47,38 @@ test('the canvas that suits the picture, when nobody named one', async () => {
   assert.equal((await writePicturePrompts({ ask, request: 'x', canvas: 'vertical 9:16' })).canvas, null, 'the one of the person wins');
 });
 
-test('three pictures are three ideas', async () => {
-  const ideas = [words('Flat vector mark,'), words('Monogram,'), words('Badge,')];
-  const { prompts } = await writePicturePrompts({ ask: says(`Option 1: ${ideas[0]}\n---\n${ideas[1]}\n---\n${ideas[2]}\n---\n${words('One too many,')}`).ask, request: '3 logos', count: 3 });
-  assert.deepEqual(prompts, ideas);
+test('three options are three ideas that share nothing', async () => {
+  const model = says('OPTIONS:\n1. **Taza** | Flat vector mark of a cup in one line.\n2. «Monograma» | A serif C with a coffee bean.\n3) Insignia | A round seal with two beans.');
+  const { pieces, alike } = await writePicturePrompts({ ask: model.ask, request: '3 logos', count: 3 });
+  assert.equal(alike, false);
+  assert.deepEqual(pieces.map(({ name, prompt }) => [name, prompt]), [
+    ['Taza', 'Flat vector mark of a cup in one line.'], ['Monograma', 'A serif C with a coffee bean.'], ['Insignia', 'A round seal with two beans.'],
+  ]);
+  assert.match(model.questions[0].user, /They want 3 pictures\./);
+});
+
+test('the pictures of a set carry what all of them share', async () => {
+  const signs = ['Aries', 'Tauro', 'Géminis'];
+  const { pieces, alike, canvas } = await writePicturePrompts({
+    ask: async () => `CANVAS 4:5\nSET: Gold line art on deep navy,\nthe sign centred.\n${signs.map((sign, index) => `${index + 1}. ${sign} | The symbol of ${sign} and its constellation, with the word "${sign}".`).join('\n')}`,
+    request: 'los signos del zodiaco',
+  });
+  assert.deepEqual([alike, pieces.map(({ name }) => name), canvas.height], [true, signs, 5]);
+  assert.equal(pieces[2].prompt, 'Gold line art on deep navy, the sign centred.\n\nThe symbol of Géminis and its constellation, with the word "Géminis".');
+  assert.equal(pieces[2].text, 'The symbol of Géminis and its constellation, with the word "Géminis".');
+});
+
+test('it knows which pictures of the conversation are drawn already', async () => {
+  const model = says(BURGER);
+  await writePicturePrompts({ ask: model.ask, request: 'dibuja las que faltan', before: [
+    { role: 'USER', text: 'los 12 signos', pictures: [{ drawn: false, about: 'foto.jpg' }] },
+    { role: 'ASSISTANT', text: 'Salieron 2 de 12.', pictures: [{ drawn: true, about: 'Aries' }, { drawn: true, about: 'Tauro' }] },
+  ] });
+  assert.match(model.questions[0].user, /Person: los 12 signos\nAssistant: \[drew «Aries», «Tauro»\] Salieron 2 de 12\./);
 });
 
 test('without an answer that can be painted, the rules write it', async () => {
   for (const reply of [null, '', 'NO', 'Claro, aquí tienes el prompt.', '<think>the person wants a burger that looks fresh']) {
-    assert.deepEqual(await writePicturePrompts({ ask: async () => reply, request: 'una hamburguesa' }), { prompts: [], canvas: null }, String(reply));
+    assert.deepEqual(await writePicturePrompts({ ask: async () => reply, request: 'una hamburguesa' }), { pieces: [], alike: false, canvas: null }, String(reply));
   }
-});
-
-test('the picture is looked at before it is delivered', async () => {
-  const result = await sharp({ create: { width: 1600, height: 900, channels: 3, background: '#335577' } }).png().toBuffer();
-  const model = says('NO: the word «Cafetería» is misspelled as «Cafetría».');
-  assert.equal(await flawInPicture({ ask: model.ask, request: 'un afiche que diga Cafetería', result }), 'the word «Cafetería» is misspelled as «Cafetría».');
-  assert.deepEqual(model.questions[0].user.map(({ type }) => type), ['text', 'image_url']);
-  for (const reply of ['YES', 'NO', null, 'Not bad at all.']) assert.equal(await flawInPicture({ ask: async () => reply, request: 'x', result }), null, String(reply));
 });

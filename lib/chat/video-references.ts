@@ -1,4 +1,7 @@
-import { parseMessageFiles } from "./composer-files";
+import { imageAssetFromFile, imageAssetsFromMessages } from "@/lib/image-workspace";
+import { anotherPart, gifOfVideo, ownVideoInView } from "../../backend/src/services/media/gif-request";
+import { isAudioComposerFile, isVideoComposerFile, parseMessageFiles } from "./composer-files";
+import type { VideoAspectRatio } from "./media-composer-config";
 
 type ImageFile = { id?: string; fileId?: string; url?: string; imageUrl?: string; filename?: string; name?: string; userId?: string; mimeType?: string; type?: string };
 
@@ -69,9 +72,55 @@ export async function resolveVideoReferenceUrls(options: {
   return [...new Set([...explicitUrls, ...orderedIds.map((id) => urlsById.get(id)).filter((url): url is string => Boolean(url)), ...urls])];
 }
 
+/**
+ * The person's own video that a message wants as a GIF: the one sent with it
+ * («haz un gif de los primeros 3 segundos») or, said after that GIF, the same
+ * one («mejor del segundo 5 al 8»). Of a long video only the sound may have
+ * been uploaded: the server says so.
+ */
+export function ownVideoForGif(text: string, files: any[], messages: any[]): { files: any[] } | null {
+  if (!files.length) return anotherPart(text) && ownVideoInView(messages) ? { files: [] } : null;
+  const file = gifOfVideo(text) && files.find((one) => isVideoComposerFile(one) || isAudioComposerFile(one));
+  return file ? { files: [file] } : null;
+}
+
+/** Where the server reads each of these pictures of a chat: one drawn inside an answer in words is known by its link. */
+export function pictureAddresses(ids: string[], messages: any[]): string[] {
+  const inChat = imageAssetsFromMessages(messages);
+  return ids.map((id) => inChat.find(({ fileId }) => fileId === id)?.url
+    || (/^artifact:[a-f0-9]{6,64}$/i.test(id) ? `/api/agent/artifact/${id.slice("artifact:".length)}` : "")).filter(Boolean);
+}
+
+type Size = { width?: number; height?: number };
+
+/** The size of a picture that the page shows. Null when it does not load. */
+export const sizeOfPicture = (url: string, waitMs = 1500) => new Promise<Size | null>((resolve) => {
+  const picture = new Image();
+  const timer = setTimeout(() => resolve(null), waitMs);
+  const done = (size: Size | null) => { clearTimeout(timer); resolve(size); };
+  picture.onload = () => done({ width: picture.naturalWidth, height: picture.naturalHeight });
+  picture.onerror = () => done(null);
+  picture.src = url;
+});
+
+/**
+ * The shape of a video made from a picture, which is the picture's own. Every
+ * model takes the wide one and the tall one; the square one, only some.
+ * @param taken  the shapes that the model says it takes, when it says so
+ */
+export function videoShapeOf(picture: Size | null, model: string, taken?: string[]): VideoAspectRatio | null {
+  const ratio = Number(picture?.width) / Number(picture?.height);
+  if (!(ratio > 0)) return null;
+  const nearest = ratio < 1 ? "9:16" : "16:9";
+  if (ratio < 0.87 || ratio > 1.15) return nearest;
+  const square = /veo|sora|ltx/i.test(model) ? "auto" : "1:1";
+  return !taken?.length || taken.includes(square) ? square : nearest;
+}
+
 // Reuse the latest visible image-bearing turn (uploaded or generated), keeping
-// the complete ordered set. Capacity checks belong to the selected model.
-export function collectLatestVideoReferenceUrls(messages: readonly unknown[], resolveUrl: (file: unknown) => string): string[] {
+// the complete ordered set. Capacity checks belong to the selected model. Each
+// one is read where it is kept: the preview of a photo just sent is only of this page.
+export function collectLatestVideoReferenceUrls(messages: readonly unknown[]): string[] {
   for (const entry of [...messages].reverse()) {
     const message = entry as { deletedAt?: unknown; files?: unknown; content?: unknown };
     if (!message || message.deletedAt) continue;
@@ -80,7 +129,7 @@ export function collectLatestVideoReferenceUrls(messages: readonly unknown[], re
       const file = value as ImageFile & { deletedAt?: unknown };
       return file && !file.deletedAt && isImage(file);
     });
-    const urls = files.map(resolveUrl).map((url) => String(url || '').trim()).filter(Boolean);
+    const urls = files.map((file) => imageAssetFromFile(file).url.trim()).filter(Boolean);
     if (urls.length) return [...new Set(urls)];
     // A removed attachment may still leave its URL in legacy message text.
     // Do not resurrect hidden pixels through that fallback.

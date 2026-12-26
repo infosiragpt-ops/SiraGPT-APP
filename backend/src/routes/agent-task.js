@@ -3685,6 +3685,9 @@ function reduceAgentStateBody(state, evt) {
         cycle: { ...base, current: status === 'done' ? base.current : evt.stage, history },
       };
     }
+    // The pictures of a set, as they get ready (media/picture-card.js).
+    case 'pictures':
+      return { ...state, pictures: evt.pictures };
     case 'document_policy':
       return { ...state, documentPolicy: evt.policy || evt.documentPolicy || null };
     case 'document_analysis':

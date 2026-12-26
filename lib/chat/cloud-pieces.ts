@@ -1,7 +1,7 @@
 import type { PieceKind, PictureVerdict } from "@/lib/api"
 import type { ChatIntent } from "@/lib/ai-service"
 import { turnMetadata } from "@/lib/chat/linked-prompts"
-import { lastPiece } from "../../backend/src/services/chat-pieces"
+import { clipOf, lastPiece } from "../../backend/src/services/chat-pieces"
 
 /** What the server makes as a task of the chat, with the text of its card while it works. */
 export const PIECE_LABELS = {
@@ -26,7 +26,7 @@ export const shownPiece = (message: any): PieceKind | null => (lastPiece(message
 
 /** What an answer is, for the same to be made again: also one that failed. */
 export function answeredPiece(message: any): CloudPiece | null {
-  const made = shownPiece(message) || turnMetadata(message?.metadata).kind
+  const made = shownPiece(message) || turnMetadata(message?.metadata).kind || clipOf(message)?.kind
   return Object.hasOwn(PIECE_LABELS, String(made)) ? made as CloudPiece : null
 }
 

@@ -7,7 +7,8 @@ import { isLiveComputerUsePrompt } from "./computer-login-handoff"
 import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
 import { meantWords } from "../backend/src/services/meant-words"
 import { readDocumentRequest } from "../backend/src/services/document-request"
-import { pictureRequest, recordingRequest } from "../backend/src/services/media/media-request"
+import { pictureRequest, videoRequest } from "../backend/src/services/media/media-request"
+import { oneByOne } from "../backend/src/services/media/picture-which"
 import { isSoftwareBuildRequest } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
 import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
@@ -311,7 +312,7 @@ const VOICE_OBJECT_RE_FRAGMENT =
   '(?:audios?|voz|voces|narracion(?:es)?|narra|locucion(?:es)?|podcasts?|voiceover|voice over|audiolibros?|dictado|tts|speech|doblaje|voz en off)'
 
 const VIDEO_OBJECT_RE_FRAGMENT =
-  '(?:videos?|clips?|animaci(?:o|ó)n(?:es)?|movies?|sora|veo\\s*3|veo3|text[- ]?to[- ]?video|image[- ]?to[- ]?video)'
+  '(?:videos?|clips?|gifs?|animaci(?:o|ó)n(?:es)?|movies?|sora|veo\\s*3|veo3|text[- ]?to[- ]?video|image[- ]?to[- ]?video)'
 
 const createMediaGenerationPattern = (objectPattern: string) =>
   new RegExp(
@@ -573,8 +574,9 @@ export const ROUTING_PATTERNS = {
   figma: /\b(figma|wireframe|user flow|design system|diagrama de producto|prototipo navegable)\b/i,
 }
 
+/** A new video or GIF. «haz un gif con estas fotos» only puts them one after another. */
 export function shouldAutoActivateVideoGeneration(prompt: string): boolean {
-  return isVideoRequest(prompt)
+  return videoRequest(prompt) && !oneByOne(prompt)
 }
 
 // Analysis/understanding questions ABOUT an image ("describe esta imagen",
@@ -628,12 +630,6 @@ export const isPictureRequest = (prompt: string): boolean => pictureRequest(prom
 const pictureIntent = (prompt: string): ChatIntent | null => {
   const picture = pictureRequest(prompt)
   return picture.direct ? 'image' : picture.asks ? 'text' : null
-}
-
-// «dame el resumen del video» names a recording; «crea un video de…» asks for one.
-const isVideoRequest = (prompt: string): boolean => {
-  const normalized = normalizePrompt(prompt)
-  return !!normalized && ROUTING_PATTERNS.video.test(normalized) && recordingRequest(prompt)
 }
 
 const CONTEXT_FOLLOWUP_RE =
@@ -708,7 +704,7 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) return 'doc'
-  if (isVideoRequest(text)) return 'video'
+  if (shouldAutoActivateVideoGeneration(text)) return 'video'
   if (ROUTING_PATTERNS.musicGeneration.test(normalized) || ROUTING_PATTERNS.voiceGeneration.test(normalized)) return 'agent_task'
   return pictureIntent(text) || (ROUTING_PATTERNS.figma.test(normalized) ? 'figma' : null)
 }
@@ -1248,7 +1244,7 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
     return 'webdev'
   }
   if (ROUTING_PATTERNS.doc.test(lc) || OUTPUT_FORMAT_REQUEST_RE.test(lc)) return 'doc'
-  if (isVideoRequest(prompt)) return 'video'
+  if (shouldAutoActivateVideoGeneration(prompt)) return 'video'
   return pictureIntent(prompt) || (ROUTING_PATTERNS.figma.test(lc) ? 'figma' : null)
 }
 

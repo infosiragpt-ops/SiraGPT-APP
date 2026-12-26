@@ -15,7 +15,7 @@
  *   - Identifiable user-agent ("SiraGPTBot/1.0 (+https://siragpt.com)")
  *   - Basic robots.txt check (User-agent: * / SiraGPTBot disallow rules)
  *   - Do NOT follow cross-domain redirects
- *   - jsdom is closed after each extraction to release memory
+ *   - Each page is read in a thread of its own (services/web/page-text.js)
  *
  * The handler returns a structured object and NEVER throws — failures
  * are surfaced as { error, error_code } so the agent loop can read the
@@ -27,9 +27,7 @@ const { request } = require('undici');
 const { publicAddress, assertSafeTarget, createPinnedDispatcher, resolveTarget } = require('../../services/web/public-target');
 const { isPrivateOrReservedAddress } = require('../../services/connectors/web-fetch');
 const net = require('node:net');
-const { quietVirtualConsole } = require('../../utils/jsdom-quiet');
-const { Readability, isProbablyReaderable } = require('@mozilla/readability');
-const TurndownService = require('turndown');
+const { pageText } = require('../../services/web/page-text');
 
 const USER_AGENT = 'SiraGPTBot/1.0 (+https://siragpt.com)';
 const HARD_TIMEOUT_MS = 8000;
@@ -209,7 +207,6 @@ async function readPage(args, parentSignal, transport = {}) {
   const startedAt = Date.now();
   const dispatchers = [];
   const loopback = testLoopback(url.hostname) && url.protocol === 'http:';
-  let dom = null;
   try {
     let currentUrl = url;
     let response;
@@ -289,62 +286,8 @@ async function readPage(args, parentSignal, transport = {}) {
       return { error: 'empty_body', source_url: currentUrl.toString() };
     }
 
-    // ── Extraction ────────────────────────────────────────────────────
-    // Tool registration also runs on plain chat turns. Load the DOM only
-    // once a response has passed the network, policy and body checks.
-    const { JSDOM } = require('jsdom');
-    // JSDOM with no script execution (we never want to run remote JS).
-    // url is passed so Readability resolves relative links sensibly.
-    dom = new JSDOM(html, {
-      url: currentUrl.toString(),
-      contentType: 'text/html',
-      runScripts: 'outside-only',
-      pretendToBeVisual: false,
-      virtualConsole: quietVirtualConsole(),
-    });
-    const doc = dom.window.document;
-
-    // isProbablyReaderable is a cheap heuristic — if it says no, we skip
-    // Readability and fall back to a body-text strip. This avoids hangs
-    // on Single-Page Apps where there's only a `<div id="root"/>`.
-    let article = null;
-    if (isProbablyReaderable(doc)) {
-      try {
-        article = new Readability(doc.cloneNode(true), {
-          charThreshold: 200,
-          keepClasses: false,
-        }).parse();
-      } catch {
-        article = null;
-      }
-    }
-
-    // Markdown conversion: prefer Readability's `content` HTML; fall
-    // back to <body> text content stripped to plain prose if Readability
-    // couldn't find an article.
-    const turndown = new TurndownService({
-      headingStyle: 'atx',
-      bulletListMarker: '-',
-      codeBlockStyle: 'fenced',
-      emDelimiter: '_',
-    });
-    turndown.remove(['script', 'style', 'iframe', 'noscript', 'svg', 'video', 'audio']);
-    let markdown = '';
-    let titleOut = '';
-    let byline = '';
-    if (article && article.content) {
-      markdown = turndown.turndown(article.content || '');
-      titleOut = article.title || doc.title || '';
-      byline = article.byline || '';
-    } else {
-      const body = doc.body ? doc.body.innerHTML : '';
-      markdown = turndown.turndown(body);
-      titleOut = doc.title || '';
-    }
-
-    // Collapse runs of blank lines to keep the markdown compact (helps
-    // the downstream LLM stay under its tool-message char cap).
-    markdown = markdown.replace(/\n{3,}/g, '\n\n').trim();
+    const page = await pageText('markdown', html, currentUrl.toString(), { signal: parentSignal });
+    let markdown = page.text;
 
     const originalLength = markdown.length;
     let capApplied = false;
@@ -354,15 +297,15 @@ async function readPage(args, parentSignal, transport = {}) {
     }
 
     return {
-      title: (titleOut || '').slice(0, 300),
-      byline: byline ? String(byline).slice(0, 200) : '',
+      title: (page.title || '').slice(0, 300),
+      byline: String(page.byline || '').slice(0, 200),
       content_markdown: markdown,
       length: markdown.length,
       original_length: originalLength,
       source_url: currentUrl.toString(),
       truncated_html: truncated,
       truncated_markdown: capApplied,
-      readability: Boolean(article),
+      readability: Boolean(page.readable),
       fetched_in_ms: Date.now() - startedAt,
     };
   } catch (err) {
@@ -373,11 +316,6 @@ async function readPage(args, parentSignal, transport = {}) {
   } finally {
     for (const dispatcher of dispatchers) {
       try { await dispatcher.destroy(); } catch { /* no further requests on this pin */ }
-    }
-    // Free the heavy DOM tree explicitly — jsdom holds a lot of cyclic
-    // refs that V8's GC won't reclaim for several minutes otherwise.
-    if (dom) {
-      try { dom.window.close(); } catch { /* dom already torn down */ }
     }
   }
 }

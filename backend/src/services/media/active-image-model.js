@@ -84,6 +84,12 @@ async function imageModelForTurn(options) {
   return activeImageModel(options);
 }
 
+/** Whether the model draws nothing at all now: no credit, a rejected key, not allowed or gone from its provider. */
+function cannotDraw(failure) {
+  const { imageFailureCause, isImageModelGone } = require('../image-error-classifier');
+  return REFUSALS.has(imageFailureCause(failure)) || isImageModelGone(failure);
+}
+
 /**
  * The model that takes over when the provider of another one has no credit,
  * rejects the key, forbids the model or no longer has it: nobody chose that
@@ -94,11 +100,9 @@ async function imageModelForTurn(options) {
  * @returns {Promise<{ model: string, provider: string } | null>} null when another model would not help, or none is left
  */
 async function nextImageModel(failed, failure, options) {
-  const { imageFailureCause, isImageBillingError, isImageModelGone } = require('../image-error-classifier');
-  const cause = imageFailureCause(failure);
-  const gone = isImageModelGone(failure);
-  if (!REFUSALS.has(cause) && !gone) return null;
-  if (gone) console.warn(`[images] ${failed.provider}/${failed.model} no longer exists at its provider: turn it off in Admin → Modelos`);
+  const { isImageBillingError, isImageModelGone } = require('../image-error-classifier');
+  if (!cannotDraw(failure)) return null;
+  if (isImageModelGone(failure)) console.warn(`[images] ${failed.provider}/${failed.model} no longer exists at its provider: turn it off in Admin → Modelos`);
   resting.set(failed.model, Date.now() + REST_MS);
   // The credit is the account's: every model of that provider is out of it.
   // (With a little left, a text answer can still be paid.)
@@ -107,4 +111,4 @@ async function nextImageModel(failed, failure, options) {
   return next ? { model: next.model, provider: next.provider } : null;
 }
 
-module.exports = { activeImageModel, imageModelForTurn, nextImageModel, NO_MODEL, _resting: resting };
+module.exports = { activeImageModel, imageModelForTurn, nextImageModel, cannotDraw, NO_MODEL, _resting: resting };

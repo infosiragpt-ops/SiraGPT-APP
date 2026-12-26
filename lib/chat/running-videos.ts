@@ -1,4 +1,4 @@
-export type VideoMessage = { id?: string; role?: string; files?: unknown }
+export type VideoMessage = { id?: string; role?: string; content?: unknown; files?: unknown }
 export type RunningVideo = { operationId: string; messageId: string }
 
 const RUNNING = new Set(["processing", "in_progress", "queued"])
@@ -34,8 +34,11 @@ export function runningVideos(messages: readonly VideoMessage[] = []): RunningVi
 export function withVideoEnd<T extends VideoMessage>(message: T, operationId: string, end: any): T {
   const files = filesOf(message)
   if (!files.some((file) => file?.operationId === operationId && isRunning(file))) return message
+  // Asked for as a GIF, it is a picture. After a restart only its line remembers it.
+  const picture = end.status === "completed" ? end.result?.picture || (end.type === "image" ? end : null) : null
   const next = files.map((file) => {
     if (file?.operationId !== operationId) return file
+    if (picture) return { ...file, ...picture, status: "completed" }
     if (end.status !== "completed") return { ...file, status: end.status, error: end.error || file.error, errorDetails: end.errorDetails }
     const { resolution, duration } = end.result || {}
     return {
@@ -46,5 +49,5 @@ export function withVideoEnd<T extends VideoMessage>(message: T, operationId: st
       ...(duration ? { duration } : {}),
     }
   })
-  return { ...message, files: typeof message.files === "string" ? JSON.stringify(next) : next }
+  return { ...message, ...(picture ? { content: picture.url } : {}), files: typeof message.files === "string" ? JSON.stringify(next) : next }
 }

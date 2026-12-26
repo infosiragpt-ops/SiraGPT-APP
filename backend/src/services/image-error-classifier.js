@@ -147,6 +147,10 @@ function classifyImageGenError(error, { modelLabel = '', picked = true } = {}) {
   };
 }
 
+// Said by us, in words for the person.
+const OWN_CODES = new Set(['E_PARAMS', 'E_PROVIDER', 'image_source_required', 'image_edit_unsupported', 'image_model_unavailable',
+  'image_model_inactive', 'image_model_unverified', 'image_provider_unsupported']);
+
 function classifyFailure(error, modelLabel) {
   const upstreamStatus = Number(error?.status || error?.statusCode) || null;
   const raw = String(error?.message || 'error desconocido');
@@ -198,7 +202,7 @@ function classifyFailure(error, modelLabel) {
     };
   }
 
-  if (['E_PARAMS', 'E_PROVIDER', 'image_source_required', 'image_edit_unsupported'].includes(error?.code)) {
+  if (OWN_CODES.has(error?.code)) {
     return {
       httpStatus: error.code === 'E_PROVIDER' ? 502 : (upstreamStatus || 400),
       code: error.code,
@@ -222,6 +226,7 @@ module.exports = {
   classifyImageGenError,
   isImageBillingError,
   imageFailureCause,
+  imageRetryAfterSeconds,
   isImageModelGone,
   imageCauseMessage,
   imageRateLimitMessage,

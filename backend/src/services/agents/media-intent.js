@@ -83,7 +83,7 @@ const RECORDING_COMPLEMENT_RE = /\b(?:de|del|para|con|en|sobre|of|for|with|about
 // Word-boundary anchored so "video" does not fire on "videojuego" and
 // "foto" does not fire on "fotosintesis".
 
-const VIDEO_NOUNS = /\b(videos?|videoclips?|clips?|reels?|cortometrajes?|animaciones?|animacion|metraje|trailer|teaser)\b/;
+const VIDEO_NOUNS = /\b(videos?|videoclips?|clips?|reels?|cortometrajes?|animaciones?|animacion|gifs?|metraje|trailer|teaser)\b/;
 const MUSIC_NOUNS = /\b(canciones?|cancion|musica|music|melodi(?:a|as)|instrumental(?:es)?|soundtracks?|banda sonora|jingles?|tema musical|temas musicales|beats?|songs?|tune)\b/;
 const AUDIO_NOUNS = /\b(audios?|voz|voces|narracion(?:es)?|narra|locucion(?:es)?|podcasts?|voiceover|voice over|audiolibros?|dictado|tts|speech|doblaje|voz en off)\b/;
 const IMAGE_NOUNS = /\b(imagen(?:es)?|imagenes|fotos?|fotografias?|fotografia|ilustracion(?:es)?|ilustracion|dibujos?|logos?|logotipos?|posters?|afiches?|renders?|retratos?|wallpapers?|fondo de pantalla|pinturas?|stickers?|avatares?|avatar|iconos?|portadas?|images?|image|photos?|pictures?|drawings?|illustrations?|artwork)\b/;

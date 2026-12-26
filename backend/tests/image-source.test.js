@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
+const sharp = require('sharp');
 const { resolveImageSource, resolveImageSources } = require('../src/services/media/image-source');
 const storage = require('../src/services/object-storage');
 const fixtures = fs.mkdtemp(path.join(os.tmpdir(), 'image-source-test-'));
@@ -39,6 +40,41 @@ test('history scans past non-image messages and accepts image MIME file ids', as
   const source = await resolveImageSource({}, ctx);
   assert.equal(source.fileId, 'beach'); assert.equal(source.metadata.version, 3);
   assert.equal(source.buffer.toString(), 'source-pixels');
+});
+
+test('a picture of any type is a source, as one that every model reads', async () => {
+  const dir = await fixtures;
+  const square = (background) => sharp({ create: { width: 40, height: 20, channels: 4, background } }).png().toBuffer();
+  const [red, clear] = await Promise.all([square('#ff0000ff'), square('#0000ff00')]);
+  const moving = () => sharp([red, clear], { join: { animated: true } });
+  const files = {
+    'animacion.gif': ['image/gif', await moving().gif().toBuffer()],
+    'sticker.webp': ['image/webp', await moving().webp().toBuffer()],
+    'logo.avif': ['image/avif', await sharp(clear).avif().toBuffer()],
+    'logo.svg': ['image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><circle cx="20" cy="10" r="9"/></svg>')],
+    // It says it is a PNG and it is not.
+    'foto.png': ['image/png', await sharp(red).jpeg().toBuffer()],
+  };
+  const records = {};
+  for (const [name, [mimeType, bytes]] of Object.entries(files)) {
+    records[name] = { path: path.join(dir, name), mimeType };
+    await fs.writeFile(records[name].path, bytes);
+  }
+  const ctx = await context([], records);
+  const [gif, sticker, avif, svg, photo] = await resolveImageSources({ referenceFileIds: Object.keys(files) }, ctx);
+  assert.deepEqual([gif, sticker, avif, svg, photo].map(({ mimeType }) => mimeType), ['image/png', 'image/png', 'image/png', 'image/png', 'image/jpeg']);
+  for (const { buffer, mimeType } of [gif, sticker, avif, svg]) {
+    const { format, width, height, pages } = await sharp(buffer).metadata();
+    assert.deepEqual([`image/${format}`, Math.round(width / height), pages], [mimeType, 2, undefined]);
+  }
+  assert.deepEqual([...await sharp(gif.buffer).ensureAlpha().raw().toBuffer()].slice(0, 4), [255, 0, 0, 255]);
+  assert.equal((await sharp(avif.buffer).stats()).isOpaque, false);
+  assert.deepEqual(photo.buffer, files['foto.png'][1]);
+
+  // The photo of a phone that did not arrive whole says so.
+  await fs.writeFile(path.join(dir, 'rota.heic'), 'nothing');
+  const broken = await context([], { 'rota.heic': { path: path.join(dir, 'rota.heic'), mimeType: 'image/heic' } });
+  await assert.rejects(resolveImageSources({ fileId: 'rota.heic' }, broken), /No pude abrir una de las imágenes/);
 });
 
 test('soft deleted images are excluded from explicit and history selection', async () => {
@@ -197,7 +233,7 @@ test('a turn that produced a chart and an image still yields the image, not an o
   const dir = await fixtures;
   const chart = 'aaaa11112222'; const fresh = 'bbbb33334444'; const old = 'cccc55556666';
   await fs.writeFile(path.join(dir, `${chart}.json`), JSON.stringify({ ownerUserId: 'owner', chatId: 'chat', mime: 'image/svg+xml', storedRelPath: `${chart}.svg` }));
-  await fs.writeFile(path.join(dir, `${chart}.svg`), '<svg/>');
+  await fs.writeFile(path.join(dir, `${chart}.svg`), '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300"/></svg>');
   for (const [id, pixels] of [[fresh, 'fresh-pixels'], [old, 'old-pixels']]) {
     await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ ownerUserId: 'owner', chatId: 'chat', mime: 'image/png', storedRelPath: `${id}.png` }));
     await fs.writeFile(path.join(dir, `${id}.png`), pixels);

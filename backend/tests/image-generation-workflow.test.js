@@ -17,6 +17,9 @@ const { resolveImageOperation } = require('../src/services/media/image-input-sel
 const { prepareEditCanvas, finishEditCanvas } = require('../src/services/media/image-edit-canvas');
 const { paintedShape } = require('../src/services/media/image-engine');
 const pictureFormats = require('../src/services/media/picture-format');
+const { pictureFrame } = require('../src/services/media/picture-card');
+const pictureSet = require('../src/services/media/picture-set');
+const pictureSheet = require('../src/services/media/picture-sheet');
 const { classifyImageGenError } = require('../src/services/image-error-classifier');
 const { chatTitleAfter } = require('../src/services/chat-title');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
@@ -25,6 +28,18 @@ const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
 const routeSource = fsSync.readFileSync(routeFile, 'utf8');
 const routeStart = routeSource.indexOf("router.post(\n  '/generate-image',");
 const routeEnd = routeSource.indexOf('// Add this route after the existing generate-image route', routeStart);
+const saverStart = routeSource.indexOf('async function saveBase64Image(');
+/** The files that the route keeps of one picture, by its own function. */
+async function filesKept(picture, options) {
+  const kept = [];
+  const save = vm.runInNewContext(`(${routeSource.slice(saverStart, routeSource.indexOf('\n}\n', saverStart) + 2)})`, {
+    Buffer, sharp, require: createRequire(routeFile), LARGEST_PICTURE_BASE64: Infinity, stripImageDataUrl: (data) => data,
+    normalizeImageAspectRatio: (ratio) => ratio, IMAGE_ASPECT_RATIOS: { '1:1': { width: 1, height: 1 } },
+    saveMadeFile: async (file) => { kept.push(file); return { url: '/uploads/images/kept' }; },
+  }, { filename: routeFile });
+  await save(picture.toString('base64'), 'owner', 'a picture', '1:1', options);
+  return kept;
+}
 const fixtureDir = fs.mkdtemp(path.join(os.tmpdir(), 'image-handler-'));
 after(async () => fs.rm(await fixtureDir, { recursive: true, force: true }));
 const image = (color, width = 8, height = 4) => sharp({ create: { width, height, channels: 4, background: color } }).png().toBuffer();
@@ -33,7 +48,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
   const sourceBytes = await image('#de2070'); const outputBytes = await image('#1040fa');
   const dir = await fixtureDir;
   const sourcePath = path.join(dir, 'source.png'); await fs.writeFile(sourcePath, sourceBytes);
-  const calls = { generate: [], edit: [], saves: [], messages: [], reads: 0 };
+  const calls = { generate: [], edit: [], saves: [], made: [], messages: [], reads: 0 };
   const liveHistory = Array.isArray(history) ? [...history] : [];
   const records = source ? { beach: { id: 'beach', filename: 'generated-beach.png', mimeType: 'image/png', path: sourcePath } } : {};
   for (const id of references) records[id] = { id, filename: `${id}.png`, mimeType: 'image/png', path: sourcePath };
@@ -46,6 +61,7 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
       extractedText: doc.extractedText || '',
     };
   }
+  const refusal = (spec) => (typeof refuse === 'function' ? refuse(spec) : refuse[spec.model]);
   const sizedBytesFor = async (aspectRatio, color = '#1040fa') => {
     if (!stateful) return outputBytes;
     if (aspectRatio === '16:9') return image(color, 32, 18);
@@ -90,14 +106,14 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
     body: () => chain, authenticateToken: () => {}, requirePaidPlan: () => () => {},
     validationResult: () => ({ isEmpty: () => true }),
     chatTitleAfter, streamControllers, streamControlKey,
-    require: createRequire(routeFile), sharp, pictureFormats, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    require: createRequire(routeFile), sharp, pictureFormats, pictureSet, pictureSheet, pictureFrame, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
-    honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: () => false,
+    honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: (model) => /^grok-/.test(model || ''),
     normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
     promptWithImageAspectRatio: (prompt) => prompt,
     modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas,
-    ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: () => false,
+    ADMIN_MANAGED_IMAGE_MODEL_NAMES: new Set(), isActiveGrokImageModel: ({ name }) => /^grok-/.test(name),
     isVerifiedChatImageModelName: () => true, normalizeCatalogModelType: () => ({ type: 'IMAGE' }),
     VERIFIED_CHAT_IMAGE_MODEL_NAMES: new Set(['gpt-image-2', 'fal-ai/flux-pro/v1.1']), publicUploadUrl: (url) => url,
     toImageEngineProvider: (provider) => provider.toLowerCase(), fromImageEngineProvider: (_actual, requested) => requested,
@@ -110,13 +126,13 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
       canEditImage: (spec) => editable && (!spec.background || spec.provider === 'openai'),
       generateImage: async (spec) => {
         calls.generate.push(spec);
-        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
+        if (refusal(spec)) return { ok: false, error: refusal(spec), code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refusal(spec) }] };
         const bytes = await sizedBytesFor(spec.aspectRatio, '#92400e');
         return { ok: true, images: [{ b64: bytes.toString('base64') }], model: spec.model, provider: spec.provider || 'openai' };
       },
       editImage: async (spec) => {
         calls.edit.push(spec);
-        if (refuse[spec.model]) return { ok: false, error: refuse[spec.model], code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refuse[spec.model] }] };
+        if (refusal(spec)) return { ok: false, error: refusal(spec), code: 'PROVIDER_ERROR', attempts: [{ provider: spec.provider, model: spec.model, error: refusal(spec) }] };
         const bytes = await sizedBytesFor(spec.aspectRatio, '#38bdf8');
         return { ok: true, images: Array.from({ length: spec.n }, () => ({ b64: bytes.toString('base64') })), model: spec.model, provider: spec.provider || 'openai' };
       },
@@ -131,6 +147,10 @@ async function harness({ source = true, catalog = [], chatOwned = true, editable
         records[fileId] = { id: fileId, filename: `generated-${fileId}.png`, mimeType: 'image/png', path: savedPath };
       }
       return { imageUrl: `/uploads/images/${fileId}.png`, fileId, width, height };
+    },
+    saveMadeFile: async ({ buffer, ...file }, { name }) => {
+      calls.made.push({ buffer, name });
+      return { url: `/uploads/images/${name}`, fileId: `made-${calls.made.length}`, name, mimeType: file.mimeType };
     },
     recordApiUsage: async () => ({}), usagePayloadFor: () => ({}), classifyImageGenError,
     isImageAuthFailure: () => false, imageAuthFallbackEnabled: () => false,
@@ -160,8 +180,9 @@ test('canonical route uses the same beach for vertical follow-up and stores link
   const { request, calls, sourceBytes } = await harness();
   const res = await request({ operation: 'edit', prompt: 'ahora la misma imagen pero vertical porfavor', imageCount: 2, quality: '4K' });
   assert.equal(res.statusCode, 200); assert.ok(!res.body.error, res.body.error);
-  assert.equal(calls.generate.length, 0); assert.equal(calls.edit.length, 1);
-  const spec = calls.edit[0]; assert.equal(spec.model, 'gpt-image-2'); assert.equal(spec.aspectRatio, '3:4'); assert.equal(spec.quality, '4K'); assert.equal(spec.n, 2); assert.equal(spec.failover, false);
+  // Two versions are two drawings: one that fails does not take the other away.
+  assert.deepEqual([calls.generate.length, calls.edit.map(({ n }) => n), calls.saves.length], [0, [1, 1], 2]);
+  const spec = calls.edit[0]; assert.equal(spec.model, 'gpt-image-2'); assert.equal(spec.aspectRatio, '3:4'); assert.equal(spec.quality, '4K'); assert.equal(spec.failover, false);
   assert.ok(spec.maskBuffer); assert.equal(calls.saves[0].options.preservePixels, true);
   const file = res.body.files[0]; assert.equal(file.parentFileId, 'beach'); assert.equal(file.rootFileId, 'original'); assert.equal(file.version, 3); assert.equal(file.width / file.height, 3 / 4);
   assert.equal(res.body.messageId, 'message-2'); assert.equal(res.body.chatId, 'chat');
@@ -351,6 +372,19 @@ test('canonical edit preserves every reference and records source lineage with t
   assert.equal(res.body.files[0].parentFileId, 'beach');
   assert.deepEqual(Array.from(res.body.files[0].referenceFileIds), ['beach', 'palette', 'logo']);
   assert.deepEqual(JSON.parse(calls.messages[0].files).map((file) => file.fileId), ['palette', 'logo']);
+});
+
+test('more pictures than a model takes at once are never left out in silence', async () => {
+  const ten = Array.from({ length: 10 }, (_, index) => `photo-${index}`);
+  const { request, calls } = await harness({ references: ten });
+  const refused = await request({ referenceFileIds: ten, prompt: 'Diseña un anuncio profesional con estas referencias' });
+  assert.deepEqual([refused.body.code, refused.body.error], ['E_PARAMS', 'Una imagen nueva puede salir de hasta 8 a la vez, y son 10. Di cuáles usar, o pide un collage: ahí caben todas.']);
+  assert.equal(calls.edit.length + calls.generate.length, 0);
+  const sheet = await request({ referenceFileIds: ten, operation: 'edit', prompt: 'haz un collage con todas' });
+  assert.deepEqual([sheet.body.error, sheet.body.files?.[0].processing], [undefined, 'local-sheet']);
+  const eight = await harness({ references: ten.slice(0, 8) });
+  assert.ok(!(await eight.request({ referenceFileIds: ten.slice(0, 8), prompt: 'Diseña un anuncio profesional con estas referencias' })).body.error);
+  assert.equal(eight.calls.edit[0].referenceImages.length, 7);
 });
 
 test('references without an explicit fileId select the first reference, never a historical source', async () => {
@@ -916,6 +950,19 @@ test('a change that is not in the picture is drawn once more, saying what is mis
   assert.deepEqual([other.calls.edit.length, other.calls.saves.length], [2, 1]);
 });
 
+test('a picture arrives with what will be asked of it next', async () => {
+  const { reader, asked } = sees('YES\n- «quítale la sombra»\n- hazlas para historia de Instagram');
+  const seen = await (await harness({ reader })).request({ operation: 'edit', prompt: 'en 3d', ...chatModel });
+  assert.deepEqual(seen.body.files[0].next, ['Quítale la sombra', 'Hazlas para historia de Instagram']);
+  assert.equal(asked.checks.length, 1, 'in the same reply');
+
+  // Nobody looked at it: what is usually asked of its kind. Several at once get none.
+  const unseen = await (await harness()).request({ operation: 'generate', prompt: 'crea un logo para mi cafetería' });
+  assert.deepEqual(unseen.body.files[0].next, ['Dámelo sin fondo', 'Muéstralo en una tarjeta de presentación', 'Prueba con otros colores']);
+  const several = await (await harness()).request({ prompt: 'dámela en historia, post y portada de Facebook' });
+  assert.deepEqual(several.body.files.map(({ next }) => next), [undefined, undefined, undefined]);
+});
+
 test('the marked zone reaches the model that writes and closes the instruction', async () => {
   const { reader, asked } = sees();
   const { request, calls } = await harness({ reader });
@@ -1059,11 +1106,12 @@ test('a few words reach the image model as the art direction of a studio', async
   assert.match(calls.generate[0].prompt, /Canvas: /);
 
   // Three logos are three ideas, each drawn by itself.
-  const ideas = ['Flat vector mark', 'Monogram', 'Badge'].map((idea) => `${idea}, ${Array.from({ length: 45 }, (_, index) => `word${index}`).join(' ')}.`);
-  const several = await harness({ source: false, writer: writes(ideas.join('\n---\n')).writer });
-  await several.request({ prompt: 'crea 3 logos para mi cafetería', imageCount: 3, ...chatModel });
+  const ideas = ['Taza | Flat vector mark, a cup in one line', 'Monograma | Monogram, a serif C', 'Insignia | Badge, a round seal with beans'];
+  const several = await harness({ source: false, writer: writes(`OPTIONS:\n${ideas.map((idea, index) => `${index + 1}. ${idea}`).join('\n')}`).writer });
+  const logos = await several.request({ prompt: 'crea 3 logos para mi cafetería', imageCount: 3, ...chatModel });
   assert.deepEqual(several.calls.generate.map(({ prompt, n }) => [prompt.split(',')[0], n]), [['Flat vector mark', 1], ['Monogram', 1], ['Badge', 1]]);
-  assert.equal(several.calls.saves.length, 3);
+  assert.deepEqual(logos.body.files.map(({ title, formatLabel }) => [title, formatLabel]), [['Taza', 'Taza'], ['Monograma', 'Monograma'], ['Insignia', 'Insignia']]);
+  assert.equal(several.calls.edit.length, 0, 'options do not look alike');
 });
 
 test('the model picks the canvas when nobody named one, and the person when they did', async () => {
@@ -1189,4 +1237,177 @@ test('a model that only draws from words does not pretend to use the logo', asyn
   const { request, calls } = await harness({ source: false, before: { color: '#c0392b' }, editable: false });
   const res = await request({ prompt: 'crea una tarjeta con mi logo', operation: 'generate', provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' });
   assert.deepEqual([res.statusCode, res.body.code, calls.generate.length], [400, 'image_edit_unsupported', 0]);
+});
+
+// ── Several pictures from one message ───────────────────────────────────────
+
+const SIGNS = ['Aries', 'Tauro', 'Géminis'];
+const zodiac = (signs = SIGNS, word = 'SET: Gold line art on deep navy, the sign centred.') => writes(
+  `${word}\n${signs.map((sign, index) => `${index + 1}. ${sign} | The symbol of ${sign} and its constellation, with the word "${sign}".`).join('\n')}`,
+).writer;
+
+test('the pictures of a set look alike: the others are made from the first, each with its name', async () => {
+  const { request, calls } = await harness({ source: false, writer: zodiac() });
+  const res = await request({ prompt: 'crea los signos del zodiaco', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([calls.generate.length, calls.edit.length], [1, 2]);
+  assert.match(calls.generate[0].prompt, /^Gold line art on deep navy[\s\S]*The symbol of Aries/);
+  assert.ok(!calls.generate[0].prompt.includes('Tauro'), 'each one is told only its own');
+  assert.match(calls.generate[0].prompt, /one of 3 results of the same request/);
+  for (const { prompt, imageBuffer } of calls.edit) {
+    assert.match(prompt, /another piece of the same set/);
+    assert.deepEqual(imageBuffer, calls.saves[0].buffer, 'the first one goes with it');
+  }
+  assert.deepEqual(res.body.files.map(({ title, index, count }) => [title, index, count]), SIGNS.map((sign, index) => [sign, index + 1, 3]));
+  assert.equal(calls.messages[1].content, res.body.files[0].url, 'nothing is missing, so nothing is said');
+});
+
+test('what could not be drawn is said by its name, and the rest arrives', async () => {
+  const { request, calls } = await harness({
+    source: false, writer: zodiac(SIGNS, 'OPTIONS:'), refuse: ({ prompt }) => prompt.includes('The symbol of Tauro') && 'the picture is not allowed',
+  });
+  const res = await request({ prompt: 'crea los signos del zodiaco', ...chatModel });
+  assert.deepEqual(res.body.files.map(({ title }) => title), ['Aries', 'Géminis']);
+  assert.equal(calls.messages[1].content, 'Salieron 2 de 3: falta Tauro. Pídeme la que falta y la dibujo.');
+});
+
+test('more than twelve are begun, and the answer says how many there are', async () => {
+  const { request, calls } = await harness({ source: false });
+  const res = await request({ prompt: 'crea 20 stickers de gatos' });
+  assert.deepEqual([calls.generate.length, res.body.files.length], [12, 12]);
+  assert.equal(calls.messages[1].content, 'Van las primeras 12 de 20. Pídeme las que faltan y sigo.');
+});
+
+test('a set in PDF is one document with every picture, not twelve files', async () => {
+  const { request, calls } = await harness({ source: false, writer: zodiac() });
+  const res = await request({ prompt: 'crea los signos del zodiaco en pdf', ...chatModel });
+  assert.deepEqual(res.body.files.map(({ type }) => type), ['image', 'image', 'image', 'document']);
+  assert.ok(calls.saves.every(({ options }) => !options.types.includes('pdf')));
+  const { PDFDocument } = require('pdf-lib');
+  assert.equal((await PDFDocument.load(calls.made[0].buffer)).getPageCount(), 3);
+});
+
+test('the same change to all of them: one instruction, each picture on its own canvas', async () => {
+  const reader = async (question) => (JSON.stringify(question.user).includes('made to each of 2') ? RENDER : 'YES');
+  const { request, calls } = await harness({ references: ['one', 'two'], reader });
+  const res = await request({ prompt: 'ponlas todas en 3d', eachFileIds: ['one', 'two'], ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(calls.edit.length, 2);
+  assert.ok(calls.edit.every(({ prompt, referenceImages }) => prompt.startsWith(RENDER) && !referenceImages.length));
+  assert.deepEqual(res.body.files.map(({ parentFileId, referenceFileIds }) => [parentFileId, referenceFileIds]), [['one', ['one']], ['two', ['two']]]);
+  const lost = await request({ prompt: 'ponlas todas en 3d', eachFileIds: ['one', 'nobody'], ...chatModel });
+  assert.deepEqual([lost.statusCode, lost.body.code], [400, 'image_source_required']);
+});
+
+test('what goes into each of them travels with every one, and beyond twelve the answer says so', async () => {
+  const asked = [];
+  const reader = async (question) => { asked.push(JSON.stringify(question.user)); return asked.length === 1 ? RENDER : 'YES'; };
+  const { request, calls } = await harness({ references: ['one', 'two', 'logo'], reader });
+  const res = await request({ prompt: 'ponle este logo a las dos', eachFileIds: ['one', 'two'], referenceFileIds: ['logo'], ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.match(asked[0], /made to each of 2 pictures.*The last picture is what goes into each of the others/);
+  assert.deepEqual(calls.edit.map(({ referenceImages }) => referenceImages.length), [1, 1]);
+  assert.deepEqual(res.body.files.map(({ parentFileId, referenceFileIds }) => [parentFileId, referenceFileIds]), [['one', ['one', 'logo']], ['two', ['two', 'logo']]]);
+
+  const ids = Array.from({ length: 14 }, (_, index) => `photo-${index}`);
+  const many = await harness({ references: ids });
+  await many.request({ prompt: 'ponlas todas en blanco y negro', eachFileIds: ids });
+  assert.equal(many.calls.edit.length, 12);
+  assert.equal(many.calls.messages[1].content, 'Van las primeras 12 de 14. Pídeme las que faltan y sigo.');
+});
+
+test('one photo in three styles is three changes of that photo', async () => {
+  const reader = async (question) => (question.system.startsWith('You write') ? 'SET: The windows stay.\n1. Nórdico | The same room with light wood and white walls.\n2. Industrial | The same room with bricks and black metal.' : 'YES');
+  const { request, calls } = await harness({ reader });
+  const res = await request({ prompt: 'muéstrame esta sala en 2 estilos', operation: 'edit', fileId: 'beach', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual(calls.edit.map(({ prompt }) => /light wood/.test(prompt)), [true, false]);
+  assert.deepEqual(res.body.files.map(({ title, parentFileId }) => [title, parentFileId]), [['Nórdico', 'beach'], ['Industrial', 'beach']]);
+});
+
+test('a collage, the parts of a picture and a document of several are made here, without a model and at no cost', async () => {
+  const made = async (prompt, body, reader) => {
+    const { request, calls } = await harness({ references: ['one', 'two', 'three'], reader });
+    const res = await request({ prompt, operation: 'edit', ...body });
+    assert.ok(!res.body.error, res.body.error);
+    assert.deepEqual([calls.edit.length, calls.generate.length, res.body.tokens], [0, 0, 0], prompt);
+    return { files: res.body.files, said: calls.messages[1].content, calls };
+  };
+  const three = { fileId: 'one', referenceFileIds: ['one', 'two', 'three'] };
+  // By the model that reads them, or by the words when there is none.
+  for (const [body, reader] of [[{ ...three, ...chatModel }, async () => 'PLACE GRID\nTITLE: Mi viaje'], [three]]) {
+    const { files: [sheet, ...others] } = await made('haz un collage con las tres', body, reader);
+    assert.deepEqual([sheet.processing, others.length], ['local-sheet', 0]);
+    assert.equal(sheet.width, 2400);
+  }
+  const parts = await made('divídela en 3 para un carrusel', { fileId: 'one', ...chatModel }, async () => 'SPLIT 3x1');
+  assert.deepEqual(parts.files.map(({ title, processing }) => [title, processing]), [['1 de 3', 'local-split'], ['2 de 3', 'local-split'], ['3 de 3', 'local-split']]);
+  for (const [body, reader] of [[{ ...three, ...chatModel }, async () => 'PLACE SLIDES'], [three]]) {
+    const { files: [gif, ...others], calls: { saves: [{ buffer, options }] } } = await made('haz un gif con estas fotos', body, reader);
+    assert.deepEqual([gif.processing, gif.next, others.length], ['local-slides', undefined, 0]);
+    const [saved, ...copies] = await filesKept(buffer, options);
+    assert.deepEqual([saved.type, saved.mimeType, saved.buffer.equals(buffer), copies.length], ['gif', 'image/gif', true, 0]);
+  }
+  // Its file still moves: every photo is there.
+  const photos = await Promise.all(['red', 'green', 'blue'].map((background) => sharp({ create: { width: 40, height: 30, channels: 3, background } }).png().toBuffer()));
+  const [moving] = await filesKept(await pictureSheet.slideShow(photos), { preservePixels: true, types: ['gif'] });
+  assert.equal((await sharp(moving.buffer).metadata()).pages, 3);
+  const pages = await made('ponlas todas en un pdf', three);
+  assert.deepEqual([pages.files.map(({ type, name }) => [type, name]), pages.said], [[['document', 'imagenes.pdf']], 'Listo: 3 imágenes en un PDF, una en cada página.']);
+});
+
+test('what is made here needs no image model: without one, or with one that only creates, it is made the same', async () => {
+  const three = { fileId: 'one', referenceFileIds: ['one', 'two', 'three'] };
+  const none = { provider: undefined, model: undefined };
+  for (const model of [none, { provider: 'Fal', model: 'fal-ai/flux-pro/v1.1' }, { provider: 'xAI', model: 'grok-2-image' }]) {
+    for (const [prompt, body, processing, count] of [
+      ['haz un collage con estas fotos', three, 'local-sheet', 1],
+      ['haz un gif con estas fotos', three, 'local-slides', 1],
+      ['ponlas todas en un pdf', three, undefined, 1],
+      ['divídela en 3 para un carrusel', { fileId: 'one' }, 'local-split', 3],
+      ['pásala a jpg', { fileId: 'one' }, 'local-format', 1],
+      // Drawn here: it is cut, not drawn again from its description.
+      ['córtala en 9 cuadros', { fileId: 'beach', replyToImage: true }, 'local-split', 9],
+    ]) {
+      const { request, calls } = await harness({ references: ['one', 'two', 'three'], editable: false });
+      const res = await request({ prompt, operation: 'edit', ...model, ...body });
+      assert.deepEqual([res.body.error, res.body.tokens], [undefined, 0], prompt);
+      assert.deepEqual(res.body.files.map((file) => file.processing), Array(count).fill(processing), prompt);
+      assert.equal(calls.edit.length + calls.generate.length, 0, prompt);
+    }
+    // What has to be painted still says why it cannot be, before anything is saved.
+    const { request, calls } = await harness({ references: ['one', 'two', 'three'], editable: false });
+    const code = model === none ? 'image_model_unavailable' : 'image_edit_unsupported';
+    for (const body of [{ prompt: 'ponle un sombrero', fileId: 'one' }, { prompt: 'usa las tres para un afiche', ...three }]) {
+      assert.equal((await request({ operation: 'edit', ...model, ...body })).body.code, code, body.prompt);
+    }
+    assert.equal(calls.messages.length + calls.edit.length + calls.generate.length, 0);
+    // And so does a collage that the model of the conversation understands as a design to paint.
+    const design = await harness({ references: ['one', 'two', 'three'], editable: false, reader: async (question) => (question.system.startsWith('You write') ? RENDER : 'YES') });
+    const painted = await design.request({ prompt: 'haz un collage con las tres, como una acuarela', operation: 'edit', ...model, ...three, ...chatModel });
+    assert.equal(painted.body.code, code);
+    assert.equal(design.calls.edit.length + design.calls.generate.length, 0);
+  }
+});
+
+test('a design made with several photos is still painted', async () => {
+  const reader = async (question) => (question.system.startsWith('You write') ? RENDER : 'YES');
+  const { request, calls } = await harness({ references: ['one', 'two'], reader });
+  await request({ prompt: 'une estas dos personas en una sola foto', operation: 'edit', fileId: 'one', referenceFileIds: ['one', 'two'], ...chatModel });
+  assert.deepEqual([calls.edit.length, calls.edit[0].referenceImages.length], [1, 1]);
+});
+
+test('without credit in the middle of a set, the next model draws only what is left', async () => {
+  const catalog = [
+    { id: 'a', name: 'fal-ai/flux-pro/v1.1', provider: 'Fal', type: 'IMAGE', isActive: true },
+    { id: 'b', name: 'gpt-image-2', provider: 'OpenAI', type: 'IMAGE', isActive: true },
+  ];
+  const refuse = {};
+  const { request, calls } = await harness({ source: false, writer: zodiac(SIGNS, 'OPTIONS:'), catalog, refuse });
+  const push = Array.prototype.push;
+  calls.saves.push = function save(row) { refuse['fal-ai/flux-pro/v1.1'] = '402 Payment Required: exhausted balance'; return push.call(this, row); };
+  const res = await request({ prompt: 'crea los signos del zodiaco', model: undefined, provider: undefined, ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.equal(res.body.files.length, 3);
+  assert.ok(new Set(res.body.files.map(({ fileId }) => fileId)).size === 3 && calls.saves.length === 3, 'none is drawn twice');
 });

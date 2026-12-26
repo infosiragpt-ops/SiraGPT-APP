@@ -1,7 +1,9 @@
 import { imageAssetsFromMessages } from "@/lib/image-workspace"
 import { isImageAnalysisPrompt } from "@/lib/ai-service"
 import { asksOnlyForFormat } from "../../backend/src/services/media/picture-format"
-import { asksForWords, linkedPictures, pictureOrdinal, pictureRequest, saysHowItShouldBe, turnsIntoText } from "../../backend/src/services/media/media-request"
+import { asksForWords, linkedPictures, pictureOrdinal, pictureRequest, picturesMeant, saysHowItShouldBe, turnsIntoText } from "../../backend/src/services/media/media-request"
+import { pictureAct, placesOf } from "../../backend/src/services/media/picture-which"
+import { wantsGif } from "../../backend/src/services/media/gif-request"
 
 /**
  * What the words alone say, for when the picked model did not answer
@@ -51,9 +53,13 @@ const SPOKEN_VERBS: Array<[RegExp, string]> = ([
   ["conv(?:e|ie)rt", "convierte"], ["aclar", "aclara"], ["oscure(?:c|zc)", "oscurece"], ["pint", "pinta"], ["us", "usa"], ["escrib", "escribe"],
 ] as const).map(([stem, order]) => [new RegExp(`^${stem}(?:ar|er|ir|y?[ae]s?|)(l[oae]s?)?(?=\\s|$)`), order])
 
+// «quítales el fondo a todas»: the same order, to several.
+const TO_SEVERAL_RE = new RegExp(`\\b(${[...SPOKEN_VERBS.map(([, order]) => order), "deja", "pasa"].join("|")})(l[aeo])s\\b`, "g")
+
 const asks = (value: string, text: string): boolean => QUESTION_RE.test(value) && !saysHowItShouldBe(text)
 
-function plainOrder(value: string): string {
+function plainOrder(words: string): string {
+  const value = words.replace(TO_SEVERAL_RE, "$1$2")
   const polite = COURTESY_RE.exec(value)
   if (!polite) return value
   const asked = value.slice(polite[0].length).replace(/[¿?!¡.\s]{1,20}$/, "")
@@ -116,20 +122,39 @@ export function isAttachedImageEditPrompt(text: string): boolean {
   return FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value))
 }
 
-/**
- * The picture of the LAST answer, or the one of several that the text names
- * («la segunda en azul»): a text answer in between ends the edit.
- */
+const picturesIn = (message: any): string[] => [
+  ...imageAssetsFromMessages([message]).map(({ fileId }) => fileId || ""),
+  ...linkedPictures(message.content).filter(({ figure }) => !figure).map(({ id }) => id),
+].filter(Boolean)
+
+/** The pictures of the LAST answer: a text answer in between ends the work on them. */
+function lastAnswerPictures(messages: any[]): string[] {
+  // The optimistic placeholder of the turn being sent has no content yet.
+  const answer = [...messages].reverse().find((message) => String(message?.role || "").toUpperCase() === "ASSISTANT"
+    && (message.files?.length || String(message.content || "").trim()))
+  return answer ? picturesIn(answer) : []
+}
+
+/** The one of the last answer that the text names («la segunda en azul»), or the first. */
 export function latestAnswerPicture(messages: any[], text = ""): string | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    // The optimistic placeholder of the turn being sent has no content yet.
-    if (String(message?.role || "").toUpperCase() !== "ASSISTANT" || (!message.files?.length && !String(message.content || "").trim())) continue
-    const pictures = [
-      ...imageAssetsFromMessages([message]).map(({ fileId }) => fileId),
-      ...linkedPictures(message.content).filter(({ figure }) => !figure).map(({ id }) => id),
-    ].filter(Boolean)
-    return pictures[pictureOrdinal(text, pictures.length) ?? 0] || null
-  }
-  return null
+  const pictures = lastAnswerPictures(messages)
+  return pictures[pictureOrdinal(text, pictures.length) ?? 0] || null
+}
+
+/**
+ * What the words alone order of the pictures of a chat, and of which ones:
+ * «júntalas», «vuelve a la anterior», «anímala», or a change of several.
+ * `sent` are the ones replied to or attached, which come before the chat's.
+ */
+export function plainPictureOrder(text: string, messages: any[], sent: string[]): { kind: "join" | "again" | "move" | "edit"; pictureIds: string[] } | null {
+  const inView = sent.length ? sent : lastAnswerPictures(messages)
+  if (!inView.length) return null
+  const all = [...new Set([...inView, ...[...messages].reverse().flatMap(picturesIn)])]
+  const act = pictureAct(text)
+  if (!act && !picturesMeant(text, inView.length)) return null
+  const pictureIds = placesOf(act || "edit", [], text, { inView: inView.length, total: all.length }).map((place) => all[place])
+  if (act === "join" && pictureIds.length < 2) return wantsGif(text) ? { kind: "move", pictureIds } : null
+  // «vuelve a la anterior», and there is only one.
+  if (act === "again" && all.length < 2) return null
+  return { kind: act || "edit", pictureIds }
 }

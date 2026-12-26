@@ -32,6 +32,7 @@ const policy = item => item && fields(item, 'mode format autoGenerate template c
 const progressKeys = 'percent etaMs etaLabel phase phaseLabel honest';
 const statsKeys = 'steps artifacts durationMs';
 const queueKeys = 'status queue jobId position estimatedWaitMs updatedAt';
+const frameKeys = 'aspectRatio label sourceUrl url';
 const approvalKeys = 'id status tool action reason decision ts';
 const gateKeys = 'id gate label passed score overallScore summary ts';
 const checkpointKeys = 'id label status ts';
@@ -41,8 +42,9 @@ const projectList = (list, keys) => array(list).map(item => fields(item, keys));
 
 function publicArtifact(item) {
   const result = fields(item, 'id filename mime format category kind durationSeconds sizeBytes downloadUrl sourceFileId');
-  // The player of a voice or a song names the engine the person chose.
-  if (item?.category === 'audio') Object.assign(result, fields(item, 'model'));
+  // The player of a voice or a song names the engine the person chose. The
+  // next change of it starts from all that it was asked to be.
+  if (item?.category === 'audio') Object.assign(result, fields(item, 'model brief'));
   if (item?.documentVersion) result.documentVersion = fields(item.documentVersion, 'id version sourceFileId');
   if (item?.validation) result.validation = fields(item.validation, 'ok passed status score pages rows sheets slides');
   return result;
@@ -218,6 +220,9 @@ function publicTaskEvent(event) {
     case 'research':
       result.step = event.step; // already only what its card draws (chat-task.js)
       break;
+    case 'pictures':
+      result.pictures = projectList(event.pictures, frameKeys);
+      break;
     case 'cowork_file_changed':
       result.file = fields(event.file, 'id path version mime size artifactId');
       break;
@@ -258,6 +263,7 @@ function publicTaskState(state) {
   };
   if (state.meta) result.meta = meta(state.meta);
   if (state.queue) result.queue = fields(state.queue, queueKeys);
+  if (state.pictures) result.pictures = projectList(state.pictures, frameKeys);
   if (state.progress) result.progress = fields(state.progress, progressKeys);
   if (state.documentPolicy) result.documentPolicy = policy(state.documentPolicy);
   if (state.documentAnalysisIds) result.documentAnalysisIds = strings(state.documentAnalysisIds);

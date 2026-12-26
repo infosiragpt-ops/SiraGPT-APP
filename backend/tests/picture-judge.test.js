@@ -63,7 +63,7 @@ test('the picture is the one replied to, else the one attached, else the latest 
   assert.equal((await turn('hazlo por mi', { messages, reply: 'ABOUT', repliedId: 'exercise' })).verdict.pictureId, 'exercise');
   const attached = await turn('hazlo por mi', { messages: [DREW], reply: 'ABOUT', attachedIds: ['exercise'] });
   assert.equal(attached.verdict.pictureId, 'exercise');
-  assert.match(attached.asked.user, /sent with this message: sent by the person as «ejercicio\.png», with the text «Marca la alternativa correcta»/);
+  assert.match(attached.asked.user, /sent with this message:\n1\) sent by the person as «ejercicio\.png», with the text «Marca la alternativa correcta»/);
   assert.equal((await turn('hazlo por mi', { messages, reply: 'ABOUT' })).verdict.pictureId, 'poster');
   // A picture of another account is not shown to the model.
   assert.doesNotMatch((await turn('hazlo por mi', { messages, reply: 'ABOUT', attachedIds: ['stranger'] })).asked.user, /ajena/);
@@ -122,6 +122,34 @@ test('the newest of the two is in view: the picture or the chart', async () => {
   assert.equal((await turn('ahora con estos', { messages: [CHART], attachedIds: ['report'], reply: 'CHANGE' })).verdict, null);
 });
 
+// «gracias» after a video was one more video, and it was paid for.
+test('with the video tool on, the model says whether the words ask for a video, a picture or neither', async () => {
+  const CLIP = { role: 'ASSISTANT', content: 'Video terminado: «un perro corriendo»', files: json([{ type: 'video', status: 'completed', prompt: 'un perro corriendo' }]) };
+  for (const [prompt, reply, kind] of [['más lento', 'MAKE', 'make'], ['una portada para el video', 'DRAW', 'draw'], ['¿qué raza es?', 'TEXT', 'words']]) {
+    const { verdict, asked } = await turn(prompt, { messages: [CLIP, DREW], reply, tool: 'video' });
+    assert.deepEqual(verdict, { kind, pictureId: null });
+    assert.match(asked.user, /Assistant: .*Video terminado: «un perro corriendo»/);
+    assert.match(asked.user, /One word \(MAKE, DRAW, TEXT\):$/);
+    assert.match(asked.system, /The video tool is on, so a scene that is only described is a video too/);
+  }
+  assert.equal((await turn('más lento', { messages: [CLIP], reply: 'EDIT', tool: 'video' })).verdict, null);
+});
+
+test('with the music or the voice tool on, «gracias» is not another song and «más alegre» is', async () => {
+  const state = { steps: [], done: true, artifacts: [{ kind: 'music', brief: 'una canción triste sobre el mar' }] };
+  const SONG = { role: 'ASSISTANT', content: `\`\`\`agent-task-state\n${json(state)}\n\`\`\`` };
+  for (const [tool, about] of [['music', /make a song or draw[^]*The music tool is on, so a song that is only described is a song too/], ['speech', /make an audio with a voice or draw[^]*a text given with no order is there to be read/]]) {
+    for (const [reply, kind] of [['MAKE', 'make'], ['TEXT', 'words'], ['DRAW', 'draw']]) {
+      const { verdict, asked } = await turn('más alegre', { messages: [SONG], reply, tool });
+      assert.deepEqual(verdict, { kind, pictureId: null });
+      assert.match(asked.user, /Assistant: \[song «una canción triste sobre el mar»\]/);
+      assert.match(asked.system, about);
+    }
+  }
+  // A tool that does not exist is no tool.
+  assert.doesNotMatch((await turn('ahora en azul', { messages: [DREW], reply: 'EDIT', tool: 'toString' })).asked.user, /MAKE/);
+});
+
 test('an edited question is read with what came before it', async () => {
   const query = [];
   const prisma = { chat: { findFirst: async () => ({ id: 'c1' }) }, message: { findMany: async (given) => { query.push(given); return []; } }, file: { findMany: async () => [] } };
@@ -141,4 +169,53 @@ test('a picture from before can be changed or used without having it in view', a
   assert.doesNotMatch((await turn('ponle un sombrero', { messages: [DREW], reply: 'EDIT' })).asked.system, /from before/);
   // To see one again there is nothing to ask.
   assert.equal((await turn('muéstrame el logo que te pasé', { messages: [DREW], reply: 'DRAW' })).asked, null);
+});
+
+// Luis, 2026-12-26: «debemos predecir todo lo que el usuario le pedirá».
+test('with several pictures the model also says which ones, and the words complete it', async () => {
+  const file = (fileId, prompt, title) => ({ type: 'image', url: `/uploads/images/${fileId}.png`, fileId, prompt, title });
+  const messages = [
+    { role: 'ASSISTANT', files: json([file('taza', 'tres logos de café', 'Taza'), file('grano', 'tres logos de café', 'Grano'), file('barco', 'tres logos de café', 'Barco')]) },
+    { role: 'USER', content: 'dame tres logos' },
+    { role: 'ASSISTANT', files: json([file('viejo', 'un logo de café')]) },
+  ];
+  const { asked } = await turn('ponle un sombrero', { messages, reply: 'EDIT 2' });
+  assert.match(asked.user, /Assistant: \[picture 4\]\nPerson: dame tres logos\nAssistant: \[pictures 1, 2, 3\]/);
+  assert.match(asked.user, /Pictures in view, in the last message:\n1\) .*«Taza · tres logos de café»\n2\) .*Grano.*\n3\) .*Barco.*\nOlder pictures of this chat, the newest first:\n4\) drawn by the assistant for «un logo de café»/);
+  assert.match(asked.user, /One word \(DRAW, EDIT, JOIN, AGAIN, MOVE, BOTH, ABOUT, TEXT\) and its numbers:$/);
+  for (const [prompt, reply, kind, ids] of [
+    ['ponle un sombrero', 'EDIT 2', 'edit', ['grano']],
+    ['en acuarela', 'EDIT ALL', 'edit', ['taza', 'grano', 'barco']],
+    ['cambia el fondo', '**EDIT 1, 3**', 'edit', ['taza', 'barco']],
+    ['ponle un sombrero a la segunda', 'EDIT', 'edit', ['grano']],
+    // A small model counts badly; the words are plain.
+    ['ponle un sombrero a la segunda', 'EDIT 1', 'edit', ['grano']],
+    ['las dos últimas en azul', 'edit', 'edit', ['grano', 'barco']],
+    ['pon el logo de la tercera en la primera', 'JOIN 1 3', 'join', ['taza', 'barco']],
+    ['haz un collage', 'JOIN', 'join', ['taza', 'grano', 'barco']],
+    ['vuelve a la de antes', 'AGAIN 4', 'again', ['viejo']],
+    ['vuelve a la anterior', 'AGAIN', 'again', ['viejo']],
+    ['me quedo con la tercera', 'AGAIN 3', 'again', ['barco']],
+    ['anímala', 'MOVE 3', 'move', ['barco']],
+    // Several pictures in one GIF go one after another.
+    ['haz un gif con estas fotos', 'MOVE ALL', 'join', ['taza', 'grano', 'barco']],
+    ['anímalas en un gif', 'MOVE ALL', 'move', ['taza', 'grano', 'barco']],
+  ]) {
+    const { verdict } = await turn(prompt, { messages, reply });
+    assert.deepEqual(verdict, { kind, pictureId: ids[0], pictureIds: ids }, `${prompt}: ${reply}`);
+  }
+  // Nobody said which: the first one in view, as when there is only one.
+  for (const reply of ['EDIT', 'EDIT 9']) assert.deepEqual((await turn('ahora en azul', { messages, reply })).verdict, { kind: 'edit', pictureId: 'taza' });
+  // With one picture there is nothing to join or to go back to.
+  const alone = await turn('anímala', { messages: [DREW], reply: 'MOVE' });
+  assert.match(alone.asked.user, /One word \(DRAW, EDIT, MOVE, BOTH, ABOUT, TEXT\):$/);
+  assert.doesNotMatch(alone.asked.system, /^(?:JOIN|AGAIN):|numbers of the pictures/m);
+  assert.deepEqual(alone.verdict, { kind: 'move', pictureId: 'poster' });
+});
+
+test('the pictures sent are counted in the order they were sent, before those of the chat', async () => {
+  const messages = [DREW];
+  const both = await turn('pon el segundo en el primero', { messages, attachedIds: ['report', 'exercise'], reply: 'JOIN 2 1' });
+  assert.match(both.asked.user, /1\) sent by the person as «ejercicio\.png».*\nOlder pictures.*\n2\) drawn by the assistant for «afiche de pollada»/);
+  assert.deepEqual(both.verdict, { kind: 'join', pictureId: 'poster', pictureIds: ['poster', 'exercise'] });
 });

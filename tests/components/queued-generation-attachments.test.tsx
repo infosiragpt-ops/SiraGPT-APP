@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { resolveCatalogModel } from '@/lib/chat/catalog-model'
-import { imageAssetsFromMessages } from '@/lib/image-workspace'
+import { imageAssetsFromMessages, pictureEdit } from '@/lib/image-workspace'
 import { classifyIntentFastPath } from '@/lib/ai-service'
 import { academicSearchSize } from '@/lib/chat/academic-search'
 import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
-import { pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
+import { isDrawn, pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard } from '@/lib/chat/cloud-task'
 import { collectImageUploadFileIds } from '@/lib/chat/image-references'
 import { researchQueryIssue } from '@/lib/chat/composer-command'
@@ -40,7 +40,7 @@ function fixture() {
   const host: Record<string, any> = {
     currentChat: { id: 'chat-a', messages: [] }, currentChatIdRef: { current: 'chat-a' },
     selectedModel: 'text-a', selectProvider: 'provider-a', availableModels: [], resolveCatalogModel,
-    imageAssetsFromMessages, pictureCard, pictureFor, savedPicture, collectImageUploadFileIds, parseMessageFilesForRender,
+    imageAssetsFromMessages, isDrawn, pictureCard, pictureEdit, pictureFor, savedPicture, collectImageUploadFileIds, parseMessageFilesForRender,
     closeImageWorkspace: vi.fn(), scrollToBottom: vi.fn(), setSubscribeOpen: vi.fn(),
     setCurrentChat: vi.fn(), selectChat: vi.fn(), markLocalJobBusy: vi.fn(), markLocalJobIdle: vi.fn(),
     toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
@@ -67,7 +67,7 @@ function fixture() {
     academicSearchSize, shouldUseDedicatedAcademicSearch, namesItsTopic, readArticlesTurn, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
     readComposerPermission: () => 'auto', composerDisablesAgentic: (permission: string) => permission === 'read',
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress', 'searchIssue']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'drawHere', 'drawEdit', 'resendPieceQuestion', 'answerInProgress', 'searchIssue']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
@@ -224,9 +224,10 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
 
   it('a voice, a song, a web page or a search that failed is made again as it was asked for', async () => {
     const failed = (kind: string, request?: object) => ({ id: 'made', role: 'ASSISTANT', content: localTaskCard('…', 'No se pudo.'), metadata: { source: 'agent-task', kind, status: 'error', request } })
+    // The model of the conversation reads what a voice or a song takes from it.
     const cases = [
-      ['speech', voice, 'generateSpeechMessage', { ...voice, text: 'Buenos días' }],
-      ['music', song, 'generateMusicMessage', { ...song, text: 'Buenos días', background: true }],
+      ['speech', voice, 'generateSpeechMessage', { ...voice, ...chatModel, text: 'Buenos días' }],
+      ['music', song, 'generateMusicMessage', { ...song, ...chatModel, text: 'Buenos días', background: true }],
       ['research', articles, 'searchAcademicSources', { ...articles, query: 'Buenos días' }],
       ['webdev', undefined, 'generateWebPage', { prompt: 'Buenos días', displayPrompt: 'Buenos días', files: ['f'], provider: 'provider-a', model: 'text-a' }],
     ] as const
@@ -253,7 +254,7 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     handler('againFrom', host)(ids()[1])()
     await vi.waitFor(() => expect(ids()).toEqual(['saved-question', 'saved-answer']))
     expect(host.apiClient.editUserMessage).not.toHaveBeenCalled()
-    expect(host.apiClient.generateMusicMessage.mock.lastCall[0]).toEqual({ ...song, chatId: 'chat-a', text: 'algo alegre', background: true })
+    expect(host.apiClient.generateMusicMessage.mock.lastCall[0]).toEqual({ ...song, ...chatModel, chatId: 'chat-a', text: 'algo alegre', background: true })
   })
 
   it('the edited text of a voice or a song is said or sung, never read as a message', async () => {
@@ -263,6 +264,22 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
       await vi.waitFor(() => expect(host.apiClient[call]).toHaveBeenCalledWith(expect.objectContaining({ ...request, text: 'dibuja un gato', userMessageId: 'saved-question' })))
       expect(host.apiClient.pictureIntent).not.toHaveBeenCalled()
     }
+  })
+
+  // With Voz left on, «hola» edited to «hola, ¿qué tal?» was read aloud and its answer was lost.
+  it('with Voz on, only what was a voice is a voice again, now with the one of the menu', async () => {
+    const menu = { ...voice, voiceId: 'v-2' }
+    const edit = async (answer: object) => {
+      const { host } = open([{ ...asked, content: 'Hola' }, { id: 'made', role: 'ASSISTANT', ...answer }])
+      Object.assign(host, { isVoiceGenerationActive: true, chosenVoice: () => menu })
+      edited(host, '¿Qué tal?')
+      await vi.waitFor(() => expect(host.apiClient.generateSpeechMessage.mock.calls.length + host.editAndRegenerate.mock.calls.length).toBe(1))
+      return host
+    }
+    const spoken = await edit({ content: 'audio', metadata: { source: 'agent-task', kind: 'speech', request: voice } })
+    expect(spoken.apiClient.generateSpeechMessage).toHaveBeenCalledWith(expect.objectContaining({ ...menu, text: '¿Qué tal?', userMessageId: 'saved-question' }))
+    const said = await edit({ content: 'Hola, ¿en qué te ayudo?' })
+    expect(said.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿Qué tal?', undefined)
   })
 
   it('an edited question that asks for articles is another search, if searching is allowed', async () => {
@@ -445,6 +462,33 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     expect(handler('drawEdit', host)(edit)).toMatch(/Espera/)
   })
 
+  it('what was foreseen for a set is asked of all its pictures, and for one picture, of that one', async () => {
+    const boots = { ...shoes, fileId: 'boots', url: '/uploads/images/boots.png' }
+    const set = [shown[0], { ...shown[1], files: [shoes, boots] }]
+    const asked = async (request: string, ...names: string[]) => {
+      const { host } = open(set)
+      const pictures = imageAssetsFromMessages(set, 'chat-a').filter(({ fileId }) => names.includes(String(fileId)))
+      expect(handler('nextPicture', host)(request, pictures)).toBeUndefined()
+      expect(host.currentChat.messages.at(-2)).toMatchObject({ role: 'USER', content: request })
+      return host.apiClient.generateImage.mock.lastCall[0]
+    }
+    expect(await asked('Júntalas en una sola imagen', 'shoes', 'boots')).toEqual({
+      prompt: 'Júntalas en una sola imagen', operation: 'edit', fileId: 'shoes', referenceFileIds: ['boots'], chatId: 'chat-a', ...chatModel,
+    })
+    expect(await asked('Quita el texto', 'boots')).toMatchObject({ prompt: 'Quita el texto', operation: 'edit', fileId: 'boots' })
+  })
+
+  it('the edited question of several pictures names them again', async () => {
+    const boots = { ...shoes, fileId: 'boots', url: '/uploads/images/boots.png' }
+    const request = { prompt: 'júntalas', fileId: 'shoes', referenceFileIds: ['boots'], operation: 'edit' }
+    const { host } = open([shown[0], { ...shown[1], files: [shoes, boots] }, { ...change, content: 'júntalas' },
+      { id: 'drawn', role: 'ASSISTANT', content: shoes.url, files: [shoes], metadata: { kind: 'image', picture: { ...picture, request } } }])
+    host.apiClient.pictureIntent = vi.fn(async () => ({ kind: 'edit', pictureId: 'shoes', pictureIds: ['shoes', 'boots'] }))
+    await handler('resendPieceQuestion', host)(host.currentChat.messages[2], 'ponlas en azul')
+    expect(host.apiClient.pictureIntent).toHaveBeenCalledWith(expect.objectContaining({ repliedId: undefined }), expect.any(AbortSignal))
+    expect(host.apiClient.generateImage).toHaveBeenCalledWith({ prompt: 'ponlas en azul', operation: 'edit', eachFileIds: ['shoes', 'boots'], chatId: 'chat-a', ...chatModel, userMessageId: 'saved-question' })
+  })
+
   it('the edited question of a picture is read again: the same picture, a new one or words', async () => {
     const edit = async (text: string, said: any, files?: any[]) => {
       const { host } = open([...shown, { ...change, files }, { id: 'drawn', role: 'ASSISTANT', content: shoes.url, files: [shoes], metadata: { kind: 'image', picture: { ...picture, request: { ...picture.request, selection: { x: 1, y: 2, width: 3, height: 4 } } } } }])
@@ -467,15 +511,27 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     expect(words.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿de qué marca son?')
   })
 
-  it('gives the text back when no voice or music model is active', async () => {
+  it('makes a voice or a song with an active model; without one it says why and the send gives the text back', async () => {
+    const catalog = [{ name: 'off', isActive: false }, { name: 'on', isActive: true }]
     for (const name of ['handleVoiceGeneration', 'handleMusicGeneration']) {
-      const { host } = open()
-      Object.assign(host, { selectedVoiceModel: 'off', voiceCatalogModels: [], selectedMusicModel: 'off', musicCatalogModels: [] })
-      await handler(name, host)('Buenos días', [])
-      expect(host.toast.error).toHaveBeenCalled()
-      expect(host.returnToComposer).toHaveBeenCalledWith('Buenos días', [])
-      expect(host.currentChat.messages).toEqual([])
+      const make = async (chosen: string, listed: any[], saved: any[] = listed) => {
+        const { host } = open()
+        const load = vi.fn(async () => saved)
+        Object.assign(host, { makePiece: vi.fn(), selectedVoiceModel: chosen, voiceCatalogModels: listed, refreshVoiceModels: load, chosenVoice: (model: string) => ({ model }),
+          selectedMusicModel: chosen, musicCatalogModels: listed, refreshMusicModels: load, selectedMusicDuration: 30, selectedMusicStyle: '', selectedMusicMood: '', selectedMusicEffect: '', selectedMusicInfluence: 50,
+          activeMaker: (...args: unknown[]) => handler('activeMaker', host)(...args) })
+        const sent = await handler(name, host)('Buenos días', [])
+        expect(host.toast.error).toHaveBeenCalledTimes(sent ? 0 : 1)
+        return [sent, host.makePiece.mock.calls[0]?.[2].request.model, load.mock.calls.length]
+      }
+      expect(await make('on', catalog)).toEqual([true, 'on', 0])
+      // Asked for in words with another tool on: its models are listed now.
+      expect(await make('', [], catalog)).toEqual([true, 'on', 1])
+      // The one that was chosen is not changed for another.
+      expect(await make('off', catalog)).toEqual([false, undefined, 0])
+      expect(await make('', [], [])).toEqual([false, undefined, 1])
     }
+    expect(source).toMatch(/if \(await make\(msg, filesToSend, cloudTurn\)\) markQueuedSendSucceeded\(\);\s+else takeBack\(\);/)
   })
 
   it('takes the place of the empty reply painted at Send', async () => {

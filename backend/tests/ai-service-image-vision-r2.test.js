@@ -32,6 +32,21 @@ describe('prepareImageForVision storage refs', () => {
     }
   });
 
+  test('an animated GIF is seen as a still picture, which every model reads', async () => {
+    const sharp = require('sharp');
+    const frames = await Promise.all(['#ff0000', '#0000ff'].map((background) => sharp({ create: { width: 8, height: 8, channels: 3, background } }).png().toBuffer()));
+    const p = path.join(os.tmpdir(), `vision-${Date.now()}.gif`);
+    fs.writeFileSync(p, await sharp(frames, { join: { animated: true } }).gif().toBuffer());
+    try {
+      const { image_url: { url } } = await service.prepareImageForVision(p, 'image/gif');
+      assert.match(url, /^data:image\/png;base64,/);
+      const still = await sharp(Buffer.from(url.split(',')[1], 'base64')).metadata();
+      assert.deepEqual([still.format, still.width, still.height, still.pages], ['png', 8, 8, undefined]);
+    } finally {
+      fs.unlinkSync(p);
+    }
+  });
+
   test('R2 ref resolves through a fake remote backend', async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
     const calls = { get: 0 };

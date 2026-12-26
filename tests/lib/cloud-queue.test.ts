@@ -313,6 +313,7 @@ describe("which messages can leave without their page", () => {
       row("a", "Ponla en azul", { files: [{ id: "f1", name: "foto.png", type: "image/png" }], replyTarget: { fileId: "f1", intent: "edit" } }),
       row("a", "Transcribe este audio", { files: [{ id: "f1", name: "clase.mp3", type: "audio/mpeg" }] }),
       row("a", "Pásalo a Word y tradúcelo al inglés"),
+      row("a", "Haz un gif de este video", { files: [{ id: "f1", name: "viaje.mp4", type: "video/mp4" }] }),
       row("a", "Hola", { choices: { foreground: "gmail" } }),
       row("a", " "),
     ]) expect(leavesOnItsOwn(item), item.msg).toBe(false)

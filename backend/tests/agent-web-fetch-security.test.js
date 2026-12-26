@@ -151,8 +151,8 @@ test('agent web fetch pins every validated redirect host into its dispatcher', a
 // parse CSS stylesheet» for a page with broken CSS and it was filed as a
 // backend error in Admin → Logs. Readers only extract text; jsdom's own
 // diagnostics must stay silent.
-test('htmlToReadableText keeps jsdom CSS-parse errors off console.error', () => {
-  const { htmlToReadableText } = require('../src/services/agent-harness/tools/web-fetch-tool');
+test('reading a page keeps jsdom CSS-parse errors off console.error', () => {
+  const { READERS } = require('../src/workers/page-text.worker');
   const html = '<html><head><style>.a{color:red}}</style><style>.b{content:"x}</style></head>'
     + '<body><article><h1>Título</h1><p>' + 'texto legible '.repeat(80) + '</p></article></body></html>';
   const printed = [];
@@ -160,7 +160,7 @@ test('htmlToReadableText keeps jsdom CSS-parse errors off console.error', () => 
   console.error = (...args) => { printed.push(args.map(String).join(' ')); };
   let text;
   try {
-    text = htmlToReadableText(html, 'https://example.com/');
+    text = READERS.article(html, 'https://example.com/');
   } finally {
     console.error = original;
   }

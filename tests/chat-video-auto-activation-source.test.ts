@@ -59,12 +59,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /const videoTool = isVideoGenerationActive \|\| chatType === 'video';[\s\S]*?if \(videoTool && !picture\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
+      /const videoTool = mediaTool === 'video';[\s\S]*?if \(videoTool && !picture && !besideRecording\) \{[\s\S]{0,220}handleVideoGeneration\(msg, collectUploadFileIds\(filesToSend\), filesToSend\)/,
       "explicit video mode sends must preserve original attachment objects for image-to-video context"
     )
     assert.match(
       source,
-      /shouldUseLatestImageForVideo\(prompt\)[\s\S]{0,180}collectLatestGeneratedImageUrls\(currentChat\?\.messages \|\| \[\]\)/,
+      /shouldUseLatestImageForVideo\(prompt\)[\s\S]{0,180}collectLatestVideoReferenceUrls\(currentChat\?\.messages \|\| \[\]\)/,
       "image-to-video follow-ups must reuse the latest generated image when no new image is attached"
     )
     assert.match(
@@ -200,9 +200,9 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      // Only a turn about a recording (tests/chat-media-understanding-routing-source.test.ts)
-      // or one that asks for a picture goes elsewhere.
-      /if \(isVoiceGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleVoiceGeneration\(msg, filesToSend\)/,
+      // A turn about a recording (tests/chat-media-understanding-routing-source.test.ts), one
+      // that asks for a picture or, unless Voz was turned on by hand, «gracias» goes elsewhere.
+      /const readAsWritten = toolOn === 'speech' && !autoModeActivationRef\.current;[\s\S]*?if \(\(mediaTool === 'music' \|\| mediaTool === 'speech'\) && !picture\) \{[\s\S]{0,200}\[handleVoiceGeneration, setIsGeneratingVoice\][\s\S]{0,160}await make\(msg, filesToSend, cloudTurn\)/,
       "Voice mode sends should bypass normal chat classification and call the deterministic speech artifact path"
     )
   })
@@ -210,7 +210,7 @@ describe("chat video auto-activation source contract", () => {
   it("routes active Music mode to the deterministic music generation path", () => {
     assert.match(
       source,
-      /if \(isMusicGenerationActive && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,420}await handleMusicGeneration\(msg, filesToSend\)/,
+      /if \(\(mediaTool === 'music' \|\| mediaTool === 'speech'\) && !picture\) \{[\s\S]{0,120}\[handleMusicGeneration, setIsGeneratingMusic\][\s\S]{0,240}await make\(msg, filesToSend, cloudTurn\)/,
       "Music mode sends should bypass normal chat classification and call the deterministic music artifact path"
     )
     assert.doesNotMatch(
@@ -238,12 +238,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /isGeneratingMusicRef\.current = true;[\s\S]{0,140}setIsGeneratingMusic\(true\);[\s\S]{0,140}setIsMusicGenerationActive\(true\);[\s\S]{0,200}await handleMusicGeneration\(msg, filesToSend\)/,
+      /isGeneratingMusicRef\.current = mediaTool === 'music';\s+isGeneratingVoiceRef\.current = mediaTool === 'speech';\s+if \(isNewChat\)[\s\S]*?showBusy\(true\);\s+try \{\s+if \(await make\(msg, filesToSend, cloudTurn\)\)/,
       "Music sends should mark the chip as generating before the deterministic music task creates or selects a chat"
     )
     assert.match(
       source,
-      /finally \{[\s\S]{0,140}isGeneratingMusicRef\.current = false;[\s\S]{0,140}setIsGeneratingMusic\(false\);[\s\S]{0,140}setIsMusicGenerationActive\(true\);/,
+      /finally \{\s+showBusy\(false\);[\s\S]{0,260}setIsMusicGenerationActive\(mediaTool === 'music'\);/,
       "Music mode should remain selected after the music task settles"
     )
     assert.match(
@@ -299,12 +299,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /isGeneratingVoiceRef\.current = true;[\s\S]{0,140}setIsGeneratingVoice\(true\);[\s\S]{0,140}setIsVoiceGenerationActive\(true\);[\s\S]{0,520}await handleVoiceGeneration\(msg, filesToSend\)/,
+      /isGeneratingVoiceRef\.current = mediaTool === 'speech';\s+if \(isNewChat\)[\s\S]*?showBusy\(true\);\s+try \{\s+if \(await make\(msg, filesToSend, cloudTurn\)\)/,
       "Voice sends should mark the chip as generating before the deterministic speech task creates or selects a chat"
     )
     assert.match(
       source,
-      /finally \{[\s\S]{0,140}isGeneratingVoiceRef\.current = false;[\s\S]{0,140}setIsGeneratingVoice\(false\);[\s\S]{0,140}setIsVoiceGenerationActive\(true\);/,
+      /finally \{\s+showBusy\(false\);[\s\S]{0,320}setIsVoiceGenerationActive\(mediaTool === 'speech'\);/,
       "Voice mode should remain selected after the audio task settles"
     )
     assert.match(
@@ -365,9 +365,9 @@ describe("chat video auto-activation source contract", () => {
     assert.match(source, /No hay modelos de voz activos\. Activa uno desde Administración/)
     assert.match(
       source,
-      /chosenVoice = \(\) => \(\{[\s\S]{0,60}model: selectedVoiceModel,[\s\S]{0,260}language: selectedVoiceLanguage,[\s\S]{0,260}accent: selectedVoiceAccent/,
+      /chosenVoice = \(model: string = selectedVoiceModel\) => \(\{\s+model,\s+language: selectedVoiceLanguage,\s+accent: selectedVoiceAccent/,
     )
-    assert.match(source, /voiceId: selectedVoiceModel === 'ElevenLabs'/)
+    assert.match(source, /voiceId: model === 'ElevenLabs'/)
     assert.match(apiSource, /model\?: string;/)
     assert.match(apiSource, /language\?: string;/)
   })
@@ -395,12 +395,12 @@ describe("chat video auto-activation source contract", () => {
     )
     assert.match(
       source,
-      /if \(\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
+      /if \(mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn\) \{[\s\S]{0,220}isGeneratingVideoRef\.current = true;[\s\S]{0,220}isVideoGenerationActiveRef\.current = true;/,
       "video mode must be stamped before optimistic setCurrentChat / createNewChat",
     )
     assert.doesNotMatch(
       source,
-      /if \((?:\(isVideoGenerationActive \|\| chatType === 'video'\) && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
+      /if \((?:mediaTool === 'video' && !mediaUnderstandingTurn && !pictureTurn|videoTool && !picture && !besideRecording)\) \{[\s\S]{0,180}setIsVideoGenerationActive\(false\)/,
       "the explicit video send path must not clear videoMode",
     )
     assert.match(

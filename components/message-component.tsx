@@ -6,7 +6,7 @@ import { RequestBriefLine, extractRequestBrief } from "@/components/chat/request
 import { answerSource, type AnswerSource } from "@/lib/chat/answer-source"
 import { extractMemory, extractWebSources } from "@/lib/chat/message-sources"
 import { RichUserText } from "@/components/chat/rich-user-text";
-import { ImageActionMenu } from "@/components/chat/image-action-menu";
+import { ImageActionMenu, downloadPicture } from "@/components/chat/image-action-menu";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
@@ -857,7 +857,6 @@ const GeneratedImageCard = ({
     chatId,
     messageId,
     onOpen,
-    onDownload,
     onLoad,
     onError,
 }: {
@@ -867,7 +866,6 @@ const GeneratedImageCard = ({
     chatId?: string;
     messageId?: string;
     onOpen: (src: string) => void;
-    onDownload?: () => void | Promise<void>;
     onLoad?: () => void;
     onError?: () => void;
 }) => {
@@ -1018,7 +1016,6 @@ const GeneratedImageCard = ({
                     quality: file.quality,
                 }}
                 onOpen={() => onOpen(src)}
-                onDownload={onDownload}
             />
         </div>
     );
@@ -1429,7 +1426,7 @@ let speechEngineOwner: symbol | null = null;
 // their whole Markdown body behind the thesis card.
 const THESIS_MARKER_RE = /Initializing Thesis Generation|\*\*Searching Academic Sources\*\*|\*\*Generating Thesis Document\*\*|Thesis Generation Completed|\*\*Thesis Generation Error\*\*|Your comprehensive thesis has been generated/i;
 
-const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, children }: {
+const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptId, readingPrompt, onReviewPrompt, onRevisionFocused, updateMessageInChat, isStreaming, readonlyQueued = false, cloudProgress, onToggleSplitView, onDocumentPreview, onAttachmentPreview, onImagePreview, onOpenSources, onCreateDocument, onPictureRequest, children }: {
     message: any;
     user: any;
     onRegenerate: (messageId: string) => void;
@@ -1450,6 +1447,8 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     onAttachmentPreview?: (attachment: AttachmentLike, siblings: AttachmentLike[], index: number) => void;
     onImagePreview?: (asset: WorkspaceImage) => void;
     onCreateDocument?: (answer: AnswerSource) => void;
+    /** What to ask next of the picture above; only the last answer has it. */
+    onPictureRequest?: (request: string, pictures: WorkspaceImage[]) => void;
     onOpenSources?: (payload: { sources: any[]; activity: any; memory?: any[]; memoryMeta?: any; messageId?: string }) => void;
     children?: React.ReactNode;
 }) => {
@@ -1984,6 +1983,14 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         else setSelectedImage(asset?.url || url)
     }
 
+    const downloadPictures = async () => {
+        for (const picture of viewerImages) await downloadPicture(picture)
+    }
+    // A picture alone has no words to copy, read aloud or turn into a document.
+    const picturesOnly = isImageOnlyMessageForRender({ ...message, content: visibleMessageContent }, parsedFiles)
+    // Of the picture, or of all of them at once.
+    const nextRequests: string[] = (onPictureRequest && viewerImages.length > 0 && parsedFiles.find(isRenderableImageAttachment)?.next) || []
+
     const hasRenderableUserFiles = useMemo(() => {
         return Array.isArray(parsedFiles) && parsedFiles.some(isRenderableImageAttachment);
     }, [parsedFiles]);
@@ -2215,11 +2222,6 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         } catch {
             return null;
         }
-    };
-
-    // Check if this is an image-only message
-    const isImageOnlyMessage = () => {
-        return isImageOnlyMessageForRender({ ...message, content: visibleMessageContent }, parsedFiles);
     };
 
     // Check if this message contains computer use extracted data
@@ -2477,10 +2479,12 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
         const durationValue = String(videoEntry.requestedDuration || videoEntry.duration || '').replace(/s$/i, '')
         const durationLabel = durationValue ? `${durationValue}s` : null
         const requestedAspect = String(videoEntry.aspect_ratio || videoEntry.aspectRatio || 'auto').trim()
-        const previewAspect = ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(requestedAspect)
+        // Made from a video that is already here: no model, no render and no shape to choose.
+        const asGif = videoEntry.generationType === 'video-to-gif'
+        const previewAspect = !asGif && ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'].includes(requestedAspect)
             ? requestedAspect
             : '16:9'
-        const metaLine = [
+        const metaLine = asGif ? 'De video a GIF' : [
             videoEntry.generationType === 'reference-to-video'
                 ? 'Referencias'
                 : videoEntry.generationType === 'image-to-video'
@@ -2490,7 +2494,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
             durationLabel,
             requestedAspect,
         ].filter(Boolean).join(' / ')
-        const modelLabel = videoEntry.modelDisplayName || videoEntry.model || 'SiraGPT Video'
+        const modelLabel = asGif ? 'SiraGPT' : videoEntry.modelDisplayName || videoEntry.model || 'SiraGPT Video'
         const isProcessing = status === 'processing' || status === 'in_progress' || status === 'queued'
         const isCancelled = status === 'cancelled'
         const terminalError = typeof videoEntry.error === 'string' && videoEntry.error.trim()
@@ -2508,7 +2512,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                         </span>
                         <div className="min-w-0">
                             <div className="truncate text-[13px] font-semibold text-zinc-950 dark:text-zinc-50">
-                                {isProcessing ? 'Creando video' : status === 'completed' ? 'Video listo' : isCancelled ? 'Video detenido' : 'Video'}
+                                {isProcessing ? (asGif ? 'Creando GIF' : 'Creando video') : status === 'completed' ? 'Video listo' : isCancelled ? 'Video detenido' : 'Video'}
                             </div>
                             <div className="truncate text-[11px] font-medium text-zinc-600 dark:text-zinc-300/80">
                                 {modelLabel}
@@ -2540,9 +2544,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                         </div>
                         <div className="mt-3 flex items-center justify-between gap-3">
                             <div className="min-w-0">
-                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">Render en progreso</div>
+                                <div className="text-[12px] font-semibold text-zinc-950 dark:text-zinc-50">{asGif ? 'Tarda unos segundos' : 'Render en progreso'}</div>
                                 <div className="mt-0.5 truncate text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                                    {sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Interpretando el prompt'}
+                                    {asGif ? 'Convirtiendo el video' : sourceImageUrls.length > 1 ? 'Componiendo referencias e indicaciones' : sourceImageUrls.length === 1 ? 'Animando la imagen y el prompt' : 'Interpretando el prompt'}
                                 </div>
                             </div>
                             <span className="video-liquid-pulse" aria-hidden="true" />
@@ -2938,7 +2942,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     // File display logic - optimized for images
     const FileDisplay = () => {
         if (picture) {
-            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} />;
+            return <ImageGenerationEffect aspectRatio={picture.aspectRatio} label={picture.label} formats={picture.formats} count={picture.imageCount} sourceUrl={picture.sourceUrl} url={picture.url} />;
         }
 
         if (message.role === 'ASSISTANT' && (message.content === '[GENERATING_PPT]' || message.content === '[GENERATING_VECTOR_PPT]')) {
@@ -3071,24 +3075,11 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                     (message.role === "ASSISTANT" && visibleMessageContent.startsWith('http') &&
                         (visibleMessageContent.includes('oaidalleapiprodscus') || visibleMessageContent.includes('dalle') || visibleMessageContent.includes('/api/images/')))) && (
                         <div className="mt-4 flex flex-wrap items-start gap-3">
-                            {Array.isArray(parsedFiles) && parsedFiles.filter(isRenderableImageAttachment).map((file: any, index: number) => {
+                            {Array.isArray(parsedFiles) && parsedFiles.filter(isRenderableImageAttachment).map((file: any, index: number, all: any[]) => {
                                 const src = resolveImageAttachmentUrl(file, process.env.NEXT_PUBLIC_IMAGE_URL);
-
-                                const handleDownloadImage = async () => {
-                                    try {
-                                        const response = await authenticatedFetch(src, { credentials: 'include' });
-                                        if (!response.ok) throw new Error('download failed');
-                                        const { downloadBlob } = await import('@/lib/utils');
-                                        downloadBlob(await response.blob(), file.name || `imagen-${index + 1}.png`);
-                                        toast.success('Descarga iniciada');
-                                    } catch (error) {
-                                        toast.error('No se pudo descargar la imagen');
-                                    }
-                                };
-
                                 const sized = file.width > 0 && file.height > 0;
                                 return (
-                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, file.width) : undefined}>
+                                    <figure key={index} className={sized ? IMAGE_FRAME_WIDTH : "max-w-full"} style={sized ? imageFrame(file, { widest: file.width, count: all.length }) : undefined}>
                                     <div className="relative group/img">
                                         {imageLoading[`file-${index}`] && (
                                             <div className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-800 rounded-lg">
@@ -3100,36 +3091,19 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                                 <p className="text-sm text-gray-500">No se pudo cargar la imagen</p>
                                             </div>
                                         ) : (
-                                            <>
-                                                <GeneratedImageCard
-                                                    file={file}
-                                                    src={src}
-                                                    index={index}
-                                                    chatId={message.chatId}
-                                                    messageId={message.id}
-                                                    onOpen={(url) => openImage(url, file)}
-                                                    onDownload={handleDownloadImage}
-                                                    onError={() => {
-                                                        const imgKey = `file-${index}`;
-                                                        setImageLoading(prev => ({ ...prev, [imgKey]: false }));
-                                                        setImageError(prev => ({ ...prev, [imgKey]: true }));
-                                                    }}
-                                                />
-
-                                                {/* Download button: hover/focus reveal on pointer devices, always visible on touch */}
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        handleDownloadImage();
-                                                    }}
-                                                    className="absolute bottom-3 right-3 z-20 h-9 w-9 rounded-full bg-white/90 dark:bg-zinc-800/90 text-gray-800 dark:text-zinc-200 shadow-lg flex items-center justify-center opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/img:opacity-100 focus-visible:opacity-100 transition-all duration-300 [@media(hover:hover)]:translate-x-2 [@media(hover:hover)]:group-hover/img:translate-x-0 focus-visible:translate-x-0 hover:bg-white dark:hover:bg-zinc-700 hover:scale-105"
-                                                    aria-label="Descargar imagen"
-                                                    title="Descargar imagen"
-                                                >
-                                                    <Download className="h-4 w-4" />
-                                                </button>
-                                            </>
+                                            <GeneratedImageCard
+                                                file={file}
+                                                src={src}
+                                                index={index}
+                                                chatId={message.chatId}
+                                                messageId={message.id}
+                                                onOpen={(url) => openImage(url, file)}
+                                                onError={() => {
+                                                    const imgKey = `file-${index}`;
+                                                    setImageLoading(prev => ({ ...prev, [imgKey]: false }));
+                                                    setImageError(prev => ({ ...prev, [imgKey]: true }));
+                                                }}
+                                            />
                                         )}
                                     </div>
                                     {file.formatLabel && <figcaption className={IMAGE_CAPTION_CLASS}>{file.formatLabel}</figcaption>}
@@ -3468,7 +3442,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                         // "after" prose. Otherwise fall back to plain text.
                                         // Image-only / video messages don't render markdown, nor does a
                                         // picture being drawn: its card is the new picture taking shape.
-                                        if (picture || isImageOnlyMessage() || isVideoMessage) return null;
+                                        if (picture || picturesOnly || isVideoMessage) return null;
                                         const renderMarkdown = (content: string, slot = 0) => (
                                             <MessageMarkdown
                                                 key={JSON.stringify([user?.id, message.chatId, message.id, slot])}
@@ -3560,6 +3534,9 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     isLoadingAudio={isLoadingAudio}
                                     onCopy={handleGlobalCopy}
                                     onSpeak={handleSpeak}
+                                    onDownload={message.role === "ASSISTANT" && viewerImages.length > 0 ? downloadPictures : undefined}
+                                    canCopy={!picturesOnly}
+                                    canVoice={!picturesOnly}
                                     onFeedback={async (kind) => { await handleFeedback(kind) }}
                                     canRegenerate={!documentReply && !quoteTurn && !message.error}
                                     reviewDocument={documentReply && reviewPromptId && onReviewPrompt ? {
@@ -3568,7 +3545,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     } : undefined}
                                     onRegenerate={() => onRegenerate(message.id)}
                                     onShare={handleShare}
-                                    createDocument={!emptyStop && onCreateDocument && message.role === "ASSISTANT" && !isStreaming ? {
+                                    createDocument={!emptyStop && !picturesOnly && onCreateDocument && message.role === "ASSISTANT" && !isStreaming ? {
                                         label: tMessageActions("createDocument"),
                                         open: text => {
                                             const answer = answerSource(text, extractWebSources(message).sources)
@@ -3595,11 +3572,25 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                 })() : null}
                             </div>
                         )}
+                        {nextRequests.length > 0 && (
+                            <div role="group" aria-label={tMessageActions("nextPictures")} className="mb-2 mt-2.5 flex flex-wrap gap-2">
+                                {nextRequests.map((request) => (
+                                    <button
+                                        key={request}
+                                        type="button"
+                                        onClick={() => onPictureRequest?.(request, viewerImages)}
+                                        className="rounded-full border border-border/70 px-3.5 py-2 text-left text-[13px] leading-snug text-foreground/80 transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+                                    >
+                                        {request}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
                     </div>
                 )}
             </div>
 
-            {/* {message.role === "USER" && !isImageOnlyMessage() && !isVideoMessage && (
+            {/* {message.role === "USER" && !picturesOnly && !isVideoMessage && (
                 <Avatar className="h-8 w-8 flex-shrink-0">
                     <AvatarFallback className="bg-muted text-muted-foreground text-xs">
                         {user?.name?.[0]?.toUpperCase() || 'U'}
@@ -3717,7 +3708,8 @@ export const areMessagePropsEqual = (prev: any, next: any) => {
     const a = prev.message
     const b = next.message
     if (prev.user?.id !== next.user?.id || a.chatId !== b.chatId || a.role !== b.role) return false
-    if (prev.onCreateDocument !== next.onCreateDocument || prev.onOpenSources !== next.onOpenSources) return false
+    if (prev.onCreateDocument !== next.onCreateDocument || prev.onOpenSources !== next.onOpenSources ||
+        prev.onPictureRequest !== next.onPictureRequest) return false
     // Same row object and same live flag: nothing below can differ. This is
     // the common case for every settled bubble on every stream flush.
     if (a === b && Boolean(prev.isStreaming) === Boolean(next.isStreaming)) return true
