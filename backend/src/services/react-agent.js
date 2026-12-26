@@ -946,7 +946,8 @@ function unwrapFinalAnswerEnvelope(answer) {
 }
 
 function sanitizeFinalAnswerDiagnostics(answer) {
-  const raw = unwrapFinalAnswerEnvelope(answer);
+  // A model that repeats itself can end in thousands of empty lines.
+  const raw = unwrapFinalAnswerEnvelope(answer).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
   if (!raw.trim()) return '';
   const withoutVerificationNotes = raw
     .replace(

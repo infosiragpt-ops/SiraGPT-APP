@@ -526,7 +526,7 @@ function extractMarkdownTables(text) {
   while (i < lines.length - 1) {
     const header = lines[i];
     const separator = lines[i + 1];
-    const isTableStart = /\|/.test(header) && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(separator);
+    const isTableStart = /\|/.test(header) && /^\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?$/.test(separator.trim());
     if (!isTableStart) {
       i += 1;
       continue;

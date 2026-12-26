@@ -79,7 +79,7 @@ function parseStacktrace(raw) {
 
   // Generic: any "filename.ext:123"
   if (hints.length === 0) {
-    const generic = /([\w./\\-]+\.\w+):(\d+)/g;
+    const generic = /([\w./\\-]{1,400}\.\w{1,40}):(\d+)/g;
     while ((m = generic.exec(raw))) add(m[1], m[2]);
   }
 

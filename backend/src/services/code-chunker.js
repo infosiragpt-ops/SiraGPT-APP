@@ -416,8 +416,10 @@ function extractBraceLangNodes(source, { functionPattern, classPattern }) {
   const lines = source.split('\n');
   const nodes = [];
   for (let i = 0; i < lines.length; i++) {
-    const fn = lines[i].match(functionPattern);
-    const cl = lines[i].match(classPattern);
+    // A name is at the start of its line; a minified file is one line of hundreds of KB.
+    const start = lines[i].slice(0, 1000);
+    const fn = start.match(functionPattern);
+    const cl = start.match(classPattern);
     const m = fn || cl;
     if (!m) continue;
     const name = m[1];

@@ -364,8 +364,8 @@ function hasExplicitPrivateFileReference(tokens, textOnly = hasTextOnlyDirective
 
 function isFreshnessLookup(tokens) {
   const text = tokensText(tokens);
-  return /\b(?:que|cual|quien|cuando|donde|precio|resultado|marcador|noticias?)\b.*\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current|202[0-9])\b/i.test(text)
-    || /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current)\b.*\b(?:noticias?|paso|ocurrio|precio|estado|resultado|marcador|avance)\b/i.test(text)
+  return /\b(?:que|cual|quien|cuando|donde|precio|resultado|marcador|noticias?)\b.{0,200}\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current|202[0-9])\b/i.test(text)
+    || /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|ultim[oa]s?|latest|today|current)\b.{0,200}\b(?:noticias?|paso|ocurrio|precio|estado|resultado|marcador|avance)\b/i.test(text)
     || /\b(?:latest news|what happened today|que paso hoy|ultimas noticias)\b/i.test(text);
 }
 

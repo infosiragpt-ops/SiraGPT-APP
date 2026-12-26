@@ -2694,7 +2694,7 @@ function gzipToolResultOverSize(text, { maxBytes = GZIP_TOOL_RESULT_BYTES } = {}
 function redactUrlsWithCredentials(text) {
   const s = String(text == null ? '' : text);
   let n = 0;
-  let next = s.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s?#]*?:[^/\s?#]*?)@/gi, (_, proto) => {
+  let next = s.replace(/([a-z][a-z0-9+.-]{0,40}:\/\/)([^/\s?#]*?:[^/\s?#]*?)@/gi, (_, proto) => {
     n += 1;
     return `${proto}[redacted]@`;
   });

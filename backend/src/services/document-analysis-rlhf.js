@@ -12,7 +12,7 @@
 const { hasDocumentSource, isDocumentAnalysisRequest } = require('./document-analysis-quality');
 const { formatExemplarsBlock } = require('./agents/feedback-ledger');
 
-const DOCUMENT_CONFIDENCE_FOOTER_RE = /(?:\n+|^)\s*(?:Nivel de confianza|_Confianza(?: baja| media)?):[^\n]*\s*$/i;
+const DOCUMENT_CONFIDENCE_FOOTER_RE = /(?:^|\n)\s*(?:Nivel de confianza|_Confianza(?: baja| media)?):[^\n]*\s*$/i;
 
 function isCodingOrPreviewTurn(prompt) {
   const text = String(prompt || '');

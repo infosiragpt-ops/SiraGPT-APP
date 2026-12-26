@@ -158,14 +158,14 @@ function parseCompoundEditDeltas(prompt) {
       continue;
     }
     if (deltas.length === 0 || EDIT_ACTION_START_RE.test(normClause)) {
-      deltas.push(restore(clause));
+      deltas.push([restore(clause)]);
     } else {
       // Continuation of the previous delta (e.g. "rojo y dorado")
-      deltas[deltas.length - 1] = `${deltas[deltas.length - 1]} ${restore(clause)}`.replace(/\s+/g, ' ').trim();
+      deltas.at(-1).push(restore(clause));
     }
   }
 
-  return deltas.filter(Boolean).slice(0, 6);
+  return deltas.map((parts) => (parts.length > 1 ? parts.join(' ').replace(/\s+/g, ' ').trim() : parts[0])).filter(Boolean).slice(0, 6);
 }
 
 const ONLY_LOCALIZED_RE = /\b(?:solo|solamente|unicamente|exclusivamente|exactamente|milimetric\w*|puntual\w*|en\s+concreto|especificamente|only|just|specifically|precisely)\b/i;

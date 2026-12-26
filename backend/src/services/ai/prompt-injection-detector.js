@@ -18,6 +18,8 @@
  *   }
  */
 
+const { calmText } = require('../../utils/calm-text');
+
 // Each entry: { id, weight, re, label }
 // Weights are summed and clamped to 1.0 for the confidence score.
 const PATTERNS = [
@@ -110,6 +112,7 @@ function detect(input) {
   if (text.length > MAX_INPUT_CHARS) {
     text = `${input.slice(0, MAX_INPUT_CHARS / 2)}\n${input.slice(-MAX_INPUT_CHARS / 2)}`;
   }
+  text = calmText(text);
 
   const patterns = [];
   const samples = [];

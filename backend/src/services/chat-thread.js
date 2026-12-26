@@ -19,7 +19,7 @@ const { fileList, readablePiece, wordsOf } = require('./chat-pieces');
 const ARTIFACT_LINK_RE = /\/api\/agent\/artifact\/([a-f0-9]{6,64})\b/i;
 const TASK_STATE_RE = /```agent-task-state\s*\n([\s\S]*?)\n```/g;
 // The answer of a picture or a video is only its address.
-const ONLY_LINKS_RE = /^(?:!?\[[^\]]*\]\([^)\s]*\)|(?:https?:\/\/[^\s/]+)?\/(?:uploads|api)\/\S+|\s)+$/;
+const ONLY_LINKS_RE = /^(?:!?\[[^\]]*\]\([^)\s]*\)|(?:https?:\/\/[^\s/]+)?\/(?:uploads|api)\/\S+(?!\S)|\s)+$/;
 
 const KIND_OF_MIME = [[/^image\//i, 'image'], [/^video\//i, 'video'], [/^audio\//i, 'audio']];
 const KIND_OF_FORMAT = {

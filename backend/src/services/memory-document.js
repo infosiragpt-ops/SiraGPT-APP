@@ -49,7 +49,7 @@ const CATEGORY_LABELS = {
 // really want to). Keep conservative: better to skip a borderline fact
 // than to persist a credential.
 const PII_PATTERNS = [
-  /[\w.+-]+@[\w-]+\.[\w.-]+/,                          // email
+  /[\w.+-]@[\w-]+\.[\w.-]/,                            // email
   /\b(?:\+?\d[\s().-]?){9,}\b/,                          // phone / long number run
   /\b(?:\d[ -]?){13,19}\b/,                              // card-like
   /\b(?:sk|pk|rk|ghp|gho|xox[bp])[-_][A-Za-z0-9]{12,}\b/i, // api keys / tokens
