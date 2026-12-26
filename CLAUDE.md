@@ -3343,7 +3343,8 @@ persona eligió (`pickedModelRuntime`), la conversación completa (`chat-thread.
 mismo bucle del chat (`react-agent.js`).
 - **Herramientas**: `gmailReadTools` (buscar y leer; en Gmail nada se envía ni se borra desde el chat), `google-mcp.tools`
   y `spotify-mcp.tools`. Un evento se cambia o se borra solo por el id de la lista, nunca «el primero».
-- Lo que Spotify encontró va en `metadata` y `deliveriesOf` lo cuenta: «más de la segunda» sabe cuál es.
+- Las tarjetas (correos y canciones, de todas las búsquedas del mensaje) las cuenta `deliveriesOf` con su orden: «resume el
+  segundo» o «más de la segunda» saben cuál es.
 - La página envía estos pedidos una sola vez (`appTurn` en `lib/api.ts`): repetidos crearían el evento dos veces.
 - Un modelo que no se puede usar: 503 con el motivo en palabras. Permiso ausente, vencido o incompleto: la tarjeta para conectar.
 - Tests: `backend/tests/connected-apps-turn.test.js`, `tests/lib/connected-app-turn.test.ts`.

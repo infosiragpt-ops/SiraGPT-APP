@@ -191,9 +191,16 @@ const spotifyService = {
       return { requiresConnection: true };
     }
     const client = spotifyFor(readSpotifyTokens(user.spotifyTokens));
-    let shown = {};
+    // What every search found, each thing once: «canciones de Shakira y de Rosalía» takes two.
+    const shown = {};
+    const onFound = (found) => {
+      for (const [kind, items] of Object.entries(found)) {
+        const before = shown[kind] || [];
+        shown[kind] = [...before, ...items.filter((item) => item && !before.some(({ uri }) => uri === item.uri))];
+      }
+    };
     const generalResponse = await answerWithApp({
-      runtime, userId, chatId, prompt, system: SPOTIFY_TURN, tools: this.tools(client, userId, (found) => { shown = found; }),
+      runtime, userId, chatId, prompt, system: SPOTIFY_TURN, tools: this.tools(client, userId, onFound),
     });
     return { ...shown, generalResponse };
   },

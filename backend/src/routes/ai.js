@@ -13858,20 +13858,18 @@ But first, you need to connect your Gmail account securely using the button belo
       }
 
       const runtime = await pickedModelRuntime(req, { provider, model });
-      let found = null;
+      const searches = []; // those that found something
       let finalResponse = await require('../services/connected-app-turn').answerWithApp({
-        runtime, userId, chatId, prompt, system: GMAIL_TURN, tools: gmailReadTools(gmail, (search) => { if (search.emails.length) found = search; }),
+        runtime, userId, chatId, prompt, system: GMAIL_TURN, tools: gmailReadTools(gmail, (search) => { if (search.emails.length) searches.push(search); }),
       });
-      const gmailResult = found ? {
-        action: 'read',
-        emails: found.emails.map((email) => ({ ...email, link: `https://mail.google.com/mail/#all/${email.id}` })),
-        count: found.emails.length,
-      } : null;
+      const emails = [...new Map(searches.flatMap((search) => search.emails)
+        .map((email) => [email.id, { ...email, link: `https://mail.google.com/mail/#all/${email.id}` }])).values()];
+      const gmailResult = emails.length ? { action: 'read', emails, count: emails.length } : null;
       const assistantFiles = gmailResult && JSON.stringify([{
         type: 'gmail_emails',
         emails: gmailResult.emails,
         count: gmailResult.count,
-        filters: { unreadOnly: /\bis:unread\b/.test(found.query), readOnly: /\bis:read\b/.test(found.query) },
+        filters: { unreadOnly: searches.every(({ query }) => /\bis:unread\b/.test(query)), readOnly: searches.every(({ query }) => /\bis:read\b/.test(query)) },
       }]);
       if (!gmailResult && ASKS_TO_WRITE_EMAIL_RE.test(prompt)) {
         finalResponse = `${finalResponse.trim()}\n\n⚠️ Borrador pendiente de aprobación humana. No se envió ningún correo.`;

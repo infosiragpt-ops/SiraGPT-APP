@@ -55,7 +55,8 @@ before(() => {
   }
   swap(GmailService.prototype, 'getEmails', async function search({ query }) {
     done.push([this.oauth2Client.credentials.access_token, 'search', query]);
-    return [{ id: 'e1', threadId: 't1', subject: 'Contrato', from: 'Rosa <rosa@example.test>', body: 'Fírmalo antes del viernes.', isUnread: true }];
+    const contract = { id: 'e1', threadId: 't1', subject: 'Contrato', from: 'Rosa <rosa@example.test>', date: 'Fri, 1 Jan 2027', body: 'Fírmalo antes del viernes.', isUnread: true };
+    return /Luis/.test(query) ? [{ ...contract, id: 'e2', threadId: 't2', subject: 'Almuerzo', from: 'Luis <luis@example.test>' }, contract] : [contract];
   });
   swap(google, '_getGoogleAPIClient', ({ accessToken }) => ({
     calendar: { events: {
@@ -68,7 +69,8 @@ before(() => {
   }));
   swap(SpotifyWebApi.prototype, 'searchTracks', async function search(query, { limit }) {
     done.push([this.getAccessToken(), 'tracks', query, limit]);
-    return { body: { tracks: { items: [{ name: 'Monotonía', artists: [{ name: 'Shakira' }], album: { name: 'Monotonía' } }] } } };
+    const song = (name, artist) => ({ uri: `spotify:track:${name}`, name, artists: [{ name: artist }], album: { name } });
+    return { body: { tracks: { items: [/Rosalía/.test(query) ? song('Despechá', 'Rosalía') : song('Monotonía', 'Shakira'), song('TKN', 'Rosalía')] } } };
   });
 });
 beforeEach(() => { chat = []; script = []; asked = []; written = []; done = []; });
@@ -94,6 +96,20 @@ test('Gmail reads the conversation, answers with the picked model and only reads
   assert.deepEqual(written.map(({ role, content }) => [role, content]), [['USER', '¿y qué me pidió en el último?'], ['ASSISTANT', 'Te pidió firmar el contrato antes del viernes.']]);
   const [{ type, emails }] = JSON.parse(written[1].files);
   assert.deepEqual([type, emails[0].subject, emails[0].link], ['gmail_emails', 'Contrato', 'https://mail.google.com/mail/#all/e1']);
+});
+
+test('the emails of every search are shown, and the next message knows which one is «el segundo»', async () => {
+  person = user({ gmailTokens: encrypt(JSON.stringify({ accessToken: 'gmail-of-owner', scope: 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.modify' })) });
+  script = [['search_emails', { query: 'from:Rosa' }], ['search_emails', { query: 'from:Luis is:unread' }], finalize('Hay dos correos.')];
+  const { body } = await send('/api/ai/generate-gmail', 'los correos de Rosa y de Luis');
+  assert.deepEqual(body.gmailResult.emails.map(({ subject }) => subject), ['Contrato', 'Almuerzo']);
+  const [{ files }] = written.slice(-1);
+  assert.deepEqual(JSON.parse(files)[0].filters, { unreadOnly: false, readOnly: false });
+  chat = [said('USER', 'los correos de Rosa y de Luis'), { ...said('ASSISTANT', 'Hay dos correos.'), files }];
+  asked = [];
+  script = [finalize('El segundo es de Luis.')];
+  await send('/api/ai/generate-gmail', 'resume el segundo');
+  assert.match(readByModel(), /Correos de Gmail\. Sus datos: 1\. «Contrato», de Rosa .*; 2\. «Almuerzo», de Luis <luis@example\.test>, Fri, 1 Jan 2027 \(threadId t2\)/);
 });
 
 test('an email that is asked for is a draft, and it says so', async () => {
@@ -126,6 +142,9 @@ test('Spotify knows what it found before, and its answer keeps the new songs', a
   assert.deepEqual(done, [['spotify-of-owner', 'tracks', 'Shakira', 3]]);
   assert.equal(written[1].content, 'Más canciones de Shakira.');
   assert.equal(written[1].metadata.data.tracks[0].name, 'Monotonía');
+  script = [['search_tracks', { query: 'Shakira' }], ['search_tracks', { query: 'Rosalía' }], finalize('Aquí tienes de las dos.')];
+  const both = await send('/api/spotify/command', 'canciones de Shakira y de Rosalía');
+  assert.deepEqual(both.body.tracks.map(({ name }) => name), ['Monotonía', 'TKN', 'Despechá']);
 });
 
 test('a model that cannot be used is said in words, and an app without permission asks for it first', async () => {
