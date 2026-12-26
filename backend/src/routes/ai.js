@@ -8281,10 +8281,7 @@ router.post(
                     .filter((b) => b.text);
                   const isPriority = (b) => b.kind !== 'extra-block' || b.text.startsWith('## PREFERENCIAS APRENDIDAS');
                   return {
-                    priority: [
-                      blocks.filter(isPriority).map((b) => b.text).join('\n\n').slice(0, 8000),
-                      require('../services/style-notes').everyStyle(userId),
-                    ].filter(Boolean).join('\n\n'),
+                    priority: blocks.filter(isPriority).map((b) => b.text).join('\n\n').slice(0, 8000),
                     support: blocks.filter((b) => !isPriority(b)).map((b) => b.text).join('\n\n').slice(0, 6000),
                   };
                 })();
@@ -8308,7 +8305,7 @@ router.post(
                   // (learned preferences, lexicon, coreference, repair).
                   // Without it the loop only saw them inside the untrusted
                   // history block, and lost them past 24k chars of history.
-                  userContextBlock: agenticUserContext.priority,
+                  userContextBlock: [agenticUserContext.priority, require('../services/style-notes').everyStyle(userId)].filter(Boolean).join('\n\n'),
                   // Lexicon, coreference and repair notes are derived by the
                   // system from the conversation: useful context, but never
                   // under the header that outranks the generic rules.

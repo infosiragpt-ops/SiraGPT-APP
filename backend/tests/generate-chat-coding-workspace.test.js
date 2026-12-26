@@ -107,6 +107,7 @@ async function fixture(testContext, options = {}) {
     '../services/composer-permission': require('../src/services/composer-permission'),
     '../services/web/search-in-chat': require('../src/services/web/search-in-chat'),
     '../services/media/picture-colors': require('../src/services/media/picture-colors'),
+    '../services/style-notes': require('../src/services/style-notes'),
     '../services/agent-harness/run-agent-turn': require('../src/services/agent-harness/run-agent-turn'),
     '../services/codex/chat-coding-workspace': {
       ...workspace,
