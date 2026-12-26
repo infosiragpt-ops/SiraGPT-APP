@@ -97,10 +97,10 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
   const displayedHeight = naturalSize.height * scale
   const savedComments = comments[asset.id] || asset.comments || []
 
-  const updateDraft = React.useCallback((update: Partial<Draft> | ((previous: Draft) => Draft)) => {
+  const updateDraft = React.useCallback((update: Partial<Draft> | ((previous: Draft) => Draft), id = asset.id) => {
     setDrafts(previous => {
-      const current = previous[asset.id] || EMPTY_DRAFT
-      return { ...previous, [asset.id]: typeof update === "function" ? update(current) : { ...current, ...update } }
+      const current = previous[id] || EMPTY_DRAFT
+      return { ...previous, [id]: typeof update === "function" ? update(current) : { ...current, ...update } }
     })
   }, [asset.id])
 
@@ -320,8 +320,16 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
     else updateDraft(previous => ({ ...previous, strokes: previous.strokes.map((stroke, i) => i === previous.strokes.length - 1 ? { ...stroke, points: [...stroke.points, point] } : stroke) }))
   }
 
-  const { dictation, starting, start: dictate, cancel: cancelDictation } = useDictation(textareaRef, (text) => updateDraft((previous) => (
-    { ...previous, prompt: previous.prompt + spaced(previous.prompt, text, "") })))
+  // What is said is for the picture that was on screen when it began: that one comes back with its text.
+  const [spokenOf, setSpokenOf] = React.useState(asset.id)
+  const { dictation, starting, start: startDictation, cancel: cancelDictation, justWrote } = useDictation(textareaRef, (text) => {
+    updateDraft((previous) => ({ ...previous, prompt: previous.prompt + spaced(previous.prompt, text, "") }), spokenOf)
+    if (spokenOf !== asset.id) select(images.findIndex(({ id }) => id === spokenOf))
+  })
+  const dictate = () => {
+    setSpokenOf(asset.id)
+    void startDictation()
+  }
 
   const download = () => runAction(async () => {
     if (onDownload) { await onDownload(asset); return }
@@ -420,12 +428,12 @@ function ImageViewerSession({ images, selectedIndex, onSelect, onClose, onEdit, 
         {busy && <p role="status" className="mb-2 text-center text-xs text-zinc-500">Aplicando a esta imagen…</p>}
         {/* These colours are those of the light bar, also with the dark theme. */}
         {dictation ? <div className="mx-auto max-w-4xl rounded-[28px] border border-zinc-200 bg-white px-1.5 py-1 shadow-[0_3px_18px_rgba(0,0,0,0.05)]" style={{ "--foreground": "0 0% 4%", "--background": "0 0% 100%", "--muted-foreground": "0 0% 40%" } as React.CSSProperties}>
-          <DictationPanel dictation={dictation} before={draft.prompt} after="" onCancel={cancelDictation} />
-        </div> : <form className="mx-auto flex max-w-4xl items-center gap-1 rounded-[28px] border border-zinc-200 bg-white px-2 py-2 shadow-[0_3px_18px_rgba(0,0,0,0.05)] transition-colors focus-within:border-zinc-400 sm:gap-2 sm:px-3" onSubmit={event => { event.preventDefault(); void submit() }}>
+          <DictationPanel dictation={dictation} before={drafts[spokenOf]?.prompt || ""} after="" onCancel={cancelDictation} />
+        </div> : <form className="mx-auto flex max-w-4xl items-center gap-1 rounded-[28px] border border-zinc-200 bg-white px-2 py-2 shadow-[0_3px_18px_rgba(0,0,0,0.05)] transition-colors focus-within:border-zinc-400 sm:gap-2 sm:px-3" onSubmit={event => { event.preventDefault(); if (!justWrote()) void submit() }}>
           {onAddReference && <button type="button" className={iconButton} disabled={busy} aria-label="Añadir imagen de referencia" onClick={() => onAddReference(asset)}><span className="text-2xl leading-none">+</span></button>}
-          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe qué cambiar en lo marcado (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describe el cambio: «para portada de Facebook», «cambia el título»…"} rows={1} disabled={busy} className="no-default-focus-ring min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() } }} />
+          <textarea ref={textareaRef} value={draft.prompt} aria-label={mode === "comment" ? "Escribir comentario" : "Describir ediciones"} placeholder={mode === "comment" ? "Escribir comentario" : mode === "annotate" ? "Describe qué cambiar en lo marcado (opcional)" : mode === "erase" ? "Describe qué cambiar en la zona marcada (o deja vacío para borrar)…" : "Describe el cambio: «para portada de Facebook», «cambia el título»…"} rows={1} disabled={busy} className="no-default-focus-ring min-h-10 min-w-0 flex-1 resize-none bg-transparent px-2 py-2 text-base leading-6 text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50" onChange={event => updateDraft({ prompt: event.target.value })} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!event.repeat && !justWrote()) void submit() } }} />
           <select aria-label="Calidad de imagen" value={quality} disabled={busy} className="h-10 max-w-24 rounded-lg bg-transparent px-1 text-xs text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-sky-500 sm:max-w-32 sm:text-sm" onChange={event => setQuality(event.target.value as ImageViewerQuality)}><option value="1K">Estándar</option><option value="2K">Alta</option><option value="4K">Muy alta</option></select>
-          <button type="button" className={iconButton} disabled={busy} aria-label="Dictar edición" aria-busy={starting} onClick={() => void dictate()}><Mic className="h-5 w-5" /></button>
+          <button type="button" className={iconButton} disabled={busy} aria-label="Dictar edición" aria-busy={starting} onClick={dictate}><Mic className="h-5 w-5" /></button>
           <button type="submit" aria-label={modeLabel} title={modeLabel} disabled={busy || ((mode === "edit" || mode === "comment") && !draft.prompt.trim())} className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-zinc-950 text-white transition hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:bg-zinc-200 disabled:text-zinc-400"><ArrowUp className="h-5 w-5" /></button>
         </form>}
       </footer>}

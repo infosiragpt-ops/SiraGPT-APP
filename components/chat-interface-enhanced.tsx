@@ -7812,9 +7812,7 @@ But first, you need to connect your Spotify account securely using the button be
     const start = box?.selectionStart ?? value.length
     return { before: value.slice(0, start), after: value.slice(box?.selectionEnd ?? start) }
   }
-  const dictatedAt = React.useRef(-Infinity)
-  const { dictation, starting: isDictationStarting, start: startDictation, cancel: cancelDictation } = useDictation(textareaRef, (text) => {
-    dictatedAt.current = performance.now()
+  const { dictation, starting: isDictationStarting, start: startDictation, cancel: cancelDictation, justWrote } = useDictation(textareaRef, (text) => {
     const { before, after } = dictationPlace()
     insertTextAtCaret(spaced(before, text, after), { focus: false })
   })
@@ -10040,7 +10038,7 @@ But first, you need to connect your Spotify account securely using the button be
     queuedComposerSendRef.current = null;
     if (queuedSend && (queuedSend.chatId !== currentChatId || (queueOwnerId && queuedSend.ownerId !== queueOwnerId))) return
     // «Send» comes back where «Listo» of the dictation was: its second tap is no order to send.
-    if (!queuedSend && performance.now() - dictatedAt.current < 600) return
+    if (!queuedSend && justWrote()) return
     // Decision replies also borrow the send routine but have no durable
     // queue entry. Never allocate a lease or keep results for those replies.
     const tracked = queuedSend && queueDrainClaimsRef.current.has(queuedSend.id) &&

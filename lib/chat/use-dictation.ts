@@ -15,6 +15,9 @@ export function useDictation(box: React.RefObject<HTMLTextAreaElement | null>, i
   const [starting, setStarting] = React.useState(false)
   // A second tap while the browser asks for the microphone is the same tap.
   const busy = React.useRef(false)
+  // The microphone can be given when nobody waits for it any more.
+  const asked = React.useRef(0)
+  const wroteAt = React.useRef(-Infinity)
   const open = React.useRef<Dictation | null>(null)
   const latest = React.useRef(insert)
   React.useLayoutEffect(() => { latest.current = insert })
@@ -31,31 +34,43 @@ export function useDictation(box: React.RefObject<HTMLTextAreaElement | null>, i
     if (busy.current) return
     busy.current = true
     setStarting(true)
+    const mine = ++asked.current
     try {
-      close(await Dictation.start(
+      const started = await Dictation.start(
         async (audio, how) => (await apiClient.speechToText(audio, how)).text || "",
         (text) => {
           // The box is there again, with its text, before its caret is placed.
+          wroteAt.current = performance.now()
           flushSync(() => {
             close()
             if (text) latest.current(text)
           })
           if (!text) toast.info("No se escuchó ninguna voz. Acércate al micrófono y vuelve a intentarlo.")
         },
-      ))
+      )
+      if (mine !== asked.current) return started.cancel()
+      close(started)
     } catch (error) {
+      if (mine !== asked.current) return
       close()
       toast.error(whyNoMicrophone(error))
     }
   }, [close])
 
   const cancel = React.useCallback(() => {
+    asked.current += 1
     open.current?.cancel()
     close()
   }, [close])
 
   // Another page: the microphone never stays open behind it.
-  React.useEffect(() => () => open.current?.cancel(), [])
+  React.useEffect(() => () => {
+    asked.current += 1
+    open.current?.cancel()
+  }, [])
 
-  return { dictation, starting, start, cancel }
+  /** A tap or an Enter so soon after the text still belongs to «Listo»: it is no order to send. */
+  const justWrote = React.useCallback(() => performance.now() - wroteAt.current < 600, [])
+
+  return { dictation, starting, start, cancel, justWrote }
 }
