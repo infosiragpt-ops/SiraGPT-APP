@@ -3254,6 +3254,19 @@ escribe una persona o un modelo corre en el sandbox aislado o no corre:
   modelo lo corrige una vez con el error; si vuelve a fallar, el turno lo dice (`E_RENDER`), nunca una tarjeta vacía.
 - Tests: `backend/tests/{server-runs-no-foreign-code,viz-figure}.test.js`.
 
+## Imágenes con GPT Image 2.6 (added 2026-12-26)
+
+OpenAI apaga `gpt-image-2`, el modelo que hacía las imágenes, el 10 de febrero de 2027. DALL-E, GPT Image 1, Imagen
+y las versiones de prueba de Gemini ya no existen.
+- `media/image-engine.js` es la única puerta a los proveedores. `VERSIONS` dice quién responde por cada modelo que su
+  proveedor retira, en la misma API y con la misma clave: `gpt-image-2.6-sunburst` y, si la cuenta aún no lo tiene,
+  tarda demasiado o falla, `gpt-image-2`. Lo que falta o no responde descansa una hora. Una negativa por contenido, la
+  clave o el saldo no pasan a la versión anterior: fallaría igual.
+- Una fila activa de Admin → Modelos con el nombre viejo sigue sirviendo. Un modelo nombrado que sigue vivo no cambia.
+- Con 2.6 una imagen «2K» tiene 2K de verdad y «4K», 3840 × 2160; una foto grande que se edita conserva más detalle.
+- Al salir otra versión: su nombre en `VERSIONS` y en `model-catalog-manifest.js`, y `areaFor` si cambian los tamaños.
+- Tests: `backend/tests/image-engine-versions.test.js`.
+
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 
 Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro

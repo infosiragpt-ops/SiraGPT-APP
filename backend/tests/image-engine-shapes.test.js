@@ -26,7 +26,6 @@ async function asked(model, canvas, { provider, quality = '2K', n = 1 } = {}) {
   }));
   _internal.setGoogleGenAIFactory(() => ({ models: {
     generateContent: async (body) => { sent.push(body); return { candidates: [{ content: { parts: [{ inlineData: { data: PIXEL, mimeType: 'image/png' } }] } }] }; },
-    generateImages: async (body) => { sent.push(body); return { generatedImages: [{ image: { imageBytes: PIXEL } }] }; },
   } }));
   _internal.setFalFactory(() => ({ subscribe: async (_endpoint, { input }) => { sent.push(input); return { data: { images: [{ url: `data:image/png;base64,${PIXEL}` }] } }; } }));
   const result = await engine.generateImage({ prompt: 'a cat', model, provider, canvas, aspectRatio: '1:1', quality, n, failover: false });
@@ -34,14 +33,12 @@ async function asked(model, canvas, { provider, quality = '2K', n = 1 } = {}) {
   return sent;
 }
 
-test('OpenAI paints the exact shape; the older models, one of their three', async () => {
-  const [thumbnail] = await asked('gpt-image-2', THUMBNAIL);
-  const [width, height] = thumbnail.size.split('x').map(Number);
-  assert.ok(width % 16 === 0 && height % 16 === 0 && Math.abs(width / height - 16 / 9) < 0.01, thumbnail.size);
-  const [finest] = await asked('gpt-image-2', THUMBNAIL, { quality: '4K' });
-  assert.ok(Number(finest.size.split('x')[0]) >= 2400, finest.size);
-  assert.equal((await asked('gpt-image-1', THUMBNAIL))[0].size, '1536x1024');
-  assert.equal((await asked('dall-e-3', POST))[0].size, '1024x1024');
+test('OpenAI paints the exact shape, with the pixels that its version has', async () => {
+  const sizes = async (canvas, quality) => (await asked('gpt-image-2', canvas, { quality }))[0].size;
+  assert.deepEqual([await sizes(THUMBNAIL), await sizes(THUMBNAIL, '4K'), await sizes(THUMBNAIL, '1K')], ['2048x1152', '3840x2160', '1792x1008']);
+  assert.equal(await sizes(POST), '1344x1680');
+  // The photo of a phone keeps more of its detail than a picture from words.
+  assert.equal(await sizes({ width: 3024, height: 4032 }), '1680x2240');
 });
 
 test('Google gets the ratio and the size in its own words', async () => {
@@ -50,7 +47,7 @@ test('Google gets the ratio and the size in its own words', async () => {
   const [strip] = await asked('gemini-3.1-flash-image', COVER, { quality: '4K' });
   assert.deepEqual(strip.config.imageConfig, { aspectRatio: '4:1', imageSize: '4K' });
   const [imagen] = await asked('imagen-4.0-generate-001', POST);
-  assert.equal(imagen.config.aspectRatio, '3:4');
+  assert.deepEqual([imagen.model, imagen.config.imageConfig], ['gemini-nano-banana-3', { aspectRatio: '4:5', imageSize: '2K' }]);
 });
 
 test('FLUX gets pixels, Grok a ratio', async () => {
@@ -63,9 +60,7 @@ test('the shape that will be painted, for what is delivered of it', () => {
   const shape = (provider, model, canvas) => { const { width, height } = paintedShape({ provider, model, canvas }); return Math.round(width / height * 100) / 100; };
   assert.equal(shape('openai', 'gpt-image-2', THUMBNAIL), 1.78);
   assert.equal(shape('openai', 'gpt-image-2', COVER), 3);
-  assert.equal(shape('openai', 'gpt-image-1', THUMBNAIL), 1.5);
   assert.equal(shape('gemini', 'gemini-3.1-flash-image', COVER), 4);
-  assert.equal(shape('gemini', 'imagen-4.0-generate-001', POST), 0.75);
   assert.equal(shape('fal', 'fal-ai/flux-pro/v1.1', POST), 0.8);
   assert.equal(shape(undefined, 'gemini-2.5-flash-image', POST), 0.8, 'the provider of the model');
 });

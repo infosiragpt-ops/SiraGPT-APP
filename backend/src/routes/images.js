@@ -683,7 +683,7 @@ router.post(
           prompt: data.prompt,
           negativePrompt: data.negativePrompt || null,
           provider: data.provider || imageProvider.DEFAULT_PROVIDER,
-          model: data.model || (data.provider === 'openai' ? 'dall-e-3' : 'mock-v1'),
+          model: data.model || (data.provider === 'openai' ? 'gpt-image-2' : 'mock-v1'),
           size: data.size || '1024x1024',
           n: data.n || 1,
           seed: data.seed != null ? BigInt(data.seed) : null,

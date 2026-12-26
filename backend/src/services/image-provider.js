@@ -77,54 +77,16 @@ async function generateOpenAI(spec) {
   if (!apiKey) {
     return { ok: false, code: 'PROVIDER_DOWN', reason: 'OPENAI_API_KEY missing', providerUsed: 'openai' };
   }
-  // Lazy-require to keep the module loadable in environments without
-  // the OpenAI SDK installed (tests / mock-only servers).
-  let OpenAI;
-  try {
-    OpenAI = require('openai');
-  } catch (_err) {
-    return { ok: false, code: 'PROVIDER_DOWN', reason: 'openai sdk not installed', providerUsed: 'openai' };
-  }
-  try {
-    const client = new (OpenAI.OpenAI || OpenAI)({ apiKey });
-    // gpt-image-2 only accepts a fixed set of sizes; reject anything else
-    // (e.g. the old DALL-E 1792x1024 → 400 invalid size) and fall back to
-    // square. Valid: 1024x1024 | 1536x1024 | 1024x1536.
-    const requestedSize = spec.size || '1024x1024';
-    const size = ['1024x1024', '1536x1024', '1024x1536'].includes(requestedSize)
-      ? requestedSize
-      : '1024x1024';
-    const n = Math.min(spec.n || 1, 4);
-    // Bound the provider call: a hung image request would otherwise block
-    // the image job until an outer timeout (or never). Per-request timeout
-    // via the OpenAI SDK (default 120s, env-overridable).
-    const imageTimeoutMs = resolveImageTimeoutMs();
-    const result = await client.images.generate({
-      // dall-e-3 was removed from this account (400 model does not exist);
-      // gpt-image-2 is the replacement. This call already omits
-      // response_format, which gpt-image-2 rejects (it returns b64_json).
-      model: spec.model || 'gpt-image-2',
-      prompt: String(spec.prompt || '').slice(0, 4000),
-      size,
-      n,
-    }, { timeout: imageTimeoutMs, signal: spec.signal });
-    const assets = (result?.data || []).map((d) => ({
-      url: d.url || (d.b64_json ? `data:image/png;base64,${d.b64_json}` : ''),
-      format: d.url ? 'url' : 'png',
-    }));
-    return { ok: true, assets, providerUsed: 'openai' };
-  } catch (err) {
-    if (spec?.signal?.aborted) throw spec.signal.reason || err;
-    const moderated =
-      err && err.code === 'content_policy_violation' ||
-      (err && err.message && /content policy|moderation/i.test(err.message));
-    return {
-      ok: false,
-      code: moderated ? 'MODERATED' : 'PROVIDER_ERROR',
-      reason: err && err.message,
-      providerUsed: 'openai',
-    };
-  }
+  const [width, height] = String(spec.size || '').split('x').map(Number);
+  const result = await require('./media/image-engine').generateImage({
+    prompt: String(spec.prompt || '').slice(0, 4000), provider: 'openai', model: spec.model,
+    canvas: width > 0 && height > 0 ? { width, height } : undefined,
+    n: Math.min(spec.n || 1, 4), timeoutMs: resolveImageTimeoutMs(), signal: spec.signal,
+  });
+  if (result.ok) return { ok: true, assets: result.images.map(({ b64 }) => ({ url: `data:image/png;base64,${b64}`, format: 'png' })), providerUsed: 'openai' };
+  if (spec?.signal?.aborted) throw spec.signal.reason;
+  const reason = result.attempts.at(-1)?.error || result.error;
+  return { ok: false, code: /content policy|moderation/i.test(reason) ? 'MODERATED' : 'PROVIDER_ERROR', reason, providerUsed: 'openai' };
 }
 
 async function generateNone() {
