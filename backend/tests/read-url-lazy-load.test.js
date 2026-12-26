@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
 const { test } = require('node:test');
 
-test('read_url registers and rejects blocked or unsupported pages before loading jsdom', async () => {
+test('read_url registers, rejects and reads pages without loading jsdom in the server', async () => {
   // node:test isolates this file in a fresh process. Observe the real module
   // cache without replacing the loader or stubbing any extraction libraries.
   const jsdomPath = require.resolve('jsdom');
@@ -47,7 +47,7 @@ test('read_url registers and rejects blocked or unsupported pages before loading
   assert.equal(Boolean(require.cache[jsdomPath]), false, 'rejected pages loaded jsdom');
 
   const page = await read('/article');
-  assert.ok(require.cache[jsdomPath]?.loaded);
+  assert.equal(Boolean(require.cache[jsdomPath]), false, 'a page was read in the thread that answers people');
   assert.equal(page.title, 'Fixture');
   assert.equal(page.content_markdown, 'Read the **guide**.');
   assert.equal(page.source_url, 'https://lazy.example/article');
