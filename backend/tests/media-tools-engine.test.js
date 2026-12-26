@@ -435,9 +435,9 @@ test('generate_video resolves a cataloged fal model and builds its payload', asy
 });
 
 test('generate_video delivers an animated GIF when the person asked for one', async (t) => {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clip-')), 'clip.mp4');
-  require('node:child_process').execFileSync('ffmpeg', ['-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=1:size=160x120:rate=10', '-c:v', 'mpeg4', file]);
-  const clip = fs.readFileSync(file);
+  // The GIF itself is made for real in video-ends-in-chat.test.js.
+  const clip = Buffer.from('the finished clip');
+  const toGif = t.mock.method(require('../src/services/media/video-gif'), 'gifOf', async () => ({ buffer: Buffer.from('GIF89a of the clip'), mimeType: 'image/gif' }));
   const inputs = [];
   process.env.FAL_KEY = 'fal-test';
   require.cache[require.resolve('@fal-ai/client')] = {
@@ -454,6 +454,7 @@ test('generate_video delivers an animated GIF when the person asked for one', as
   };
   // A GIF has no sound, so none is paid for.
   assert.deepEqual(await made('un gif de un gato bailando'), ['image/gif', 'gif', '.gif', false]);
+  assert.deepEqual(toGif.mock.calls.map((call) => String(call.arguments[0])), [String(clip)]);
   assert.deepEqual(await made('un video de un gato bailando'), ['video/mp4', 'mp4', '.mp4', true]);
 });
 
