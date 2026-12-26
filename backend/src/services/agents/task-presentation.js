@@ -58,7 +58,7 @@ function publicPicture({ request, ...card }) {
 
 // What a voice, a song or a search was asked with, besides its text.
 function publicRequest(request) {
-  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize');
+  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize topic others');
   if (request?.voiceSettings) again.voiceSettings = fields(request.voiceSettings, 'stability similarity_boost style use_speaker_boost');
   return again;
 }

@@ -445,7 +445,8 @@ async function enrichWithWebSearch(prompt, opts = {}) {
   const promptCap = clampInt(env.SIRAGPT_WEBSEARCH_PROMPT_SOURCES, dedicated ? 12 : 8, 1, sliceCount);
 
   try {
-    const searchQuery = sanitizeWebSearchQuery(prompt);
+    // `query`: the same request with what its chat says (services/web/search-in-chat.js).
+    const searchQuery = sanitizeWebSearchQuery(opts.query || prompt);
     const results = await searchFreshContext(searchQuery, {
       env, signal: opts.signal, userId: opts.userId,
       fetchImpl: opts.fetchImpl || globalThis.fetch,

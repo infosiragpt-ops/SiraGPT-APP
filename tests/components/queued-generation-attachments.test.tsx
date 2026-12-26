@@ -13,7 +13,7 @@ import { researchQueryIssue } from '@/lib/chat/composer-command'
 import { parseMessageFilesForRender } from '@/lib/chat/message-rendering'
 import { describeGenerateFailure } from '@/lib/generate-retry-policy'
 import { readPictureTurn } from '@/lib/chat/picture-intent'
-import { shouldUseDedicatedAcademicSearch } from '@/lib/academic-search-intent'
+import { namesItsTopic, readArticlesTurn, shouldUseDedicatedAcademicSearch } from '@/lib/academic-search-intent'
 
 // Exercise the actual async handlers while keeping unrelated UI/services out.
 const source = readFileSync('components/chat-interface-enhanced.tsx', 'utf8')
@@ -52,6 +52,7 @@ function fixture() {
       generateImage: vi.fn(async (): Promise<any> => receipt), generateWebPage: vi.fn(async (): Promise<any> => receipt),
       makePiece: vi.fn(async (): Promise<any> => receipt), generateSpeechMessage: vi.fn(async (): Promise<any> => receipt),
       generateMusicMessage: vi.fn(async (): Promise<any> => receipt), searchAcademicSources: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
+      articlesIntent: vi.fn(async (): Promise<any> => null),
     },
     console: { error: vi.fn(), warn: vi.fn() },
     isCurrentChatStreaming: false, isCurrentChatLocalJobBusy: false, sendInFlightChatsRef: { current: new Set() },
@@ -63,10 +64,10 @@ function fixture() {
     setAgentTaskRecoveryHydrationNonce: vi.fn(), returnToComposer: vi.fn(),
     // An edited message, and what it takes to search.
     queueOwnerId: 'person', currentChatId: 'chat-a', isQuoteTurn: () => false, documentRevision: () => null, isVoiceGenerationActive: false,
-    academicSearchSize, shouldUseDedicatedAcademicSearch, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
+    academicSearchSize, shouldUseDedicatedAcademicSearch, namesItsTopic, readArticlesTurn, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
     readComposerPermission: () => 'auto', composerDisablesAgentic: (permission: string) => permission === 'read',
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress', 'maySearch']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'resendPieceQuestion', 'answerInProgress', 'searchIssue']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
@@ -290,6 +291,20 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
       const host = await search('Energía solar', research, text, permission)
       expect(host.toast.info).toHaveBeenCalledTimes(1)
       expect([host.apiClient.searchAcademicSources.mock.calls, host.apiClient.editUserMessage.mock.calls]).toEqual([[], []])
+    }
+    // «5 más sobre eso» is searched with what the chat says, and «en APA» is about the ones it has.
+    const { host: more } = open([{ ...asked, content: 'Busca dos artículos científicos sobre sueño' }, research])
+    more.apiClient.articlesIntent = vi.fn(async () => ({ search: '5 artículos científicos sobre sueño', others: true }))
+    edited(more, 'busca 5 artículos científicos más sobre eso')
+    await vi.waitFor(() => expect(more.apiClient.searchAcademicSources).toHaveBeenCalledWith(expect.objectContaining({
+      query: 'busca 5 artículos científicos más sobre eso', topic: '5 artículos científicos sobre sueño', others: true, topK: 5 })))
+    expect(more.apiClient.articlesIntent).toHaveBeenCalledWith(expect.objectContaining({ chatId: 'chat-a', questionId: 'saved-question' }), expect.any(AbortSignal))
+    for (const text of ['dame los artículos en formato APA', `necesito un resumen de este artículo https://ejemplo.org/a ${'x'.repeat(600)}`]) {
+      const { host: chat } = open([{ ...asked, content: 'Busca dos artículos científicos sobre sueño' }, research])
+      chat.apiClient.articlesIntent = vi.fn(async () => ({ search: '' }))
+      edited(chat, text)
+      await vi.waitFor(() => expect(chat.editAndRegenerate).toHaveBeenCalledWith('saved-question', text))
+      expect([chat.apiClient.searchAcademicSources.mock.calls, chat.toast.info.mock.calls]).toEqual([[], []])
     }
     // One that no longer asks for articles is read as a new message is.
     const { host } = open([{ ...asked, content: 'Busca dos artículos científicos sobre sueño' }, research])

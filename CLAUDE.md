@@ -4280,6 +4280,13 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
   posibles, se pregunta con opciones, y la respuesta («rosado», «2») completa la orden. «otra vez» tras un fallo
   repite el pedido, igual que «dale» o «¿y la ppt?»; «sí» tras «¿la hago en rosado?» lo hace. «pásalo a word», «haz un resumen en pdf» o «crea la ppt»
   hacen el archivo con lo último que hay, completo (`from`, `answerId`: esa respuesta, nunca el «de nada» de después).
+  «hazme una tabla con eso», sin nombrar un archivo, la responde el chat, sin preguntar el formato.
+- **Búsqueda web y académica** (`web/search-in-chat.js`): la búsqueda la escribe el modelo elegido con lo que se dijo antes
+  («¿y en Lima?» es «clima en Lima hoy»; «10 artículos sobre eso», el tema del chat) o dice que no hace falta («gracias»,
+  «más corto», «dame los artículos en APA»). Sale sola a otra empresa: nunca con datos privados. Si el modelo no dice, valen
+  las palabras. «5 más» salta los artículos que ya se dieron (`given`). En la página (`academic-search-intent.ts`), el
+  pedido que dice su tema se busca al instante; «mi tesis» es el trabajo de la persona, no una búsqueda; y un texto largo o
+  con enlaces va al chat. Los años se leen como se escriben («de 2020 a 2025») y «clima laboral» no es el cambio climático.
 - **Como se habla y se dicta**: «o sea», «digamos», «se supone que» no cuentan (`SPOKEN`), salvo como tema («una ppt de la
   falta de agua»). Lo que se niega no se pide («no me des otra, solo cambia el color», `isRefused`), y «es para una
   exposición, hazla más corta» dice para qué es, no pide otra.
@@ -4298,5 +4305,6 @@ documento ni siquiera sabía que había una PPT, y los modelos leían el JSON de
 - **Navegador**: tras una respuesta, solo un pedido con tema propio va al creador de documentos (`classifyIntent`); lo
   demás va al chat. Un cambio nunca se contesta con un texto fijo.
 - Invariante **I18** de AGENTS.md. Tests: `backend/tests/{document-request,document-judge,document-judge-engine,
-  chat-thread,chat-thread-http}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
-  `tests/ai-service-intent.test.ts` y `tests/lib/turn-request.test.ts`.
+  chat-thread,chat-thread-http,search-in-chat}.test.js`, casos en `document-creation-cloud`, `agent-runner-f2-routing`,
+  `direct-task-http`, `research-query-english`, `tests/{ai-service-intent,academic-search-intent}.test.ts` y
+  `tests/lib/turn-request.test.ts`; `e2e/chat-articles-in-chat.spec.ts`.

@@ -5,7 +5,7 @@ import type { ChatQueueState } from "../api"
 import { shouldUseDedicatedAcademicSearch } from "../academic-search-intent"
 import { resolveDocumentSandboxAdmission } from "../document-sandbox-routing"
 import { safeUUID } from "../safe-uuid"
-import { parseSlashPrefix } from "./composer-command"
+import { parseSlashPrefix, researchQueryIssue } from "./composer-command"
 import { isMediaFollowupPrompt, isMediaUnderstandingTurn, mayReachMediaBatch } from "./composer-files"
 import { isUnboundComposerQueueChatId, type PersistedComposerQueueItem as Row } from "./composer-queue"
 import { sameComposerRevision, subscribeComposerSession } from "./composer-session"
@@ -27,7 +27,8 @@ export function leavesOnItsOwn(item: Row): boolean {
   if (item.choices?.workMode || item.choices?.foreground || !item.msg?.trim()) return false
   // Commands need their original chat context. Research needs the
   // public query check and its own task, never addMessage.
-  if (parseSlashPrefix(item.msg) || shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length })) return false
+  if (parseSlashPrefix(item.msg)
+    || (shouldUseDedicatedAcademicSearch(item.msg, { attachmentCount: item.files?.length }) && !researchQueryIssue(item.msg))) return false
   // Original-file editing needs the canonical admission path. Keep these
   // queued turns until their chat is opened; never bypass it via addMessage.
   // So does a reply to a picture, or a change to it would only be answered.

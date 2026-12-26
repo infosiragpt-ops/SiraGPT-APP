@@ -105,6 +105,7 @@ async function fixture(testContext, options = {}) {
   };
   const dynamicModules = {
     '../services/composer-permission': require('../src/services/composer-permission'),
+    '../services/web/search-in-chat': require('../src/services/web/search-in-chat'),
     '../services/agent-harness/run-agent-turn': require('../src/services/agent-harness/run-agent-turn'),
     '../services/codex/chat-coding-workspace': {
       ...workspace,

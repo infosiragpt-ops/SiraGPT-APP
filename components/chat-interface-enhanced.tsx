@@ -296,7 +296,7 @@ import { academicSearchSize } from "@/lib/chat/academic-search"
 import { useAcademicSearch } from "@/lib/chat/use-academic-search"
 import type { ResearchBadge, ResearchDetail } from "@/lib/chat/academic-history"
 import { ResearchProgress } from "@/components/chat/research-progress"
-import { shouldUseDedicatedAcademicSearch } from "@/lib/academic-search-intent"
+import { namesItsTopic, readArticlesTurn, shouldUseDedicatedAcademicSearch } from "@/lib/academic-search-intent"
 import type { ResearchResultSource } from "@/lib/research-results"
 import { researchArtifactLabel, researchArtifactIssue, type ResearchArtifactRequest } from "@/lib/research-artifacts"
 import { ResearchActions } from "@/lib/chat/research-actions"
@@ -10586,17 +10586,20 @@ But first, you need to connect your Spotify account securely using the button be
         historyAttachments: historyDocumentAttachments(currentChat?.messages || []),
         previewAttachments: queuedSend ? [] : [documentPreviewUrl, composerPreviewAttachment, sidePreviewAttachment].filter(Boolean),
       });
-    const shouldUseAcademicSearch = researchCommand || (!slash && !selectedReaderTurn && !codingWorkspace &&
+    // Whether it is a search is read when it leaves. A long text or one with
+    // links that speaks of articles is a message like any other.
+    const speaksOfArticles = !slash && !selectedReaderTurn && !codingWorkspace &&
       !wantsDesktop && !foreground && !mediaUnderstandingTurn && !sandboxDecision.route &&
       shouldUseDedicatedAcademicSearch(msg, {
         attachmentCount: composerFiles.length,
         customGptId: currentChat?.customGptId,
         customGpt: currentChat?.customGpt,
-      }))
-    if (shouldUseAcademicSearch) {
+      }) && !researchQueryIssue(msg)
+    if (researchCommand || (speaksOfArticles && namesItsTopic(msg))) {
       const issue = publicSearchAllowed ? researchQueryIssue(msg) : SEARCH_NOT_ALLOWED
       if (issue) { toast.info(issue); return }
     }
+    const shouldUseAcademicSearch = researchCommand || (speaksOfArticles && publicSearchAllowed)
     const fileKey = (composerFiles.length ? composerFiles : sandboxDecision.attachments)
       .map((file: any) => documentEditReference(file) || resolveUploadFileId(file) || file?.id || file?.name || file?.originalName || "")
       .filter(Boolean)
@@ -11410,9 +11413,25 @@ But first, you need to connect your Spotify account securely using the button be
     };
     try {
       if (shouldUseAcademicSearch) {
-        const request = academicSearchSize(msg, researchCommand ? 25 : undefined);
-        if (await makePiece('research', msg, { request, idempotencyKey }, cloudTurn)) markQueuedSendSucceeded();
-        return;
+        const chosen = resolveCatalogModel(selectedModel, availableModels, selectProvider);
+        reading = true;
+        const articles = await readArticlesTurn(msg, {
+          command: researchCommand,
+          ask: () => {
+            waitForStop();
+            return apiClient.articlesIntent({
+              prompt: msg, provider: chosen.provider, model: chosen.name, ...(isNewChat ? {} : { chatId: chatToUpdate?.id }),
+            }, intentController.signal);
+          },
+        });
+        if (turnSession.aborted) return;
+        if (intentController.signal.aborted) { takeBack(); return; }
+        reading = false;
+        if (articles) {
+          const request = { ...academicSearchSize(msg, researchCommand ? 25 : undefined), ...articles };
+          if (await makePiece('research', msg, { request, idempotencyKey }, cloudTurn)) markQueuedSendSucceeded();
+          return;
+        }
       }
       // After optimistic update, run the logic.
       // For existing chats, we pass `true` to `addMessage` to skip re-adding the user message.
@@ -11647,8 +11666,10 @@ But first, you need to connect your Spotify account securely using the button be
         routingMessages,
         intentController.signal
       );
+      // Read above as one that the chat answers, about the articles it has or about what to look for.
+      const articlesOfTheChat = classified === 'web_search' && shouldUseAcademicSearch;
       // Only what was read above draws; the chat has the tool for the rest.
-      const intent = besidePiece(classified === 'image' && !drawsHere ? 'text' : classified, picture);
+      const intent = besidePiece(articlesOfTheChat || (classified === 'image' && !drawsHere) ? 'text' : classified, picture);
 
       if (turnSession.aborted) return
       if (intentController.signal.aborted) { takeBack(); return }
@@ -11821,7 +11842,7 @@ But first, you need to connect your Spotify account securely using the button be
           await runContextPipeline('ambiguous');
           break;
         case 'text':
-          if (!chatWithPicture && allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
+          if (!chatWithPicture && !articlesOfTheChat && allowTaskWorker && shouldRouteTextPromptThroughAgenticRuntime(msg, filesToSend)) {
             await runClassifiedAgentTask();
           } else {
             await runContextPipeline(intent);
@@ -12199,11 +12220,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     return busy;
   };
   // The question of a search goes to public indexes.
-  const maySearch = (question: string): boolean => {
+  const searchIssue = (question: string): string | null => {
     const permission = readComposerPermission(queueOwnerId);
-    const issue = permission === 'workspace' || composerDisablesAgentic(permission, queueOwnerId) ? SEARCH_NOT_ALLOWED : researchQueryIssue(question);
-    if (issue) toast.info(issue);
-    return !issue;
+    return permission === 'workspace' || composerDisablesAgentic(permission, queueOwnerId) ? SEARCH_NOT_ALLOWED : researchQueryIssue(question);
   };
   // What was made in the cloud is made again from its question, also when it failed.
   const againFrom = (messageId?: string): (() => void) | null => {
@@ -12215,7 +12234,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const piece = answeredPiece(answer);
     if (!currentChat || question?.role !== 'USER' || !(picture || piece)) return null;
     return () => {
-      if (answerInProgress(currentChat.id) || (piece === 'research' && !maySearch(question.content))) return;
+      if (answerInProgress(currentChat.id)) return;
+      const issue = piece === 'research' && searchIssue(question.content);
+      if (issue) { toast.info(issue); return; }
       if (picture) void drawAgain(picture, question, question.content);
       else if (piece) void makePieceAgain(piece, question, question.content, askedWith(answer));
     };
@@ -12539,9 +12560,9 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     ...paintedAs(picture), launch: (chatId, questionId) => launchPicture(picture, chatId, questionId),
   });
 
-  // The question of a picture or a chart, edited, may ask for another thing: it
-  // is read as a new message is, with what came before it.
-  const resendPieceQuestion = async (question: any, text: string) => {
+  // The question of a picture, a chart or a search, edited, may ask for another
+  // thing: it is read as a new message is, with what came before it.
+  const resendPieceQuestion = async (question: any, text: string, search?: { command: boolean; usual?: number }) => {
     if (!currentChat) return;
     const { id: chatId, messages } = currentChat;
     const at = messages.findIndex(m => m.id === question.id);
@@ -12555,7 +12576,11 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const reading = new AbortController();
     goBackTo(question, text, { id: `msg-ai-${Date.now()}`, chatId, role: 'ASSISTANT', content: localTaskCard('Leyendo tu mensaje'), timestamp: new Date().toISOString() });
     markLocalJobBusy(chatId, reading);
-    const read = await readPictureTurn(text, {
+    const articles = search ? await readArticlesTurn(text, {
+      command: search.command,
+      ask: () => apiClient.articlesIntent({ prompt: text, provider: selectProvider, model: selectedModel, chatId, questionId: question.id }, reading.signal),
+    }) : null;
+    const read = articles ? null : await readPictureTurn(text, {
       messages: messages.slice(0, at),
       repliedId: replied?.fileId,
       attachedIds: imageIds,
@@ -12569,6 +12594,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (reading.signal.aborted) {
       // Nothing was sent: the chat is as it was.
       setCurrentChat(prev => prev?.id === chatId ? { ...prev, messages } : prev);
+      return;
+    }
+    if (articles) {
+      await makePieceAgain('research', question, text, { ...academicSearchSize(text, search?.usual), ...articles });
       return;
     }
     if (read?.kind === 'edit' || read?.kind === 'draw') {
@@ -13879,12 +13908,14 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       else if (answerInProgress(chat.id)) return "keep";
       // The question of a voice or a song is its text, not a message to read.
       else if (piece === "speech" || piece === "music") void makePieceAgain(piece, message, prompt, askedWith(answer));
-      // One sent with /research is a search whatever its words say.
-      else if (asksForArticles(prompt) || (piece === "research" && !asksForArticles(message.content))) {
-        if (!maySearch(prompt)) return "keep";
-        void makePieceAgain("research", message, prompt, academicSearchSize(prompt, Number(askedWith(answer).topK) || undefined));
+      else {
+        // One sent with /research is a search whatever its words say.
+        const command = piece === "research" && !asksForArticles(message.content);
+        const search = command || asksForArticles(prompt);
+        const issue = search && searchIssue(prompt);
+        if (issue && (command || namesItsTopic(prompt))) { toast.info(issue); return "keep"; }
+        void resendPieceQuestion(message, prompt, search && !issue ? { command, usual: Number(askedWith(answer).topK) || undefined } : undefined);
       }
-      else void resendPieceQuestion(message, prompt);
     };
   });
   const editAndRegenerateRouter = React.useCallback((messageId: string, newContent: string, files?: any[]) => {

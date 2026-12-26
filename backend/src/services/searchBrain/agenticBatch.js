@@ -603,6 +603,7 @@ function buildSummaryMarkdown({ query, totalCollected, dedupedCount, top, provid
  * @property {string} [discipline]
  * @property {AbortSignal} [signal]
  * @property {boolean} [resolveDois]
+ * @property {Array<{ doi?: string, title?: string, url?: string }>} [given]  articles the person already has («5 más»)
  * @property {object} [deps]                — { retrieve, rerank, callLLM, sleep } (test seams)
  */
 
@@ -647,6 +648,8 @@ async function* runAgenticBatch(opts) {
   const llm = deps.callLLM || callLLM;
   const _sleep = deps.sleep || sleep;
   const query = String(opts.query || "").trim();
+  const given = new Set((opts.given || []).flatMap(identityKeys));
+  let repeated = 0;
 
   if (!query) {
     yield { type: "error", message: "query is required" };
@@ -1003,6 +1006,12 @@ async function* runAgenticBatch(opts) {
           for (const rawItem of batch) {
             if (!rawItem || typeof rawItem !== "object") continue;
             const annotatedItem = annotateSource({ ...rawItem, source: rawItem.source || provider });
+            if (given.size && identityKeys(annotatedItem).some((key) => given.has(key))) {
+              repeated += 1;
+              filteredCount += 1;
+              totalFiltered += 1;
+              continue;
+            }
             if (protocol.active) {
               const key = dedupKey(annotatedItem);
               const previous = systematicPool.get(key);
@@ -1146,7 +1155,10 @@ async function* runAgenticBatch(opts) {
     const systematicReview = systematicReviewFor([]);
     if (systematicReview) yield { type: "systematic_review", ...systematicReview };
     const protocolSummary = buildSystematicSummary(systematicReview);
-    yield { type: "summary", markdown: `## ⚠️ Sin resultados\n\nNo se recuperaron fuentes para "${query}".${protocolSummary ? `\n\n${protocolSummary}` : ""}` };
+    const nothing = repeated
+      ? `## No encontré otros artículos\n\nLos que hay en los índices sobre "${query}" ya están en esta conversación. Prueba con otros años, otro idioma o un tema más amplio.`
+      : `## ⚠️ Sin resultados\n\nNo se recuperaron fuentes para "${query}".`;
+    yield { type: "summary", markdown: `${nothing}${protocolSummary ? `\n\n${protocolSummary}` : ""}` };
     yield {
       type: "done",
       stats: {

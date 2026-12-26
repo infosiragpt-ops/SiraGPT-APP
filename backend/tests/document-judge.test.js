@@ -243,6 +243,17 @@ test('a question about files is no order, in a new chat or after a talk', async 
   assert.deepEqual([topic.kind, topic.question], ['ask', '¿Sobre qué tema lo hago?']);
 });
 
+test('a table of what was said is shown in the answer: nobody is asked about it, not even the topic', async () => {
+  const talk = chat([person('¿qué clima hace hoy en Madrid?'), app('En Madrid hay 31 grados y cielo despejado.')]);
+  for (const prompt of ['ponlo en una tabla', 'hazme una tabla con eso', 'pásalo a un cuadro', 'ponlo en una tabla para mañana']) assert.equal(await talk.read(prompt), null, prompt);
+  assert.equal(talk.asked.length, 0);
+  // As a file, or when nothing was said yet, it is what it was.
+  assert.deepEqual([(await talk.read('ponlo en una tabla de excel')).kind, (await chat([]).read('hazme una tabla')).question], ['new', '¿Sobre qué tema lo hago?']);
+  // «con eso» gives the topic, however short that was.
+  const read = await talk.read('hazme un informe con eso');
+  assert.deepEqual([read.kind, read.from], ['new', true]);
+});
+
 test('what the model says is taken only when it says one of the words', () => {
   const offered = ['CHANGE', 'NEW', 'ANSWER', 'ASK'];
   assert.deepEqual(readReply('CHANGE [2] cambia el color', offered), { word: 'CHANGE', said: 'cambia el color', number: 2 });
