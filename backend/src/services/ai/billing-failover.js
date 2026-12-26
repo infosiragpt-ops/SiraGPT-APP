@@ -538,6 +538,7 @@ const NOTICE_CAUSES = Object.freeze({
   breaker: 'el proveedor no está respondiendo',
   forbidden: 'el proveedor no permite este modelo ahora',
   unconfigured: 'su conexión no está configurada',
+  gone: 'su proveedor lo retiró',
   rate_limit: 'el proveedor alcanzó su límite de solicitudes por minuto',
   unavailable: 'el proveedor no está respondiendo',
 });
@@ -552,14 +553,16 @@ function buildNotice({ fromLabel, toLabel, reason = 'billing' }) {
 /**
  * User-facing cause of a failure, for the transparent error of a pinned
  * model: failoverReasonFor, except that a per-minute quota window is
- * 'rate_limit' (not «sin saldo»), plus 'rate_limit' for 429 throttles and
- * 'unavailable' for timeouts / 5xx / network faults. null when unknown.
+ * 'rate_limit' (not «sin saldo»), plus 'rate_limit' for 429 throttles,
+ * 'gone' for a model that its provider no longer has and 'unavailable' for
+ * timeouts / 5xx / network faults. null when unknown.
  */
 function failureCauseFor(err) {
   if (!err || isAbortLike(err)) return null;
   const reason = failoverReasonFor(err);
   if (reason === 'billing' && isShortQuotaWindow(err)) return 'rate_limit';
   if (reason === 'unfunded_memo') return 'billing';
+  if (reason !== 'auth' && require('./model-versions').isGone(err)) return 'gone';
   if (reason) return reason;
   const status = statusOf(err);
   const text = errorText(err);
@@ -649,6 +652,8 @@ function buildFailureMessage({ modelLabel = '', reason = null, retryAfterSeconds
       return `${label} no pudo responder: su proveedor no permite usar este modelo ahora. ${tail}`;
     case 'unconfigured':
       return `${label} no pudo responder: su conexión no está configurada. ${tail}`;
+    case 'gone':
+      return `${label} ya no está disponible: su proveedor lo retiró. No cambié de modelo; elige otro en el selector.`;
     case 'reservation':
       return `${label} no pudo responder: su proveedor no tiene saldo suficiente para una respuesta de este tamaño. No cambié de modelo; pide algo más breve, elige otro en el selector o inténtalo más tarde.`;
     case 'rate_limit': {

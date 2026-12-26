@@ -259,9 +259,9 @@ services:
       OPENCODE_SERVER_URL: "${OPENCODE_SERVER_URL:-}"
       OPENCODE_SERVER_PASSWORD: "${OPENCODE_SERVER_PASSWORD:-}"
       # Steer the engine to a funded provider/model (its anthropic default has no
-      # credit). Defaults to OpenRouter gpt-4o-mini (verified to write files).
+      # credit).
       OPENCODE_MODEL_PROVIDER: "${OPENCODE_MODEL_PROVIDER:-openrouter}"
-      OPENCODE_MODEL_ID: "${OPENCODE_MODEL_ID:-openai/gpt-4o-mini}"
+      OPENCODE_MODEL_ID: "${OPENCODE_MODEL_ID:-openai/gpt-6-luna}"
       # Codex Agent V2 — flag + runner endpoint. Flag off (default) keeps /code
       # identical to today; the runner (perfil opencode) provisiona el workspace.
       CODEX_AGENT_V2: "${CODEX_AGENT_V2:-}"

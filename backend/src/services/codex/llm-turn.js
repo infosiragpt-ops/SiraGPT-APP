@@ -19,6 +19,7 @@
 const cerebrasClientModule = require('../ai/cerebras-client');
 const { getCerebrasConfig } = cerebrasClientModule;
 const llmProvider = require('./llm-provider');
+const { asPicked } = require('../ai/model-versions');
 const { buildPromptedToolsBlock, parsePromptedToolCalls } = require('../agents/prompted-tool-calling');
 const { anthropicTurn, getAnthropicTurnConfig } = require('./anthropic-turn');
 const { deepseekTurn, getDeepSeekTurnConfig } = require('./deepseek-turn');
@@ -120,7 +121,7 @@ function anthropicEligible({ tier = null, env = process.env } = {}) {
  */
 let _warnedEcoLadderFallback = false;
 
-async function defaultLlmTurn({
+async function runLlmTurn({
   messages,
   tools = [],
   signal,
@@ -321,5 +322,8 @@ async function defaultLlmTurn({
     usage,
   };
 }
+
+/** One step of a run. The model that the person picked for it is the one that answers. */
+const defaultLlmTurn = (asked = {}) => (asked.model ? asPicked(asked.model, () => runLlmTurn(asked)) : runLlmTurn(asked));
 
 module.exports = { defaultLlmTurn, resolveTurnEngine, appendToolsToSystem, extractUsage, stripResidualFences, detectTruncatedToolCall };

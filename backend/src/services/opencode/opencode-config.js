@@ -61,7 +61,7 @@ function isOpencodeConfigured({ env = process.env } = {}) {
  */
 function getOpencodeModel({ env = process.env } = {}) {
   const providerID = cleanString(env.OPENCODE_MODEL_PROVIDER) || 'openai';
-  const modelID = cleanString(env.OPENCODE_MODEL_ID) || 'gpt-4o-mini';
+  const modelID = cleanString(env.OPENCODE_MODEL_ID) || 'gpt-6-luna';
   if (!providerID || !modelID) return null;
   return { providerID, modelID };
 }

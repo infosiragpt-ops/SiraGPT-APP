@@ -39,7 +39,7 @@ test('generateGeminiSpeechFile wraps Gemini PCM in a playable WAV artifact', asy
     },
   });
 
-  assert.match(captured.url, /gemini-2\.5-flash-preview-tts:generateContent$/);
+  assert.match(captured.url, /gemini-3\.8-flash-tts:generateContent$/, 'the version that answers for the one that Google ended');
   assert.equal(captured.init.headers['x-goog-api-key'], 'test-gemini-key');
   const payload = JSON.parse(captured.init.body);
   assert.deepEqual(payload.generationConfig.responseModalities, ['AUDIO']);
