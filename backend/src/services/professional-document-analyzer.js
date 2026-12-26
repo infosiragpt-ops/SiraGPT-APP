@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { calmText } = require('../utils/calm-text');
 
 const DOMAIN_PROFILES = {
   legal: {
@@ -127,7 +128,7 @@ const FORMAT_SIGNATURES = [
 ];
 
 const ENTITY_PATTERNS = [
-  { type: 'email', pattern: /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, sensitivity: 'high', pii: true },
+  { type: 'email', pattern: /[a-zA-Z0-9._%+\-]{1,64}@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, sensitivity: 'high', pii: true },
   { type: 'phone', pattern: /(?:\+?\d{1,3}[\s.-]?)?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}/g, sensitivity: 'medium', pii: true },
   { type: 'url', pattern: /https?:\/\/[^\s<>"{}|\\^`\[\]]+/g, sensitivity: 'low', pii: false },
   { type: 'money', pattern: /(?:USD|EUR|GBP|MXN|COP|ARS|BRL|CLP|PEN|S\/\.?|R\$|€|£|¥)\s?\d[\d.,]+|\d[\d.,]*\s?(?:dólares?|dollars?|euros?|pesos?|reales?|soles?|libras?)/gi, sensitivity: 'high', pii: false },
@@ -404,7 +405,8 @@ function buildRiskMapping(text, domain, entities, risks) {
   };
 }
 
-function analyzeDocument(text, opts = {}) {
+function analyzeDocument(content, opts = {}) {
+  const text = calmText(content);
   const startTime = Date.now();
   const format = detectFormat(text);
   const domain = detectDomain(text, opts.fileName, opts.mimeType);

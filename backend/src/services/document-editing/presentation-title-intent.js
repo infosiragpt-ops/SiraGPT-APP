@@ -45,7 +45,7 @@ function maskDocumentFilenames(value) {
     // "En la diapositiva 2 de historia.pptx" contains a real location,
     // not one long filename. Leave it for the token-only filename mask.
     .replace(/\ben\s+[^,"“”';!?]+?\.(?:pptx|docx|xlsx|pdf)\b/gi, (match) => EDIT.test(normalize(match)) || qualifiedLocation.test(normalize(match)) ? match : ' ')
-    .replace(/[^\s"“”',;!?]+\.(?:pptx|docx|xlsx|pdf)\b/gi, ' ');
+    .replace(/[^\s"“”',;!?]{1,255}\.(?:pptx|docx|xlsx|pdf)\b/gi, ' ');
 }
 function resolveSlideScope(value) {
   // Resolve locations from instructions, never from the new title or a source.

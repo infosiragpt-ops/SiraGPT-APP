@@ -327,11 +327,11 @@ function domainIdsFrom({ domains = [], graph = {} } = {}) {
   return ids;
 }
 
-function scoreAgent(agent, normalizedText, domainIds, broadRequest) {
+function scoreAgent(agent, says, domainIds, broadRequest) {
   let score = broadRequest ? 2 : 0;
   if ((agent.domains || []).some((domain) => domainIds.has(domain))) score += 8;
   for (const keyword of agent.trigger_keywords || []) {
-    if (keyword && normalizedText.includes(keyword)) score += 3;
+    if (keyword && says(keyword)) score += 3;
   }
   if (['intent-context', 'planning-orchestration', 'qa-validation', 'security-governance', 'observability-ops'].includes(agent.family)) {
     score += 2;
@@ -365,8 +365,14 @@ function selectUniversalAgentTeam({ goal = '', contract = {}, graph = {}, domain
   const broadMinimum = broadRequest ? (FAMILY_DEFINITIONS.length * 2) + 12 : 12;
   const maxTeamSize = Math.max(broadMinimum, requestedMax);
 
+  // Many agents share a keyword: it is looked for once.
+  const found = new Map();
+  const says = (keyword) => {
+    if (!found.has(keyword)) found.set(keyword, normalized.includes(keyword));
+    return found.get(keyword);
+  };
   const scored = UNIVERSAL_AGENT_CATALOG
-    .map((agent) => ({ agent, score: scoreAgent(agent, normalized, domainIds, broadRequest) }))
+    .map((agent) => ({ agent, score: scoreAgent(agent, says, domainIds, broadRequest) }))
     .sort((a, b) => b.score - a.score || a.agent.index - b.agent.index);
 
   const selected = [];

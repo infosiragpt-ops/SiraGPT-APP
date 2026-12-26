@@ -477,19 +477,20 @@ function chunkCode(filename, content, opts = {}) {
   if (language === 'typescript' || language === 'javascript') nodes = extractTsJsNodes(content);
   else if (language === 'python') nodes = extractPythonNodes(content);
   else if (language === 'go') nodes = extractGoNodes(content);
+  // A minified file is one line of hundreds of KB: a pattern says each blank once, or it reads the line again and again.
   else if (language === 'java') {
     nodes = extractBraceLangNodes(content, {
-      functionPattern: /^\s*(?:public|private|protected|static|final|\s)+\s+[\w<>\[\],\s]+\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+[\w,\s]+)?\s*\{/,
+      functionPattern: /^(?:\s\s|\s?(?:public|private|protected|static|final)+\s)[\w<>\[\],\s]+\s(\w+)\s*\([^)]*\)\s*(?:throws\s[\w,\s]+)?\{/,
       classPattern: /^\s*(?:public\s+)?(?:abstract\s+|final\s+)?(?:class|interface)\s+(\w+)/,
     });
   } else if (language === 'rust') {
     nodes = extractBraceLangNodes(content, {
-      functionPattern: /^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(/,
+      functionPattern: /^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*(?:<[^>]*>\s*)?\(/,
       classPattern: /^\s*(?:pub\s+)?(?:struct|enum|trait|impl)\s+(\w+)/,
     });
   } else if (language === 'cpp' || language === 'c') {
     nodes = extractBraceLangNodes(content, {
-      functionPattern: /^\s*(?:static\s+|inline\s+|virtual\s+|explicit\s+|const\s+)?[\w:<>\*\&\s]+\s+(\w+)\s*\([^)]*\)\s*(?:const\s*)?\{/,
+      functionPattern: /^[\w:<>*&\s]+\s(\w+)\s*\([^)]*\)\s*(?:const\s*)?\{/,
       classPattern: /^\s*(?:class|struct)\s+(\w+)/,
     });
   }

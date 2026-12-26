@@ -76,7 +76,7 @@ function parseRtf(raw) {
   text = text.replace(/__(?:BOLD|ITALIC|(\/)BOLD|\/ITALIC)__/g, '');
 
   // Clean up whitespace
-  text = text.replace(/[ \t]+\n/g, '\n');
+  text = text.replace(/(?<![ \t])[ \t]+\n/g, '\n');
   text = text.replace(/\n[ \t]+/g, '\n');
   text = text.replace(/\n{3,}/g, '\n\n');
   text = text.replace(/[ \t]{2,}/g, ' ');

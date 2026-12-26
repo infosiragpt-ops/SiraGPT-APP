@@ -36,7 +36,7 @@ const USER_CATEGORIES = new Set([
 ]);
 
 const PII_OR_SECRET = [
-  /[\w.+-]+@[\w-]+\.[\w.-]+/,
+  /[\w.+-]@[\w-]+\.[\w.-]/,
   /\b(?:\+?\d[\s().-]?){9,}\b/,
   /\b(?:\d[ -]?){13,19}\b/,
   /\b(?:sk|pk|rk|ghp|gho|xox[bp]|Bearer)[-_ ]?[A-Za-z0-9._-]{12,}\b/i,

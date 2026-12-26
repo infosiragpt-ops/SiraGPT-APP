@@ -153,7 +153,7 @@ function canSearch(value) {
 }
 
 function publicTerms(value) {
-  if (/[\u0000-\u001f]|[a-z][\w+.-]*:\/\/|(?:^|\s)(?:localhost\b|\/\/|file:|javascript:|data:)|\S+@\S+\.\S+/i.test(value)) return false;
+  if (/[\u0000-\u001f]|[a-z][\w+.-]{0,40}:\/\/|(?:^|\s)(?:localhost\b|\/\/|file:|javascript:|data:)|\S@\S+\.\S/i.test(value)) return false;
   if (/(?:^|\s)(?:\d+\.){3}\d+(?:[/:?#\s]|$)|(?:^|\s)[^\s/]+\.[^\s/]+[/?#][^\s]+/i.test(value)) return false;
   if (/\.(?:lan|local|internal|localhost)\b|\b(?:access[-_]?token|token|secret|password|contrase[ñn]a|clave|api[-_]?key|authorization)\s*[:=]\s*\S/i.test(value)) return false;
   return redactString(value) === value;

@@ -41,7 +41,7 @@ function cleanText(value) {
   return String(value || '')
     .replace(/\r\n/g, '\n')
     .replace(/\u0000/g, '')
-    .replace(/[ \t]+\n/g, '\n')
+    .replace(/(?<![ \t])[ \t]+\n/g, '\n')
     .replace(/\n{4,}/g, '\n\n\n')
     .trim();
 }
@@ -526,7 +526,7 @@ function extractMarkdownTables(text) {
   while (i < lines.length - 1) {
     const header = lines[i];
     const separator = lines[i + 1];
-    const isTableStart = /\|/.test(header) && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(separator);
+    const isTableStart = /\|/.test(header) && /^\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?$/.test(separator.trim());
     if (!isTableStart) {
       i += 1;
       continue;

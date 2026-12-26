@@ -945,8 +945,11 @@ function unwrapFinalAnswerEnvelope(answer) {
   return raw;
 }
 
+const BLANKS_AT_THE_END_OF_A_LINE = /(?<![ \t])[ \t]+\n/g;
+
 function sanitizeFinalAnswerDiagnostics(answer) {
-  const raw = unwrapFinalAnswerEnvelope(answer);
+  // A model that repeats itself can end in thousands of empty lines.
+  const raw = unwrapFinalAnswerEnvelope(answer).replace(BLANKS_AT_THE_END_OF_A_LINE, '\n').replace(/\n{3,}/g, '\n\n');
   if (!raw.trim()) return '';
   const withoutVerificationNotes = raw
     .replace(
@@ -958,7 +961,7 @@ function sanitizeFinalAnswerDiagnostics(answer) {
     .split(/\n{2,}/)
     .filter((paragraph) => !riskyInternalDetail.test(paragraph))
     .join('\n\n')
-    .replace(/[ \t]+\n/g, '\n')
+    .replace(BLANKS_AT_THE_END_OF_A_LINE, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return cleaned;

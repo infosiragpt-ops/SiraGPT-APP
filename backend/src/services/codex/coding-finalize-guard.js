@@ -25,7 +25,7 @@ function taskContract(query) {
     .replace(/\bno (?:crees|hagas|construyas) (?:otro|un nuevo) proyecto\b/g, ' ');
   // File names and paths (app.js, src/app/config) are not requests to deliver
   // a web application. Keep actual surrounding words such as 'web' or 'app'.
-  const webText = text.replace(/(?:[\w@.-]*[\\/])+[\w@.-]+(?::\d+){0,2}|\b[\w@-]+\.[a-z\d]+(?::\d+){0,2}\b/gi, ' ');
+  const webText = text.replace(/(?:[\w@.-]{0,255}[\\/])+[\w@.-]+(?::\d+){0,2}|\b[\w@-]+\.[a-z\d]+(?::\d+){0,2}\b/gi, ' ');
   const intent = detectCodingIntent(query, { hasWorkspace: true });
   const pr = PR.test(text) && PR_ACTION.test(text);
   const previewOnly = PREVIEW.test(text) && !CHANGE.test(text);
@@ -102,7 +102,8 @@ function checkScope(cmd) {
   return `${commandKind(cmd)}:${JSON.stringify(scope)}`;
 }
 
-function testSummary(output) {
+function testSummary(printed) {
+  const output = String(printed).replace(/\n\s*\n/g, '\n');
   if (/(?:^|\n)\s*[#ℹ]?\s*(?:fail|failed|failures)\s*[:=]?\s*[1-9]\d*\b|\b[1-9]\d* (?:fail(?:ed)?|errors?)\b|(?:^|\n)\s*not ok \d/i.test(output)) return false;
   try {
     const json = JSON.parse(output.trim());

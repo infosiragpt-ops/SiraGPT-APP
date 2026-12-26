@@ -313,7 +313,7 @@ async function extractOffice(filePath, originalName, family) {
     const pdf = await libreOfficeConvert(filePath, originalName, 'pdf', 'pdf');
     if (pdf.ok) text = await readConverted(pdf, pdfToText);
   }
-  text = text.replace(/\f/g, '\n\n').replace(/[ \t]+\n/g, '\n').replace(/\n{4,}/g, '\n\n\n').trim();
+  text = text.replace(/\f/g, '\n\n').replace(/(?<![ \t])[ \t]+\n/g, '\n').replace(/\n{4,}/g, '\n\n\n').trim();
   if (!text) return null;
   return `${label} (.${extensionOf(originalName)}) — convertido con LibreOffice\n---\n${capText(text)}`;
 }
@@ -490,7 +490,7 @@ function htmlToText(html) {
     .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/&#(\d+);/g, (_m, d) => String.fromCodePoint(Number(d)))
-    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    .replace(/(?<![ \t])[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function walkMime(raw, out, depth = 0) {

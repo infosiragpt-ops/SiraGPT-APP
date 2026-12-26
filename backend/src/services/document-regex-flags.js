@@ -26,7 +26,7 @@ const MAX_AGGREGATE = 28;
 const MAX_BLOCK_CHARS = 4800;
 
 // JS regex literal — keep pattern conservative to avoid false positives on division operators
-const LITERAL_RE = /(?:^|[=([,!&|?:;{}\s])\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^\/\\\n])+)\/([gimsuyd]{0,7})(?![a-zA-Z0-9_])/g;
+const LITERAL_RE = /(?:^|[=([,!&|?:;{}\s])\/((?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^[\/\\\n])+)\/([gimsuyd]{0,7})(?![a-zA-Z0-9_])/g;
 // new RegExp("...", "flags") — both quote styles
 const CONSTRUCTOR_RE = /\bnew\s+RegExp\s*\(\s*(?:["'`]([^"'`\n]{1,200})["'`]|\/([^\/\n]{1,200})\/[gimsuyd]{0,7})(?:\s*,\s*["']([gimsuyd]{0,7})["'])?/g;
 

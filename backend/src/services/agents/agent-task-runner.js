@@ -39,6 +39,7 @@ const { buildAgenticOperatingCore } = require('./agentic-operating-core');
 const durableExecutionStore = require('./durable-execution-store');
 const { buildDocumentDeliveryPolicy, normalizeDocumentPolicyCoherence, isAttachedFactQuestion } = require('./document-delivery-policy');
 const outputFormat = require('../output-format-contract');
+const { calmText } = require('../../utils/calm-text');
 const { checkFormatCompliance, reflowIntoParagraphs } = require('../format-compliance');
 const { stripReportScaffolding } = require('../document-report-scaffolding');
 const { getQueueName } = require('./agent-task-queue');
@@ -479,12 +480,13 @@ function findAttachmentRisk(text) {
   return extractAttachmentRisks(text)[0] || null;
 }
 
-function extractAttachmentFileNames(text) {
+function extractAttachmentFileNames(content) {
+  const text = calmText(content);
   const names = [];
   const seen = new Set();
   const regex = /(?:^|\n)\s*#{0,6}\s*Archivo adjunto\s+\d+\s*:\s*([^\n]+\.(?:txt|csv|md|xlsx|docx|pdf))\s*$/gim;
   let match;
-  while ((match = regex.exec(String(text || '')))) {
+  while ((match = regex.exec(text))) {
     const name = match[1].trim();
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
@@ -492,7 +494,7 @@ function extractAttachmentFileNames(text) {
     names.push(name);
   }
   const inlineRegex = /(?:^|\s)([A-Za-z0-9._+-]+\.(?:txt|csv|md|xlsx|docx|pdf))/gim;
-  while ((match = inlineRegex.exec(String(text || '')))) {
+  while ((match = inlineRegex.exec(text))) {
     const name = match[1].trim();
     const key = name.toLowerCase();
     if (seen.has(key)) continue;

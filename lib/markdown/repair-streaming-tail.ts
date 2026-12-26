@@ -16,7 +16,8 @@ export function nextFenceMarker(marker: string, line: string): string {
   return run.startsWith("`") && rest.includes("`") ? "" : run
 }
 
-const TABLE_DELIMITER_ROW = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/
+// Of a trimmed line.
+const TABLE_DELIMITER_ROW = /^\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|?$/
 
 export function repairStreamingTail(tail: string): string {
   if (!tail) return tail
@@ -32,7 +33,7 @@ export function repairStreamingTail(tail: string): string {
   while (end > 0 && /^\s*\|/.test(lines[end - 1])) end--
   if (end < lines.length) {
     const block = lines.slice(end)
-    if (!block.some((line) => TABLE_DELIMITER_ROW.test(line))) lines.length = end
+    if (!block.some((line) => TABLE_DELIMITER_ROW.test(line.trim()))) lines.length = end
   }
   if (lines.length === 0) return ""
 
