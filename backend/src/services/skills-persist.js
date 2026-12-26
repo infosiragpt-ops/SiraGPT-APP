@@ -113,13 +113,14 @@ function loadPersistedSkill({ userId, name, root = skillsRoot() } = {}) {
   }
 }
 
-function deletePersistedSkill({ userId, name, root = skillsRoot() } = {}) {
+/** What is erased goes from the folder of before too. */
+function deletePersistedSkill({ userId, name, root = skillsRoot(), before = ROOT_BEFORE } = {}) {
   if (!String(userId || '').trim()) return { deleted: false, error: 'user_required' };
   const clean = assertSkillName(name);
   const dir = path.join(userRoot(userId, root), clean);
   assertInsideRoot(dir, userRoot(userId, root));
   try {
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (const folder of [dir, path.join(userRoot(userId, before), clean)]) fs.rmSync(folder, { recursive: true, force: true });
     return { ok: true, name: clean, deleted: true, userId: String(userId) };
   } catch {
     return { ok: false, error: 'skill_delete_failed', name: clean };
@@ -127,8 +128,8 @@ function deletePersistedSkill({ userId, name, root = skillsRoot() } = {}) {
 }
 
 /** Everything that an account kept here, when it is erased. */
-function eraseUserSkills({ userId, root = skillsRoot() } = {}) {
-  fs.rmSync(userRoot(userId, root), { recursive: true, force: true });
+function eraseUserSkills({ userId, root = skillsRoot(), before = ROOT_BEFORE } = {}) {
+  for (const folder of [root, before]) fs.rmSync(userRoot(userId, folder), { recursive: true, force: true });
 }
 
 // Per-user skills state (claude.ai «Ajustes → Skills»): which catalog skills

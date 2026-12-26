@@ -290,18 +290,21 @@ test('the skills of the folder of before come once: what a person erases does no
   persist.bringFrom(before, root);
   assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root }).map((s) => s.name).sort(), ['acta', 'carta']);
   assert.match(persist.loadPersistedSkill({ userId: 'u1', name: 'carta', root }).body, /De ahora/, 'the newer one stays');
-  persist.deletePersistedSkill({ userId: 'u1', name: 'acta', root });
   persist.bringFrom(before, root);
-  assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root }).map((s) => s.name), ['carta']);
+  persist.deletePersistedSkill({ userId: 'u1', name: 'acta', root, before });
+  persist.bringFrom(before, root);
+  for (const folder of [root, before]) assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root: folder }).map((s) => s.name), ['carta'], 'erased is erased everywhere');
   persist.bringFrom(path.join(before, 'no-existe'), path.join(root, 'otra'));
   assert.equal(fs.existsSync(path.join(root, 'otra')), false);
 });
 
 test('an account that is erased takes its skills with it, and only its own', () => {
   const root = tmpDir('sira-skills-erase-');
-  for (const userId of ['u1', 'u2']) persist.persistUserSkill({ userId, name: 'acta', body: '# Acta', root });
-  persist.eraseUserSkills({ userId: 'u1', root });
-  assert.deepEqual(persist.listPersistedSkills({ userId: 'u1', root }), []);
-  assert.equal(persist.listPersistedSkills({ userId: 'u2', root }).length, 1);
+  const before = tmpDir('sira-skills-erase-before-');
+  const folders = [root, before];
+  for (const folder of folders) for (const userId of ['u1', 'u2']) persist.persistUserSkill({ userId, name: 'acta', body: '# Acta', root: folder });
+  persist.eraseUserSkills({ userId: 'u1', root, before });
+  assert.deepEqual(folders.map((folder) => persist.listPersistedSkills({ userId: 'u1', root: folder }).length), [0, 0], 'also the copy of the folder of before');
+  assert.deepEqual(folders.map((folder) => persist.listPersistedSkills({ userId: 'u2', root: folder }).length), [1, 1]);
   assert.throws(() => persist.eraseUserSkills({ userId: '../', root }), /userId required/);
 });
