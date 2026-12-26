@@ -122,7 +122,7 @@ test('with several documents it is the one that is named, and otherwise the pers
   assert.equal((await talk.read('cambia las dos a rosado')).request, 'cambia las presentaciones a rosado');
   assert.equal(await talk.says('¿de qué trata la primera?'), 'words Gestion_administrativa.pptx');
   for (const prompt of ['las dos en rosado', 'las 2 en rosado', 'traduce las dos al inglés', 'todas las presentaciones en rosado', 'ambas a color rosado', 'junta las dos presentaciones en una sola']) assert.equal(await talk.says(prompt), 'change Marketing_digital.pptx Gestion_administrativa.pptx', prompt);
-  for (const prompt of ['las dos primeras diapositivas en rosado', 'la primera diapositiva en rosado', 'todas las letras en rosado']) assert.equal(await talk.says(prompt), 'change Marketing_digital.pptx', prompt);
+  for (const prompt of ['todas las diapositivas en rosado', 'pon todas las diapositivas en rosado', 'las dos diapositivas en azul', 'ambas diapositivas en verde', 'las dos primeras diapositivas en rosado', 'la primera diapositiva en rosado', 'todas las letras en rosado']) assert.equal(await talk.says(prompt), 'change Marketing_digital.pptx', prompt);
   assert.equal(await chat(two, { says: 'CHANGE [2] agrega conclusiones' }).says('a la de administración le faltan conclusiones'), 'change Gestion_administrativa.pptx');
 
   const both = chat([person('dame la gestión en word y en ppt'), app('Listo.', [file('ccc333ccc333', 'Gestion.docx'), file('ddd444ddd444', 'Gestion.pptx')])]);
@@ -252,6 +252,28 @@ test('a table of what was said is shown in the answer: nobody is asked about it,
   // «con eso» gives the topic, however short that was.
   const read = await talk.read('hazme un informe con eso');
   assert.deepEqual([read.kind, read.from], ['new', true]);
+});
+
+test('a version that was given again is not an earlier one', async () => {
+  const [ORIGINAL, PINK, BLUE] = [DECK, file('bbb222bbb222', 'Gestion_administrativa-v2.pptx'), file('ccc333ccc333', 'Gestion_administrativa-v3.pptx')];
+  const rows = [...MADE, person('cámbiala a rosado'), app('Listo.', [PINK]), person('pásame la ppt otra vez'), app('Aquí está.', [PINK])];
+  const back = async (talk, prompt) => { const { kind, documents } = await talk.read(prompt); return [kind, documents[0].id]; };
+  assert.deepEqual(await back(chat(rows), 'vuelve a la versión anterior'), ['same', ORIGINAL.artifactId]);
+  // The first one is the oldest, although it was given again after the others.
+  const longer = [...rows, person('ahora en azul'), app('Listo.', [BLUE]), person('pásame la primera versión'), app('Aquí está.', [ORIGINAL]), person('mejor la azul'), app('Aquí está.', [BLUE])];
+  assert.deepEqual(await back(chat(longer), 'vuelve a la primera versión'), ['same', ORIGINAL.artifactId]);
+  assert.deepEqual(await back(chat([...rows, person('ahora en azul'), app('Listo.', [BLUE])]), 'vuelve a la versión anterior'), ['same', PINK.artifactId]);
+});
+
+test('reading the presentation and changing it is a change of it, whoever answers', async () => {
+  for (const says of [null, 'ANSWER']) {
+    const talk = chat(MADE, { says });
+    for (const prompt of ['lee la presentación y cambia el fondo a rosado', 'analiza la ppt y corrige los errores', 'cambia el fondo a rosado y dime cómo quedó']) {
+      const { kind, engine } = await talk.read(prompt);
+      assert.deepEqual([kind, engine, talk.asked.length], ['change', true, 0], prompt);
+    }
+  }
+  assert.equal(await chat(MADE).says('hazme un resumen y agrega ejemplos'), 'words Gestion_administrativa.pptx');
 });
 
 test('what the model says is taken only when it says one of the words', () => {

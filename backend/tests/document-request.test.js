@@ -98,6 +98,23 @@ test('a question, a summary or an opinion is answered in words', () => {
   ]);
 });
 
+test('a change that comes with something asked in words is a change', () => {
+  const about = { 'change?': [
+    'lee la presentación y cambia el fondo a rosado', 'analiza la ppt y corrige los errores', 'léela y hazla más corta', 'quiero que la leas y la cambies a rosado', '¿puedes leer la ppt y cambiar el fondo a rosado?', 'analiza la ppt y tradúcela al inglés',
+    'cambia el fondo a rosado y dime cómo quedó', 'corrige los errores y explícame qué cambiaste', 'necesito que analices la ppt y que corrijas los errores', 'explícame la diapositiva 3 y cambia su título', 'read the presentation and change the background to pink',
+  ], change: ['resúmela en 5 diapositivas'], 'words?': ['hazme un resumen y agrega ejemplos', 'explícame la ppt y agrega ejemplos'], words: [
+    'analiza la ppt y recomienda cambios', 'analiza la ppt y dime qué mejorarías', 'lee la ppt y sugiere mejoras en el diseño', 'explícame cómo cambiar el fondo', 'dime cómo analizar la ppt y corregir los errores', 'explícame qué cambia si la pongo en rosado',
+    'mejora el resumen', 'cuéntame cómo quedó y qué cambiaste', 'dame 3 mejoras para la ppt', 'lee la ppt y dime si está bien',
+  ] };
+  for (const [expected, prompts] of Object.entries(about)) all(expected, prompts);
+});
+
+test('how it looks is all that it says only when nothing else is asked', () => {
+  const looks = (prompt) => readDocumentRequest(prompt, deck).looks;
+  for (const prompt of ['ponla en rosado', 'la verdad ponla en rosado', 'en teoría debería cambiar la PPT a color rosado', 'al final ponla en rosado', 'agrega un fondo rosado', 'mejora el diseño y ponla en rosado', 'lee la presentación y cambia el fondo a rosado']) assert.equal(looks(prompt), true, prompt);
+  for (const prompt of ['ponla en rosado y agrega la teoría', 'agrega la teoría en rosado', 'el final en rosado', 'ponla en rosado y complétala', 'hazla rosada y corrígela', 'hazla rosada y más completa', 'explícame la ppt y ponla en azul', 'make it blue and improve it']) assert.equal(looks(prompt), false, prompt);
+});
+
 test('the same file is given again, and how it was before a change', () => {
   all('same', ['dame la ppt otra vez', 'pásame el archivo', 'mándame la presentación de nuevo', '¿me pasas la presentación?', 'no me llegó la ppt', 'no veo el archivo']);
   for (const prompt of ['vuelve a la versión anterior', 'déjala como estaba', 'deshaz el cambio', 'prefiero la primera versión']) {

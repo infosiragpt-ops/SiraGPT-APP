@@ -262,13 +262,40 @@ const TIMES = {
   lastYears: new RegExp(`(?<![\\p{L}\\p{N}])(?:de\\s+)?(?:l[oa]s\\s+)?(?:[uú]ltim[oa]s?|last|past)\\s+(\\d{1,2}|${COUNT_WORDS.join('|')})\\s+(?:a[nñ]os|years)(?![\\p{L}\\p{N}])`, 'giu'),
   thisYear: /(?<![\p{L}\p{N}])(?:de\s+)?(?:este\s+a[nñ]o|this\s+year)(?![\p{L}\p{N}])/giu,
 };
+// «artículos de 2020 a 2025», «publicados entre 2020 y 2025»: when they came out.
+const TIED_RE = new RegExp(`(?:publicad[oa]s?|published|\\b${PUBLICATIONS}(?:\\s+(?:recientes?|nuev[oa]s|indexad[oa]s|publicad[oa]s|recent|published|(?:en|in)\\s+(?:espa[nñ]ol|ingl[eé]s|spanish|english)))*)\\s*$`, 'i');
+const RECENT_RE = /\brecientes?\b|\brecent\b|\b[uú]ltimamente\b/i;
+const LONG_AGO = 10; // years: nobody asks for what came out until 2000; «el conflicto de 1980 a 2000» is a topic, and so is «el plan 2025-2030»
+
+/**
+ * The text that says when the articles have to come out, and the range of
+ * years in it. The years of the topic are left out: «sobre la pandemia
+ * (2020-2021), publicados desde 2023» asks for what came out since 2023.
+ */
+function publicationTime(text) {
+  const [found] = text.matchAll(TIMES.range);
+  if (!found) return { said: text, range: null };
+  const before = text.slice(0, found.index);
+  const years = found.slice(1).filter(Boolean).map(Number);
+  const rest = `${before} ${text.slice(found.index + found[0].length)}`;
+  const saidApart = RECENT_RE.test(rest) || ['since', 'until', 'only', 'lastYears', 'thisYear'].some((when) => rest.search(TIMES[when]) >= 0);
+  const last = Math.max(...years) - new Date().getFullYear();
+  const ofTheTopic = !TIED_RE.test(before) && (saidApart || last < -LONG_AGO || last > 0);
+  return ofTheTopic ? { said: rest, range: null, topicYears: found[0] } : { said: text, range: years };
+}
 const yearsIn = (text, re) => {
   const [found] = String(text).matchAll(re);
   return found && found.slice(1).filter(Boolean);
 };
 
 function retrievalText(text) {
-  return Object.values(TIMES).reduce((rest, re) => rest.replace(re, ' '), String(text || ''))
+  const { topicYears } = publicationTime(String(text || ''));
+  const [before, ...after] = topicYears ? text.split(topicYears) : [String(text || '')];
+  // «publicados desde 2023» goes whole, and so do the brackets of «(2020-2025)».
+  const withoutTimes = (part) => Object.values(TIMES).reduce((rest, re) => rest.replace(re, '\n'), part.replace(/\s+/g, ' '))
+    .replace(/(?:\b(?:publicad[oa]s?|published)\s*)?\n/gi, ' ').replace(/\(\s*\)/g, ' ');
+  // «la crisis de 2008-2009» keeps its years.
+  return [before, after.join(topicYears)].map(withoutTimes).join(topicYears || '')
     // A trailing preference clause describes how to rank the evidence, not the
     // scientific topic itself. Keeping it in the provider query made words
     // such as "sistemática", "DOI" or "pertinencia" outweigh the actual topic.
@@ -285,21 +312,21 @@ function extractFilters(text) {
   const filters = {};
   const nowYear = new Date().getFullYear();
 
-  const [since] = yearsIn(lower, TIMES.since) || [];
+  const { said, range } = publicationTime(lower);
+  const [since] = yearsIn(said, TIMES.since) || [];
   if (since) filters.yearFrom = Number(since);
-  const [until] = yearsIn(lower, TIMES.until) || [];
+  const [until] = yearsIn(said, TIMES.until) || [];
   if (until) filters.yearTo = Number(until);
-  const range = yearsIn(lower, TIMES.range) || yearsIn(lower, TIMES.only);
-  if (range) {
-    const years = range.map(Number);
+  const years = range || yearsIn(said, TIMES.only)?.map(Number);
+  if (years) {
     filters.yearFrom = Math.min(...years);
     filters.yearTo = Math.max(...years);
   }
-  const [lastN] = yearsIn(lower, TIMES.lastYears) || [];
+  const [lastN] = yearsIn(said, TIMES.lastYears) || [];
   if (lastN) filters.yearFrom = nowYear - (Number(lastN) || COUNT_WORDS.indexOf(lastN) + 2);
-  if (lower.search(TIMES.thisYear) >= 0) filters.yearFrom = nowYear;
+  if (said.search(TIMES.thisYear) >= 0) filters.yearFrom = nowYear;
   // "recientes" / "recent" → last 5 years
-  if (!filters.yearFrom && /\brecientes?\b|\brecent\b|\b[uú]ltimamente\b/.test(lower)) {
+  if (!filters.yearFrom && RECENT_RE.test(lower)) {
     filters.yearFrom = nowYear - 5;
   }
 

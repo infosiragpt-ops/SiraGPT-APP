@@ -1002,12 +1002,14 @@ async function* runAgenticBatch(opts) {
           let confirmationCount = 0;
           let filteredCount = 0;
           let cappedCount = 0;
+          let knownCount = 0;
 
           for (const rawItem of batch) {
             if (!rawItem || typeof rawItem !== "object") continue;
             const annotatedItem = annotateSource({ ...rawItem, source: rawItem.source || provider });
             if (given.size && identityKeys(annotatedItem).some((key) => given.has(key))) {
               repeated += 1;
+              knownCount += 1;
               filteredCount += 1;
               totalFiltered += 1;
               continue;
@@ -1056,8 +1058,10 @@ async function* runAgenticBatch(opts) {
             lane.exhausted = true;
             lane.reason = "page_short";
           } else if (fresh.length === 0) {
-            lane.stalePages += 1;
-            const canAdvance = (confirmationCount > 0 || filteredCount === batch.length) && lane.stalePages < 2;
+            // A page of articles the person already has says nothing of the next
+            // one, and there is an end to those.
+            if (!knownCount) lane.stalePages += 1;
+            const canAdvance = knownCount > 0 || ((confirmationCount > 0 || filteredCount === batch.length) && lane.stalePages < 2);
             if (!canAdvance) {
               lane.exhausted = true;
               lane.reason = "no_new_results";

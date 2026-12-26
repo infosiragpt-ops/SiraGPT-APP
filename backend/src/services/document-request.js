@@ -48,12 +48,15 @@ const GRAMMAR = set(`a al ante antes con de del desde hacia hasta segun mediante
   dije dijiste dicho digo decia pedi pedido mencione refiero referia seria serian pareceria haga hagas original originales previa previo antigua antiguo deshaz deshacer deshazlo revierte revertir
   hice hiciste hizo hicieron hecho hecha hara haras haria harias diste dio pusiste`);
 // To change something, or to want it another way.
-const CHANGE_STEMS = ['cambi', 'modific', 'modifiqu', 'edit', 'ajust', 'corrig', 'correg', 'mejor', 'arregl', 'actualiz', 'actualic', 'pint', 'colore', 'convert', 'conviert', 'transform', 'traduc', 'traduzc',
+const CHANGE_STEMS = ['cambi', 'modific', 'modifiqu', 'edit', 'ajust', 'corrig', 'corrij', 'correg', 'mejor', 'arregl', 'actualiz', 'actualic', 'pint', 'colore', 'convert', 'conviert', 'transform', 'traduc', 'traduzc',
   'acort', 'reduc', 'reduzc', 'alarg', 'extiend', 'extend', 'ampli', 'simplific', 'simplifiqu', 'retoc', 'retoqu', 'redisen', 'reemplaz', 'reemplac', 'sustitu', 'quit', 'elimin', 'borr', 'agreg', 'anad', 'inclu',
   'insert', 'aplic', 'apliqu', 'adapt', 'vuelv', 'rehaz', 'rehac', 'rehag', 'repit', 'regener', 'resalt', 'subray', 'orden', 'reorden', 'acomod', 'aline', 'centr', 'muev', 'mov', 'agrand', 'achic', 'achiqu', 'aument',
   'disminu', 'uniformiz', 'personaliz', 'personalic', 'profundiz', 'complet', 'combin', 'junt', 'divid', 'separ', 'numer', 'export', 'vuelc', 'volc'];
 const MAKE_STEMS = ['haz', 'hac', 'hag', 'pon', 'pas', 'dej', 'entreg', 'cre', 'gener', 'elabor', 'prepar', 'arm', 'disen', 'constru', 'escrib', 'redact', 'mand', 'envi', 'us', 'utiliz', 'utilic', 'saca', 'saqu', 'met',
   'coloc', 'coloqu', 'realiz', 'realic', 'produc', 'produzc', 'descarg', 'compart', 'guard', 'intent', 'reintent', 'prueb'];
+// Of the changes, those of what it says: «corrígela», «complétala», «agrega la teoría».
+const CONTENT_STEMS = ['mejor', 'corrig', 'corrij', 'correg', 'arregl', 'complet', 'ampli', 'acort', 'alarg', 'extiend', 'extend', 'simplific', 'simplifiqu', 'reduc', 'reduzc', 'profundiz', 'actualiz', 'actualic', 'traduc', 'traduzc', 'orden', 'reorden',
+  'agreg', 'anad', 'inclu', 'insert', 'quit', 'elimin', 'borr', 'reemplaz', 'reemplac', 'sustitu', 'muev', 'mov', 'junt', 'combin', 'divid', 'separ', 'numer', 'fix', 'improv', 'translat', 'shorten', 'remov', 'delet', 'replac', 'updat', 'rewrit'];
 const TELL_STEMS = ['explic', 'expliqu', 'resum', 'sintetiz', 'sintetic', 'cuent', 'describ', 'interpret', 'analiz', 'analic', 'evalu', 'opin', 'recomiend', 'recomend', 'sugier', 'suger', 'aconsej'];
 const SHORT = {
   change: set('change changes modify fix improve translate shorten extend remove delete replace update rewrite redo turn convert correccion correcciones modificacion modificaciones edicion actualizacion ampliacion reduccion traduccion adaptacion conversion'),
@@ -142,6 +145,16 @@ const IN_A_FILE_RE = /\b(?:en|a|como|in|to|as)\s+(?:(?:un[oa]?|formato|archivo|d
 const GIVES_RE = /\b(?:me\s+(?:l[oa]s?\s+)?(?:das|pasas|mandas|envias|compartes)|dame|damel[oa]|pasa(?:me|mel[oa])|manda(?:me|mel[oa])|envia(?:me|mel[oa])|entrega(?:me|mel[oa])|comparte(?:me|mel[oa])?|descarg\w+|quiero|necesito|give\s+me|send\s+me)\b/;
 const AS_IT_WAS_RE = /\b(?:como\s+(?:estaba|era)n?|(?:version|la|el|al)\s+(?:anterior|original|previa|de\s+antes)|(?:primera|antigua|previous|original|earlier)\s+version|deshaz\w*|deshacer|reviert\w*|revertir|undo|revert)\b/;
 const NOT_THERE_RE = /\bno\s+(?:(?:me|lo|la|se|puedo)\s+)*(?:veo|ver|aparece|llego|llega|encuentro|sale|salio|descarga|descargar\w*)\b/;
+// «el final en rosado», «ponla en rosado y agrega la teoría»: a place or a thing of it, and not «al final» or «en teoría».
+const A_PLACE_RE = /\b(?:el|la|l[oa]s|un|una|otr[oa]|del)\s+(?:teorias?|causas?|finales|final|inicios?|principios?|partes?|lugar(?:es)?|cuestion(?:es)?)\b|\bmas\s+complet[oa]s?\b/;
+// «recomienda cambios», «dime una mejora», «lo que cambia», «si cambia algo»: nothing is ordered.
+const A_NOUN_RE = /^(?:cambios?|mejoras|ajustes?|arreglos?|retoques?|\w+[cs]ion(?:es)?)$/;
+// «dame 3 mejoras», «recomienda cambios»: said here.
+const TELLS_THEM_RE = /^(?:dame|dime|danos|dinos|give|tell|sug[ei]+r\w*|recomi?end\w*|propon\w*|mencion\w*|enumer\w*)$/;
+const SOME_RE = /^(?:algun[oa]s|vari[oa]s|posibles|mas|some|more)$/;
+const NOT_ORDERED_RE = /^(?:como|que|se|si|cual(?:es)?|donde|cuando|el|una?|un[oa]s|del?|al?|sus?|mis?|tus?|para|por|sin|algun\w*|otr[oa]s?|cada|es[ae]|est[ae]|no)$/;
+// «lee la ppt y cambia el fondo»: reading it is only how it starts.
+const READS_RE = /^(?:le(?:e|a|er)|anali[zcsy]|analy|evalu|interpret)/;
 const COMPLAINT_RE = /\b(?:no\s+(?:(?:me|te|se)\s+)?(?:gust|convenc|sirv|era|es|esta|quer|ped|qued|entend)\w*|(?:esta|quedo|sali[oo])\s+(?:mal|fe[oa]|horrible|incompleto|incompleta)|muy\s+fe[oa]|falt\w+|te\s+(?:equivoc|olvid)\w+|incorrect\w+|eso\s+no|asi\s+no)\b/;
 
 // «no me des otra», «no quiero que hagas otra»: what comes after is not asked for.
@@ -212,7 +225,11 @@ function kindsOf(words, paused, asks) {
     else if (word === 'mejor' && /^hazl[oa]s?$/.test(words[at - 1]) && !paused[at]) kinds[at] = 'change'; // «hazlo mejor»
     else if (word === 'incluye' && !asks && (!at || paused[at] || /^(?:y|e|favor|porfa|tambien|ahora)$/.test(words[at - 1]))) kinds[at] = 'change'; // «incluye un cronograma»
     else if (WHO_ASKS.has(word) && !words.slice(Math.max(0, at - 3), at).some((said) => /^(?:para|nivel|por|for)$/.test(said))) kinds[at] = 'filler';
-    else if (GREETING_RE.test(word) && /^(?:traduc|traduzc|translat|escrib|pon|agreg)/.test(words[at - 1])) kinds[at] = 'own'; // «traduce hola al inglés»
+    else if (kinds[at] === 'change' && A_NOUN_RE.test(word)) {
+      let verb = at - 1;
+      while (isNumber(words[verb]) || ONE_MORE.has(words[verb]) || SOME_RE.test(words[verb])) verb -= 1;
+      if (TELLS_THEM_RE.test(words[verb])) kinds[at] = 'words';
+    } else if (GREETING_RE.test(word) && /^(?:traduc|traduzc|translat|escrib|pon|agreg)/.test(words[at - 1])) kinds[at] = 'own'; // «traduce hola al inglés»
   });
   kinds.forEach((kind, at) => { if (isOrder(kind) && kind !== 'told' && isRefused(words, paused, at)) kinds[at] = 'filler'; });
   // «la ppt de ventas hazla más corta».
@@ -333,6 +350,55 @@ function oneMore(words, kinds, paused) {
   return { more, into, at: where, one: one && more !== 'document' };
 }
 
+/** Whether how it looks is all that the orders are about. */
+function onlyLooks(words, kinds) {
+  return words.every((word, at) => {
+    if (kinds[at] === 'tells' || kinds[at] === 'words') return /^le(?:e|a|er)/.test(word);
+    if (kinds[at] !== 'change' || !CONTENT_STEMS.some((stem) => word.startsWith(stem))) return true;
+    return objectOf(kinds, at).some((kind) => kind === 'look' || kind === 'colour');
+  });
+}
+
+/** What an order works on: what comes before the next one. */
+function objectOf(kinds, at) {
+  const next = kinds.findIndex((kind, later) => later > at && isOrder(kind));
+  return kinds.slice(at + 1, next < 0 ? undefined : next);
+}
+
+/**
+ * The change that comes with something asked in words: 'change' when only the
+ * document can take it («lee la presentación y cambia el fondo a rosado»,
+ * «ponla en azul y dime cómo quedó»), 'words' when it may be for the words
+ * («hazme un resumen y agrega ejemplos»), null when nothing has to change.
+ */
+function changeWithWords(text, words, kinds, paused, tells) {
+  const howTo = words.slice(0, tells + 1).includes('como');
+  // «¿puedes leer la ppt y cambiar el fondo?»
+  const inInfinitive = INFINITIVE_RE.test(words[tells]) && !howTo && (REQUEST_RE.test(text) || words.some((word) => /^ayud/.test(word)));
+  const orders = (at) => {
+    const word = words[at];
+    const it = /^l[oa]s?$/.test(words[at - 1] || ''); // «y la cambies»
+    if (kinds[at] !== 'change' && !(kinds[at] === 'make' && (it || (word.length > 4 && CLITIC_RE.test(word)) || (/^(?:pon|dej|haz)/.test(word) && THE.has(words[at + 1]))))) return false;
+    if (A_NOUN_RE.test(word) || (word === 'mejora' && THE.has(words[at - 1]))) return false;
+    let lead = at - 1;
+    while (lead >= 0 && !paused[lead + 1] && /^(?:me|te|nos|l[oae]s?)$/.test(words[lead])) lead -= 1;
+    const before = lead < 0 || paused[lead + 1] ? '' : words[lead];
+    if (INFINITIVE_RE.test(word)) return inInfinitive && /^[ye]$/.test(before);
+    // «quiero que la leas y que cambies el fondo».
+    return !NOT_ORDERED_RE.test(before) || (before === 'que' && /[ae]s$/.test(word) && (paused[lead] || /^[ye]$/.test(words[lead - 1] || '')));
+  };
+  let doubt = null;
+  for (let at = 0; at < words.length; at += 1) {
+    if (!orders(at)) continue;
+    const object = objectOf(kinds, at);
+    const seen = object.some((kind) => kind === 'look' || kind === 'colour');
+    if (object.includes('words') && !seen) continue; // «mejora el resumen»
+    if (seen || object.includes('part') || object.includes('file') || at < tells || READS_RE.test(words[tells])) return 'change';
+    doubt = 'words';
+  }
+  return doubt;
+}
+
 /** 'yes', 'no', or null when the message says anything else: «sí, por favor», «dale», «mejor no», «así está bien». */
 function yesOrNo(prompt) {
   const { text, words } = wordsIn(prompt);
@@ -388,7 +454,7 @@ function readDocumentRequest(prompt, { latest = true, files = [] } = {}) {
     has.file = true;
     own = own.filter((word) => !names.has(word));
   }
-  const looks = Boolean(has.look && !has.manner && !has.number && !has.part && !quoted && !own.length);
+  const looks = Boolean(has.look && !has.manner && !has.number && !has.part && !quoted && !own.length && !A_PLACE_RE.test(text) && onlyLooks(words, kinds));
   const lacks = has.colour && !has.look && !own.length && !quoted ? 'colour' : null;
   const before = AS_IT_WAS_RE.test(text);
   const into = [...text.matchAll(INTO_RE)].map(([, name]) => FORMATS[name.replace(/\s+/g, '')]).filter(Boolean);
@@ -404,7 +470,7 @@ function readDocumentRequest(prompt, { latest = true, files = [] } = {}) {
   if (/\b(?:gracias|thanks|thank)\b/.test(text) && !how && !own.length && !complains && !has.it && !has.change && !has.make && !named) return nothing;
 
   if (CAN_YOU_RE.test(text) && !how && !own.length) return answer('words', true);
-  if (PRAISE_RE.test(text) && !complains && !how && !has.it && !has.change && !has.make && more !== 'document') return nothing;
+  if (PRAISE_RE.test(text) && !complains && !how && !has.it && !has.change && !has.make && !has.tells && more !== 'document') return nothing;
   if (NOT_THERE_RE.test(text) && !how && !has.part && !quoted && more !== 'document') return answer('same', latest);
 
   // «¿de qué trata?», «explícame la diapositiva 3», «hazme un resumen», «5 preguntas de la ppt».
@@ -417,7 +483,11 @@ function readDocumentRequest(prompt, { latest = true, files = [] } = {}) {
   const tells = kinds.findIndex((kind) => kind === 'tells' || kind === 'words');
   const makesIt = (at) => kinds[at] === 'make' && !INFINITIVE_RE.test(words[at]) && !/^(?:como|que|se|si)$/.test(words[at - 1]);
   if (tells >= 0 && (more !== 'document' || (tells < ordered && !words.slice(tells, ordered).some((_, at) => makesIt(tells + at))))) {
+    // «resúmela en 5 diapositivas» makes that presentation shorter.
+    if (kinds[tells] === 'tells' && CLITIC_RE.test(words[tells]) && has.number && formats.length && formats.every((format) => files.some((file) => file.format === format))) return answer('change', latest && !own.length);
     if (formats.length && IN_A_FILE_RE.test(text)) return { ...answer('new', !own.length && !quoted), from: true };
+    const also = changeWithWords(text, words, kinds, paused, tells);
+    if (also) return answer(also, false);
     // «la diapositiva 3 tiene mucho texto, resúmela»: there, or here?
     return answer('words', !IN_A_FILE_RE.test(text) && !(has.it && (has.words || has.part)));
   }
