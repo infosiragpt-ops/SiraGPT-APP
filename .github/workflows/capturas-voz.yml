@@ -1,0 +1,43 @@
+# Temporary: pictures of the voice call with invented data. Lives only on this branch.
+name: Capturas de la llamada
+on:
+  push:
+    branches: [claude/capturas-voz]
+permissions:
+  contents: read
+concurrency:
+  group: capturas-voz
+  cancel-in-progress: true
+jobs:
+  capturas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NEXT_PUBLIC_API_URL: /api
+      NEXT_PUBLIC_AGENT_COMPUTER: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --no-audit --no-fund
+      - run: npm --prefix backend ci --prefer-offline --no-audit --no-fund --ignore-scripts
+      - name: The real voice, from this runner
+        run: node qa/capturas/voz.cjs
+      - run: npx playwright install --with-deps chromium webkit
+      - name: Build
+        env:
+          NODE_ENV: production
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          node scripts/prepare-code-editor.cjs
+          npx next build --no-lint
+      - name: Capture
+        run: |
+          npx next start --port 3005 > /tmp/next.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3005/auth/login && break; sleep 1; done
+          node qa/capturas/llamada.mjs
