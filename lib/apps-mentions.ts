@@ -94,16 +94,28 @@ export function normalizeMentionKey(value: string): string {
     .replace(/[^a-z0-9]+/g, "")
 }
 
+// The catalog by name and id, read once: looking it up app by app for each app
+// stopped the page at every message that was sent.
+let catalogByKey: Map<string, GptStoreApp> | null = null
+function catalogApp(key: string): GptStoreApp | undefined {
+  if (!catalogByKey) {
+    catalogByKey = new Map()
+    for (const app of GPT_STORE_APPS) {
+      for (const name of [normalizeMentionKey(app.id), normalizeMentionKey(app.name)]) {
+        if (!catalogByKey.has(name)) catalogByKey.set(name, app)
+      }
+    }
+  }
+  return catalogByKey.get(key)
+}
+
 export function canonicalAppId(value: string): string | null {
   const raw = String(value || "").trim().toLowerCase()
   if (!raw) return null
   if (ALIASES[raw]) return ALIASES[raw]
   const compact = normalizeMentionKey(raw)
   if (ALIASES[compact]) return ALIASES[compact]
-  const fromCatalog = GPT_STORE_APPS.find((app: GptStoreApp) => (
-    normalizeMentionKey(app.id) === compact
-    || normalizeMentionKey(app.name) === compact
-  ))
+  const fromCatalog = catalogApp(compact)
   if (fromCatalog) {
     const provider = resolveFirstPartyProvider(fromCatalog)
     if (provider === "x" || provider === "linkedin" || provider === "github" || provider === "facebook") {
@@ -306,6 +318,8 @@ export function resolveMentionedApps(
   catalog: GptStoreApp[] = GPT_STORE_APPS,
   registryIds: readonly string[] = REGISTRY_APP_IDS,
 ): MentionedAppPayload {
+  const named = parseMentionedNames(prompt)
+  if (!named.length && !selectedIds.length) return { mentionedApps: [], connectedAppIds: [], needsConnect: [], unavailable: [] }
   const picker = buildPickerApps(healthById, catalog, registryIds)
   const byId = new Map(picker.map((app) => [app.id, app]))
   const byName = new Map(picker.map((app) => [normalizeMentionKey(app.name), app]))
@@ -315,7 +329,7 @@ export function resolveMentionedApps(
     const id = canonicalAppId(raw)
     if (id) ids.add(id)
   }
-  for (const name of parseMentionedNames(prompt)) {
+  for (const name of named) {
     const id = canonicalAppId(name)
     const fromName = byName.get(normalizeMentionKey(name))
     if (fromName) ids.add(fromName.id)
