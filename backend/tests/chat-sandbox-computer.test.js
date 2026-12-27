@@ -332,10 +332,15 @@ test('long outputs keep the head and the tail', () => {
 // ─── run_tests and verify_artifact inside the sandbox ────────────────────
 
 test('run_tests executes the harness in the isolated sandbox, never on the API host', async () => {
-  stubRunner((opts) => ({ ok: true, exitCode: 0, stdout: 'SANDBOX_RESULT passed=2 failed=0\n', stderr: '', durationMs: 5, language: opts.language }));
+  // The count comes back in the file that the harness writes, apart from the output.
+  stubRunner((opts) => ({
+    ok: true, exitCode: 0, stdout: 'SANDBOX_RESULT passed=9 failed=0\n', stderr: '', durationMs: 5, language: opts.language,
+    collected: { [opts.collect[0]]: Buffer.from('{"passed":2,"failed":0}') },
+  }));
   const r = await INTERNAL.runTests.execute({ language: 'python', source: 'def f(x):\n    return x * 2', testSource: '_check("doble", f(2) == 4)\n_check("cero", f(0) == 0)' }, { chatId: 'c-tests' });
   assert.equal(r.ok, true);
   assert.equal(r.passed, 2);
+  assert.equal(r.counted, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].language, 'python');
   assert.match(calls[0].source, /SANDBOX_RESULT passed=/);

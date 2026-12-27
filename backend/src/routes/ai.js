@@ -7918,7 +7918,10 @@ router.post(
             // Warm it now: resolved (usually without a DB read) by the time a
             // failure needs it, so the lookup never delays the first byte.
             void __turnModelLabel();
-            let __drawnPictures = '';
+            // What stands before the answer, whoever ends up writing it.
+            let __beforeAnswer = '';
+            let __stepsTaken = [];
+            let __notRun = '';
             // Set true once the agentic loop has streamed a sentinel to the
             // client; if we then fall back to the plain stream we must wipe
             // that sentinel first (aiService.generateStream only appends).
@@ -8461,8 +8464,9 @@ router.post(
                 const __agenticOk = agenticStream.isHandledAgenticChatResult(agenticResult);
                 // Pictures already drawn, and charged, stay with the answer
                 // whoever ends up writing it.
-                __drawnPictures = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
-                req._agentDrawnPictures = __drawnPictures;
+                __beforeAnswer = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
+                __stepsTaken = agenticResult?.steps || [];
+                req._beforeAnswer = __beforeAnswer;
                 let __degrade = null;
                 if (!__agenticOk && agenticResult && agenticResult.stoppedReason) {
                   // One decision for every degraded run (agentic-degrade-policy):
@@ -8516,7 +8520,7 @@ router.post(
                       // honest close appends its own copy, so the user read
                       // both glued together. Clear the buffer first.
                       if (__agenticDidStream) {
-                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
+                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`); } catch (_) { /* socket gone */ }
                       }
                       closeGenerateSseWithError(res, {
                         message: __degrade.message,
@@ -8600,7 +8604,18 @@ router.post(
             // does NOT emit a leading replace, so without this the plain answer
             // would render glued onto the discarded agent-task-state sentinel.
             if (__agenticDidStream && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`); } catch (_) { /* socket gone */ }
+            }
+
+            // Nothing runs in the plain stream: what was ordered to run is told
+            // first, whatever the model writes after it.
+            const executionProof = require('../services/agents/execution-proof');
+            __notRun = executionProof.plainAnswerNote(prompt, __stepsTaken, { readOnly: chatPermission === 'read' });
+            if (__notRun) {
+              __beforeAnswer += __notRun;
+              req._beforeAnswer = __beforeAnswer;
+              if (messages[0]?.role === 'system') messages[0].content += executionProof.NOTHING_RUNS_HERE;
+              systemBlocks.push({ kind: 'constraints', text: executionProof.NOTHING_RUNS_HERE, cacheable: false });
             }
 
             } // End conversational tool routing.
@@ -8616,7 +8631,7 @@ router.post(
               if (__imageCount > 0) turnProgress.begin('vision', __imageCount === 1 ? 'Preparando la imagen para el modelo' : `Preparando ${__imageCount} imágenes para el modelo`, { tool: 'vision', kind: 'image', meta: { files: __imageCount } });
             }
             if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
-            const out = await aiService.generateStream({
+            let out = await aiService.generateStream({
               mayReusePrompt: preparedPrompt.allowPreparedMemory ? () => allowHandoff(false) : null,
               provider: actualProvider,
               model: actualModel,
@@ -8642,6 +8657,10 @@ router.post(
               modelLabel: __turnModelLabel,
               onProgress: turnProgress.modelSink({
                 contextTokens: req._turnContextTokens || null,
+                // What was not run is told with the first word of the model: alone it would pass for an answer.
+                onFirstByte: () => {
+                  if (__notRun && !res.writableEnded) res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`);
+                },
                 // The model that answers, by the name the picker shows for it
                 // (FlashGPT, a user's own connection…). The reasoning level
                 // comes from ai-service: only what the provider really gets.
@@ -8719,9 +8738,15 @@ router.post(
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
             closeAgentRun(Boolean(String(out || '').trim()));
+            // Nothing ran there: what the answer gives as run, or passed, goes out of it.
+            if (__notRun && out) out = require('../services/agents/execution-proof').withoutClaims(out, prompt);
+            if (__notRun && (res._siraGenerateSseError || !String(out || '').trim())) {
+              __beforeAnswer = __beforeAnswer.slice(0, -__notRun.length);
+              req._beforeAnswer = __beforeAnswer;
+            }
             // A retry or a correction of this answer clears the screen.
-            if (__drawnPictures && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
+            if (__beforeAnswer && !res.writableEnded) {
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__beforeAnswer}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
             }
             // Annotate the span with tokensIn / tokensOut now that we
             // have a final completion. Best-effort: failures don't
@@ -9598,8 +9623,8 @@ router.post(
         // cannot downgrade real deliverables to plain filenames.
         if (typeof req._agentPersistedContent === 'string' && req._agentPersistedContent.trim()) {
           finalContent = req._agentPersistedContent;
-        } else if (req._agentDrawnPictures) {
-          finalContent = `${req._agentDrawnPictures}${finalContent}`;
+        } else if (req._beforeAnswer) {
+          finalContent = `${req._beforeAnswer}${finalContent}`;
         }
 
         // RLCD: score confidence, optionally defer, attach metadata.

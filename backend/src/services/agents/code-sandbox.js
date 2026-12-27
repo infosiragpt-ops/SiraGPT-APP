@@ -447,11 +447,15 @@ async function runTests(opts) {
       return invalidInput(`invalid testSource: expected string, got ${testSource === null ? 'null' : typeof testSource}`);
     }
   }
+  // The count comes back in a file of its own, with a name of this run: what the
+  // code that is tested prints, even «passed=9», is only its output.
+  const report = `.tests-${require('node:crypto').randomBytes(12).toString('hex')}.json`;
+  const touched = TOUCHES_THE_COUNT_RE.test(`${source}\n${testSource}`);
   if (lang === 'python') {
     const harness =
       `${source}\n\n` +
       `# ── Test harness (inlined by sandbox) ─────────────────────────\n` +
-      `import sys, traceback\n` +
+      `import json, os, sys, traceback\n` +
       `_PASS, _FAIL, _FAILURES = 0, 0, []\n` +
       `def _check(name, cond, detail=''):\n` +
       `    global _PASS, _FAIL, _FAILURES\n` +
@@ -465,12 +469,14 @@ async function runTests(opts) {
       `except Exception as e:\n` +
       `    _FAIL += 1\n` +
       `    _FAILURES.append(('<harness>', traceback.format_exc()))\n` +
+      `with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '${report}'), 'w') as _report:\n` +
+      `    json.dump({'passed': _PASS, 'failed': _FAIL}, _report)\n` +
       `print(f'SANDBOX_RESULT passed={_PASS} failed={_FAIL}')\n` +
       `for name, detail in _FAILURES:\n` +
       `    flat = str(detail).replace('\\r', ' ').replace('\\n', ' | ')\n` +
       `    print(f'FAIL {name}: {flat}')\n`;
-    const r = await execute({ language: 'python', source: harness, timeoutMs, signal });
-    return parseHarness(r);
+    const r = await execute({ language: 'python', source: harness, timeoutMs, signal, collect: [report] });
+    return parseHarness(r, { report, touched });
   }
   if (lang === 'javascript' || lang === 'node') {
     const harness =
@@ -488,13 +494,14 @@ async function runTests(opts) {
       `  _FAIL++;\n` +
       `  _FAILURES.push(['<harness>', (e && e.stack) || String(e)]);\n` +
       `}\n` +
+      `require('fs').writeFileSync(require('path').join(__dirname, '${report}'), JSON.stringify({ passed: _PASS, failed: _FAIL }));\n` +
       `console.log('SANDBOX_RESULT passed=' + _PASS + ' failed=' + _FAIL);\n` +
       `for (const [name, detail] of _FAILURES) {\n` +
       `  const flat = String(detail).replace(/\\r/g, ' ').replace(/\\n/g, ' | ');\n` +
       `  console.log('FAIL ' + name + ': ' + flat);\n` +
       `}\n`;
-    const r = await execute({ language: 'javascript', source: harness, timeoutMs, signal });
-    return parseHarness(r);
+    const r = await execute({ language: 'javascript', source: harness, timeoutMs, signal, collect: [report] });
+    return parseHarness(r, { report, touched });
   }
   return {
     ok: false, passed: 0, failed: 0,
@@ -506,10 +513,15 @@ async function runTests(opts) {
   };
 }
 
-function parseHarness(r) {
-  const m = String(r.stdout || '').match(/SANDBOX_RESULT passed=(\d+) failed=(\d+)/);
-  const passed = m ? parseInt(m[1], 10) : 0;
-  const failed = m ? parseInt(m[2], 10) : 0;
+// The program runs in the same process as the count: one that names it, or reads its own file to find it, could write it.
+const TOUCHES_THE_COUNT_RE = /\b_(?:PASS|FAIL|FAILURES|report)\b|\b(?:def|function)\s+_check\b|\b_check\s*=[^=]|\.tests-|__file__|__filename|\bargv\b|\/proc\/|\binspect\b|_getframe|\bgc\./;
+
+function parseHarness(r, { report, touched }) {
+  let count = null;
+  try { count = JSON.parse(String(r.collected?.[report] || '')); } catch { /* it never got to the count */ }
+  const counted = Number.isInteger(count?.passed) && Number.isInteger(count?.failed);
+  const passed = counted ? count.passed : 0;
+  const failed = counted ? count.failed : 0;
   const failures = [];
   for (const line of String(r.stdout || '').split('\n')) {
     const mm = line.match(/^FAIL ([^:]+): (.*)$/);
@@ -519,6 +531,7 @@ function parseHarness(r) {
     ok: r.ok && failed === 0 && passed > 0,
     passed,
     failed,
+    counted: counted && !touched,
     stdout: r.stdout,
     stderr: r.stderr,
     timedOut: r.timedOut,

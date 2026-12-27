@@ -889,6 +889,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (isTrivialChatTurn(text, { attachments: files, chip })) return false;
   } catch (_) { /* optional at load */ }
   if (DIRECT_ONLY_PROMPT.test(text)) return false;
+  // «ejecuta este código», «calcúlalo con Python»: only the loop has where to run it.
+  if (require('./agents/request-needs').ordersARun(text)) return true;
   if (resolveMediaLinkContext({ prompt: text, history, files })) return true;
   try {
     const { shouldRunAgentRunner } = require('./agent-runner');
@@ -2384,6 +2386,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const pinned = [
           ...browserPolicy.browserPins(userQuery),
           ...mediaIntents.map((intent) => intent && intent.tool),
+          ...require('./agents/request-needs').toolsToRun(userQuery, { hasFiles: Boolean(toolContext.fileIds?.length) }),
           ...(customGptAgentPolicy.requiresSkill ? ['run_skill', 'run_skill_pipeline'] : []),
           ...(artifactDeliveryContract.active && !softwareBuildTurn ? ['create_document', 'verify_artifact'] : []),
           ...(softwareBuildTurn && !githubPrTurn && !githubLocalPreviewTurn ? ['create_artifact', 'construir_scaffold', 'github_publish_project'] : []),
@@ -2609,6 +2612,16 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       availableToolNames,
       artifactDeliveryContract,
     });
+    // What ran, and whether it is what was asked for (agents/execution-proof).
+    const executionProof = require('./agents/execution-proof');
+    const aboutTheRuns = {
+      goal: userQuery,
+      before: textFromMessageContent((Array.isArray(history) ? history : []).findLast((message) => message?.role === 'assistant')?.content),
+      hasFiles: Boolean(toolContext.fileIds?.length),
+      fileNames: (Array.isArray(toolContext.fileMetadata) ? toolContext.fileMetadata : []).map((file) => file?.name || file?.originalName).filter(Boolean),
+      offered: availableToolNames,
+      readOnly: toolContext.permission === 'read',
+    };
     // One server search, regardless of its source count. Keep additional
     // lookups for strict research and all unrelated completion requirements.
     if (preGroundedSources > 0 && executionProfile.requiredTools.includes('web_search')) {
@@ -2624,6 +2637,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       const readProfile = requireGeneratedArtifactRead({ requiredTools: [], minimumToolCalls: {} }, generatedArtifactRefs);
       executionProfile.requiredTools = readProfile.requiredTools;
       executionProfile.minimumToolCalls = readProfile.minimumToolCalls;
+      executionProfile.checks = {}; // to compare the files is to open them
     }
     if (customGptAgentPolicy.requiresSkill && availableToolNames.has('run_skill')) {
       executionProfile.requiredTools = Array.from(new Set([...(executionProfile.requiredTools || []), 'run_skill']));
@@ -3049,9 +3063,11 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     // the model is asked once more and still does not draw, it goes out alone.
     let drawingAskedAgain = false;
     const composedFinalizeGuard = planVerify.composeFinalizeGuards([
-      executionProfile.requiredTools.length
-        ? ({ steps, unavailableTools }) => {
+      executionProfile.requiredTools.length || executionProfile.ordersToRun
+        ? ({ steps, unavailableTools, answer }) => {
           const verdict = validateFinalize(executionProfile, steps, {
+            answer,
+            about: aboutTheRuns,
             unavailableTools: [...(Array.isArray(unavailableTools) ? unavailableTools : []), ...imageGuard.refusedTools()],
           });
           const onlyTheDrawing = pictureIntent === 'both' && !verdict.ok
@@ -3640,6 +3656,9 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       && !state.artifacts.some(({ mime }) => /^image\//i.test(String(mime || '')))
       && !/\bno (?:pude|puedo|fue posible|se pudo|logr|llegu|he podido)|\bplan(?:es)? de pago\b|\b(?:couldn['’]t|could not|unable to)\b/i.test(finalAnswer)) {
       finalAnswer = `${finalAnswer}\n\n${imageGuard.failure() || 'No pude crear la imagen esta vez.'}`;
+    }
+    if (!signal?.aborted && !codingWorkspace && /^(?:finalized|plain_text_finalize|verification_failed)/.test(stoppedReason)) {
+      finalAnswer = executionProof.tellWhatRan(finalAnswer, executionProfile, { ...aboutTheRuns, steps: result?.steps });
     }
     try {
       finalAnswer = require('./computer/login-handoff').filterModelPasswordPaste(finalAnswer);

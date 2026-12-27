@@ -66,6 +66,21 @@ test('what nobody knows without looking today is looked up, and nothing else', (
   for (const text of theirs) assert.equal(readNeeds(text).search, false, text);
 });
 
+test('an answer is not held back for a tool that nobody asked for', () => {
+  const held = messages.filter((message) => {
+    const tools = demanded(message);
+    return (tools.has('web') && !is(message, 'search')) || (tools.has('file') && !is(message, 'file'))
+      || (message.runs === 'none' && (tools.has('run') || tools.has('tests')) && !is(message, 'software'));
+  });
+  assert.deepEqual(held.map((message) => `${[...demanded(message)]} | ${message.text.slice(0, 160)}`), []);
+});
+
+test('and what was ordered is asked of it', () => {
+  const missing = messages.filter((message) => message.runs && message.runs !== 'none')
+    .filter((message) => !demanded(message).has(message.runs === 'tests' ? 'tests' : 'run'));
+  assert.deepEqual(missing.map(({ runs, text }) => `${runs} | ${text.slice(0, 160)}`), []);
+});
+
 test('«Entendí» says a file when it is one, and none when it is not', () => {
   const FILES = new Set(['document', 'spreadsheet', 'presentation', 'pdf', 'file', 'image']);
   assert.deepEqual(wrong((message) => {

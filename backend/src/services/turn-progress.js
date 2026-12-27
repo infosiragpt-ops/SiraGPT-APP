@@ -1183,6 +1183,7 @@ function createTurnProgress({
             return;
           }
           case 'first_byte': {
+            context.onFirstByte?.();
             const name = labelFor(ev.model);
             if (modelHandle && modelHandle.open) {
               modelHandle.done(modelEventLabel(ev, name), { detail: contextNote() });

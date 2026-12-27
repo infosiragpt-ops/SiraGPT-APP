@@ -111,9 +111,13 @@ function validateAgentTaskFinalize({
   taskPlan = null,
   steps = [],
   unavailableTools = [],
+  answer = '',
+  about = null,
 } = {}) {
-  const base = validateFinalize(finalizeProfile || { requiredTools: [] }, steps, { unavailableTools });
+  const base = validateFinalize(finalizeProfile || { requiredTools: [] }, steps, { unavailableTools, answer, about });
   if (!base?.ok) return base;
+  // What was let through above is not asked for again by the phases of the plan.
+  const waived = unique([...(Array.isArray(unavailableTools) ? unavailableTools : []), ...(base.waivedTools || [])]);
 
   const openclawGuard = validateOpenClawAutonomyFinalize(openclawRuntimeProfile, {
     steps,
@@ -129,7 +133,7 @@ function validateAgentTaskFinalize({
   const progressGuard = validateAutonomyProgress({
     taskPlan,
     steps,
-    unavailableTools,
+    unavailableTools: waived,
     openclawRuntimeSummary: openclawGuard.summary
       || openclawCapabilityKernel.buildOpenClawRuntimeSummary(openclawRuntimeProfile),
   });

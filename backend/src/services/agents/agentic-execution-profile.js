@@ -11,6 +11,8 @@
 
 const PROFILE_VERSION = 'docsira-agentic-profile-2026-04';
 const { detectMediaIntents } = require('./media-intent');
+const { readNeeds } = require('./request-needs');
+const { whatRan, claimOf, RUN_WITH } = require('./execution-proof');
 const {
   buildCognitiveImprovementBundle,
   buildCognitiveImprovementPrompt,
@@ -25,12 +27,10 @@ const PATTERNS = {
   document: /\b(docx|xlsx|pptx?|word|excel|power\s*point|powerpoint|pdf\b|csv\b|markdown|html\b|informe|reporte|presentaci[oó]n|diapositivas|slides|hoja de c[aá]lculo|spreadsheet|archivo|documento|matriz|descargar|exporta(?:r|me)?)\b/i,
   privateFiles: /\b(adjunt[oa]s?|archivo(?:s)? cargad[oa]s?|documento(?:s)? cargad[oa]s?|seg[uú]n (mis|el) archivo|seg[uú]n (mis|el) documento|este documento|esta tesis|pdf cargado|word cargado|docx cargado|mis archivos|mi proyecto)\b/i,
   externalResearch: /\b(web|internet|online|extern[ao]s?|fuentes externas|buscar afuera|busca afuera|noticias?|actual(?:es)?|actualidad|reciente(?:s)?|hoy|ahora|latest|current|doi|scopus|web of science|wos|openalex|crossref|pubmed|doaj|scielo|semantic scholar|papers?|art[ií]culos?|cient[ií]fic[oa]s?|acad[eé]mic[oa]s?)\b/i,
-  code: /\b(c[oó]digo|code|programa|software|sofware|script|funci[oó]n|clase|debug|bug|corrige(?:r)?|repara(?:r)?|test(?:s)?|prueba(?:s)?|unit test|typescript|javascript|python|react|next\.?js|backend|frontend|web app|github|repo(?:sitorio)?|openclaw|autocorrige|auto corrige)\b/i,
   agentRuntime: /\b(agente(?:s)?|agent(?:s)?|agentic|aut[oó]nom[oa]s?|orquestador|orchestrator|planner|runner|workflow|agent-task|task\s+runner|tool\s+registry|capability\s+matrix|skill(?:s)?|checkpoint(?:s)?)\b/i,
   externalRepo: /\b(openclaw|github\.com\/openclaw\/openclaw|upstream|external repo|repo externo|repositorio externo|otro repositorio|del otro software)\b/i,
   autonomousSoftware: /\b(agente(?:s)?\s+aut[oó]nom[oa]s?|autonomous\s+agent|software\s+(?:muy\s+)?potente|sofware\s+(?:muy\s+)?potente|fusiona(?:r)?|fusi[oó]n|fusi[oó]nalo|integr[aá]lo|auto.?ejecut(?:a|able|or))\b/i,
   bulkSourceFusion: /\b(millones|millions|miles|thousands|much[ií]simas?)\b.{0,80}\b(l[ií]neas?|lines?|c[oó]digo|code|archivos?|files?)\b|\b(copiar|copia(?:r)?|copy)\b.{0,100}\b(millones|millions|miles|thousands|repositorio|repo|openclaw)\b|\b(fusiona(?:r)?|fusi[oó]n|fusi[oó]nalo|merge)\b.{0,100}\b(millones|millions|miles|thousands|repositorio|repo|openclaw|c[oó]digo|code)\b|\b(c[oó]digo|code)\b.{0,80}\b(copiar\s+y\s+fusionar|copy\s+and\s+merge|fusionar(?:lo)?)\b/i,
-  computation: /\b(calcula(?:r)?|analiza(?:r)?|procesa(?:r)?|limpia(?:r)?|estad[ií]stica|cronbach|spearman|anova|regresi[oó]n|correlaci[oó]n|likert|dataset|csv|datos|tabla|f[oó]rmula|matriz|integral|derivada|probabilidad)\b/i,
   strictEvidence: /\b(100%|extremadamente preciso|precisi[oó]n|verifica(?:r)?|validar|reales|doi|open access|acceso abierto|20|30|40|50|100|miles|202[0-9]|art[ií]culos cient[ií]ficos)\b/i,
   transcription: /\b(transcrib(?:e|ir|eme|irme|elo|elo|alo|al[oó]|irlo)?|transcripci[oó]n|transcript|transcribe)\b/i,
   explicitTranscriptionArtifact: /\b(?:en|como|a|formato)\s+(?:un|una|el|la)?\s*(?:word|docx|pdf|excel|xlsx|pptx?|power\s*point|powerpoint|csv|markdown|html|archivo|documento)\b|\b(?:genera(?:r|me)?|crea(?:r|me)?|haz(?:me)?|exporta(?:r|me)?|descarga(?:r|me)?|prepara(?:r|me)?)\b.*\b(?:word|docx|pdf|excel|xlsx|pptx?|power\s*point|powerpoint|csv|markdown|html)\b/i,
@@ -45,6 +45,9 @@ function normalize(text) {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+// An agent is also a person who sells houses, and «fusiona» joins two paragraphs.
+const AGENT_SOFTWARE_RE = /\b(?:software|sofware|codigo|code|repo(?:sitorio)?|github|openclaw|backend|frontend|runtime|siragpt|sira|llm|ia|ai|agent-task|tool registry|task runner|capability matrix|agentic[oa]?|orquestador|orchestrator|planner|e2e)\b/;
 
 function unique(items) {
   return Array.from(new Set(items.filter(Boolean)));
@@ -83,7 +86,6 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
   // unchanged — hasFiles still drives needsPrivateContext.
   const onlyImageAttachments =
     attachmentKinds.total > 0 && attachmentKinds.documentCount === 0 && attachmentKinds.imageCount > 0;
-  const mentionsPrivateFiles = PATTERNS.privateFiles.test(rawGoal) || PATTERNS.privateFiles.test(normalized);
   // Multi-intent detector: it knows 'image-edit', so an edit of an attached /
   // recent image gates on edit_image instead of a second generate_image.
   const mediaIntent = (detectMediaIntents(rawGoal, {
@@ -97,14 +99,18 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
   const plainTranscription =
     (PATTERNS.transcription.test(rawGoal) || PATTERNS.transcription.test(normalized))
     && !(PATTERNS.explicitTranscriptionArtifact.test(rawGoal) || PATTERNS.explicitTranscriptionArtifact.test(normalized));
-  const documentMentioned = PATTERNS.document.test(rawGoal) || PATTERNS.document.test(normalized);
-  const externalRepoAdaptation = PATTERNS.externalRepo.test(rawGoal) || PATTERNS.externalRepo.test(normalized);
-  const autonomousSoftwareWork = PATTERNS.autonomousSoftware.test(rawGoal) || PATTERNS.autonomousSoftware.test(normalized);
-  const bulkSourceFusion = PATTERNS.bulkSourceFusion.test(rawGoal) || PATTERNS.bulkSourceFusion.test(normalized);
-  const agentRuntimeHardening =
+  // The words say what the message is about; its orders, what has to be done.
+  const needs = readNeeds(rawGoal, { hasFiles, fileMetadata });
+  const mentionsPrivateFiles = PATTERNS.privateFiles.test(needs.own);
+  const documentMentioned = needs.file && (PATTERNS.document.test(rawGoal) || PATTERNS.document.test(normalized));
+  const ownSoftware = needs.works && AGENT_SOFTWARE_RE.test(normalized);
+  const externalRepoAdaptation = ownSoftware && (PATTERNS.externalRepo.test(rawGoal) || PATTERNS.externalRepo.test(normalized));
+  const autonomousSoftwareWork = ownSoftware && (PATTERNS.autonomousSoftware.test(rawGoal) || PATTERNS.autonomousSoftware.test(normalized));
+  const bulkSourceFusion = ownSoftware && (PATTERNS.bulkSourceFusion.test(rawGoal) || PATTERNS.bulkSourceFusion.test(normalized));
+  const agentRuntimeHardening = ownSoftware && (
     PATTERNS.agentRuntime.test(rawGoal)
     || PATTERNS.agentRuntime.test(normalized)
-    || cognitiveImprovements.summary.backendBrainRequest;
+    || cognitiveImprovements.summary.backendBrainRequest);
   const explicitDeliverableRequested = PATTERNS.explicitDeliverable.test(rawGoal) || PATTERNS.explicitDeliverable.test(normalized);
   const mentionsAttachedPrivateFile = hasFiles && (
     PATTERNS.privateFiles.test(rawGoal)
@@ -113,7 +119,7 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
     || /\b(?:word|documento|archivo|adjunto|docx?|pdf|excel|xlsx|pptx?)\s+(?:adjunto|subido|cargado|anterior)\b/i.test(rawGoal)
   );
   const documentRequested = documentMentioned && !(mentionsAttachedPrivateFile && !explicitDeliverableRequested);
-  const rawNeedsResearch = PATTERNS.research.test(rawGoal) || PATTERNS.research.test(normalized);
+  const rawNeedsResearch = needs.search;
   const explicitExternalResearch = PATTERNS.externalResearch.test(rawGoal) || PATTERNS.externalResearch.test(normalized);
   const needsPrivateContext = (hasFiles && !onlyImageAttachments) || mentionsPrivateFiles;
   const capabilities = {
@@ -133,13 +139,13 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
     // ("según el documento adjunto") still forces the gate even with an image,
     // because the user may have photographed a document for OCR.
     needsPrivateContext,
-    needsCodeOrRepair: PATTERNS.code.test(rawGoal) || PATTERNS.code.test(normalized) || externalRepoAdaptation || autonomousSoftwareWork || bulkSourceFusion,
+    needsCodeOrRepair: needs.tests || needs.run === 'tests' || externalRepoAdaptation || autonomousSoftwareWork || bulkSourceFusion || agentRuntimeHardening,
     needsAgentRuntimeHardening: agentRuntimeHardening,
     needsUniversalAgentFabric: universalAgents.summary.universalAgentRequest || agentRuntimeHardening,
     needsExternalRepoAdaptation: externalRepoAdaptation,
     needsAutonomousSoftware: autonomousSoftwareWork,
     needsBulkSourceFusion: bulkSourceFusion,
-    needsComputation: PATTERNS.computation.test(rawGoal) || PATTERNS.computation.test(normalized),
+    needsComputation: needs.calculation || needs.run === 'calculation' || needs.run === 'code',
     strictEvidence: PATTERNS.strictEvidence.test(rawGoal) || PATTERNS.strictEvidence.test(normalized),
     needsMedia,
     mediaKind: needsMedia ? mediaIntent?.kind : null,
@@ -205,6 +211,12 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
     capabilities,
     requiredTools: unique(requiredTools),
     minimumToolCalls,
+    // «ejecuta las pruebas», «calcula…»: what the answer may not give as done unless a step shows it.
+    ordersToRun: needs.run,
+    // To run something makes a better answer; it is not the answer. It is asked
+    // for once, and one that is honest about it then stands: three refusals in a
+    // row threw a good analysis away.
+    checks: { python_exec: needs.run === 'code' ? 'code' : 'calculation', run_tests: 'tests' },
     qualityGates,
     cognitiveImprovements,
     universalAgents,
@@ -217,7 +229,8 @@ function successfulToolCalls(steps = []) {
   for (const step of steps) {
     const actions = step && Array.isArray(step.actions) ? step.actions : [];
     for (const action of actions) {
-      const obs = action.observation || {};
+      const obs = action.observation;
+      if (obs === null || obs === undefined) continue; // not finished, or lost: no proof
       // A tool that delegated the whole call (generate_image → edit_image
       // when a picture is attached) reports the tool that did the work, so
       // the gate on edit_image is satisfied without a second edit.
@@ -245,6 +258,29 @@ const mediaToolRefused = (steps, tool) => (Array.isArray(steps) ? steps : []).so
   .some(({ tool: called, observation }) => (called === tool || [called, tool].every((name) => PICTURE_TOOLS.includes(name)))
     && observation?.ok === false && CANNOT_MAKE_RE.test(String(observation.code || ''))));
 
+const timesSentBack = (steps) => (Array.isArray(steps) ? steps : []).filter((step, index, all) => {
+  const actions = Array.isArray(step?.actions) ? step.actions : [];
+  return actions.some(({ tool, observation }) => tool === 'finalize' && observation?.error === 'finalize_guard_failed')
+    || (!actions.length && index < all.length - 1); // a plain text that was refused
+}).length;
+
+/** What the model has to correct when what had to be run is not shown by the steps. */
+function whatIsWrong(kind, { state, gave = [] }, tool) {
+  if (state === 'written') return 'The code that ran only printed figures that were written in it: compute them from the data of the request.';
+  if (state === 'figures') return `The last run gave ${gave.join(', ')} and the answer gives other figures: correct the answer, or the code if it is wrong.`;
+  if (state === 'unsure') return `What a command prints does not show what ran nor how it ended: run it with ${tool}, which tells it by itself. If it can only be run as a command, say that its output says so, and that it is not checked.`;
+  if (state === 'other') {
+    if (kind === 'tests') return 'The tests that ran are not of the code of the answer: test exactly the code that you give, calling its functions.';
+    if (kind === 'code') return 'The code that ran is not the one that was asked for: run that one, as it is.';
+    return 'The code that ran does not use the data of the request: compute the result from them, in the code.';
+  }
+  return `It had to be run and ${state === 'not_run' ? 'no step ran it' : `the last run ended as «${state}»`}: run it with ${tool} and correct what fails.`;
+}
+
+/**
+ * @param {{ unavailableTools?: string[], answer?: string, about?: object }} [options] `about`: the request, to
+ *   tell whether what ran is what was asked (execution-proof.whatRan)
+ */
 function validateFinalize(profile, steps = [], options = {}) {
   const counts = successfulToolCalls(steps);
   // Tools the agent loop has declared unavailable (they exhausted their
@@ -258,11 +294,33 @@ function validateFinalize(profile, steps = [], options = {}) {
   const missingTools = [];
   const waivedTools = [];
   for (const tool of profile.requiredTools || []) {
-    const min = profile.minimumToolCalls?.[tool] || 1;
-    if (timesDone(counts, tool) < min) {
-      if (unavailableTools.has(tool) || (tool === profile.capabilities?.mediaTool && mediaToolRefused(steps, tool))) waivedTools.push(tool);
-      else missingTools.push(tool);
-    }
+    if (profile.checks?.[tool] || timesDone(counts, tool) >= (profile.minimumToolCalls?.[tool] || 1)) continue;
+    if (unavailableTools.has(tool) || (tool === profile.capabilities?.mediaTool && mediaToolRefused(steps, tool))) waivedTools.push(tool);
+    else missingTools.push(tool);
+  }
+
+  // What has to be run is told by how it ended, not by how many times a tool was called; what was
+  // ordered, even when the turn has no tool for it.
+  const toRun = new Map((profile.requiredTools || []).filter((tool) => profile.checks?.[tool]).map((tool) => [profile.checks[tool], tool]));
+  const ordered = profile.checks && Object.keys(profile.checks).length ? profile.ordersToRun : null;
+  if (ordered && !toRun.has(ordered)) toRun.set(ordered, RUN_WITH[ordered].find((tool) => options?.about?.offered?.has(tool)) || RUN_WITH[ordered][0]);
+  const notShown = []; // the steps do not show it, or do not tie it to the request
+  for (const [kind, tool] of toRun) {
+    const outcome = whatRan(kind, steps, options?.about ? { ...options.about, answer: options.answer } : undefined);
+    const claim = claimOf(options?.answer, outcome);
+    const ranSomething = ['unsure', 'other', 'written', 'figures'].includes(outcome.state);
+    if (outcome.state !== 'done' && (kind === ordered || !ranSomething || claim)) notShown.push({ tool, kind, outcome, claim });
+  }
+
+  const onlyChecks = missingTools.length === 0 && notShown.length > 0;
+  const sentBack = timesSentBack(steps);
+  for (const { tool, outcome, claim } of notShown) {
+    // Asked for again it would be no use when it cannot run or was not allowed.
+    const enough = sentBack > 0 || ['denied', 'unavailable'].includes(outcome.state) || unavailableTools.has(tool);
+    // What says that it ran, or passed, when it did not, is asked to be corrected twice. If it still
+    // says so, those sentences are cut from the answer (execution-proof), and the rest is not lost.
+    if (enough && (claim !== 'false' || sentBack > 1)) waivedTools.push(tool);
+    else missingTools.push(tool);
   }
 
   if (missingTools.length === 0) {
@@ -282,11 +340,18 @@ function validateFinalize(profile, steps = [], options = {}) {
     requiredTools: profile.requiredTools || [],
     successfulTools: Object.fromEntries(counts.entries()),
     message: `Finalization blocked by siraGPT execution gates. Missing required tools: ${missingTools.join(', ')}.`,
-    repairInstructions: [
+    repairInstructions: (onlyChecks ? [
+      'Do not explain this internal gate to the user.',
+      ...notShown.filter(({ tool }) => missingTools.includes(tool)).flatMap(({ tool, kind, outcome, claim }) => [
+        whatIsWrong(kind, outcome, tool),
+        ...(claim ? ['The answer gives it as run, passed or checked, and no step of this turn shows that: take it out and say plainly how it was.'] : []),
+      ]),
+      'Then call finalize again with what it gave. If it cannot be run, or there is nothing to run, call finalize again saying in one short sentence what was not run. Never say that it ran, passed or was checked when it did not.',
+    ] : [
       'Do not explain this internal gate to the user.',
       'Call the missing tools, inspect their observations, repair any failures, then call finalize again.',
       'If evidence cannot satisfy the request, finalize only after using the required tools and state the verified gap clearly.',
-    ].join(' '),
+    ]).join(' '),
   };
 }
 

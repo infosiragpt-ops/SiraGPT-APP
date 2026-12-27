@@ -77,6 +77,17 @@ test('words of programming with nothing here to change are answered, and the mod
   assert.match(h.generations.at(-1).context, /no hay ningún proyecto de código abierto/);
 });
 
+test('a repository that is not named is asked for: nothing is opened, cloned or created by itself', async () => {
+  for (const access of [true, false]) {
+    if (!access) without();
+    const turn = await say('Revisa mi repositorio de GitHub y arregla los errores');
+    assert.equal(turn.status, 200, `access ${access}`);
+    assert.ok(turn.text.includes(ANSWER), `access ${access}`);
+    assert.ok(!turn.kinds.includes('coding_workspace'), `access ${access}`);
+    assert.deepEqual([created, cloned, h.effects, h.failures], [[], [], [], []], `access ${access}`);
+  }
+});
+
 test('what the body says of a project is not one: only the server says which it is', async () => {
   without();
   h.binding.current = h.project;
