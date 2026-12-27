@@ -28,6 +28,7 @@ import { useChatCodingWorkspace, useChatCodingPreview } from "@/hooks/use-chat-c
 import { useEditorDraftBuffer } from "@/hooks/use-editor-draft-buffer"
 import { OfficeFileIcon } from "@/components/office-file-icon"
 import * as React from "react"
+import { createPortal } from "react-dom"
 import NextImage from "next/image"
 import dynamic from "next/dynamic"
 import {
@@ -307,6 +308,8 @@ import { pickLastArtifactId } from "@/lib/document-chat-request"
 import { parseDocumentJobPointer, DocumentSandboxClientError, collectDocumentEditReferences, documentEditReference, snapshotDocumentEditTargets } from "@/lib/document-sandbox-client"
 import { isQuoteTurn } from "@/lib/agentes-coding/quote-message"
 import { readingPromptLinks } from "@/lib/chat/citation-review"
+import { conversationPrompts } from "@/lib/chat/conversation-index"
+import { ConversationIndex } from "@/components/chat/conversation-index"
 import { documentPromptLinks, documentRevision, type RevisionDispatch } from "@/lib/document-revisions"
 import { isActiveCatalogSelection, resolveCatalogModel } from "@/lib/chat/catalog-model"
 import { historyDocumentAttachments, resolveDocumentSandboxAdmission } from "@/lib/document-sandbox-routing"
@@ -4584,12 +4587,30 @@ const ChatMessageList = React.memo(function ChatMessageList({
   const lastMessageId = renderItems[renderItems.length - 1]?.id
   const readingPrompts = React.useMemo(() => readingPromptLinks(stableMessages, chatId), [stableMessages, chatId])
   const reviewTargets = React.useMemo(() => documentPromptLinks(stableMessages, chatId), [stableMessages, chatId])
+  const indexPrompts = React.useMemo(() => conversationPrompts(stableMessages), [stableMessages])
   const [review, setReview] = React.useState<{ chatId: string; id: string } | null>(null)
   const openReview = React.useCallback((id: string) => {
     if (chatId) setReview({ chatId, id })
   }, [chatId])
   const clearReview = React.useCallback(() => setReview(null), [])
   const imageMessageScrollRef = React.useRef<import('react-virtuoso').VirtuosoHandle>(null)
+  const renderItemsRef = React.useRef(renderItems)
+  renderItemsRef.current = renderItems
+  // The index at the edge: the question lands under the header.
+  const jumpToPrompt = React.useCallback((id: string) => {
+    if (!radixViewport) return
+    const room = (document.querySelector(".chat-mobile-header")?.getBoundingClientRect().height ?? 64) + 12
+    if (imageMessageScrollRef.current) {
+      const index = renderItemsRef.current.findIndex(row => row.id === id)
+      if (index >= 0) imageMessageScrollRef.current.scrollToIndex({ index, align: 'start', offset: -room, behavior: 'auto' })
+      return
+    }
+    const row = Array.from(radixViewport.querySelectorAll<HTMLElement>('[data-message-id]')).find(node => node.dataset.messageId === id)
+    if (!row) return
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    const top = radixViewport.scrollTop + row.getBoundingClientRect().top - radixViewport.getBoundingClientRect().top - room
+    radixViewport.scrollTo({ top, behavior: still ? "auto" : "smooth" })
+  }, [radixViewport])
   // A long chat can have the question outside Virtuoso's mounted window.
   // The user row takes focus and acknowledges the request once mounted.
   React.useEffect(() => {
@@ -4674,6 +4695,11 @@ const ChatMessageList = React.memo(function ChatMessageList({
         />
       ) : (
         renderItems.map(renderItem)
+      )}
+      {/* Drawn beside the transcript, not inside its live region. */}
+      {radixViewport?.closest(".workspace-chat-pane") && createPortal(
+        <ConversationIndex key={chatId} prompts={indexPrompts} viewport={radixViewport} onJump={jumpToPrompt} />,
+        radixViewport.closest(".workspace-chat-pane")!,
       )}
     </>
   )

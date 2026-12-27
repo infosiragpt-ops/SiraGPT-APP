@@ -32,9 +32,32 @@ import { projectsService, type Project } from "@/lib/projects-service"
 import { filterProjects } from "@/lib/projects-logic"
 import { ChatHistoryRetry } from "./chat/chat-history-retry"
 
+/** Something ⌘K does besides opening a chat. */
+export interface SearchAction {
+  id: string
+  label: string
+  icon: React.ReactNode
+  /** Offered before anything is written. The others appear by name. */
+  quick?: boolean
+  run: () => void
+}
+
 interface ChatSearchDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  actions?: readonly SearchAction[]
+}
+
+const plain = (text: string) => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+
+/** The actions with a word that starts like the query: «conf» is Configuración. */
+export function matchingActions(actions: readonly SearchAction[], query: string): SearchAction[] {
+  const needle = plain(query.trim())
+  if (needle.length < 2) return []
+  return actions.filter(({ label }) => {
+    const name = plain(label)
+    return name.startsWith(needle) || name.split(/\s+/).some(word => word.startsWith(needle))
+  })
 }
 
 interface SearchResult {
@@ -137,7 +160,9 @@ export function ChatSearchDialog(props: ChatSearchDialogProps) {
   return <AccountSearch key={user.id} {...props} owner={user.id} />
 }
 
-function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { owner: string }) {
+const NO_ACTIONS: readonly SearchAction[] = []
+
+function AccountSearch({ open, onOpenChange, owner, actions = NO_ACTIONS }: ChatSearchDialogProps & { owner: string }) {
   const t = useTranslations("chatSearch")
   const [searchQuery, setSearchQuery] = React.useState("")
   const query = open ? searchQuery.trim() : ""
@@ -250,14 +275,26 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
     )
   }, [answer, chats, isSearching, open, owner, projects, query])
 
+  // Actions need no server, so they are ready while the chats are searched.
+  const found = matchingActions(actions, query)
+  const quick = query ? [] : actions.filter(action => action.quick)
+  const rowCount = found.length + searchResults.length
+  const runAction = (action: SearchAction) => {
+    if (!live.current) return
+    onOpenChange(false)
+    setSearchQuery("")
+    // After the dialog gives the focus back: the action may open another one.
+    window.setTimeout(action.run, 0)
+  }
+
   // Reset keyboard cursor whenever the result set or query changes.
   React.useEffect(() => {
     setActiveIndex(0)
   }, [query, open])
 
   React.useEffect(() => {
-    if (activeIndex > searchResults.length - 1) setActiveIndex(0)
-  }, [searchResults.length, activeIndex])
+    if (activeIndex > rowCount - 1) setActiveIndex(0)
+  }, [rowCount, activeIndex])
 
   // Keep the active item visible during keyboard navigation.
   React.useEffect(() => {
@@ -301,7 +338,7 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown") {
       e.preventDefault()
-      setActiveIndex((i) => (searchResults.length ? Math.min(i + 1, searchResults.length - 1) : 0))
+      setActiveIndex((i) => (rowCount ? Math.min(i + 1, rowCount - 1) : 0))
     } else if (e.key === "ArrowUp") {
       e.preventDefault()
       setActiveIndex((i) => Math.max(i - 1, 0))
@@ -309,9 +346,10 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
       // Enter that commits an IME composition must not open a row.
       if (e.nativeEvent.isComposing || e.keyCode === 229) return
       e.preventDefault()
+      if (found[activeIndex]) return runAction(found[activeIndex])
       // Stale rows belong to the previous query: never open one of them.
       if (isSearching) return
-      const chat = searchResults[activeIndex]
+      const chat = searchResults[activeIndex - found.length]
       if (chat) handleChatSelect(chat)
     }
   }
@@ -341,11 +379,11 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
       <DialogContent
         data-chat-search-dialog="1"
         aria-describedby={undefined}
-        overlayClassName="bg-black/50"
-        className="flex max-h-[min(72vh,640px)] w-[min(100vw-2rem,560px)] flex-col gap-0 overflow-hidden rounded-2xl border-zinc-200 bg-white p-0 text-zinc-900 shadow-[0_24px_80px_-20px_rgba(15,23,42,0.35)] dark:border-zinc-800/80 dark:bg-[#0E131B] dark:text-zinc-100 dark:shadow-[0_24px_80px_-20px_rgba(0,0,0,0.75)] sm:max-w-[560px]"
+        overlayClassName="bg-black/40"
+        className="flex max-h-[min(72vh,640px)] w-[min(100vw-2rem,620px)] flex-col gap-0 overflow-hidden rounded-2xl border-border bg-popover p-0 text-popover-foreground shadow-xl sm:max-w-[620px]"
         showCloseButton={false}
       >
-        <DialogHeader className="shrink-0 space-y-0 border-b border-zinc-200/80 bg-white px-4 py-3 text-zinc-900 dark:border-zinc-800/80 dark:bg-[#0E131B] dark:text-zinc-100">
+        <DialogHeader className="shrink-0 space-y-0 border-b border-border px-4 py-3">
           <DialogTitle className="sr-only">Buscar chats y proyectos</DialogTitle>
           <div className="flex items-center gap-3">
             <Search className="h-[18px] w-[18px] shrink-0 text-zinc-400 dark:text-zinc-500" />
@@ -356,7 +394,7 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={handleKeyDown}
-              className="h-9 flex-1 border-0 bg-transparent px-0 text-[15px] text-zinc-900 shadow-none placeholder:text-zinc-400 focus-visible:ring-0 focus-visible:ring-offset-0 dark:text-zinc-100 dark:placeholder:text-zinc-500"
+              className="no-default-focus-ring h-9 flex-1 border-0 bg-transparent px-0 text-[15px] text-zinc-900 shadow-none placeholder:text-zinc-400 focus-visible:ring-0 focus-visible:ring-offset-0 dark:text-zinc-100 dark:placeholder:text-zinc-500"
               autoFocus
             />
             {isSearching ? (
@@ -374,15 +412,43 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
           </div>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-white dark:bg-[#0E131B]" onScroll={handleScroll}>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" onScroll={handleScroll}>
           <div className="px-2 py-2">
+            {quick.length > 0 && (
+              <div role="group" aria-label={t("actions")} data-testid="search-quick-actions"
+                className="mb-2 flex flex-wrap gap-1.5 border-b border-border/70 px-1 pb-3 pt-1">
+                {quick.map(action => (
+                  <button key={action.id} type="button" onClick={() => runAction(action)}
+                    className="inline-flex h-8 items-center gap-2 rounded-lg border border-border/80 px-2.5 text-[13px] text-foreground/80 transition-colors hover:bg-foreground/[0.05] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/45 [@media(pointer:coarse)]:h-10 [&_svg]:h-4 [&_svg]:w-4 [&_svg]:text-muted-foreground">
+                    {action.icon}{action.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {found.length > 0 && (
+              <div role="group" aria-label={t("actions")} className="mb-0.5 space-y-0.5">
+                {found.map((action, index) => (
+                  <button key={action.id} type="button" data-search-action={action.id}
+                    ref={(el) => { itemRefs.current.set(index, el) }}
+                    onMouseMove={() => setActiveIndex(index)} onClick={() => runAction(action)}
+                    className={cn(
+                      "flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-colors [&_svg]:h-4 [&_svg]:w-4",
+                      index === activeIndex && "bg-foreground/[0.06]",
+                    )}>
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/80 text-muted-foreground">{action.icon}</span>
+                    <span className="min-w-0 flex-1 truncate">{highlightSearchTerm(action.label, query)}</span>
+                    <CornerDownLeft className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-opacity", index === activeIndex ? "opacity-100" : "opacity-0")} />
+                  </button>
+                ))}
+              </div>
+            )}
             {!query && retryChatList && <ChatHistoryRetry onRetry={() => {
               inputRef.current?.focus()
               retryChatList()
             }} />}
             {isSearching || (!query && isLoadingChats && !resultCount) ? (
               <div aria-busy="true" className="h-16" />
-            ) : !query && !resultCount && retryChatList ? null : resultCount === 0 ? (
+            ) : resultCount === 0 && (found.length > 0 || (!query && retryChatList)) ? null : resultCount === 0 ? (
               <div className="flex flex-col items-center justify-center px-6 py-14 text-center text-zinc-500 dark:text-zinc-400">
                 {query ? (
                   <>
@@ -408,7 +474,8 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
               </div>
             ) : (
               <div className="space-y-0.5">
-                {searchResults.map((chat, flatIndex) => {
+                {searchResults.map((chat, at) => {
+                  const flatIndex = found.length + at
                   const isActive = flatIndex === activeIndex
                   const isProject = chat.kind === "project"
                   return (
@@ -476,7 +543,7 @@ function AccountSearch({ open, onOpenChange, owner }: ChatSearchDialogProps & { 
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center justify-between border-t border-zinc-200/80 bg-white px-4 py-2 text-[11px] text-zinc-400 dark:border-zinc-800/80 dark:bg-[#0E131B] dark:text-zinc-500">
+        <div className="flex shrink-0 items-center justify-between border-t border-border px-4 py-2 text-[11px] text-muted-foreground">
           <span className="tabular-nums">
             {resultCount > 0
               ? resultCount === 1
