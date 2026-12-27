@@ -21,6 +21,7 @@ const { createEngineHost } = require(path.join(BACKEND, 'codex/engine/host'));
 const { projectStore } = require(path.join(BACKEND, 'codex/engine/store'));
 const codingTurn = require(path.join(BACKEND, 'codex/engine/turn'));
 const { runAgenticChat } = require(path.join(BACKEND, 'agentic-chat-stream'));
+const { PROGRAMMER } = require(path.join(ROOT, 'backend/tests/helpers/programming-account'));
 
 const PROJECT = { id: 'p1', userId: 'u1', chatId: 'chat1' };
 const { runCodingTurn } = codingTurn;
@@ -109,7 +110,7 @@ async function openChat({ files = {}, workMs } = {}) {
     codingTurn.runCodingTurn = (client, loop, context) => runCodingTurn(client, loop, context, deps);
     const result = await runAgenticChat({
       openai: { chat: { completions: { create } } }, model, provider, userQuery, res, history, toolsOverride: [], toolCallMode: 'native', ...more,
-      toolContext: { userId: PROJECT.userId, chatId: PROJECT.chatId, permission, codingWorkspace: { projectId: PROJECT.id }, projectTools: { runner, binding, ...tools } },
+      toolContext: { userId: PROJECT.userId, chatId: PROJECT.chatId, prisma: PROGRAMMER, permission, codingWorkspace: { projectId: PROJECT.id }, projectTools: { runner, binding, ...tools } },
     });
     return { ...result, requests, frames };
   }
