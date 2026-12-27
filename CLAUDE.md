@@ -4605,3 +4605,20 @@ en GLB, STL (imprimir) u OBJ (editar); y se cambia con palabras («más grueso»
 - Tests: `backend/tests/{model-3d,model-request,raised-models,solid-from-picture}.test.js`, casos en `direct-task-http` y
   `chat-picture-in-answer-http`, `tests/components/model-3d-view.test.tsx`, `tests/lib/picture-intent.test.ts`,
   `e2e/chat-model-3d.spec.ts`.
+
+## Interfaz avanzada: índice de la conversación, centro de comandos y acabado (added 2026-12-27)
+
+Pedido de Luis: «mejorar la interfaz a una versión más avanzada». Blanco y negro, y cada control sigue en su sitio.
+- **Índice de la conversación** (`components/chat/conversation-index.tsx`, `lib/chat/conversation-index.ts`): desde la tercera
+  pregunta, una marca por pregunta en el margen derecho. El puntero, un clic o el teclado abren la lista; elegir una lleva a ella,
+  también en un chat virtualizado. Lo dibuja `ChatMessageList` con un portal sobre `.workspace-chat-pane`: queda fuera de la
+  región viva y escribir no lo renderiza. Solo aparece si el panel tiene margen (980 px).
+- **⌘K / Ctrl K** (`ChatSearchDialog`, prop `actions`; las acciones salen de `app-sidebar.tsx`): además de buscar chats hace
+  cosas. Sin texto muestra las `quick`; con dos letras o más, las que tienen una palabra que empieza así van primero y no esperan
+  al servidor. El primer chat reciente sigue siendo lo que abre Enter sin escribir nada.
+- **Portada**: cuadrícula de puntos que se desvanece, cuadro con profundidad y anillo suave al escribir; en el teléfono los
+  botones van en dos columnas iguales. La entrada solo cambia la opacidad, porque las posiciones se miden.
+- **Menú «+»**: opaco y de 20 rem, para que las descripciones se lean completas.
+- **Tablas de una respuesta**: copiar, descargar y ampliar van encima de la tabla; antes tapaban la última columna.
+- Tests: `tests/lib/conversation-index.test.ts`, `tests/components/conversation-index.test.tsx`, casos en
+  `chat-search-dialog.test.tsx` y `e2e/chat-navigation.spec.ts`.

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, act, screen, fireEvent } from '@testing-library/react'
-import { ChatSearchDialog } from '@/components/ChatSearchDialog'
+import { ChatSearchDialog, matchingActions } from '@/components/ChatSearchDialog'
 
 // next/navigation — the dialog reads useRouter/usePathname.
 vi.mock('next/navigation', () => ({
@@ -348,6 +348,35 @@ describe('ChatSearchDialog full-text search wiring', () => {
     expect(screen.queryByText('Otro chat')).toBeNull()
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(selectChatMock).toHaveBeenCalledWith('c-local')
+  })
+
+  it('offers its actions first, by any word of their name, without waiting for the server', async () => {
+    searchChatsMock.mockImplementation(() => new Promise(() => {}))
+    const settings = vi.fn(), library = vi.fn(), onOpenChange = vi.fn()
+    const actions = [
+      { id: 'library', label: 'Biblioteca', icon: null, quick: true, run: library },
+      { id: 'settings', label: 'Configuración', icon: null, run: settings },
+    ]
+    render(<ChatSearchDialog open onOpenChange={onOpenChange} actions={actions} />)
+    expect(screen.getByRole('button', { name: 'Biblioteca' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Configuración' })).toBeNull()
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'configuracion' } })
+    expect(document.querySelector('[data-search-action="settings"]')).toBeTruthy()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => { vi.advanceTimersByTime(1) })
+    expect(settings).toHaveBeenCalledTimes(1)
+    expect(library).not.toHaveBeenCalled()
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(selectChatMock).not.toHaveBeenCalled()
+  })
+
+  it('leaves a chat first when no action starts with what is written', () => {
+    const actions = [{ id: 'apps', label: 'Apps', icon: null, run: vi.fn() }, { id: 'theme', label: 'Tema oscuro', icon: null, run: vi.fn() }]
+    expect(matchingActions(actions, 'a')).toEqual([])
+    expect(matchingActions(actions, 'apps de ventas')).toEqual([])
+    expect(matchingActions(actions, 'osc').map(action => action.id)).toEqual(['theme'])
   })
 
   it('renders loaded recents without calling the server when the query is empty', async () => {

@@ -50,6 +50,8 @@
     }
   },
   "sidebar": {
+    "darkTheme": "Tema oscuro",
+    "lightTheme": "Tema claro",
     "newChat": "Nuevo agente",
     "searchChats": "Buscar chats",
     "library": "Biblioteca",
@@ -232,6 +234,7 @@
     "backToProject": "← {name}"
   },
   "chat": {
+    "index": "Índice de la conversación",
     "disclaimer": "SiraGPT puede cometer errores. Comprueba la información importante.",
     "placeholder": "Escribe un mensaje",
     "send": "Enviar",
@@ -3378,6 +3381,7 @@
     "goToChat": "Ir al chat"
   },
   "chatSearch": {
+    "actions": "Acciones",
     "placeholder": "Buscar chats y proyectos",
     "noResults": "Sin resultados",
     "noResultsFor": "No encontramos chats ni proyectos para «{query}»",
