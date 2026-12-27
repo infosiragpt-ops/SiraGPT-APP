@@ -148,8 +148,8 @@ export function composeTurn({ content, files, messages, owner, picker, choices =
     ...(choices.pinnedAppIds?.length ? { pinnedAppIds: choices.pinnedAppIds.slice(0, 4) } : {}),
     ...(choices.webSearchMode === "dedicated" ? { webSearchMode: "dedicated" } : {}),
     ...(choices.pictureIntent ? { pictureIntent: choices.pictureIntent } : {}),
-    ...(choices.skills?.length ? { skills: choices.skills.slice(0, 3) } : {}),
     ...(choices.voiceCall ? { voiceCall: true as const } : {}),
+    ...(choices.skills?.length ? { skills: choices.skills.slice(0, 3) } : {}),
   }
   return { displayFiles, attachedIds, fileIds: borrows ? collectRecentDocumentContextIds(messages) : attachedIds, model, envelope }
 }
