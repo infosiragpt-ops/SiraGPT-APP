@@ -10,7 +10,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { tellWhatRan, plainAnswerNote, noteOfClaims } = require('../src/services/agents/execution-record');
-const { buildExecutionProfile } = require('../src/services/agents/agentic-execution-profile');
+const { buildExecutionProfile, validateFinalize } = require('../src/services/agents/agentic-execution-profile');
 const { ordersARun } = require('../src/services/agents/request-needs');
 
 const action = (tool, args, observation) => ({ actions: [{ tool, args: JSON.stringify(args), observation }] });
@@ -116,6 +116,9 @@ test('a text left open in a program is read at once, however many bars it has', 
 test('a program that only prints what is written in it, or a shell that says «12 passed», is told as that', () => {
   assert.match(added(CALC, [gave('7.25', 'print("7.25")')], SAID)[0], /^\*\*El programa que se ejecutó solo imprimió valores ya escritos:\*\* no hizo el cálculo\.$/);
   for (const real of ['print(sum([3,5,8,13])/4)', 'import statistics\nprint(statistics.mean([3,5,8,13]))', 'print((3 + 5 + 8 + 13) / 4)', 'd=[3,5,8,13]\nt=0\nfor x in d:\n    t += x\nprint(t/4)', 'import pandas as pd\nprint(pd.Series([3,5,8,13]).mean())']) assert.equal(told(CALC, [gave('7.25', real)], SAID), SAID, real);
+  // Only the beginning of the program was kept: nothing is said of what it does.
+  const cut = { actions: [{ tool: 'python_exec', args: '{"source":"print(\\"7.25\\")\\n# y sigue', observation: { ...OK } }] };
+  assert.equal(told(CALC, [cut], SAID), SAID);
   const [before, after] = added(SUITE, [shell('echo "12 passed"', '12 passed\n')], 'Pasan las 12.');
   assert.equal(before, '**Lo que se ejecutó solo imprimió un texto ya escrito:** no hizo ninguna prueba.');
   assert.equal(after, '**Se ejecutó** `echo "12 passed"` **y dio** `12 passed`.');
@@ -183,6 +186,19 @@ test('nobody ordered to run anything: only an answer that gives something as run
   assert.equal(noteOfClaims(`${'palabra '.repeat(6000)}\n${code}\nEjecuté el código y funciona.`, { goal }), `${note}\n\n`, 'at the end of a long answer too');
 });
 
+test('and it is sent back once, to run it or to take it out', () => {
+  const profile = buildExecutionProfile({ goal: 'Explícame cómo leo un CSV con Python' });
+  const ends = (answer, steps = [], offered = OFFERED) => validateFinalize(profile, steps, { answer, offered });
+  const code = 'Así:\n```python\nimport csv\n```\n';
+  const back = ends(`${code}Ejecuté el código y funciona.`);
+  assert.deepEqual([back.ok, back.missingTools], [false, ['run_tests']]);
+  assert.match(back.repairInstructions, /take it out unless you run it now/);
+  assert.equal(ends(`${code}Lee el archivo línea por línea.`).ok, true, 'an answer that says nothing of a run goes out');
+  assert.equal(ends(`${code}Ejecuté el código y funciona.`, [gave('ok')]).ok, true, 'it did run');
+  assert.equal(ends(`${code}Ejecuté el código y funciona.`, [{ actions: [{ tool: 'finalize', args: '{}', observation: { error: 'finalize_guard_failed' } }] }]).ok, true, 'asked for once, and no more');
+  assert.equal(ends(`${code}Ejecuté el código y funciona.`, [], new Set(['web_search'])).ok, true, 'nothing here can run it');
+});
+
 test('the note of an answer that is written where nothing can run', () => {
   assert.match(plainAnswerNote(CALC), /^\*\*No ejecuté código para hacer el cálculo\.\*\* [^\n]*\n\n$/);
   assert.match(plainAnswerNote(CALC, [], { readOnly: true }), /no hubo permiso/);
@@ -194,11 +210,12 @@ test('the note of an answer that is written where nothing can run', () => {
 
 test('what is an order to run, and what is not', () => {
   const READ = {
-    code: ['Ejecuta main.py', 'Corre app.js y dime si da error', 'Ejecuta npm run build', 'Ejecuta ls -la', 'Corre esto: print(2+2)', 'Dale run al código', 'Pon a correr el código', '¿Puedes ejecutar este código? `print(5*5)`', 'Rode o script main.py', 'Run main.py and tell me the output'],
-    tests: ['Corre las pruebas', 'Pasa los tests', 'Haz correr las pruebas unitarias', 'Ejecuta npm test', 'Rode os testes', 'Execute os testes desta função: `soma(a, b)`', 'Escribe una función en Python que ordene una lista y prueba con tres casos'],
-    calculation: ['Calcula con Python la media de 3, 5 y 8', 'Corre la prueba t de Student con estos datos: 1, 2, 3 y 4, 5, 6', 'Ejecuta el test de Levene', 'Run a chi-square test on these data: 20, 30, 25, 25', 'Corre un ANOVA y una prueba de Tukey', 'Hazme correr esta simulación con 1000 repeticiones'],
+    code: ['Ejecuta main.py', 'Corre app.js y dime si da error', 'Ejecuta npm run build', 'Ejecuta ls -la', 'Corre esto: print(2+2)', 'Dale run al código', 'Pon a correr el código', '¿Puedes ejecutar este código? `print(5*5)`', 'Rode o script main.py', 'Run main.py and tell me the output', 'instala pandas y dime la version'],
+    tests: ['Corre las pruebas', 'Pasa los tests', 'Haz correr las pruebas unitarias', 'Ejecuta npm test', 'Rode os testes', 'Execute os testes desta função: `soma(a, b)`', 'Escribe una función en Python que ordene una lista y prueba con tres casos', 'prueba si esto funciona: def f(x): return x*2\nprint(f(21))'],
+    calculation: ['Calcula con Python la media de 3, 5 y 8', 'Corre la prueba t de Student con estos datos: 1, 2, 3 y 4, 5, 6', 'Ejecuta el test de Levene', 'Run a chi-square test on these data: 20, 30, 25, 25', 'Corre un ANOVA y una prueba de Tukey', 'Hazme correr esta simulación con 1000 repeticiones', 'simula 1000 lanzamientos de un dado y dime el promedio'],
     null: ['¿Cómo ejecuto un script de Python?', 'Ejecuta el plan de marketing', 'Corre 5 km diarios: ¿qué dieta necesito?', 'Prueba con otro título', 'Ejecuta tu rol de profesor y explícame la mitosis', 'Resuelve estas preguntas:\n1. ¿Qué es la célula?\n2. ¿Qué es el ADN?', 'Suma a este párrafo 2 ejemplos y 3 citas', 'Simplifica este texto en 3 frases y 2 párrafos',
-      'Calcula la media de 3, 5 y 8', 'Redacta un informe sobre las pruebas de software', 'No ejecutes nada: solo dame el código en Python', 'Dale, gracias'],
+      'Calcula la media de 3, 5 y 8', 'Redacta un informe sobre las pruebas de software', 'No ejecutes nada: solo dame el código en Python', 'Dale, gracias',
+      'instala WhatsApp en mi celular', '¿cómo instalo pandas?', 'simula 3 preguntas de entrevista para vendedor', 'simula que eres mi profesor', 'prueba si te gusta este título'],
   };
   for (const [kind, goals] of Object.entries(READ)) for (const goal of goals) assert.equal(String(ordersARun(goal)), kind, goal);
 });
