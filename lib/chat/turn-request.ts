@@ -1,7 +1,7 @@
 // What a message carries to the server. The same request leaves now, later from
 // the composer's queue, or from the cloud when no page is open.
 import type { PictureIntent } from "../api"
-import { aiService, isLightweightConversationalPrompt, shouldUseExistingDocumentFileContext } from "../ai-service"
+import { aiService, shouldUseExistingDocumentFileContext } from "../ai-service"
 import { mentionPayloadForGenerate } from "../apps-mentions"
 import { buildDocumentChatRequest } from "../document-chat-request"
 import { looksLikeExplicitDocumentEdit } from "../document-sandbox-client"
@@ -124,8 +124,6 @@ export function composeTurn({ content, files, messages, owner, picker, choices =
   // One written with a model that is no longer active leaves with the picker's.
   const written = choices.model && isActiveCatalogSelection(choices.model, picker.catalog) ? choices : null
   const model = resolveCatalogModel(written?.model || picker.model, picker.catalog, picker.provider)
-  const plain = isLightweightConversationalPrompt(content) && !choices.codingWorkspace
-    && choices.workspaceMode !== "coding" && choices.webSearchMode !== "dedicated"
   const flags = composerGenerateFlags(owner)
   const envelope: PendingAIRequestEnvelope = {
     provider: model.provider,
@@ -138,7 +136,9 @@ export function composeTurn({ content, files, messages, owner, picker, choices =
     ...flags,
     ...(choices.workspaceMode ? { workspaceMode: choices.workspaceMode } : {}),
     ...(choices.codingWorkspace ? { codingWorkspace: true } : {}),
-    ...(choices.answerOnly || plain || flags.disableAgentic ? { disableAgentic: true } : {}),
+    // Only what the person chose. Whether a message needs tools is the server's to
+    // say, which has the conversation: «en rosado» after a presentation changes it.
+    ...(choices.answerOnly || flags.disableAgentic ? { disableAgentic: true } : {}),
     ...(choices.codeReviewProjectId || choices.readingExcerpts ? {
       ...(choices.readingExcerpts ? { readingExcerpts: true as const } : { codeReviewProjectId: choices.codeReviewProjectId }),
       disableWebSearch: true, disableAgentic: true,

@@ -22,6 +22,7 @@ const setOf = (words) => new Set(words.split(/\s+/));
 const TYPED = [
   [/(^|[\s¿¡(,.;:«"])hac[eé](?=\s)/g, '$1haz', /hacé/], [/(^|[\s¿¡(,.;:«"])pon[eé](?=\s)/g, '$1pon', /poné/], [/(^|[\s¿¡(,.;:«"])dec[ií](?=\s)/g, '$1di', /decí/],
   [/(^|\s)(?:h?as|h?az|hac)me(?=\s)/g, '$1hazme', null, /hazme/], [/(^|\s)(?:h?as|az)(l[aoe]s?)(?=\s)/g, '$1haz$2'], [/(^|\s)(?:k|q)(?=\s)/g, '$1que'], [/(^|[\s¿])(?:xq|xk|pq|porq)(?=[\s,])/g, '$1por que'],
+  [/(^|\s)(me|nos|que) (?:ases|aces|azes)(?=\s)/g, '$1$2 haces'], [/(^|\s)(me|nos|que) agas(?=\s)/g, '$1$2 hagas'],
   [/(^|\s)(?:n[ei][csz]e[csz]it(o|amos))(?=\s)/g, '$1necesit$2'], [/(^|\s)(?:ki|qi|kui)ero(?=\s)/g, '$1quiero'], [/(^|\s)(?:can|could) (?:u|yo)(?=\s)/g, '$1can you'], [/(^|\s)(?:pls|plz|plis)(?=[\s.,!?]|$)/g, '$1please'],
   [/(podr[ií]as?|puedes?)(?: usted)? ser tan (?:amable|gentil|buen[oa]) de(?=\s)/g, '$1', / ser tan /],
 ];
@@ -35,7 +36,7 @@ const plain = (text) => {
 
 const CLITICS = '(?:me|nos|te|se|lo|la|los|las|le|les)';
 // Stems of -ar verbs: analiza, analice, analicen, analices, analizar, analicemos.
-const AR = 'naveg analiz calcul determin demuestr demostr estim evalu consider verific comprob comprueb revis valid contrast compar clasific orden organiz agrup cont cuent enumer list mencion indic señal identific separ dibuj grafic visualiz plote diagram esquematiz mapp traz diseñ maquet program codific implement refactoriz depur compil teste prob prueb ejecut instal configur conect despleg desplieg migr arranc dockeriz publiqu public clon desarroll elabor prepar arm mont redact report edit modific cambi reemplaz arregl repar ajust actualiz agreg incorpor insert quit elimin borr orden reorden renombr acort alarg extend mejor reformul parafrase coloc destac resalt subray numer formate complet rellen rellen llen compil empaquet export import descarg carg guard envi mand entreg present muestr mostr explic aclar enseñ ilustr detall desarroll profundiz ampli resalt coment critic argument justific fundament razon interpret valor recomend plante formul planific program calendariz agend record simul model resuel deriv integr simplific factoriz optimiz minimiz maximiz normaliz estandariz tabul estratific pondera ponder suma sum rest multiplic convolucion interpol extrapol proyect pronostic concret termin finaliz cierr cerr empiez comienz comenz empez inici us utiliz emple aplic adapt trat trabaj bas investig busc averigu consult encontr encuentr explor rastre recopil recolect document cit referenci anot apunt marc etiquet nombr llam pas copi peg recort junt fusion combin mezcl separ dej conserv respet evit limit restring adjunt sub trascrib grab locut narr cant toc anim render escal gir rot coloc pint colore ilumin sombre difumin enfoc desenfoc restaur vectoriz imprim firm sell llev trae tom imagin supong sup pregunt contest respond habl convers convers jug entren practic estudi repas memoriz corrobor confirm asegur garantiz monitore vigil control audit prioriz program coordin gestion administr invent propon gener hall sintetiz contextualiz personaliz automatiz limpi aument baj alinea centr subtitul dobl recre duplic registr relacion asoci vincul enlaz perfeccion recuerd record olvid ignor sac avis notific piens pens reflexion opin juzg examin inspeccion diagnostic despej localiz ubic cuestion refut contraargument desglos dramatiz escane cotiz cuantific reflej anul descart acept rechaz aprob desaprob reescal recolore clasific puntu calific corrob ensambl orquest despach negoci redonde levant matricul afili desafili reagend reprogram posterg aplaz encarg deposit retir recarg abon postul chequ continu autoriz autentic logue ingres reconect desconect deleg checkout fork merge pushe commite tramit renov renuev cancel reserv pag compr entr contact activ desactiv reclam solicit contrat reenvi apag bloque desbloque paus reanud despiert prest regal cobr factur presupuest recomiend aprueb nieg desinstal sincroniz transform volte agrand achic film especific ejemplific improvis entrevist tach cort troce visit arrastr seleccion prototip estructur actu'.split(/\s+/);
+const AR = 'ayud naveg analiz calcul determin demuestr demostr estim evalu consider verific comprob comprueb revis valid contrast compar clasific orden organiz agrup cont cuent enumer list mencion indic señal identific separ dibuj grafic visualiz plote diagram esquematiz mapp traz diseñ maquet program codific implement refactoriz depur compil teste prob prueb ejecut instal configur conect despleg desplieg migr arranc dockeriz publiqu public clon desarroll elabor prepar arm mont redact report edit modific cambi reemplaz arregl repar ajust actualiz agreg incorpor insert quit elimin borr orden reorden renombr acort alarg extend mejor reformul parafrase coloc destac resalt subray numer formate complet rellen rellen llen compil empaquet export import descarg carg guard envi mand entreg present muestr mostr explic aclar enseñ ilustr detall desarroll profundiz ampli resalt coment critic argument justific fundament razon interpret valor recomend plante formul planific program calendariz agend record simul model resuel deriv integr simplific factoriz optimiz minimiz maximiz normaliz estandariz tabul estratific pondera ponder suma sum rest multiplic convolucion interpol extrapol proyect pronostic concret termin finaliz cierr cerr empiez comienz comenz empez inici us utiliz emple aplic adapt trat trabaj bas investig busc averigu consult encontr encuentr explor rastre recopil recolect document cit referenci anot apunt marc etiquet nombr llam pas copi peg recort junt fusion combin mezcl separ dej conserv respet evit limit restring adjunt sub trascrib grab locut narr cant toc anim render escal gir rot coloc pint colore ilumin sombre difumin enfoc desenfoc restaur vectoriz imprim firm sell llev trae tom imagin supong sup pregunt contest respond habl convers convers jug entren practic estudi repas memoriz corrobor confirm asegur garantiz monitore vigil control audit prioriz program coordin gestion administr invent propon gener hall sintetiz contextualiz personaliz automatiz limpi aument baj alinea centr subtitul dobl recre duplic registr relacion asoci vincul enlaz perfeccion recuerd record olvid ignor sac avis notific piens pens reflexion opin juzg examin inspeccion diagnostic despej localiz ubic cuestion refut contraargument desglos dramatiz escane cotiz cuantific reflej anul descart acept rechaz aprob desaprob reescal recolore clasific puntu calific corrob ensambl orquest despach negoci redonde levant matricul afili desafili reagend reprogram posterg aplaz encarg deposit retir recarg abon postul chequ continu autoriz autentic logue ingres reconect desconect deleg checkout fork merge pushe commite tramit renov renuev cancel reserv pag compr entr contact activ desactiv reclam solicit contrat reenvi apag bloque desbloque paus reanud despiert prest regal cobr factur presupuest recomiend aprueb nieg desinstal sincroniz transform volte agrand achic film especific ejemplific improvis entrevist tach cort troce visit arrastr seleccion prototip estructur actu'.split(/\s+/);
 // Stems of -er / -ir verbs: resume, resuma, resuman, resumas, resumir.
 const ER = 'resum describ escrib transcrib suscrib defin divid compart añad abr cubr descubr discut debat permit admit omit emit transmit remit decid asist insist consist exist viv sub part reparte repart un reun imprim suprim comprim exprim interrump corromp romp respond lee le cre pose prove com beb aprend comprend emprend vend entiend entend atend atiend extend extiend prend met promet compromet somet recorr corr ocurr escog recog cog proteg eleg dirig exig corrig asum reproduc descompon imprim adquir cumpl venc mantien acced enciend encend defiend defend oscurec rele inscrib desuscrib adquier transfier transfer met'.split(/\s+/);
 // Written whole: the irregular ones, and the forms said to «usted».
@@ -56,8 +57,10 @@ const WHOLE = `haz haga hagan hagas hacer hagamos hace pon ponga pongan pongas p
 const ENGLISH = new Set([...WHOLE.split('\n').at(-1).trim().split(/\s+/), 'want', 'need', 'like']); // the last line
 const usted = (stem) => (/z$/.test(stem) ? `${stem.slice(0, -1)}c` : /c$/.test(stem) ? `${stem.slice(0, -1)}qu` : /g$/.test(stem) ? `${stem}u` : stem);
 const VERBS = new Set(plain(WHOLE).split(/\s+/).filter(Boolean));
+const DONE = new Set(); // «entregué», «mandé», read without their accent
 for (const said of AR) {
   const stem = plain(said);
+  DONE.add(`${usted(stem)}e`);
   for (const end of ['a', 'ar', 'emos']) VERBS.add(end === 'emos' ? `${usted(stem)}emos` : `${stem}${end}`);
   for (const end of ['e', 'en', 'es']) VERBS.add(`${usted(stem)}${end}`);
 }
@@ -77,7 +80,7 @@ const NOUN_FOLLOWED = setOf('de del of final finales parcial general sql for');
 // «book a table», «call the bank», «enter my data»; not «book report on Hamlet», «call center script».
 const NEEDS_A_THING = setOf('book call email contact register enter print claim visit');
 const INFINITIVE = new RegExp(`^(?:[a-z]{2,}(?:ar|er|ir)|ver|dar|ir)${CLITICS}{0,2}$`);
-const NOT_INFINITIVE = setOf('lugar hogar mujer ayer bar par familiar similar escolar taller militar popular particular regular singular celular nuclear solar lunar mar pesar azar altar collar dolar ejemplar pilar titular vulgar muscular circular vascular cualquier alquiler poder placer deber saber ser haber caracter super after over under per number paper water other never ever either whether however order power computer user server center letter chapter layer buffer filter parameter character master javier xavier esther ester oscar omar cesar edgar walter alexander jennifer vladimir roger elmer peter pilar aguilar salazar escobar bolivar villar miller wagner heber abner esquer');
+const NOT_INFINITIVE = setOf('chofer lider auxiliar weather mother father brother sister dinner summer winter soccer flyer poster newsletter winner leader teacher manager customer career cancer danger river silver copper butter calendar seminar dollar guitar lugar hogar mujer ayer bar par familiar similar escolar taller militar popular particular regular singular celular nuclear solar lunar mar pesar azar altar collar dolar ejemplar pilar titular vulgar muscular circular vascular cualquier alquiler poder placer deber saber ser haber caracter super after over under per number paper water other never ever either whether however order power computer user server center letter chapter layer buffer filter parameter character master javier xavier esther ester oscar omar cesar edgar walter alexander jennifer vladimir roger elmer peter pilar aguilar salazar escobar bolivar villar miller wagner heber abner esquer');
 
 // «haceme», «ponémela», «escribime»: with its pronoun, the «vos» form is no other word.
 const VOSEO = new Set(['hace', 'pone', 'deci', 'veni', 'traduci', 'corregi', 'construi', 'converti', 'repeti', 'elegi', 'segui', 'agrega', ...ER.map((stem) => `${plain(stem)}i`)]);
@@ -113,12 +116,20 @@ const DEAR = setOf('hijo hija amor cielo rey reina vida corazon estimado estimad
 const ANSWERS = setOf('perfecto perfecta listo lista genial entendido gracias muchas excelente claro si sip dale bueno buenisimo super no great thanks thank you perfect cool yes yeah sure');
 const ASKING = [ // «quiero que me hagas», «can you make»
   ['me puede ayudar con', 'me puedes ayudar con', 'me podria ayudar con', 'me podrias ayudar con', 'me ayuda con', 'me ayudas con', 'me ayudan con', 'me colabora con', 'me colaboras con', 'ayudame con', 'ayudeme con', 'can i get', 'could i get', 'can i have', 'could i have', 'may i have', "i'm looking for", 'im looking for',
-    'lo que necesito es', 'lo que quiero es', 'what i need is', 'what i want is', 'quiero', 'quisiera', 'necesito', 'deseo', 'requiero', 'ocupo', 'busco', 'me gustaria', 'nos gustaria', 'solo me falta', 'me falta', 'me faltaria', 'nos falta', 'me hace falta', 'nos hace falta', 'me urge', 'nos urge', 'me vendria bien', 'me serviria', 'i want', 'i need', 'i would like', "i'd like", 'we need'],
-  ['puedes', 'podrias', 'puede', 'podria', 'me puedes', 'me podrias', 'nos puedes', 'te pido', 'te pediria', 'le pido', 'vamos a', 'hay que', 'debes', 'debe', 'deberas', 'tienes que', 'tiene que', 'se requiere', 'se solicita', 'se pide', 'consiste en', 'ayudame a', 'ayudanos a', 'ayuda a', 'trata de', 'intenta', 'procura', 'can you', 'could you', 'would you', 'will you', 'help me', 'help me to', 'you must', 'you have to', 'try to', "let's", 'lets',
+    'lo que necesito es', 'lo que quiero es', 'what i need is', 'what i want is', 'quiero', 'quisiera', 'necesito', 'deseo', 'requiero', 'ocupo', 'busco', 'me gustaria', 'nos gustaria', 'solo me falta', 'me falta', 'me faltan', 'me faltaria', 'nos falta', 'nos faltan', 'me hace falta', 'me hacen falta', 'nos hace falta', 'nos hacen falta', 'me urge', 'nos urge', 'me vendria bien', 'me serviria', 'i want', 'i need', 'i would like', "i'd like", 'we need', 'get me', 'grab me', 'pull together', 'whip up', 'throw together', 'spin up'],
+  ['sera que', 'que tal si', 'se me ocurre que', 'sirvase', 'sirvanse', 'tenga a bien', 'tengan a bien', 'tenga la bondad de', 'tengan la bondad de', 'le agradeceria', 'les agradeceria', 'te agradeceria', 'se agradece', 'favor de', 'te pido', 'te pediria', 'le pido', 'vamos a', 'hay que', 'debes', 'debe', 'deberas', 'tienes que', 'tiene que', 'se requiere', 'se solicita', 'se pide', 'consiste en', 'ayudame a', 'ayudanos a', 'ayuda a', 'trata de', 'intenta', 'procura', 'can you', 'could you', 'would you', 'will you', 'help me', 'help me to', 'you must', 'you have to', 'try to', "let's", 'lets',
     'seria posible que', 'sera posible que', 'es posible que', 'seria posible', 'sera posible', 'seria tan amable de', 'serias tan amable de', 'sea tan amable de', 'me haria el favor de', 'me harias el favor de', 'me haces el favor de', 'hazme el favor de', 'haceme el favor de', 'hagame el favor de',
     'hazme el paro', 'hazme un paro', 'haceme el paro', 'hazme el favor', 'hazme un favor', 'haceme un favor', 'hagame el favor', 'hagame un favor', 'echame una mano con', 'echame la mano con', 'dame una mano con',
     'te importaria', 'le importaria', 'me ayudas a', 'me ayuda a', 'me ayudarias a', 'would it be possible to', 'is it possible to', 'would you mind'],
 ];
+const CAN = setOf('puedes puede podes podrias podria podras podra pudieras pudiera pueden podrian podran pudieran quieres queres querrias');
+/** «puedes», «¿me lo podrías…?», «¿nos pueden…?»: where what is asked for begins, or 0. */
+function afterCan(tokens, at) {
+  let next = at;
+  if (/^(?:me|nos|te|le|les)$/.test(tokens[next])) next += 1;
+  if (/^l[oa]s?$/.test(tokens[next])) next += 1;
+  return CAN.has(tokens[next]) ? next + 1 : 0;
+}
 const LINKING = setOf('usted ustedes que me nos te le les lo la los las a to you us we de not poder pueda puedas puedan podamos');
 const NEGATIVE = /^(?:no|nunca|jamas|tampoco|sin|evita|evitando|don't|dont|never|without|avoid|do not)$/;
 const NOT_ORDERED_AFTER_NO = setOf('hay es son era esta estan estaba tengo tiene tenemos se puedo puede podemos pude sabemos se fue fueron hubo existe existen solo');
@@ -206,7 +217,7 @@ function innerOrders(text, { from, to }) {
 }
 
 // «ya tengo el Excel armado», «yo tenía escrita en Word la historia…», «me llegó un PDF»: it tells, and names nothing to be made.
-const TELLS_RE = /^(?:(?:hola|buenas|buenos|dias|tardes|noches|oye|mira|bueno|pues|es que|sabes que|fijate que) )*(?:ya|yo|ayer|anoche|anteayer|hoy|hace|cuando|tengo|tenia|tenemos|tuve|tuvimos|estoy|estaba|estamos|soy|somos|fui|fuimos|hice|hicimos|mande|mandamos|envie|enviamos|subi|escribi|entregue|presente|perdi|borre|recibi|guarde|trabajo|vengo|acabo|(?:me|nos|le|les|se) (?:lleg|mand|envi|pas|dij|pid|pus|borr|perd|cerr|qued|sal)\w*|mi (?:\w+ ){1,2}(?:me|nos|le|les|tiene|tenia|dice|dijo|quiere|hizo|movio|borro|mando|esta|estaba)|i|we|my \w+) |\bya (?:(?:lo|la|los|las|me|se|le|les) )?(?:tengo|tenemos|esta|estan|hice|hicimos|mande|mandamos|envie|subi|entregue) /;
+const TELLS_RE = /^(?:(?:hola|buenas|buenos|dias|tardes|noches|oye|mira|bueno|pues|es que|sabes que|fijate que) )*(?:ya|yo|ayer|anoche|anteayer|hoy|hace|cuando|tengo|tenia|tenemos|tuve|tuvimos|estoy|estaba|estamos|soy|somos|fui|fuimos|hice|hicimos|mande|mandamos|envie|enviamos|subi|escribi|entregue|presente|perdi|borre|recibi|guarde|trabajo(?! (?:monografic|practico|final|escrito|academico|grupal|escolar|colaborativo|integrador|aplicado|de (?:investigacion|grado|titulacion|fin de)))|vengo|acabo|(?:me|nos|le|les|se) (?:lleg|mand|envi|pas|dij|pid|pus|borr|perd|cerr|qued|sal)\w*|mi (?:\w+ ){1,2}(?:me|nos|le|les|tiene|tenia|dice|dijo|quiere|hizo|movio|borro|mando|esta|estaba)|i|we|my \w+) |\bya (?:(?:lo|la|los|las|me|se|le|les) )?(?:tengo|tenemos|esta|estan|hice|hicimos|mande|mandamos|envie|subi|entregue) /;
 
 /** How many of these words come before the order: «hola», «a ver», «mira, lo que necesito es…», «esta vez». */
 function notYet(tokens, at) {
@@ -234,17 +245,20 @@ function orderAt(tokens, asking = false) {
     if (/^(?:quiero|quisiera|necesito|deseo|want|need)$/.test(tokens[at]) && ARTICLES.has(tokens[at + 1])) return { verb: tokens[at], at, no: true, wants: true };
     return isVerb(tokens[at]) && !NOT_ORDERED_AFTER_NO.has(tokens[at]) ? { verb: tokens[at], at, no: true } : null;
   }
+  const can = afterCan(tokens, at);
   for (const [wants, phrases] of ASKING.map((list, index) => [index === 0, list])) {
-    const said = phrases.find((phrase) => phrase.split(' ').every((word, step) => tokens[at + step] === word));
+    const said = phrases.find((phrase) => phrase.split(' ').every((word, step) => tokens[at + step] === word)) || (!wants && can && tokens[can - 1]);
     if (!said) continue;
-    const start = at + said.split(' ').length;
+    const start = !wants && can ? can : at + said.split(' ').length;
     // «me falta la fórmula», «necesito la lista»: what comes after an article is a thing.
     if (wants && ARTICLES.has(tokens[start])) return { verb: said.split(' ').at(-1), at: start - 1, no, wants: true };
     let next = start;
     if (wants && OWN_WISH_RE.test(tokens[start])) return null; // «y quiero quedar bien con la patrona»
     while (next < start + 4 && LINKING.has(tokens[next])) next += 1;
     if (NEGATIVE.test(tokens[next] || '')) return { verb: tokens[next + 1] || '', at: next + 1, no: true };
-    if (isVerb(tokens[next])) return { verb: tokens[next], at: next, no };
+    // «¿me pueden despedir por faltar?» asks what others can do: only what is done for somebody is ordered so.
+    if (can && !wants && /^(?:me|nos)$/.test(tokens[at]) && /[anv]$/.test(tokens[can - 1]) && !VERBS.has(tokens[next]) && !isVerb(tokens[next]?.replace(/r$/, ''))) return null;
+    if (isVerb(tokens[next])) return helpedWith(tokens, { verb: tokens[next], at: next, no });
     if (orderSaidToYou(tokens[next])) return { verb: orderSaidToYou(tokens[next]), at: next, no };
     if (ALSO_WORDS.has(tokens[next]) && /^(?:que|me|nos)$/.test(tokens[next - 1])) return { verb: tokens[next], at: next, no }; // «que me pases»
     if (INFINITIVE.test(tokens[next] || '') && !NOT_INFINITIVE.has(tokens[next])) return { verb: tokens[next], at: next, no };
@@ -258,16 +272,27 @@ function orderAt(tokens, asking = false) {
     if (asked) return { verb: asked, at: next, no };
   }
   const verb = tokens[at];
-  // «corre los tests», «corre main.py», «sube los cambios», «llama a mi mamá»; not «el río corre», «sube mucho», «se llama Ana».
-  if (/^(?:corre|sube)$/.test(verb) && (ARTICLES.has(tokens[at + 1]) || /^(?:esto|eso|todo|todos|todas|npm|npx|yarn|pnpm|python3?|node|pytest|bash|[\w-]+\.[a-z]{1,5})$/.test(tokens[at + 1])
+  // «corre los tests», «corre main.py», «corre https://…», «sube los cambios», «llama a mi mamá»; not «el río corre», «sube mucho», «se llama Ana».
+  if (/^(?:corre|sube)$/.test(verb) && (ARTICLES.has(tokens[at + 1]) || /^(?:esto|eso|todo|todos|todas|«enlace»|npm|npx|yarn|pnpm|python3?|node|pytest|bash|[\w-]+\.[a-z]{1,5})$/.test(tokens[at + 1])
     || (/^(?:en|con)$/.test(tokens[at + 1]) && /^(?:python|javascript|codigo|node|r|github)$/.test(tokens[at + 2])))) return { verb, at, no };
   if (/^llam[ae]$/.test(verb) && /^(?:a|al)$/.test(tokens[at + 1])) return { verb, at, no };
   if (verb === 'dale' && /^(?:run|play|un|una|el|la|mas|menos|formato|color|estilo)$/.test(tokens[at + 1])) return { verb, at, no }; // not «dale, gracias»
   if (!isVerb(verb)) return afterItsPlace(tokens, at);
   if (verb === 'lista' && tokens[at + 1] === 'para') return null; // «una rúbrica lista para imprimir»
   if (ALSO_NOUNS.has(verb) && (!tokens[at + 1] || NOUN_FOLLOWED.has(tokens[at + 1]))) return null;
+  // «ya entregué el Word»: what was done; «ya corrige el texto» orders it.
+  if (tokens[at - 1] === 'ya' && DONE.has(verb)) return null;
   if (NEEDS_A_THING.has(verb) && !ARTICLES.has(tokens[at + 1]) && !/^(?:me|us|it|them|him|her|\d+|two|three|four|five|six|ten)$/.test(tokens[at + 1])) return null;
-  return { verb, at, no };
+  return helpedWith(tokens, { verb, at, no });
+}
+
+/** «ayúdame a redactar», «ayuda para hacer», «help me make»: what they need help with is what they order. «Ayuda con un Word»: they want it. */
+function helpedWith(tokens, order) {
+  if (order.no || !/^(?:ayud|help$)/.test(order.verb)) return order;
+  let next = order.at + 1;
+  while (/^(?:me|nos|us|a|para|to|por|favor)$/.test(tokens[next])) next += 1;
+  if (/^(?:con|with)$/.test(tokens[next]) && ARTICLES.has(tokens[next + 1])) return { ...order, verb: tokens[next], at: next, wants: true };
+  return isVerb(tokens[next]) ? { ...order, verb: tokens[next], at: next } : order;
 }
 
 const SAID_TO_YOU = {

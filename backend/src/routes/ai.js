@@ -2210,7 +2210,9 @@ function capUnderstandingHistoryContent(content, recent) {
   const text = String(content || '');
   const max = recent ? UNDERSTANDING_RECENT_MAX_CHARS : UNDERSTANDING_OLD_MAX_CHARS;
   if (!max || text.length <= max) return text;
-  return `${text.slice(0, max)}…`;
+  // What an answer asks or offers is at its end: «¿La quieres en Word o en PDF?».
+  const end = recent ? Math.min(600, Math.floor(max / 4)) : 0;
+  return end ? `${text.slice(0, max - end)}…${text.slice(-end)}` : `${text.slice(0, max)}…`;
 }
 
 // History replay caps (the prompt sent to the model). Every historical image
@@ -5579,7 +5581,10 @@ router.post(
         try {
           // Classify the user's request, not terms inside the selected URLs.
           // Retrieval, the literal user message and consent retain their own input.
-          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt) : prompt;
+          // «los dos» after «¿Word o PDF?» is planned as the order it is.
+          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt)
+            : documentTurn?.kind === 'new' ? documentTurn.request
+              : __requestBrief?.offer ? `${__requestBrief.offer.order}. ${prompt}` : prompt;
           universalTaskContract = buildUniversalTaskContract({
             rawUserRequest: planningPrompt,
             fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
@@ -5610,7 +5615,7 @@ router.post(
           // PR-4: short-query expander. Solo alimenta al router/triage; el
           // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
           // tiene >= 10 tokens, no se expande (no_expansion).
-          let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
+          let __routerPrompt = planningPrompt !== prompt && !readerOnly ? planningPrompt : conversationUnderstanding.buildThreadAwarePrompt({
             history: __conversationHistoryForUnderstanding,
             currentPrompt: planningPrompt,
           });

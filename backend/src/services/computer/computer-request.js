@@ -70,6 +70,9 @@ const REQUESTS_RE = /^(?:ren(?:o|ue)v|tramit|reclam|agend|solicit|sac|p[ei]d|lle
 const PAPERS_RE = /\b(?:dmv|licencia de (?:conducir|manejo|funcionamiento)|licencia en|brevete|pasaportes?|passports?|visa|permisos? de|matricula|registro del (?:auto|carro|vehiculo)|reembolsos?|refund|veterinari\w*)\b/;
 const SETTLES_RE = /^(?:activ|desactiv|cancel|anul|pag|contrat|reclam|quit|posterg|aplaz|reprogram|reagend|cambi|pay|activate)/;
 const BILLS_RE = /\b(?:seguro|insurance|luz|agua|internet|gas|utilities|boletos?|tickets?|pasajes?|reembolsos?|recibos?|multas?)\b/;
+// «cambia internet por red», «quita el gas de la lista», «cambia el recibo de luz a 150»: what is there gets edited. «¿Paga la luz el inquilino o el dueño?» asks.
+const EDITS_IT_RE = /^(?:cambi|quit|reprogram|cancel|anul|activ|desactiv)\w* (?:\S+ ){1,5}?(?:por (?!(?:internet|telefono|la (?:web|pagina|app)|favor|mi|adelantado)\b)|a (?:\$|s\/)?\d|de(?:l| la| los| las| el| mi)? (?:lista|tabla|cuadro|texto|excel|word|documento|informe|presupuesto|parrafo|titulo|columna|fila|resumen)\b|(?:con|en) (?:negrita|mayusculas?|rojo|azul|verde))/;
+const WHICH_OF_THEM_RE = /\b(?:o|or) (?:el|la|los|las|yo|mi|tu|su|the|my|me|i)\b/;
 // «paga el F29», «cancela mi suscripción de Canva», «quítame la renovación automática», «anula mi hora del martes».
 const PAYS_RE = /^(?:pag|abon|deposit|pay)\w* (?:(?:ahi|me|ya|por favor) )*(?:el|la|los|las|mi|mis|the|my) (?:(?:recibo|cuota|boleta|factura|deuda|cuenta|bill) (?:de|del|of|for) )?(?:f\d+|iva|igv|renta|impuestos?|predial|arbitrios?|patente|contribuciones|tenencia|refrendo|soat|vtv|colegiatura|matricula|pension|mensualidad|alquiler|arriendo|hipoteca|tarjeta|telefono|celular|cable|luz|agua|gas|recibos?|cuotas?|factura|boleta|deuda|prestamo|gimnasio|colegio|universidad|bill|rent|taxes|tuition|(?:electricity|water|phone|credit card)\b)/;
 const ENDS_IT_RE = /^(?:cancel|anul|quit|desactiv|posterg|aplaz|reprogram|reagend|cambi(?=\w* mis? )|chang(?=\w* my ))\w* (?:(?:ahi|me|ya|por favor) )*(?:el|la|los|las|mi|mis|the|my) (?:(?:\S+ ){1,3}(?=subscription|membership|appointment|booking|password))?(?:contrasena|clave|password|hora|citas?|turno|reserva|suscripcion(?:es)?|membresia|renovacion automatica|cobro automatico|debito automatico|vuelos?|pasajes?|boletos?|pedido de|orden de|subscription|membership|appointment|booking|flights?|auto-?renew\w*|order (?:on|from))\b/;
@@ -114,7 +117,7 @@ function readComputerRequest(prompt) {
     || (SEARCHES_RE.test(verb) && /\ben vivo\b|\blive\b/.test(said)) || ((FILLS_RE.test(verb) || DOES_THERE_RE.test(verb)) && ON_A_SITE_RE.test(said)) || (FILLS_RE.test(verb) && ON_THE_SITE_RE.test(said)) || (POSTS_RE.test(verb) && SOCIAL_RE.test(said)));
   // «quiero comprar ropa para mi boda, ¿qué color me queda?» wants advice, not a purchase.
   const errand = !asks && given.some(({ verb, said, wants }, index) => (REQUESTS_RE.test(verb) && PAPERS_RE.test(said) && !PHOTO_RE.test(said))
-    || (SETTLES_RE.test(verb) && BILLS_RE.test(said)) || PAYS_RE.test(said) || ENDS_IT_RE.test(said) || LEAVES_RE.test(said) || RENEWS_RE.test(said) || SIGNS_UP_RE.test(said)
+    || (!(questions.length && WHICH_OF_THEM_RE.test(said)) && ((SETTLES_RE.test(verb) && BILLS_RE.test(said) && !EDITS_IT_RE.test(said)) || PAYS_RE.test(said))) || ENDS_IT_RE.test(said) || LEAVES_RE.test(said) || RENEWS_RE.test(said) || SIGNS_UP_RE.test(said)
     || (wants && APPOINTMENT_RE.test(said) && OFFICE_RE.test(said))
     || WRITES_TO_RE.test(said) || (WORKS_RE.test(verb) && ON_PORTAL_RE.test(said))
     || (DOES_IT_RE.test(said) && given.slice(0, index).some((before) => SEARCHES_RE.test(before.verb))));

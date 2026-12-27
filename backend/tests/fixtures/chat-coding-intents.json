@@ -1397,5 +1397,161 @@
     "options": {},
     "kind": "repository",
     "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda clona este repositorio",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda revisa el código",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda cambia el color del botón a azul",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda clone it",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda corrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Mi repo es https://github.com/acme/tienda, corrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Este es mi repositorio: https://github.com/acme/tienda. Agrega un botón de login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda\ncorrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda arregla los tests",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda fix the login bug",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Aquí está el repo https://github.com/acme/tienda haz un commit con los cambios",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda ejecuta las pruebas",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda dámelo en local",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Corre https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Necesito que levantes https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "¿Me ayudas a instalar https://github.com/acme/tienda?",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Run https://github.com/acme/tienda locally",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda ¿es seguro instalarlo?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda qué hace este proyecto",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "mira https://github.com/acme/tienda no lo instales, solo dime si vale la pena",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda me gustó mucho",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda explícame qué hace",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Cómo se ejecuta https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Sin ejecutar nada, dime qué hace https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Por qué https://github.com/acme/tienda ya no corre en Node 22?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Mi profesor trabaja con https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
   }
 ]

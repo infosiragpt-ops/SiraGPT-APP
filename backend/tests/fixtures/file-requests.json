@@ -101,7 +101,6 @@
     "revisa el CI de mi repo",
     "sube los cambios a github",
     "git clone https://github.com/a/b",
-    "https://github.com/vercel/next.js",
     "crea una rama nueva y corrige el login",
     "review my pull request",
     "analiza este repositorio https://github.com/a/b",
@@ -111,6 +110,7 @@
     "¿puedes clonar este repo: https://github.com/a/b?"
   ],
   "notRepository": [
+    "https://github.com/vercel/next.js",
     "¿qué rama de la medicina estudia el corazón?",
     "What is the main idea of this theory?",
     "What actions should I take to save money?",
@@ -141,5 +141,59 @@
     "Necesito un plan de estudio para el examen de admisión",
     "Hazme una tabla comparativa entre leasing y renting",
     "Escribe un artículo de opinión sobre el tráfico en Lima"
+  ],
+  "ofTheSoftware": [
+    "quiero un sistema web que genere reportes en excel y pdf",
+    "crea una app que exporte a pdf",
+    "hazme un programa que lea un excel y lo pase a word",
+    "necesito un bot que mande un pdf por whatsapp",
+    "un script que convierta word a pdf",
+    "build me an app that exports invoices to pdf",
+    "make a script that merges two excel files",
+    "una app de gastos que guarde todo en un excel",
+    "quiero una web con un botón para descargar el catálogo en pdf"
+  ],
+  "aboutSoftware": [
+    "hazme un word sobre cómo crear una app",
+    "crea un excel con una macro",
+    "un pdf con el manual de mi app",
+    "hazme un informe en word de mi sistema web",
+    "documento en word con la propuesta de una app que genere reportes"
+  ],
+  "several": [
+    ["hazme un informe de la sequía en Word y en PDF", "docx,pdf"],
+    ["necesito un acta de reunion. Entrégalo en un documento de Word y un PDF. los dos", "docx,pdf"],
+    ["crea un word, un excel y una presentación sobre las ventas", "docx,xlsx,pptx"],
+    ["give me the report in word and pdf", "docx,pdf"],
+    ["hazlo en word y también en pdf", "docx,pdf"],
+    ["quiero un word y un excel con mis gastos", "docx,xlsx"],
+    ["prepárame la tesis en word, pdf y ppt", "docx,pdf,pptx"],
+    ["hazme un manual de cómo usar word y excel", ""],
+    ["un curso de word y excel en pdf", ""],
+    ["pasa este word a pdf", ""],
+    ["en word, no en pdf", ""],
+    ["hazlo en word o en pdf", ""],
+    ["explícame cómo pasar de excel a word y pdf", ""],
+    ["cuanto cuesta una licencia de word y excel", ""],
+    ["hazme un excel con los precios de word y power point", ""]
+  ],
+  "besideAProgram": [
+    ["crea la pagina web de mi hotel y tambien un manual en word de como usarla", "docx"],
+    ["crea una app de notas y un manual en word", "docx"],
+    ["crea un juego de memoria en html y un pdf con las instrucciones", "pdf"],
+    ["programa una calculadora web y dame un informe en word que la explique", "docx"],
+    ["create a landing page for my gym and a pdf brochure", "pdf"],
+    ["desarrolla un sistema de inventario web y una presentación en ppt para exponerlo", "pptx"],
+    ["agrega un login a mi app y hazme un manual en PDF", "pdf"],
+    ["En este proyecto modifica app.js para que exporte 2. Y hazme un manual en Word de cómo usarlo.", "docx"],
+    ["crea una web para mi negocio y dame también un excel con los precios", "xlsx"],
+    ["crea una app que genere un pdf y un word", ""],
+    ["Agrega también un botón para exportar a PDF y a Word.", ""],
+    ["agrega un botón de pago y un pdf con la factura", ""],
+    ["hazme una app para leer un word y un pdf", ""],
+    ["add a button to export to PDF and to Word", ""],
+    ["crea un sistema web con reportes en excel y pdf", ""],
+    ["crea una web donde se suban documentos word y pdf", ""],
+    ["crea la página web de mi hotel", ""]
   ]
 }

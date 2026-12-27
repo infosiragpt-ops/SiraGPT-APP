@@ -121,7 +121,8 @@ function buildExecutionProfile({ goal, before = '', fileIds = [], fileMetadata =
   const documentRequested = documentMentioned && !(mentionsAttachedPrivateFile && !explicitDeliverableRequested);
   const rawNeedsResearch = needs.search;
   const explicitExternalResearch = PATTERNS.externalResearch.test(rawGoal) || PATTERNS.externalResearch.test(normalized);
-  const needsPrivateContext = (hasFiles && !onlyImageAttachments) || mentionsPrivateFiles;
+  // «de mi proyecto de ciencias», with nothing attached: there is no file to read.
+  const needsPrivateContext = hasFiles && (!onlyImageAttachments || mentionsPrivateFiles);
   const capabilities = {
     needsResearch: rawNeedsResearch && !(needsPrivateContext && !explicitExternalResearch),
     // High-confidence media generation (audio/image/video/music) IS the
@@ -246,8 +247,11 @@ function successfulToolCalls(steps = []) {
 // generate_image hands the turn over to edit_image when it finds a picture to
 // start from, and only the tool that ran is credited. Not the other way round:
 // a new banner without the attached logo is not the one that was asked for.
+// A search of papers, posts or repositories is that evidence itself, whatever number of web searches was asked for.
+const OTHER_SEARCHES = ['scientific_search', 'x_search', 'github_search'];
 const timesDone = (counts, tool) => (counts.get(tool) || 0)
-  + (tool === 'generate_image' ? counts.get('edit_image') || 0 : 0);
+  + (tool === 'generate_image' ? counts.get('edit_image') || 0 : 0)
+  + (tool === 'web_search' && OTHER_SEARCHES.some((name) => counts.has(name)) ? Infinity : 0);
 
 // Without credit, a connection, a model or a plan that includes it, calling the
 // media tool again cannot help, and the words the person also asked for must

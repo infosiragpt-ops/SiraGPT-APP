@@ -378,3 +378,19 @@ test('one call of the picture tool is enough: a second one would draw and charge
   const once = [{ actions: [{ tool: 'generate_image', observation: { ok: true, count: 3 } }] }];
   assert.equal(validateFinalize(profile, once).ok, true);
 });
+
+test('a project of the person is only read when there is a file of it', () => {
+  const needs = (goal, files = {}) => buildExecutionProfile({ goal, ...files }).capabilities.needsPrivateContext;
+  assert.equal(needs('ayúdame con las ideas de mi proyecto de ciencias'), false);
+  assert.equal(needs('resume el documento adjunto'), false);
+  assert.equal(needs('ayúdame con las ideas de mi proyecto de ciencias', { fileIds: ['f1'], fileMetadata: [{ id: 'f1', name: 'proyecto.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }] }), true);
+});
+
+test('a search of papers, posts or repositories is the evidence of a search', () => {
+  const profile = buildExecutionProfile({ goal: 'busca en internet artículos sobre el burnout en enfermeras' });
+  assert.ok(profile.requiredTools.includes('web_search'));
+  const step = (tool, observation) => [{ actions: [{ tool, observation }] }];
+  assert.equal(validateFinalize(profile, step('scientific_search', { ok: true, results: [{ title: 'A' }] })).ok, true);
+  assert.equal(validateFinalize(profile, step('scientific_search', { ok: false, error: 'x' })).ok, false);
+  assert.equal(validateFinalize(profile, []).ok, false);
+});

@@ -620,10 +620,13 @@ function inferExplicitExtension(raw, tokenAnalysis = null) {
   if (!asksForAFile(raw)) return inferCodeKeyword(normalize(raw));
   // «main.py que imprima hola», «un script que lea un Excel»: the file is the program.
   if (codeFileAsked(raw)) return `.${formatAsked(raw)}`;
+  // «la presentación para sustentar mi tesis» is slides, «gantt tesis excel» a workbook, «pásamelo en un archivo de word» a Word.
+  const format = formatAsked(raw);
+  if (format) return `.${format}`;
+  const excludedExtensions = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats[0].extension;
   }
-  const excludedExtensions = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
   const n = normalize(raw);
   const requestedFormats = detectRequestedOutputFormats(raw, tokenAnalysis);
   // A fact mentioned inside an attached document is source content, not an
@@ -647,10 +650,6 @@ function inferExplicitExtension(raw, tokenAnalysis = null) {
   if (looksLikeInputFileReference && asksToUnderstandInput && !asksToGenerateArtifact) {
     return null;
   }
-
-  // «la presentación para sustentar mi tesis» is slides, and «gantt tesis excel» a workbook.
-  const format = formatAsked(raw);
-  if (format && !excludedExtensions.has(`.${format}`)) return `.${format}`;
 
   const implicitDeliverableExtension = inferImplicitDeliverableExtension(n);
   if (implicitDeliverableExtension && !excludedExtensions.has(implicitDeliverableExtension)) {
@@ -1012,7 +1011,9 @@ function inferAmbiguityScore({ raw, requiredExtension, pipeline, sourceRequireme
   // concrete REFERENCE to it ("edita mi documento: …"), not ambiguity; that
   // turn must execute, not stall on a clarifying question.
   const attached = hasFiles || Boolean(requestTokenAnalysis?.context?.has_files);
-  if (/\b(archivo|documento|haz algo|lo que sea|cualquier cosa)\b/.test(n) && !requiredExtension && !attached) return 0.85;
+  if (!requiredExtension && !attached && (/\b(haz algo|lo que sea|cualquier cosa)\b/.test(n)
+    // «hazme un archivo» asks for one without saying which; «perdí mi documento de identidad» asks for none.
+    || (/\b(archivo|documento)\b/.test(n) && asksForAFile(raw) && !formatAsked(raw)))) return 0.85;
   if (sourceRequirements.required && /\b(articulos|fuentes|papers)\b/.test(n) && !/\b(\d{1,5}|varios|algunos|lista)\b/.test(n)) return 0.45;
   if (pipeline === 'DirectAnswerPipeline') return 0.15;
   return requiredExtension || sourceRequirements.required ? 0.12 : 0.3;

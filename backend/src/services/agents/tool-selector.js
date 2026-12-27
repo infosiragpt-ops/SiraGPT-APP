@@ -33,7 +33,7 @@ const { browserPins } = require('../computer/browser-policy');
 const { mentionsAutomation } = require('../automations/cues');
 const { speaksOfStyle } = require('../style-notes');
 const { wantsPicture } = require('../media/media-request');
-const { toolsToRun } = require('./request-needs');
+const { toolsToRun, readNeeds } = require('./request-needs');
 // A turn about a moment / stretch / speaker of a recording (transcript tools).
 const TRANSCRIPT_FOLLOWUP_RE = /\b(?:minutos?|min\.?\s*\d|hora\s+\d|transcri\w*|trascri\w*|hablantes?|speakers?|grabaci[oó]n|audios?|v[ií]deos?|se\s+(?:escuch|oy|entend)\w*\s+mal|no\s+se\s+(?:entiende|escucha|oye))\b|\b\d{1,2}:\d{2}\b/i;
 
@@ -175,9 +175,11 @@ function selectTools(rawInput, deps = {}) {
   const picture = signals.picture || wantsPicture(input.userQuery);
   // «ejecútalo», «calcúlalo con Python», «corre las pruebas»: where it runs is never left out.
   const runsOn = toolsToRun(input.userQuery, { hasFiles: signals.hasFiles === true, before: input.lastAnswer });
+  // Nor what makes the file that is asked for: the closing check demands it.
+  const { file } = readNeeds(input.userQuery, { hasFiles: signals.hasFiles === true, before: input.lastAnswer });
   for (const t of tools) {
     const n = toName(t).toLowerCase();
-    if (live.includes(n) || runsOn.includes(n)) coreSet.add(toName(t));
+    if (live.includes(n) || runsOn.includes(n) || (file && /^(?:create_document|verify_artifact)$/.test(n))) coreSet.add(toName(t));
     if (CORE_TOOLS.includes(n)) coreSet.add(toName(t));
     // When files are attached, never strand the document tools: document_edit
     // is the in-process "edit specific parts of my doc" path and has no

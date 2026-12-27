@@ -8,7 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { asksForAFile, formatAsked } = require('../src/services/file-request');
+const { asksForAFile, formatAsked, formatsAsked, documentsBeside } = require('../src/services/file-request');
 const { buildRequestBrief } = require('../src/services/request-brief');
 const { ordersRepositoryWork } = require('../src/services/agents/coding-request');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
@@ -87,6 +87,9 @@ test('a file that is only to be run is not asked for, nor its tests', () => {
 test('the software of the person changes in its files: a test that the model writes itself does not show it', () => {
   const tools = (message) => contract(message).required_tools;
   assert.ok(tools('Implementa 100 mejoras en el backend y aplica pruebas e2e').includes('create_document'));
+  const there = 'Escribe en mi backend una función de JavaScript que valide el correo y pruébala';
+  assert.ok(tools(there).includes('create_document'));
+  assert.ok(!tools(`${there}. Hoy está así:\n\`\`\`js\nfunction valida(correo) { return true }\n\`\`\``).includes('create_document'), 'its code is in the message');
   for (const message of ['Escribe una función en Python que ordene una lista y pruébala', 'Mejora este código y pruébalo:\n```python\nprint(1)\n```', 'Corrige el error de login en mi backend']) {
     assert.ok(!tools(message).includes('create_document'), message);
   }
@@ -123,4 +126,15 @@ test('a long text is read in linear time', () => {
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 1500, `${JSON.stringify(piece)}: ${Math.round(ms)} ms`);
   }
+});
+
+test('what a program exports or reads is not a file for the person, and a document about a program is', () => {
+  assert.deepEqual(wrong(said.ofTheSoftware, (message) => !asksForAFile(message)), []);
+  assert.deepEqual(wrong(said.aboutSoftware, asksForAFile), []);
+});
+
+test('each format of a list is asked for, and a document besides a program too', () => {
+  const read = (reader, list) => list.map(([message]) => [message, reader(message).join(',')]);
+  assert.deepEqual(read(formatsAsked, said.several), said.several);
+  assert.deepEqual(read(documentsBeside, said.besideAProgram), said.besideAProgram);
 });

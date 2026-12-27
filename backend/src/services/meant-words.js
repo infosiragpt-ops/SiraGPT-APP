@@ -30,6 +30,9 @@ const MEANT = [
   // «la empresa Exel», «Exel Logistics» are names.
   ['\\b(?:exell?|excell|excle|exsel|exzel|e[cs]c?xel|e[cs]?cel)\\b', 'excel', ({ before, word, after }) => COMPANY_RE.test(before) || (/^E/.test(word) && /^\s+[A-ZÁÉÍÓÚ]/.test(after))],
   ['\\b(?:wrod|owrd|wodr|worrd|wordd|guord)\\b', 'word'],
+  ['(\\b(?:en|a|un|documento|archivo)\\s+)wor(?=\\s|$|[.,;])', '$1word'],
+  ['\\bdiap(?:ositib|osotiv|isitiv|ositv|osiciv)a(s?)\\b', 'diapositiva$1'],
+  ['\\bdocu(?:emnto|emto|meto|metno|mneto|emento|mnto|menot|mentp|nento)(s?)\\b', 'documento$1'],
   ['\\b(?!necesit|nicecito)n[ei][csz]e[csz]it(o|a|amos|aba|aria)\\b', 'necesit$1'],
   // «el kero inca» is a cup.
   ['\\b(?:ki|qi|kui|qu|k|q)ero\\b', 'quiero', ({ before, word }) => /^(?:k|qu)ero$/i.test(word) && !CLAUSE_START_RE.test(before)],

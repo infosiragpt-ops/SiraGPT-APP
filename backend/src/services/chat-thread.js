@@ -16,6 +16,7 @@
 
 const { fileList, readablePiece, wordsOf } = require('./chat-pieces');
 const { UNANSWERED_NOTE } = require('./unanswered-message');
+const { leavesSomethingOpen } = require('./open-answer');
 
 const ARTIFACT_LINK_RE = /\/api\/agent\/artifact\/([a-f0-9]{6,64})\b/i;
 const TASK_STATE_RE = /```agent-task-state\s*\n([\s\S]*?)\n```/g;
@@ -259,6 +260,15 @@ function withoutTheRequest(rows, { prompt, again = false, files = null }) {
   return rows.slice(at + 1);
 }
 
+/** Whether the person sent some file in the chat. */
+async function sentFiles(prisma, { userId, chatId }) {
+  const rows = await prisma.message.findMany({
+    where: { chatId: String(chatId), role: 'USER', deletedAt: null, files: { not: null }, chat: { userId, deletedAt: null } },
+    orderBy: { timestamp: 'desc' }, take: 20, select: { files: true },
+  });
+  return rows.some((row) => fileList(row).length > 0);
+}
+
 /** Whether an answer made again belongs to a question that its chat never saved. */
 async function lacksTheRequest(prisma, { userId, chatId, prompt }) {
   const asked = await prisma.message.findMany({
@@ -288,15 +298,6 @@ async function messagesBefore(prisma, { userId, chatId, prompt, questionId = nul
   const working = rows[0] && isAnswer(rows[0]) && ['running', 'queued', 'pending'].includes(String(rows[0].metadata?.status)) && !deliveriesOf(rows[0]).length ? 1 : 0;
   const itself = isThis(prompt)(rows[working]) ? 1 : 0;
   return working && !itself ? rows : rows.slice(working + itself);
-}
-
-// «¿La hago en rosado?», «Si quieres, te la paso a PDF.»
-const OPEN_RE = /[?¿]|\b(?:si (?:quieres|deseas|prefieres|gustas|te parece)|puedo (?:tambien |también )?\p{L}+(?:r|rl[aeo]s?|rte(?:l[ao]s?)?)\b|av[ií]same|dime (?:si|qu[eé]|cu[aá]l)|conf[ií]rma(?:me|l[oa])\b|confirma (?:si|que|qu[eé]|cu[aá]l)\b|if you(?:'d)? (?:like|want|prefer)|want me to|i can (?:also )?\p{L}+|let me know)/iu;
-const LAST_WORDS = 500;
-
-/** Whether an answer ends asking or offering something, so that a «sí» after it says what to do. */
-function leavesSomethingOpen(answer) {
-  return OPEN_RE.test(String(answer || '').trim().slice(-LAST_WORDS));
 }
 
 /** «sí», «dale», «no» after a question or an offer of the chat: the person is not greeting. */
@@ -343,5 +344,5 @@ function oneMessagePerTurn(messages) {
 }
 
 module.exports = {
-  deliveriesOf, describe, deliveryNotes, answerWords, messagesBefore, withoutTheRequest, lacksTheRequest, threadMessages, oneMessagePerTurn, leavesSomethingOpen, answersTheChat, PICTURE_TASK_NOTE,
+  deliveriesOf, describe, deliveryNotes, answerWords, messagesBefore, sentFiles, withoutTheRequest, lacksTheRequest, threadMessages, oneMessagePerTurn, leavesSomethingOpen, answersTheChat, PICTURE_TASK_NOTE,
 };

@@ -34,6 +34,7 @@ const { pictureRequest, asksForWords } = require('./media/media-request');
 const { meantWords } = require('./meant-words');
 const { readOrders } = require('./orders-in-text');
 const { formatAsked, codeFileAsked } = require('./file-request');
+const { fileTaken } = require('./open-answer');
 const { readNeeds } = require('./agents/request-needs');
 const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./agents/coding-request');
 const { readDocumentRequest, convertedFormat } = require('./document-request');
@@ -81,7 +82,8 @@ const DELIVERABLE_RES = [
   ['spreadsheet', /\b(?:excel|xlsx|hoja de calculo|hojas de calculo|planilla|spreadsheet|libro de excel)\b/],
   ['pdf', /\bpdf\b/],
   ['document', /\b(?:word|docx|documento|informe|reporte|ensayo|carta|oficio|memorando|memo|tesis|monografia|articulo|acta|contrato|curriculum|cv|manual|guia|propuesta|minuta|redaccion|escrito|texto formal)\b/],
-  ['chart', /\b(?:grafic[ao]s?|chart|plot|histograma|barras|torta|pastel|dashboard|kpi)\b/],
+  // A cake is also «una torta»: it is a chart «en torta» or of some figures.
+  ['chart', /\b(?:grafic[ao]s?|charts?|plot|histogramas?|dashboards?|en (?:barras|torta|pastel|lineas)|(?:barras|torta|pastel) (?:de|con|para) (?:(?:el|la|los|las|mis?|sus?|estos|estas) )?(?:ventas|gastos|ingresos|porcentajes?|datos|resultados|encuestas?|distribucion|participacion|presupuesto))\b/],
   ['diagram', /\b(?:diagramas?|organigrama|mapa (?:mental|conceptual)|flujo(?:grama)?|mermaid|infografia|linea de tiempo|timeline|kanban|foda|swot|dafo|canvas|matriz (?:raci|eisenhower|bcg|ansoff|de riesgos?)|embudo|funnel|pestel|porter)\b/],
   ['table', /\b(?:tabla|cuadro comparativo|comparativa|listado)\b/],
   ['image', /\b(?:imagen(?:es)?|fotos?|fotografias?|ilustracion(?:es)?|logo(?:tipos?)?|poster|cartel|banner|dibujo|avatar|icono|picture|image|render)\b/],
@@ -300,7 +302,7 @@ function pickAction(text, { deliverables, hasAttachments, hasPrevAssistant, isQu
   // «¿qué significa APA? explícamelo»: the pronoun is the concept just asked.
   const explainsConcept = CONCEPT_QUESTION_RE.test(text) && !CLITIC_RE.test(text.replace(/\bexplica\w*/g, ' '));
   if (!hasAttachments && (!clitic || explainsConcept) && !orderAfterQuestion(text)
-    && ((CONCEPT_QUESTION_RE.test(text) || (nothingToActOn && !orderNeedsNoMaterial && isQuestionAbout(text, isQuestion)))
+    && ((CONCEPT_QUESTION_RE.test(text) || DEFINES_RE.test(text) || (nothingToActOn && !orderNeedsNoMaterial && isQuestionAbout(text, isQuestion)))
       || (!hasCreate && !hasCode && !hasSearch && !namesGeneratedFile && !actsOnLink && isHowTo(text, { onExisting: !nothingToActOn })))) return 'answer';
   // «dibuja un gato»: a drawing, not a chart of data (nor an Office file, nor
   // «dibújalo» over a spreadsheet or an answer full of numbers).
@@ -418,6 +420,13 @@ function readByOrders(raw, { hasMaterial }) {
     named: asked.map(({ verb, object }) => [verb, ...object].join(' ')).join('. '),
     text: [...new Set([...asked.map(({ sentence }) => sentence), ...questions, ...conditions])].join('. '),
   };
+}
+
+const DEICTIC_ONLY_RE = /^(?:(?:me|nos|l[oa]s?|esto|eso|esta|este|ese|esa|it|this|that|todo|all) ?)*$/;
+/** Whether the message says what has to be made: «necesito un PowerPoint sobre…», and not «pásalo a Word». */
+function saysWhatToMake(raw) {
+  const { orders } = readOrders(raw);
+  return !orders.length || orders.some(({ no, wants, verb, object }) => !no && (wants || MAKES_VERB_RE.test(verb)) && !DEICTIC_ONLY_RE.test(object.join(' ')) && !/^(?:est[aeo]s?|es[aeo]s?|mis?|my|this|that|these)\b/.test(object.join(' ')));
 }
 
 const MADE_AS_FILES = ['presentation', 'spreadsheet', 'pdf', 'document'];
@@ -738,6 +747,8 @@ const HOWTO_FRAMING_RE = /^(?:y\s+)?como\s+[^,?¿.;:]{1,40},/;
 const HOWTO_STOP_RE = /^(?:[¿]\s*)?(?:y\s+)?como\s+(?:primer|primero|primera|tercer|lider|mujer|hombre|ayer|lugar|titular|familiar|auxiliar|militar|popular|particular|similar|experto|experta|profesor|profesora|estudiante|alumno|alumna|abogado|abogada|medico|medica|doctor|doctora|ingeniero|ingeniera|gerente|jefe|jefa|padre|madre|ejemplo|dato|siempre|antes|dije|te dije|de costumbre|resultado|consecuencia|parte|base|referencia|tal|tu|su|mi|un|una|el|la)\b/;
 // «¿cuál es la diferencia entre resumir y sintetizar?», «¿puedes hacer
 // gráficos?»: a question ABOUT the verb, never an order on missing material.
+// «¿Qué es un histograma?», «explícame qué es un dashboard»: what it is, and not one to be drawn.
+const DEFINES_RE = /^(?:[¿]\s*)?(?:(?:explica\w*|dime|cuentame|describe\w*|(?:me )?puedes (?:decir|explicar)(?:me)?|explain|tell me)\s+(?:(?!y\b)\S+\s+){0,5}?)?(?:que\s+(?:es|son|significan?)|en\s+que\s+consisten?|para\s+que\s+sirven?|what\s+(?:is|are)|define\w*)\s+(?!lo\b|esto\b|eso\b|this\b|that\b)/;
 const CONCEPT_QUESTION_RE = /^(?:[¿]\s*)?(?:cual(?:es)?\s+(?:es|son)\s+(?:la|las)\s+diferencias?\s+entre|que\s+diferencias?\s+hay\s+entre|en\s+que\s+se\s+diferencian|que\s+es\s+mejor|para\s+que\s+sirven?|por\s+que\s+es\s+importante|que\s+significa|que\s+quiere\s+decir|cual\s+es\s+la\s+importancia\s+de|what\s+is\s+the\s+difference\s+between|why\s+is\s+it\s+important\s+to)\b/;
 const CAPABILITY_RE = /^(?:[¿]\s*)?(?:tu\s+)?(?:puedes|podrias|sabes|se\s+puede|es\s+posible|eres\s+capaz\s+de|can\s+you|could\s+you|are\s+you\s+able\s+to|do\s+you)\s+(?:\p{L}+(?:ar|er|ir)|translate|summari[sz]e|convert|edit|make|create|draw|analy[sz]e|review|fix|read)\b/u;
 const CHART_NOUN_RE = /\b(?:grafic[ao]s?|charts?|histogramas?|histograms?|dashboards?|plots?|infografias?|infographics?)\b/;
@@ -1226,7 +1237,7 @@ const VAGUE_CREATE_RE = /^(?:por favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me
 const CONCRETE_DELIVERABLE_RE = /\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentacion|pdf|csv|imagen|foto|logo|dibujo|video|audio|voz|cancion|musica|codigo|html|app|aplicacion|pagina web|sitio web|grafico|diagrama)\b/i;
 
 function detectAmbiguity(text, raw, ctx) {
-  const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact } = ctx;
+  const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact, needs, isQuestion } = ctx;
   const reasons = [];
   let score = 0;
   let question = null;
@@ -1245,7 +1256,7 @@ function detectAmbiguity(text, raw, ctx) {
   }
 
   const conflict = FORMAT_CONFLICT_RE.exec(text);
-  if (conflict && conflict[1] !== conflict[2]) {
+  if (conflict && conflict[1] !== conflict[2] && (needs.file || !isQuestion)) { // not «¿mando mi CV en Word o en PDF?»
     const fmts = Array.from(new Set([normalizeFormatWord(conflict[1]), normalizeFormatWord(conflict[2])].filter(Boolean)));
     if (fmts.length >= 2) {
       reasons.push('format_conflict');
@@ -1254,7 +1265,7 @@ function detectAmbiguity(text, raw, ctx) {
       options = fmts.map((f) => ({ label: FORMAT_LABEL[f] || f, value: f }));
     }
   }
-  const needsSource = ['transform', 'analyze', 'edit'].includes(action) || (action === 'visualize' && !/\b(?:datos?|cifras?|valores?|\d)/.test(text));
+  const needsSource = ['transform', 'analyze', 'edit'].includes(action) || (action === 'visualize' && !/\b(?:datos?|cifras?|valores?|\d)/.test(text) && (!deliverables.includes('diagram') || deliverables.includes('chart') || /\best[aeo]s?\b/.test(text))); // «un diagrama de Gantt de mi tesis» needs no figures
   if (needsSource && target.kind === 'none' && !attachments.length && !hasPrevAssistant && !hasInlineSource(raw, words) && !URL_RE.test(raw) && !carriesOwnMaterial(text, raw)) {
     reasons.push('missing_source');
     score = Math.max(score, 0.85);
@@ -1473,11 +1484,13 @@ function buildRequestBrief(input = {}) {
   const docAttachment = attachments.some((a) => !isImageAttachment(a));
   const lastAssistant = [...recentTurns].reverse().find((t) => t && /^(?:assistant|ai)$/i.test(String(t.role || '')));
   const prevAnswerHasData = Boolean(lastAssistant) && /\d|\|\s*-{3}/.test(String(lastAssistant.text || lastAssistant.content || '').slice(0, 20000));
-  let action = long ? long.action : text ? pickAction(text, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
+  // «climate change», «un Word editable»: nothing is changed there.
+  const acts = text.replace(/\b(?:climate|global|social|cultural|political|organi[sz]ational|behaviou?r) change\b/g, 'climate').replace(/\beditables?\b/g, ' ');
+  let action = long ? long.action : text ? pickAction(acts, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
   if (templateIntent && ['edit', 'transform', 'answer', 'analyze'].includes(action)) action = 'create';
   const mediaLink = reader ? null : resolveMediaLinkContext({ prompt: raw, history: recentTurns, files: attachments });
   if (mediaLink) action = 'transform';
-  const target = mediaLink
+  let target = mediaLink
     ? { kind: 'url', name: new URL(mediaLink.url).hostname.replace(/^www\./, ''), format: null, source: mediaLink.source }
     : resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw, reader });
   let deliverable = pickDeliverable(long ? long.named : text, action, deliverables, formats, target);
@@ -1492,6 +1505,12 @@ function buildRequestBrief(input = {}) {
   if (!templateIntent && !mediaLink && !reader) {
     const asFile = ['create', 'transform', 'edit'].includes(action) && MADE_AS_FILES.includes(deliverable.kind);
     const alone = !attachments.length && !priorArtifact && !hasPrevAssistant;
+    // «me faltan unas diapositivas de costos, hazlas con gráficos», «escribe un poema y pásalo a PDF»: it says what to make.
+    if (alone && needs.file && ['edit', 'transform'].includes(action) && saysWhatToMake(raw)) {
+      const format = formatAsked(raw) || 'docx';
+      action = 'create';
+      deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false };
+    }
     // What the page and the server make as a file is one here too: «carta poder simple», «gantt tesis excel»,
     // «¿me haces un checklist? es para imprimirlo».
     if (needs.file && !asFile && (alone || !['edit', 'deliver', 'continue'].includes(action))) {
@@ -1501,8 +1520,9 @@ function buildRequestBrief(input = {}) {
     } else if (alone && !needs.file && codeFileAsked(raw)) { // «un script en Python que imprima la tabla del 7»
       action = 'code';
       deliverable = { kind: 'code', format: null, ofTarget: false };
-    } else if (alone && asFile && !needs.file) { // «redáctame un mail que diga que les adjunto el PDF»
-      action = WRITE_RE.test(text) ? 'create' : 'answer';
+    } else if (!attachments.length && !priorArtifact && asFile && !needs.file) {
+      // «redáctame un mail que diga que les adjunto el PDF», «el PDF sale en blanco». With an answer before, «mejora la carta» changes it.
+      if (alone || !readOrders(raw).orders.some((order) => !order.no && ['edit', 'transform'].includes(actionOfOrder(order)))) action = WRITE_RE.test(text) && readOrders(raw).orders.length ? 'create' : 'answer';
       deliverable = { kind: 'text', format: null, ofTarget: false };
     } else if (alone && action === 'code' && (needs.reviews || !(needs.code || isSoftwareBuildRequest(raw) || ordersRepositoryWork(raw)))) { // «vimos un programa en la tele», «calcula con Python la flecha», «review this function, don't rewrite it»
       action = needs.reviews || needs.run === 'calculation' ? 'analyze' : 'answer';
@@ -1518,7 +1538,16 @@ function buildRequestBrief(input = {}) {
       deliverable.ofTarget = false;
     }
   }
-  const ambiguity = detectAmbiguity(text, raw, { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact });
+  // «¿La quieres en Word o en PDF?» · «los dos»: the file that was offered, with what was answered.
+  const offer = lastAssistant && !attachments.length && !templateIntent && !mediaLink && !reader && !long
+    ? fileTaken(raw, { answer: lastAssistant.text || lastAssistant.content, made: true }) : null;
+  if (offer) {
+    const [format] = offer.formats;
+    action = 'create';
+    deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false, ...(offer.formats.length > 1 ? { formats: offer.formats } : {}) };
+    target = { kind: 'previous_answer', source: 'offer' };
+  }
+  const ambiguity = detectAmbiguity(text, raw, { needs, isQuestion, action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact });
   const references = Array.isArray(input.coreference && input.coreference.references)
     ? input.coreference.references
       .filter((r) => r && r.span && r.resolvesTo)
@@ -1554,6 +1583,7 @@ function buildRequestBrief(input = {}) {
     // a pasted link (the material may be behind it).
     firstTurn: !hasPrevAssistant,
     ...(long ? { asks: long.asks } : {}),
+    ...(offer ? { offer } : {}),
     ...(needs.run && !long && ['answer', 'analyze', 'code'].includes(action) ? { runs: needs.run } : {}),
     hasLink: Boolean(reader || mediaLink) || URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
     mediaLink,

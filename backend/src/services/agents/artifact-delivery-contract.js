@@ -60,7 +60,12 @@ function requestedSavXlsxMatrix(text, requested) {
     : null;
 }
 
-function buildArtifactDeliveryContract(prompt, policy = {}) {
+/**
+ * `formats`: the files that the request names one by one («en Word y en PDF»,
+ * «una app de notas y un manual en Word»). Those are `apart`: one that could
+ * not be made does not keep the others from the person.
+ */
+function buildArtifactDeliveryContract(prompt, policy = {}, formats = []) {
   const text = String(prompt || '');
   // SPSS + Excel is an explicit two-file request even in the default chat.
   // Requiring the configured multi-artifact capability here would let a
@@ -68,13 +73,15 @@ function buildArtifactDeliveryContract(prompt, policy = {}) {
   const explicitSpssExcel = FORMAT_SPECS.find((spec) => spec.format === 'sav').pattern.test(text)
     && FORMAT_SPECS.find((spec) => spec.format === 'xlsx').pattern.test(text);
   const pairEdit = explicitSpssExcel && require('./generated-artifact-followup').isSavXlsxPairEditRequest(text);
-  if ((!policy.multipleArtifacts && !explicitSpssExcel) || (!DELIVERABLE_ACTION.test(text) && !pairEdit)
-    || !DELIVERABLE_NOUN.test(text)) {
+  const listed = FORMAT_SPECS.filter(({ format }) => formats.includes(format)).map(({ format, label }) => ({ format, label, count: 1 }));
+  const apart = listed.length > 0 && !explicitSpssExcel && (!policy.multipleArtifacts || !text);
+  if (!apart && ((!policy.multipleArtifacts && !explicitSpssExcel) || (!DELIVERABLE_ACTION.test(text) && !pairEdit)
+    || !DELIVERABLE_NOUN.test(text))) {
     return { active: false, expectedCount: 0, requested: [], maxArtifacts: policy.maxArtifactsPerTurn || 6 };
   }
 
   const maxArtifacts = Math.max(1, Math.min(8, Number(policy.maxArtifactsPerTurn) || 6));
-  const requested = FORMAT_SPECS
+  const requested = apart ? listed : FORMAT_SPECS
     .filter((spec) => spec.pattern.test(text))
     .map((spec) => ({ format: spec.format, label: spec.label, count: 1 }));
 
@@ -100,7 +107,8 @@ function buildArtifactDeliveryContract(prompt, policy = {}) {
   }
   const expectedCount = bounded.reduce((sum, item) => sum + item.count, 0);
   return {
-    active: expectedCount > 1,
+    active: apart || expectedCount > 1,
+    ...(apart ? { apart } : {}),
     expectedCount,
     requested: bounded,
     maxArtifacts,
@@ -194,6 +202,20 @@ function validateArtifactDelivery(contract, { artifacts = [], steps = [], unavai
   };
 }
 
+/** Of the files asked for one by one, the ones made and checked, and the names of the ones that are missing. */
+function partOfDelivery(contract, { artifacts = [], steps = [] } = {}) {
+  if (!contract?.apart) return null;
+  const verified = successfulVerificationIds(steps);
+  const newest = artifacts.filter((artifact) => artifact?.downloadUrl && verified.has(String(artifact.id || artifact.artifactId || '').trim())).reverse();
+  const found = contract.requested.map(({ format, label }) => ({ label, file: newest.find((artifact) => extensionOf(artifact) === format) }));
+  return { made: found.map(({ file }) => file).filter(Boolean), missing: found.filter(({ file }) => !file).map(({ label }) => label) };
+}
+
+function missingNote(names) {
+  const s = names.length > 1 ? 's' : '';
+  return `Falta${s && 'n'} ${names.map((name) => `el ${name}`).join(' y ')}: no pude terminarlo${s} esta vez. Pídemelo${s} y lo${s} hago con el mismo contenido.`;
+}
+
 async function validateSavXlsxDelivery(contract, { artifacts = [], inspectPair } = {}) {
   const expected = contract?.savXlsxMatrix;
   if (!contract?.active || !expected) return { ok: true, active: false };
@@ -283,7 +305,7 @@ function buildArtifactDeliveryPrompt(contract) {
     .join(', ');
   return [
     'CONTRATO DE ENTREGA MULTIARTEFACTO:',
-    `- El usuario solicitó ${contract.expectedCount} entregables independientes: ${requested}.`,
+    contract.expectedCount > 1 ? `- El usuario solicitó ${contract.expectedCount} entregables independientes: ${requested}.` : `- Además del programa, el usuario solicitó un archivo: ${requested}. Termina primero el programa y haz después el archivo, con lo que el programa hace de verdad.`,
     '- Crea un archivo separado por cada entregable solicitado, con nombre único y extensión correcta.',
     '- Después de CADA create_document llama verify_artifact con el id devuelto. Repara cualquier archivo vacío, corrupto o incompleto.',
     '- No finalices hasta que todos los entregables aparezcan como tarjetas descargables y todos hayan sido verificados.',
@@ -302,4 +324,6 @@ module.exports = {
   successfulVerificationIds,
   validateArtifactDelivery,
   validateSavXlsxDelivery,
+  partOfDelivery,
+  missingNote,
 };

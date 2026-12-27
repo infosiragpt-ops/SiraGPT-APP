@@ -11,7 +11,9 @@
  * cannot tell either, it writes the question for the person.
  */
 
-const { deliveriesOf, answerWords, messagesBefore, leavesSomethingOpen } = require('./chat-thread');
+const { deliveriesOf, answerWords, messagesBefore } = require('./chat-thread');
+const { leavesSomethingOpen, fileTaken, wantsItAsAFile } = require('./open-answer');
+const { asksForAFile, formatAsked, onlyTalksOfTheProgram } = require('./file-request');
 const { fileList } = require('./chat-pieces');
 const { isImageAttachment } = require('./image-attachment-vision');
 const { readDocumentRequest, yesOrNo, namesSomething } = require('./document-request');
@@ -58,10 +60,19 @@ const GIVES_UP_RE = new RegExp(`\\b(?:no\\s+(?:l[oa]\\s+)?(?:quiero|necesito|hag
 const AGAIN_RE = /\b(?:otra vez|de nuevo|nuevamente|reintent\w*|intent\w*|vuelve a (?:hacer|intentar|generar|crear)\w*|continua|sigue|again|retry)\b/;
 // «otra igual pero de marketing»: one more, with the look of that one.
 const LIKE_THAT_ONE_RE = /\b(?:igual(?:es)?|mism[oa]s?|parecid[oa]s?|similar(?:es)?|same|like\s+(?:that|this|the))\b/;
+// «hazme otro igual para mi hermana», «uno parecido», «lo mismo pero para una empresa», «another one just like it»:
+// right after a document and with nothing named, it is one more of it. Not «otra pregunta», «otra vez», «una de las láminas», «lo mismo digo» nor «una más: ¿qué es…?».
+const LIKE_IT = '(?:igual(?:it[oa]|es)?|identic[oa]s?|parecid[oa]s?|similar(?:es)?|asi|como (?:es[aeo]|est[aeo])|(?:just |exactly )?like (?:it|this|that))';
+const ONE_MORE_LIKE_IT_RE = new RegExp(`^[^a-z]*(?:(?:hola|ahora|y|e|ok|okay|bueno|bien|genial|perfecto|excelente|gracias|listo|por favor|porfa|porfavor|tambien|ademas|hey|now|and|also|please|thanks|great|perfect|(?:me )?(?:puedes|podrias)|(?:can|could) you|i|quiero que)[^a-z]+)*`
+  + '(?:(?:haz|has|hac|hag|cre|gener|arm|prepar|elabor|necesit|quier|quisier|da|make|create|give|do|need|want|build|write|prepare)[a-z]*(?: (?:me|nos|us))? )?'
+  + `(?:otr[oa]s?(?: mas| nuev[oa]s?)?(?: ${LIKE_IT})?|un[oa]s? (?:mas|nuev[oa]s?|${LIKE_IT})(?: ${LIKE_IT})?|lo mismo|another(?: one)?(?: ${LIKE_IT})?|one (?:more|${LIKE_IT})(?: ${LIKE_IT})?|(?:the )?same(?: thing| one)?)`
+  + '(?= *(?:[?.,;:!]|$)| (?:pero|para|con|sin|en|de otr[oa]|sobre|but|for|with|without|in|about)\\b)(?![^]{0,8}(?:[¿:] *(?:que|cual|como|cuant|cuando|donde|quien|por que|what|how|why|who|when|where)|¿))');
 // «ponlo en una tabla», «hazme un cuadro con eso»: a way to show it, in the answer itself.
 const SHOWN_IN_THE_CHAT_RE = /\b(?:tablas?|cuadros?|tables?)\b/;
 // «hazme un informe con eso», «ponlo en una tabla de excel»: what was said gives the topic.
 const POINTS_BACK_RE = /\b(?:es[oea]|est[oe]|lo\s+(?:que|anterior|mismo|dicho)|that|this|(?:pon|haz|pas|conviert|met|arm|cre|gener|escrib|guard|export)\w*l[oa]s?)\b/;
+// «traduce esto y ponlo en un word: La empresa fue fundada en 1998…».
+const BRINGS_ITS_TEXT_RE = /[:\n]\s*\S+(?:\s+\S+){3}/;
 const THE_FIRST_RE = /\b(?:primera|original|inicial|first)\b/;
 const ALL_OF_THEM_RE = /\b(?:amb[oa]s|(?:l[oa]s|en)\s+dos|tod[oa]s|both|all)\b|\b(?:cambi|pon|haz|pint|pas|conviert|traduc|mejor|corrig|dej)[a-z]{0,6}l[oa]s\b/;
 
@@ -92,12 +103,32 @@ function wholeRequest(rows, prompt) {
     || WHERE_IS_IT_RE.test(fold(prompt)));
   if (!offered) {
     if (!['new', 'change'].includes(readDocumentRequest(order).want) || (said.want === 'words' && !again) || yesOrNo(prompt) === 'no') return alone;
+    if (onlyTalksOfTheProgram(prompt)) return alone; // «el word no me deja guardar»
     if (!again && !(said.want === 'change' && !said.own.length) && !leavesSomethingOpen(told)) return alone;
   }
   const pending = wholeRequest(rows.slice(2), order);
   if (again) return pending;
   const chosen = offered?.[Number(/^\s*(\d)\W*$/.exec(prompt)?.[1]) - 1]?.label;
   return { request: `${pending.request.replace(/[.\s]+$/, '')}. ${chosen || prompt}`, rows: pending.rows };
+}
+
+/**
+ * «los dos», «1», «hazlo» after «¿La quieres en Word o en PDF?», or «quiero
+ * descargarlo» after a letter: the file that the message takes from the last
+ * answer. It is made of the document given with it, of the answer itself or,
+ * when that answer only offered it, of what the person had asked for.
+ */
+function takenFrom([answer, asked, ...earlier], prompt, made) {
+  if (!answer || !isAnswer(answer)) return null;
+  const given = deliveriesOf(answer);
+  const order = asked && !isAnswer(asked) ? oneLine(asked.content) : '';
+  const taken = fileTaken(prompt, { answer: answerWords(answer), format: order ? formatAsked(order) : null, made: made || given.length > 0 });
+  if (!taken) return null;
+  const documents = given.filter(({ kind, id }) => kind === 'document' && id).slice(0, MOST_FILES);
+  const what = documents.length ? { from: true, documents, request: `Pasa ${documents.length > 1 ? 'los archivos' : NAMES[documents[0].format] || 'el archivo'} a ${taken.file}` }
+    : taken.gives || !order ? { from: true, answerId: answer.id || null, request: taken.order }
+      : { request: `${wholeRequest(earlier, order).request.replace(/[.\s]+$/, '')}. Entrégalo en ${taken.file}` };
+  return { kind: 'new', prompt, documents: [], source: 'words', ...what, request: `${what.request}. ${prompt}` };
 }
 
 /** The documents made in the chat, newest answer first, and how far each one is. */
@@ -312,12 +343,14 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   // «sí», «perfecto», «dale, con portada» after «¿lo paso a Word?».
   const offer = rows[0] && isAnswer(rows[0]) ? answerWords(rows[0]).slice(-LONGEST_LINE) : '';
   const accepts = request === prompt && (reply === 'yes' || YES_AND_MORE_RE.test(fold(prompt))) && leavesSomethingOpen(offer);
-  if (reply && !accepts) return null;
-
   const chat = documentsOf(rows);
-  if (before.length >= LOOK_BACK) await lookFurther(prisma, { userId, chatId }, chat, before.at(-1).timestamp);
+  if (before.length >= LOOK_BACK && !(reply && !accepts)) await lookFurther(prisma, { userId, chatId }, chat, before.at(-1).timestamp);
+  // The files of an earlier message come again with this one when it is about them.
+  const taken = attachedIds.some((id) => !chat.known.has(String(id))) ? null : takenFrom(before, prompt, chat.found.length > 0);
+  if (taken || (reply && !accepts)) return taken;
   const works = worksOf(chat.found);
   const said = readDocumentRequest(request, { files: works.map(newest) });
+  if (said.formats.length && onlyTalksOfTheProgram(request)) return null;
   const sent = await sentWithIt(prisma, userId, attachedIds, chat.known);
   const view = inView(chat.found, works, said, request);
   const order = view?.order || request;
@@ -333,6 +366,8 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   // Neither a topic nor a text: what goes into the document is what is there.
   const bringsNothing = !said.own.length && !said.quoted;
   const ofWhatIsThere = verdict('new', { from: true, answerId: rows.find(saysSomething)?.id || null });
+  // «¿dónde lo descargo?» right after the presentation: here it is, again.
+  if (view && !view.answers && wantsItAsAFile(prompt)?.length === 0) return verdict('same', { documents: view.documents });
   /** Who has the conversation reads it; null when nobody can now. */
   const readWithTheChat = async (keepsItsWords) => {
     const offered = listed.length ? ['CHANGE', 'NEW', 'ANSWER', 'ASK'] : ['NEW', 'ANSWER', 'ASK'];
@@ -349,13 +384,16 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
     });
   };
 
-  if (said.want === 'new' && said.sure && !said.from) return view || said.formats.length ? verdict('new') : null;
+  if (said.want === 'new' && said.sure && !said.from && !(said.formats.length && !asksForAFile(request))) return view || said.formats.length ? verdict('new') : null;
   if (!view) {
     if ((accepts && OFFERS_A_FILE_RE.test(fold(offer))) || (listed.length && ['change', 'same'].includes(said.want))) return readWithTheChat();
+    // «agrega una cláusula de mascotas y dámelo en word»: the answer, with that change, as a file.
+    if (said.want === 'change' && (said.into.length || (said.makes && said.formats.length && POINTS_BACK_RE.test(fold(request))))
+      && asksForAFile(request) && !sent.names.length && !said.theirs && !BRINGS_ITS_TEXT_RE.test(request) && rows.some(saysSomething)) return ofWhatIsThere;
     // «¿qué es un pdf?», «dame consejos para una ppt».
     if (!bringsNothing || sent.names.length || said.want === 'words' || said.theirs) return null;
     // «pásalo a word», «haz un resumen en pdf», «crea la ppt»: what was said, as a file.
-    if (!said.another && said.formats.length && said.want !== 'same' && (said.from || said.into.length || said.makes) && rows.some(saysSomething)) return ofWhatIsThere;
+    if (!said.another && said.formats.length && said.want !== 'same' && (said.from || said.into.length || said.makes) && asksForAFile(request) && rows.some(saysSomething)) return ofWhatIsThere;
     const answered = rows.some(saysSomething);
     if (attachedIds.length || !said.another || (answered && !said.formats.length && SHOWN_IN_THE_CHAT_RE.test(fold(request)))) return null;
     // «dame una ppt» after «me interesa la fotosíntesis» is about that; after «hola», about what?
@@ -364,6 +402,10 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
       || (answered && POINTS_BACK_RE.test(fold(request)));
     return (spoken || explained ? await readWithTheChat() : null)
       || (explained ? ofWhatIsThere : verdict('ask', { question: '¿Sobre qué tema lo hago?', options: [] }));
+  }
+  // «hazme otro igual pero para un bautizo», right after the workbook.
+  if (!view.answers && view.documents.length === 1 && ONE_MORE[view.documents[0].format] && (!said.want || said.want === 'new') && !said.formats.length && !said.quoted && ONE_MORE_LIKE_IT_RE.test(fold(prompt))) {
+    return verdict('new', { documents: view.documents, request: `${ONE_MORE[view.documents[0].format]}: ${request}` });
   }
   if (!said.about && !accepts) return null;
 

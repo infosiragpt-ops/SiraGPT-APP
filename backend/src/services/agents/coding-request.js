@@ -196,6 +196,8 @@ const LINK = '«enlace»';
 const TELLS_RE = /^(?:dim|dinos|decir|explic|explique|ensen|cuent[ae]|defin|resum|traduc|compar|opin|tell|explain|summari|translat|defin)/;
 const BRINGS_RE = /^(?:clon|fork|import|instal|descarg|baj|levant|ejecut|corr[ae]|despl[ei]|mont|trabaj|continu|sig[ua]|us[ae]|prueb|prob|sub|tra[ei]|arranc|dockeriz|document|install|run|deploy|use|work|test)/;
 const LOCAL_RE = /\b(?:en local|locally)\b/;
+// «ayúdame a instalar «enlace» en mi Mac»: nobody but the person can do it there, so it is explained.
+const THEIR_MACHINE_RE = /\b(?:en|on|in) (?:mi|my) (?:mac\w*|pc|compu\w*|laptop|notebook|portatil|windows|linux|ubuntu|servidor|maquina|equipo|celular|telefono|computer|machine|server|phone|raspberry)\b/;
 // «como en…», «es el mismo de…»: it is only compared with. «la librería…», «este ejemplo…»: it is for another thing.
 const ALIKE_RE = /\b(?:como|igual|mism[oa]|similar|parecid[oa]|inspirad[oa]s?|segun|like|same)\b/;
 const AID_RE = /\b(?:libreria|paquete|dependencia|modulo|library|package|dependency|documentacion|docs|referencia|ejemplo|example|reference)(?: (?:llamad[oa]|named|called))? ?$/;
@@ -212,7 +214,7 @@ function worksOnLink({ no, verb, said, sentence }) {
   if (no || at < 0 || TELLS_RE.test(verb) || ASKS_OF_RE.test(said)) return false;
   const before = said.slice(0, at);
   const after = said.slice(at + LINK.length);
-  if (ALIKE_RE.test(before) || AID_RE.test(before) || FOR_ANOTHER_RE.test(after) || (MAKES.test(verb) && WRITING_RE.test(before))) return false;
+  if (ALIKE_RE.test(before) || AID_RE.test(before) || FOR_ANOTHER_RE.test(after) || THEIR_MACHINE_RE.test(after) || (MAKES.test(verb) && WRITING_RE.test(before))) return false;
   if (MAKES.test(verb) && /\b(?:con|usando|utilizando|with|using) $/.test(before) && !/^ (?:como|as) (?:una? |a )?(?:base|plantilla|template)\b/.test(after)) return false;
   const told = sentence.slice(0, Math.max(sentence.indexOf(LINK), 0));
   const clause = told.slice(told.lastIndexOf(',') + 1);
@@ -237,9 +239,15 @@ function repositoryToWorkOn(text) {
   const opens = /^(?:sub[ea]|(?:\S+ ){0,3}work on)$/.test(before); // they are not read as orders: «la sube», «my work»
   if (ALIKE_RE.test(before) || !(opens || PRESENTS_RE.test(before))) return null;
   const apart = [...orders, ...readOrders(tail).orders].some(({ no, verb, said, object }) => !no && !said.includes(LINK) && !TELLS_RE.test(verb)
-    && (WORKS_ON_CODE.test(verb) || BRINGS_RE.test(verb)) && ![WRITING_RE, NOT_CODE_TEXT_RE, ALIKE_RE, AID_RE].some((other) => other.test(object.join(' '))));
+    && (WORKS_ON_CODE.test(verb) || BRINGS_RE.test(verb) || LOCAL_RE.test(said)) && ![WRITING_RE, NOT_CODE_TEXT_RE, ALIKE_RE, AID_RE].some((other) => other.test(object.join(' '))));
   const asks = /[?¿]/.test(raw);
   return apart || (!asks && (opens || /^\W*(?:en local|locally)\b/.test(normalize(tail)))) ? found.address : null;
+}
+
+/** «https://github.com/acme/tienda», «este repo: …»: an address and nothing asked of it. */
+function isOnlyARepository(raw) {
+  const found = findRepository(raw);
+  return Boolean(found) && words(`${raw.slice(0, found.from)} ${raw.slice(found.to)}`).split(' ').filter((word) => word && !/^(?:https?|www|git|este|esta|es|el|la|mi|mira|aqui|repo|repositorio|proyecto|en|this|is|my|the|repository|project|here)$/.test(word)).length === 0;
 }
 
 // «una rama de la medicina», «the main idea», «¿qué es un repositorio?»: the words of Git are also everyday words.
@@ -284,7 +292,8 @@ function readCodingRequest(text, options = {}) {
     if ((DOCUMENT_NOUN_RE.test(n) || DIAGRAM_RE.test(n)) && !orders.some((order) => changes(order) && !DOCUMENT_NOUN_RE.test(order.said))) return none;
   }
   if (/\b(?:crea|genera|hazme)\b\s+(?:(?:una?|la|el)\s+)?(?:imagen|video|musica|cancion|audio|voz)\b/.test(n)) return none;
-  const repositoryUrl = repositoryToWorkOn(raw);
+  // With Coding open, a message that is only its address says enough: it is the one to work on.
+  const repositoryUrl = repositoryToWorkOn(raw) || (options.coding === true && !/[?¿]/.test(raw) && isOnlyARepository(raw) ? chatGithubRepository(raw) : null);
   const asksOfAnother = !repositoryUrl && Boolean(chatGithubRepository(raw)); // «how do I run github.com/…?» is not about the project of the chat
   const works = orders.filter((order) => !order.no && WORKS_ON_CODE.test(order.verb));
   const runs = ({ verb, said: order }) => !options.hasWorkspace && RUNS_RE.test(verb) && RUNS_IT_RE.test(order);

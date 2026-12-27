@@ -43,10 +43,15 @@ const A_SECTION_RE = /\b(?:abstract|methods?|metodos|metodologia|introduccion|in
 const ONE_LINK_RE = /\b(?:el|mi|la|un|the|my|a) (?:link|enlace|cita|referencia|fuente)\b/;
 
 // What changes with time, and when it is asked for: «¿cuánto cuesta hoy el dólar?», «hay paro mañana en Bogotá?».
-const WHEN_RE = /\b(?:hoy|ahora|actual(?:es|mente)?|en la actualidad|en este momento|a esta hora|manana|esta (?:semana|noche|tarde|temporada)|este (?:mes|ano|fin de semana)|(?:ano|mes|semana) (?:que|q) viene|(?:proxim|entrante)\w*|today|tonight|tomorrow|now|current(?:ly)?|latest|this (?:week|weekend|month|year|season)|next (?:week|month|year))\b/;
-const CHANGES_RE = /\b(?:precios?|valor|cuestan?|cuanto (?:estan?|valen?|salen?|quedo|cobran)|a (?:cuanto|como) estan?|cotiza\w*|dolar(?:es)?|euros?|bitcoin|inflacion|(?:salario|sueldo) minimo|noticias?|clima|temperatura|pronostico|llueve|llovera|va a llover|paros?|huelgas?|bloqueos?|caid[oa]|presidente|president|ministr[oa]|alcaldes?|alcaldesa|gobernador\w*|entrenador\w*|ceo|partidos?|marcador|gano|ganaron|campeon\w*|(?:que|lo que) (?:paso|ocurrio|sucedio)|tendencias?|virales|pegando|what happened|trending|prices?|pricing|costs?|exchange rate|weather|forecast|news|strikes?|score|won)\b/;
+const WHEN_RE = /\b(?:hoy|ahora|actual(?:es|mente)?|en la actualidad|en este momento|a esta hora|manana|esta (?:semana|noche|tarde|temporada)|este (?:mes|ano|fin de semana)|(?:ano|mes|semana) (?:que|q) viene|en (?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)|(?:proxim|entrante)\w*|today|tonight|tomorrow|now|current(?:ly)?|latest|this (?:week|weekend|month|year|season)|next (?:week|month|year))\b/;
+const CHANGES_RE = /\b(?:precios?|valor|cuestan?|cuanto (?:estan?|valen?|salen?|quedo|cobran)|a (?:cuanto|como) estan?|cotiza\w*|dolar(?:es)?|euros?|bitcoin|inflacion|(?:salario|sueldo) minimo|noticias?|clima|temperatura|pronostico|llueve|llovera|va a llover|paros?|huelgas?|bloqueos?|caid[oa]|presidente|president|ministr[oa]|alcaldes?|alcaldesa|gobernador\w*|entrenador\w*|ceo|partidos?|marcador|gano|ganaron|campeon\w*|(?:que|lo que) (?:paso|ocurrio|sucedio)|tendencias?|virales|pegando|what happened|trending|prices?|pricing|costs?|exchange rate|weather|forecast|news|strikes?|scores?|won|temblor(?:es)?|sismos?|earthquakes?|trafico|traffic|cartelera|peliculas?|estrenos?|movies?|showtimes?|horarios?|abiert[oa]s?|abren?|cierran?|atienden?|open|closed|playing|jueg(?:a|an|o)|sorteos?|loterias?|tinka|chance|melate|baloto|quiniela|eventos?|conciertos?|events?|concerts?|vuelos?|flights?|pasajes?|gasolina|contingencia|cobran|uf|uit|uvr)\b/;
+// «¿quién ganó ayer?», «temblor anoche»: what happened, and only just.
+const JUST_NOW_RE = /\b(?:ayer|anoche|anteayer|la semana pasada|el fin de semana|yesterday|last (?:night|week|weekend))\b/;
+const HAPPENED_RE = /\b(?:gano|ganaron|perdio|quedo|quedaron|jugo|jugaron|partidos?|marcador|resultados?|temblor|temblo|sismo|sorteo|loteria|cerro|won|lost|scores?|game|match|earthquake)\b/;
 // Known only by looking, whenever it is asked.
-const TO_LOOK_AT_RE = /\b(?:tipo de cambio|exchange rate|(?:a (?:cuanto|como)|cuanto) esta el (?:dolar|euro|oro|cobre|bitcoin)|(?:que|como esta el) (?:clima|tiempo) (?:hace|hara|en)|pronostico del tiempo|weather (?:in|for|(?:gonna |going to )?be)|(?:farmacias?|notarias?) (?:esta |estan )?de turno|convocatorias abiertas|(?:ya|han) (?:salio|salieron|salido|publicaron|publicado|abrieron) (?:ya )?(?:el|la|los|las)|que noticias hay|el ultimo (?:iphone|modelo|precio)|latest (?:news|version))\b/;
+const TO_LOOK_AT_RE = /\b(?:tipo de cambio|exchange rate|(?:a (?:cuanto|como)|cuanto) esta el (?:dolar|euro|oro|cobre|bitcoin)|(?:que|como esta el) (?:clima|tiempo) (?:hace|hara|en)|pronostico del tiempo|weather (?:in|for|(?:gonna |going to )?be)|(?:farmacias?|notarias?) (?:esta |estan )?de turno|convocatorias abiertas|(?:ya|han) (?:salio|salieron|salido|publicaron|publicado|abrieron) (?:ya )?(?:el|la|los|las)|que noticias hay|el ultimo (?:iphone|modelo|precio)|latest (?:news|version)|como esta el (?:dolar|euro|oro|bitcoin)|(?:a (?:cuanto|como)|cuanto|como) esta (?:la |el )?(?:uf|uit|uvr|utm|gasolina|libra|peso|real|yen|plata|petroleo)|(?:cotizacion|precio) (?:del? )?(?:dolar|euro|oro|cobre|petroleo|bitcoin)|pico y placa|hoy no circula|contingencia (?:ambiental|atmosferica)|cartelera|(?:informe|reporte|estado) del? (?:clima|tiempo|trafico|transito)|(?:traffic|weather) report|tabla de posiciones|standings|(?:nba|nfl|mlb|nhl|premier league|liga 1|laliga|champions(?: league)?) (?:scores?|results?|resultados?|games?)|numero ganador|tasas? de interes (?:vigentes?|actual(?:es)?|del? banco central)|horarios? (?:de atencion )?(?:del?|de la) (?:banco|reniec|sunat|metro|tren|correo|consulado|municipalidad|clinica|hospital|biblioteca|museo|aeropuerto|registro civil|supermercado|mall|centro comercial)|(?:como|cuanto) qued(?:o|aron) (?:el (?:partido|juego|clasico)|la final|peru|la seleccion)|(?:cuando|a que hora|contra quien|donde) (?:juegan?|es el partido|empieza el partido)|(?:when|what time) (?:is|does|do) (?:the )?(?:super bowl|game|match|final|\w+ play)|(?:lista de )?convocados (?:de|a) la seleccion|planilla de la seleccion|vuelos? (?:mas )?baratos?|cheap flights?|plan(?:es)? de (?:internet|datos|celular)(?: \w+){0,3} (?:barat\w+|para casa|ilimitad\w+|en)|(?:quien(?:es)? (?:es|son)|who(?:'s| is)) (?:el |la |the )?(?:actual |current |nuev[oa] |new )?(?:presidente|presidenta|president|primer ministro|prime minister|alcalde|alcaldesa|mayor|gobernador|governor|ministr[oa]|papa|pope|ceo|(?:director|gerente) tecnico|entrenador|coach)(?: actual)?(?= (?:de|del|of)\b| (?!de|en|of|in)|$))\b/;
+// Of what happened long ago nobody has to look: «¿quién ganó el mundial de 1986?».
+const LONG_AGO_RE = /\b(?:1\d{3}|200\d|201\d|202[0-3])\b|\bsiglo\b|\bprimer (?:presidente|alcalde|gobernador)\b|\bfirst (?:president|mayor)\b/;
 // «un hotelito en Chiquinquirá para dos noches», «vuelos de Lima a Cusco»: what there is, and free, is looked up.
 const A_STAY_RE = /^\S+ (?:(?:un|una|unos|unas|el|la|los|las|a|an|the|algun|alguna|buen|buena|some|me) ){0,3}(?:hotel\w*|hostal\w*|hospedaje|alojamiento|airbnb|vuelos?|pasajes? (?:a|de|para)|flights?|hostels?)\b/;
 const LOOKS_THERE_RE = /\b(?:mir[ae]\w*|fij[ae]te|revis[ae]\w*|consult[ae]\w*|chequ?e\w*|verifi\w+|comprueb\w+|check|look|see) (?:\w+ ){0,3}(?:en|por|on|in) (?:internet|la web|google|the web|line)\b/;
@@ -56,11 +61,14 @@ const LOOKS_UP_RE = /^(?:consult|compar|recomiend|recomend|suger|sugier|recommen
 const TELLS_ME_RE = /^(?:d(?:i|ime|inos|ices|igame|igas|a|ame|anos|as|eme)|cuent|inform|muestr|enter|tell|give|show|quiero|necesito|want|need)/;
 
 /** Whether nobody knows it without looking today. */
-const isOfToday = (said) => TO_LOOK_AT_RE.test(said) || (WHEN_RE.test(said) && CHANGES_RE.test(said));
+const isOfToday = (said) => !LONG_AGO_RE.test(said) && (TO_LOOK_AT_RE.test(said) || (WHEN_RE.test(said) && CHANGES_RE.test(said)) || (JUST_NOW_RE.test(said) && HAPPENED_RE.test(said)));
+const ASKS_FIRST_RE = /^(?:y |oye |hola |pero )*(?:cuant[oa]s?|a (?:cuanto|como)|quien(?:es)?|cual(?:es)?|cuando|donde|que|a que hora|how much|who|what|when|where)\b/;
 function asksForToday(raw, { orders, questions, askings }) {
   if (askings.some(isOfToday)) return true;
   if (orders.some(({ no, verb, said, wants }) => !no && ((TELLS_ME_RE.test(verb) && isOfToday(said)) || (wants && A_STAY_RE.test(said))))) return true;
-  return !orders.length && !questions.length && isOfToday(askedIn(raw)); // «dólar hoy sunat»
+  // «cuánto está el euro y pásame 350 euros a pesos»: asked and ordered at once, without a mark.
+  if (orders.length && wordCount(raw) <= 40 && plain(raw).split(/[,.;:?!\n]| y | and /).some((part) => ASKS_FIRST_RE.test(part.trim()) && isOfToday(part))) return true;
+  return !orders.length && !questions.length && isOfToday(askedIn(raw) || (wordCount(raw) <= 6 ? plain(raw) : '')); // «dólar hoy sunat», «hoy no circula»
 }
 
 const GOES_ON_RE = /^(?:y|and|what about|how about)\b/;
@@ -178,7 +186,8 @@ const CALCULATES_RE = /^(?:calcul|comput|promedi|factoriz|cuantific|calculate|co
 const MAY_CALCULATE_RE = /^(?:estim|resuelv|resolv|hall|integr|deriv|simplific|proyect|simul|sum[ae]|solve|estimate|simulate|integrate|derive|simplify)/;
 const MATHS_RE = /\d\s*(?:[-+*\/×÷=^%]|x\s*\d)|\b\d*[a-z]\s*(?:\^\s*\d|[-+*\/=]\s*[\da-z]\b)|\b(?:ecuaci(?:on|ones)|inecuaci(?:on|ones)|integral(?:es)?|derivadas?|limites? (?:de|cuando)|matri(?:z|ces)|determinante|polinomios?|fracci(?:on|ones)|raiz|raices|area|volumen|perimetro|hipotenusa|expresion algebraica|equations?|fractions?|montecarlo|monte carlo|soles|pesos|dolares|euros|usd)\b/;
 const RUNS_RE = /^(?:aplic|ejecut|corr[ea]|realiz|haz|hag|hacer|gener|obten|obteng|determin|evalu|analiz|analic|proces|compar|contrast|verific|inclu|agreg|anad|elabor|constru|run|apply|perform|determine|analy[sz]e|include)/;
-const STATISTIC_RE = /\b(?:regresion|correlacion|covarianza|contingencia|anova|manova|cronbach|spearman|pearson|(?:chi|ji)[ -]?(?:cuadrado|square)|t de student|t[ -]student|(?:prueba|test) (?:t|z|f|u)|[tzfu][ -]test|kolmogorov|smirnov|shapiro|levene|wilcoxon|mann[ -]whitney|kruskal|tukey|bonferroni|fisher|friedman|mcnemar|bartlett|varianza|desviacion (?:estandar|tipica)|percentil(?:es)?|cuartil(?:es)?|mediana|promedios?|derivada|integral(?:es)?|determinante|autovalores?|probabilidad(?:es)?|distribucion (?:estacionaria|normal|binomial|de poisson)|(?:pruebas?|tests?) de (?:hipotesis|normalidad|independencia|homogeneidad|fiabilidad|correlacion|significancia)|regression|correlation|variance|standard deviation|median)\b/;
+// «salud integral», «factor determinante», «mediana empresa», «plan de contingencia»: everyday words.
+const STATISTIC_RE = /\b(?:regresion|correlacion|covarianza|tablas? de contingencia|anova|manova|cronbach|spearman|pearson|(?:chi|ji)[ -]?(?:cuadrado|square)|t de student|t[ -]student|(?:prueba|test) (?:t|z|f|u)|[tzfu][ -]test|kolmogorov|smirnov|shapiro|levene|wilcoxon|mann[ -]whitney|kruskal|tukey|bonferroni|fisher|friedman|mcnemar|bartlett|varianza|desviacion (?:estandar|tipica)|percentil(?:es)?|cuartil(?:es)?|mediana(?! (?:empresa|edad|escala|estatura))|promedios?|derivada|(?:la|las|una|unas|estas?|dos|tres) integral(?:es)?|integral(?:es)? (?:de|del|entre|definida|indefinida|doble|triple|impropia|por)|determinante de|autovalores?|probabilidad(?:es)?|distribucion (?:estacionaria|normal|binomial|de poisson)|(?:pruebas?|tests?) de (?:hipotesis|normalidad|independencia|homogeneidad|fiabilidad|correlacion|significancia)|regression|correlation|variance|standard deviation|median)\b/;
 const MEAN_RE = /\b(?:media|moda|promedio|total|suma|porcentajes?|cuota|interes(?:es)?|tasa|average|mean)\b/;
 const BY_HAND_RE = /\bsin (?:usar |ejecutar |escribir )?(?:codigo|herramientas|python|programar|calculadora)\b|\ba mano\b|\bmentalmente\b|\bcon lapiz y papel\b|\bwithout (?:code|tools|python)\b|\bby hand\b/;
 const byHand = (text) => BY_HAND_RE.test(text.replace(/\bno (?:\w+ )?(?:a mano|mentalmente)\b/g, ' ')); // «con Python, no a mano»
@@ -210,7 +219,7 @@ const TRIES_RE = new RegExp(`^(?:prueb(?:a|es|e)|prob(?:ar|emos)|try|teste)${WIT
 const CONFIRMS_RE = /^(?:verific|verifiqu|comprueb|comprob|valid|confirm|demuestr|demostr|check|verify|confirm)/;
 // «haz correr las pruebas», «dale run al código», «pasa los tests».
 const PUTS_TO_RUN_RE = /^(?:haz(?:me|le)?|pon(?:er|lo|la)?|deja|echa(?:lo|la)?|dale|hagan?|make|let) (?:a |el |un )?(?:correr|ejecutar|run|play)\b/;
-const PASSES_TESTS_RE = /^pas(?:a|ar|e|ale|ame)? (?:los|las|todos los|todas las) (?:tests?|pruebas)\b(?! (?:a|al|de|en)\b)/;
+const PASSES_TESTS_RE = /^pas(?:a|ar|e|ale|ame)? (?:los|las|todos los|todas las) (?:tests?|pruebas)\b(?! (?:a|al|de|en|del (?!(?:proyecto|repo\w*|codigo|backend|frontend|modulo|paquete)\b))\b)/;
 // Of a program: «las pruebas», «los tests del proyecto». «La prueba t», «el test de Levene» or «la prueba de embarazo» are not.
 const TESTS_RE = new RegExp('(?:^\\w+|\\b(?:los?|las?|mis?|sus?|tus?|todos|todas|unos?|unas?|algun[oa]s|est[oa]s|es[oa]s|el|the|my|all|these|those|some|its|os|as|\\d+|dos|tres|cuatro|cinco|diez|two|three|five)) (?:(?:unit|integration|e2e|unitari[oa]s|basic[oa]s|simples|buenas?|otras?) )?'
   + '(?:tests?|testes|suites?|pruebas?|casos? de pruebas?|test suite)\\b(?=\\s*(?:$|[^\\w\\s]|(?:y|e|o|i|a|and|or|con|en|with|in|on|otra|de nuevo|again|antes|before|para|for|que|ahora|unitari\\w+|automatiz\\w+|de (?:integracion|regresion|verdad|codigo)|del (?:proyecto|repo\\w*|codigo|backend|frontend|modulo|script|programa|paquete)|(?:de (?:la|el|mi|este|esta|mis|tu)|d[aoe]s?t?[ae]?) (?:funcion|funcao|codigo|clase|classe|modulo|proyecto|projeto|app|repo\\w*|programa|script|rama)|of (?:the|my|this))\\b))');
@@ -221,7 +230,13 @@ const RUN_FILE_RE = /\b[\w-]{1,80}\.(?:ipynb|sh|r|[cm]?[jt]sx?|py|rb|rs|go|java|
 // «corre esto: print(2+2)»
 // «y prueba con tres casos», «and test with an empty list»: what was just written.
 const WITH_CASES_RE = /^\w+ (?:con|com|with) (?:\w+ ){0,3}(?:casos?|cases?|ejemplos?|exemplos?|examples?|datos|dados|data|valor\w*|values?|inputs?|entradas?|listas?|lists?|numeros|numbers)\b/;
-const BRINGS_AFTER_RE = /(?:^|[\s¿¡])(?:ejecut|corr|run|execut|rod)\w*\b[^:\n]{0,40}:\s*[^\s:][^\n]*[(=]/i;
+const BRINGS_AFTER_RE = /(?:^|[\s¿¡])(?:ejecut|corr|run|execut|rod|prueb|prob|test|try)\w*\b[^:\n]{0,40}:\s*[^\s:][^\n]*[(=]/i;
+// «prueba si esto funciona: …», «a ver si corre», «check if it works».
+const IF_IT_WORKS_RE = /^\w+ (?:a ver )?(?:si|if|whether) (?:\w+ ){0,3}?(?:funcion|sirv|corr|compil|works?|runs?)/;
+// «instala pandas y dime la versión»; not «instala WhatsApp en mi celular».
+const INSTALLS_RE = /^instal\w* (?:(?:la|el|las|los|the) )?(?:(?:librerias?|paquetes?|modulos?|packages?|library|libraries|modules?)|pandas|numpy|scipy|sympy|matplotlib|seaborn|requests|scikit|sklearn|openpyxl|nltk|spacy|pillow|opencv|flask|django|fastapi|tensorflow|torch|pytorch|express|lodash|axios)\b(?!.*\b(?:en|on|in) (?:mi|my) )/;
+// «simula 1000 lanzamientos de un dado»: only running it says what came out. Not «simula 3 preguntas de entrevista».
+const SIMULATES_RE = /^simul\w* (?:\d[\d.,]*|cien|mil|miles de|(?:diez|cien) mil|un millon de|a (?:hundred|thousand)) (?:lanzamientos?|tiradas?|tiros?|volados?|monedas?|dados?|sorteos?|repeticiones|iteraciones|muestras|experimentos?|veces|trayectorias?|caminatas?|(?:coin |dice )?(?:rolls?|tosses|flips?|throws?|trials?|draws?|samples?|iterations?|times|runs?))\b/;
 const SUMS_RE = /\b(?:calculos?|simulacion(?:es)?|montecarlo|monte carlo|optimizacion|modelo (?:estadistico|lineal|de regresion)|analisis (?:estadistico|factorial|de (?:varianza|regresion|correlacion|datos))|calculations?|simulations?)\b/;
 const IT_RE = /^\w+ (?:est[eoa]s?|es[eoa]s?|this|it|that|these|those|them)\b/;
 
@@ -251,7 +266,9 @@ function ordersToRun(raw, { orders }, before = '') {
       if (/^test/.test(verb) && ((code && (it || WITH_CASES_RE.test(said))) || RUNNABLE_RE.test(said))) return 'tests';
       if (RUNNABLE_RE.test(said) || COMMAND_RE.test(said) || RUN_FILE_RE.test(said) || (code && it) || BRINGS_AFTER_RE.test(raw)) return 'code';
     }
-    if (TRIES_RE.test(verb) && code && (itself(verb) || IT_RE.test(said) || WITH_CASES_RE.test(said) || RUNNABLE_RE.test(said))) return 'tests';
+    if (TRIES_RE.test(verb) && code && (itself(verb) || IT_RE.test(said) || WITH_CASES_RE.test(said) || RUNNABLE_RE.test(said) || IF_IT_WORKS_RE.test(said))) return 'tests';
+    if (INSTALLS_RE.test(said)) return 'code';
+    if (SIMULATES_RE.test(said) && !byHand(text)) return 'calculation';
     if (CONFIRMS_RE.test(verb) && /\b(?:con|mediante|with) (?:\w+ )?(?:pruebas|tests?)\b/.test(said) && code) return 'tests';
   }
   if (byHand(text)) return null;
