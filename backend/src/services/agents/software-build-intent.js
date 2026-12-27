@@ -8,7 +8,7 @@
  */
 
 const {
-  normalize, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, isAnswer, chatGithubRepository,
+  normalize, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, ordersSoftware, isAnswer, chatGithubRepository,
   readCodingRequest, projectLabel, NO_NAME,
 } = require('./coding-request');
 
@@ -41,6 +41,7 @@ module.exports = {
   isCopyOrDataAsk,
   isExplicitDocumentRequest,
   isSoftwareBuildRequest,
+  ordersSoftware,
   shouldBlockOfficeCreateDocument,
   E_SOFTWARE_CODE,
   softwareCodeBlockMessage,

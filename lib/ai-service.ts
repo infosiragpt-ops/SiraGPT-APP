@@ -8,11 +8,11 @@ import { readComputerRequest } from "../backend/src/services/computer/computer-r
 import { declinesWebSearch } from "../backend/src/services/computer/web-search-directive"
 import { meantWords } from "../backend/src/services/meant-words"
 import { readDocumentRequest } from "../backend/src/services/document-request"
-import { asksForAFile, formatAsked } from "../backend/src/services/file-request"
+import { asksForAFile, formatAsked, onlyNamesAFile } from "../backend/src/services/file-request"
 import { askedIn, orderedIn } from "../backend/src/services/orders-in-text"
 import { pictureRequest, videoRequest } from "../backend/src/services/media/media-request"
 import { oneByOne } from "../backend/src/services/media/picture-which"
-import { isSoftwareBuildRequest, ordersRepositoryWork } from "./software-build-intent"
+import { isCodeOnlyRequest, isSoftwareBuildRequest, ordersRepositoryWork } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
 import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
 import { fileConversionTarget } from "./file-conversion-intent"
@@ -570,7 +570,7 @@ export const ROUTING_PATTERNS = {
   video: createMediaGenerationPattern(VIDEO_OBJECT_RE_FRAGMENT),
   musicGeneration: createMediaGenerationPattern(MUSIC_OBJECT_RE_FRAGMENT),
   voiceGeneration: createMediaGenerationPattern(VOICE_OBJECT_RE_FRAGMENT),
-  webdev: /\b(website|webpage|pagina web|sitio web|landing page|landing|portfolio|html|css|javascript|react|next\.?js|frontend|web app|tienda online|ecommerce|e-commerce|software|app|(?:una|un|mi)\s+web|web\s+(?:de|para|app))\b/i,
+  webdev: /\b(website|webpage|pagina web|sitio web|landing page|landing|portfolio|html|css|javascript|react|next\.?js|frontend|web app|tienda online|ecommerce|e-commerce|software|(?:mini)?app|(?:una|un|mi)\s+web|web\s+(?:de|para|app))\b/i,
   webdevBuildAction: /\b(crea(r|me)?|build|make|design|disena(r|me)?|diseña(r|me)?|desarrolla(r)?|programa(r)?|genera(r)?|haz|construye|implementa(r)?|maqueta(r)?|quiero|necesito|arma(r|me)?)\b/i,
   figma: /\b(figma|wireframe|user flow|design system|diagrama de producto|prototipo navegable)\b/i,
 }
@@ -583,8 +583,9 @@ const wantsDocument = (prompt: string, normalized: string): boolean =>
   (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) && asksForAFile(prompt)
 
 // «un Gantt en Excel», «carta poder simple», «a printable chore chart, pdf is fine»: a Word, an Excel, a presentation or a PDF.
+// «un Excel» alone does not say of what: the chat asks, or takes the answer that is there.
 const wantsOfficeFile = (prompt: string): boolean =>
-  /^(?:docx|xlsx|pptx|pdf)$/.test(formatAsked(prompt) || '') && asksForAFile(prompt)
+  /^(?:docx|xlsx|pptx|pdf)$/.test(formatAsked(prompt) || '') && asksForAFile(prompt) && !onlyNamesAFile(prompt)
 
 /**
  * What the server makes as a piece of the chat, read only from what is asked:
@@ -597,7 +598,8 @@ const pieceAsked = (prompt: string): ChatIntent | null => {
   if (ROUTING_PATTERNS.artifact.test(ordered)) return 'artifact'
   if (ROUTING_PATTERNS.math.test(askedIn(prompt))) return 'math'
   if (ROUTING_PATTERNS.viz.test(ordered)) return 'viz'
-  return ROUTING_PATTERNS.webdev.test(ordered) && ROUTING_PATTERNS.webdevBuildAction.test(ordered) ? 'webdev' : null
+  if (isCodeOnlyRequest(prompt)) return 'text' // «un script en Python», «una API»: the chat writes it, no page can be it
+  return isSoftwareBuildRequest(prompt) || (ROUTING_PATTERNS.webdev.test(ordered) && ROUTING_PATTERNS.webdevBuildAction.test(ordered)) ? 'webdev' : null
 }
 
 /** A new video or GIF. «haz un gif con estas fotos» only puts them one after another. */
@@ -722,11 +724,10 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
 
   // «un PDF con mi lista de precios»: the prices are theirs. Who makes the file also searches when it is ordered.
   if (wantsOfficeFile(text) && !asksForExternalResearch && !asksForUrlReference) return 'doc'
-  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(text)) return 'web_search'
+  if ((asksForExternalResearch || asksForUrlReference || (asksForRealtimeLookup && !isSoftwareBuildRequest(text))) && !declinesWebSearch(text)) return 'web_search'
   if (wantsOfficeFile(text)) return 'doc'
   const piece = pieceAsked(text)
   if (piece) return piece
-  if (isSoftwareBuildRequest(normalized)) return 'webdev'
   if (wantsDocument(text, normalized)) return 'doc'
   if (shouldAutoActivateVideoGeneration(text)) return 'video'
   if (ROUTING_PATTERNS.musicGeneration.test(normalized) || ROUTING_PATTERNS.voiceGeneration.test(normalized)) return 'agent_task'
@@ -1256,11 +1257,11 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
 
   // «un PDF con mi lista de precios»: the prices are theirs. Who makes the file also searches when it is ordered.
   if (wantsOfficeFile(prompt) && !asksForExternalResearch && !asksForUrlReference) return 'doc'
-  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(prompt)) return 'web_search'
+  // «hazme una web para mi restaurante», «una app del clima»: what a program is about is not looked up.
+  if ((asksForExternalResearch || asksForUrlReference || (asksForRealtimeLookup && !isSoftwareBuildRequest(prompt))) && !declinesWebSearch(prompt)) return 'web_search'
   if (wantsOfficeFile(prompt)) return 'doc'
   const piece = pieceAsked(prompt)
   if (piece) return piece
-  if (isSoftwareBuildRequest(lc)) return 'webdev'
   if (wantsDocument(prompt, lc)) return 'doc'
   if (shouldAutoActivateVideoGeneration(prompt)) return 'video'
   return pictureIntent(prompt) || (ROUTING_PATTERNS.figma.test(lc) ? 'figma' : null)

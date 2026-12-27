@@ -15,7 +15,7 @@ const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = requi
 const { hasNoSearchDirective } = require('../computer/web-search-directive');
 const { pictureRequest, asksForWords } = require('../media/media-request');
 const { inOrder } = require('../../utils/calm-text');
-const { asksForAFile, formatAsked, codeFileAsked } = require('../file-request');
+const { asksForAFile, formatAsked, codeFileAsked, withoutWhereItIs } = require('../file-request');
 const { readNeeds } = require('./request-needs');
 const { askedIn } = require('../orders-in-text');
 const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./coding-request');
@@ -588,7 +588,7 @@ function hasOutputFormatMention(n, keywords) {
 
 function detectRequestedOutputFormats(raw, tokenAnalysis = null) {
   if (hasTextOnlyDirective(raw, tokenAnalysis)) return [];
-  const n = normalize(raw);
+  const n = withoutWhereItIs(normalize(raw));
   const seen = new Set();
   const formats = [];
   for (const format of OUTPUT_FORMAT_PATTERNS) {

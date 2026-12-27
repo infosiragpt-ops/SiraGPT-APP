@@ -1,8 +1,8 @@
 import {
-  chatGithubRepository, isAnswer, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, ordersRepositoryWork, projectLabel, readCodingRequest,
+  chatGithubRepository, isAnswer, isCodeOnlyRequest, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, ordersRepositoryWork, projectLabel, readCodingRequest,
 } from "../backend/src/services/agents/coding-request"
 
-export { chatGithubRepository, isAnswer, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, ordersRepositoryWork }
+export { chatGithubRepository, isAnswer, isCodeOnlyRequest, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, ordersRepositoryWork }
 
 export type CodingIntent = {
   active: boolean

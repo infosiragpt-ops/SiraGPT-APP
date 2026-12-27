@@ -43,7 +43,7 @@ const database = () => require('../../config/database');
  * @param {string[]} [spec.asked]    what the request says besides the question, saved for the same to be made again
  * @param {boolean|Promise<boolean>} [spec.goesOn]  it changes something that is there, instead of making another one; `prepare` may say it
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
- * @param {(signal: AbortSignal, report: (event: object) => void) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
+ * @param {(signal: AbortSignal, report: (event: object) => void, questionId: string) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply;
  *        report tells how it goes, for a card that draws more than its single step. `{ type: 'wait', names, units }`: now it is known what it takes
  * @param {() => object|null} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would return it
@@ -179,7 +179,7 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt, 
   let made = null;
   let failure = null;
   try {
-    const doing = Promise.resolve().then(() => spec.work(signal, report));
+    const doing = Promise.resolve().then(() => spec.work(signal, report, turn.userMessageId));
     doing.catch(() => {}); // it may settle after a Stop, when nobody waits for it
     made = await Promise.race([doing, new Promise((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });

@@ -675,6 +675,24 @@ test('GitHub local-preview preloop reports clone errors without asking the user 
   assert.equal(agenticStream.isHandledAgenticChatResult(result), true);
 });
 
+test('a script or an API asked for in the chat is written as code, and never pushed into a page', async () => {
+  for (const [userQuery, mode] of [
+    ['haz un script en Python que renombre mis archivos', {}],
+    ['hazme una API REST en Node con Express para productos', {}],
+    ['haz una app móvil en Flutter para tomar notas', { model: 'mistral-large-2', provider: 'Mistral', toolCallMode: 'prompted', selection: { intent: 'web_app_build' } }],
+  ]) {
+    let asked;
+    const openai = { chat: { completions: { create: async (args) => { asked ??= args; return { choices: [{ message: { role: 'assistant', content: 'Listo.' } }] }; } } } };
+    await agenticStream.runAgenticChat({ openai, model: 'gpt-4o-mini', history: [], res: makeFakeRes().res, userQuery, toolContext: { userId: 'u', chatId: 'c' }, ...mode });
+    const told = asked.messages.map(({ content }) => content).join('\n');
+    assert.ok(!asked.tool_choice || asked.tool_choice === 'auto', `${userQuery}: ${JSON.stringify(asked.tool_choice)}`);
+    assert.doesNotMatch(told, /construir_scaffold" function now|entregala con `construir_scaffold`/, userQuery);
+    assert.match(told, /El usuario pidio CODIGO/, userQuery);
+    const offered = asked.tools ? asked.tools.map((tool) => tool.function.name) : [...told.matchAll(/^- ([a-z_]+): /gm)].map(([, name]) => name);
+    assert.ok(offered.includes('create_artifact') && !offered.includes('create_document'), `${userQuery}: ${offered}`);
+  }
+});
+
 test('runAgenticChat injects a media-intent directive naming the tool + specs', async () => {
   let firstArgs = null;
   let calls = 0;

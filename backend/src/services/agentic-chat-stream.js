@@ -83,6 +83,7 @@
     isSoftwareBuildRequest,
     isExplicitDocumentRequest,
   } = require('./agents/software-build-intent');
+  const { isCodeOnlyRequest } = require('./agents/coding-request');
   const {
     isGithubPrRequest,
     isGithubLocalPreviewRequest,
@@ -1344,6 +1345,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     const softwareBuildTurn = !codingWorkspace && isSoftwareBuildRequest(userQuery) && !isExplicitDocumentRequest(userQuery);
     const githubPrTurn = !codingWorkspace && isGithubPrRequest(userQuery);
     const githubLocalPreviewTurn = !codingWorkspace && isGithubLocalPreviewRequest(userQuery);
+    const codeOnlyTurn = softwareBuildTurn && isCodeOnlyRequest(userQuery);
+    // What the instructions of the turn name.
+    const softwareTools = !softwareBuildTurn || githubPrTurn || githubLocalPreviewTurn ? []
+      : codeOnlyTurn ? ['create_artifact'] : ['create_artifact', 'construir_scaffold', 'github_publish_project'];
     if (!res) throw new Error('runAgenticChat: res is required');
 
     // DETERMINISTIC EDIT PRE-LOOP (mirrors agent-task-runner): when the user
@@ -2401,7 +2406,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           ...require('./agents/request-needs').toolsToRun(userQuery, { hasFiles: Boolean(toolContext.fileIds?.length), before: toolContext.lastAnswer }),
           ...(customGptAgentPolicy.requiresSkill ? ['run_skill', 'run_skill_pipeline'] : []),
           ...(artifactDeliveryContract.active && !softwareBuildTurn ? ['create_document', 'verify_artifact'] : []),
-          ...(softwareBuildTurn && !githubPrTurn && !githubLocalPreviewTurn ? ['create_artifact', 'construir_scaffold', 'github_publish_project'] : []),
+          ...softwareTools,
           ...(githubLocalPreviewTurn ? [
             'project_clone_repo',
             'project_preview_start',
@@ -2589,9 +2594,9 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       initialToolChoice = 'project_clone_repo';
     } else if (githubPrTurn && !initialToolChoice && availableToolNames.has('github_open_repo')) {
       initialToolChoice = 'github_open_repo';
-    } else if (softwareBuildTurn && !githubPrTurn && !githubLocalPreviewTurn && !initialToolChoice && availableToolNames.has('construir_scaffold')) {
+    } else if (softwareTools.includes('construir_scaffold') && !initialToolChoice && availableToolNames.has('construir_scaffold')) {
       initialToolChoice = 'construir_scaffold';
-    } else if (softwareBuildTurn && !githubPrTurn && !githubLocalPreviewTurn && !initialToolChoice && availableToolNames.has('create_artifact')) {
+    } else if (softwareTools.includes('construir_scaffold') && !initialToolChoice && availableToolNames.has('create_artifact')) {
       initialToolChoice = 'create_artifact';
     }
     // A strong specialized-skill intent gets one deterministic first call. The
@@ -2880,6 +2885,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         ? 'El usuario pidio clonar un repo GitHub y verlo en local ("dame la web en local", "en local 5000"). DEBES usar `project_clone_repo` con la URL https://github.com/owner/repo y luego `project_preview_start`. Comparte previewUrl como su web en local. El puerto lo asigna el runner; si pidio 5000 y el sandbox usa otro, explica el enlace — NUNCA digas que no puedes abrir el puerto ni le pidas clonar en su telefono/laptop. PROHIBIDO "Nivel de confianza". PROHIBIDO inventar tokens o model_id. No uses create_document.'
         : githubPrTurn
         ? 'El usuario pidio abrir un repositorio GitHub y/o crear un Pull Request. Usa `github_open_repo` con owner/repo (OAuth del usuario; si falta conexión, el chat abrirá la autorización de GitHub y esperará; nunca inventes enlaces OAuth ni tokens). Edita en el workspace aislado con `github_repo_write`. Abre el PR con `github_open_pull_request` (approved=true) y devuelve prUrl. PROHIBIDO inventar tokens o model_id. No uses create_document.'
+        : codeOnlyTurn
+        ? 'El usuario pidio CODIGO (un script, una API, un programa o una app en su lenguaje), no una pagina web ni un documento Word/PDF. Escribelo completo en el lenguaje que pidio y di en pocas lineas como se usa. Entrega cada archivo que pida con `create_artifact` (type "code" y su language; type "html" si una parte es una pagina). PROHIBIDO create_document con .docx/.xlsx/.pptx/.pdf (E_SOFTWARE_CODE). No muestres model_id ni nombres de vendor.'
         : softwareBuildTurn
         ? 'El usuario pidio SOFTWARE con codigo real (HTML/CSS/JS o una app web), no un documento Word/PDF. Usa `construir_scaffold` para entregar un proyecto funcional (HTML previsualizable + zip + base de datos en archivo). Tambien puedes usar `create_artifact` tipo html. Si pide GitHub, usa `github_publish_project` (OAuth del usuario; si falta conexión, el chat abrirá la autorización de GitHub y esperará; nunca inventes enlaces OAuth ni tokens). PROHIBIDO create_document con .docx/.xlsx/.pptx/.pdf (E_SOFTWARE_CODE). No menciones verificaciones tecnicas de Word. No muestres model_id ni nombres de vendor.'
         : 'Cuando el usuario pida uno o varios archivos descargables, usa `create_document` para cada entregable y despues `verify_artifact` para cada id devuelto; no finalices si alguna verificacion muestra un archivo vacio o incorrecto. No finalices con solo texto si pidio crear, descargar, exportar o convertir un Word/Excel/PPT/PDF/SVG/CSV/Markdown.',

@@ -37,6 +37,8 @@ describe("page · a file is made when it is ordered", () => {
   it("answers in the chat what only names one", async () => {
     assert.deepEqual(await wrong([...said.words, ...said.answered], (intent) => !leavesTheChat(intent)), [])
     assert.deepEqual(said.words.filter((message: string) => shouldRouteTextPromptThroughAgenticRuntime(message)), [])
+    // A task may read the file that is there; it never makes another.
+    assert.deepEqual(await wrong(said.readsTheOneThere, (intent) => !["doc", "ppt"].includes(intent)), [])
   })
 
   it("the first finding: «…presupuesto 120. Responde solo: Listo» is a message, not a document", async () => {

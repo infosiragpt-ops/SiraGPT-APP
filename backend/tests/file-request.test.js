@@ -13,8 +13,10 @@ const { buildRequestBrief } = require('../src/services/request-brief');
 const { ordersRepositoryWork } = require('../src/services/agents/coding-request');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
 const { buildSemanticIntentAnalysis } = require('../src/services/agents/semantic-intent-router');
+const { analyzeRequestTokens } = require('../src/services/agents/request-token-intelligence');
 const { buildDocumentDeliveryPolicy } = require('../src/services/agents/document-delivery-policy');
 const said = require('./fixtures/file-requests.json');
+const words = [...said.words, ...said.readsTheOneThere];
 
 const contract = (message) => buildUniversalTaskContract({ rawUserRequest: message });
 const routed = (message) => buildSemanticIntentAnalysis({ rawUserRequest: message, conversationHistory: [], files: [] }).intent;
@@ -24,19 +26,25 @@ test('what orders a file, in any format or with a slip, is read as one', () => {
   assert.deepEqual(wrong(said.file, asksForAFile), []);
 });
 
+test('made from one format and delivered in another: the second one is asked for', () => {
+  assert.deepEqual(said.fromAnotherFormat.filter(([message, format]) => formatAsked(message) !== format || !asksForAFile(message) || formatsAsked(message).length), []);
+  assert.deepEqual(said.fromAnotherFormat.filter(([message, format]) => contract(message).required_extension !== `.${format}`), []);
+  assert.deepEqual(said.fromAnotherFormat.filter(([message, format]) => analyzeRequestTokens({ rawUserRequest: message }).requested_formats.map(({ extension }) => extension).join() !== `.${format}`), []);
+});
+
 test('the words of a file that nobody orders are not', () => {
-  assert.deepEqual(wrong(said.words, (message) => !asksForAFile(message)), []);
+  assert.deepEqual(wrong(words, (message) => !asksForAFile(message)), []);
 });
 
 test('a task then demands no document, no tests and no format', () => {
   const demands = ({ required_extension: extension, required_tools: tools }) => [extension, ...tools.filter((tool) => /^(?:create_document|verify_artifact|run_tests)$/.test(tool))].filter(Boolean);
   // «answered»: a text that could be a file, and that is written in the chat when nobody says so.
-  assert.deepEqual([...said.words, ...said.answered].map((message) => [message, demands(contract(message))]).filter(([, asked]) => asked.length), []);
-  assert.deepEqual(wrong(said.words, (message) => buildDocumentDeliveryPolicy({ userRequest: message, goal: message }).mode !== 'doc_required'), []);
+  assert.deepEqual([...words, ...said.answered].map((message) => [message, demands(contract(message))]).filter(([, asked]) => asked.length), []);
+  assert.deepEqual(wrong(words, (message) => buildDocumentDeliveryPolicy({ userRequest: message, goal: message }).mode !== 'doc_required'), []);
 });
 
 test('and the router leaves them in the chat', () => {
-  assert.deepEqual([...said.words, ...said.answered].map((message) => [message, routed(message)]).filter(([, intent]) => /^(?:doc|ppt|agent_task)$/.test(intent)), []);
+  assert.deepEqual([...words, ...said.answered].map((message) => [message, routed(message)]).filter(([, intent]) => /^(?:doc|ppt|agent_task)$/.test(intent)), []);
 });
 
 test('the words of Git and of long work count when they are ordered', () => {

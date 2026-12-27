@@ -34,12 +34,12 @@ const WITH_PRONOUN = '(?:me|nos|te|le|les|lo|la|los|las|melo|mela|noslo)?';
 const MAKES = new RegExp(`^(?:cre(?:a|ar|es|e|en|emos)|ha(?:z|ga|gas|gan|cer|gamos)|gener(?:a|ar|es|e|en)|desarroll(?:a|ar|es|e|en)|program(?:a|ar|es|e|en)|codifi(?:ca|car|que|ques)|constru(?:ye|ya|yas|yan|ir)|implement(?:a|ar|es|e|en)|disen(?:a|ar|es|e|en)|maquet(?:a|ar|es|e)|arm(?:a|ar|es|e)|mont(?:a|ar|es|e)|tener|quiero|quisiera|necesito|deseo|gustaria|requiero|ocupo|build|make|create|develop|program|code|implement|design|want|need|like)${WITH_PRONOUN}$`);
 const WANTS = /^(?:tener|quiero|quisiera|necesito|deseo|gustaria|requiero|ocupo|want|need|like)$/;
 
-// A product is software by itself. A mini app is not a project: it is a page that opens in the chat.
-const PRODUCT_RE = /\b(?:sitios? web|paginas? web|websites?|webpages?|landings?(?: pages?)?|web apps?|apps?|aplicacion(?:es)? (?:web|movil(?:es)?|de escritorio|android|ios)|e-?commerce|tiendas? (?:online|virtual(?:es)?|en linea)|saas|software|sofware|chatbots?|bots?|plugins?|apis?(?![ _-]?keys?\b)|backend|frontend|microservicios?|crud|(?:plataforma|portal|sistema|panel|interfaz|proyecto) web|online (?:store|shop)|mobile app)\b/;
+// A product is software by itself.
+const PRODUCT_RE = /\b(?:sitios? web|paginas? web|websites?|webpages?|landings?(?: pages?)?|web apps?|(?:mini)?apps?|aplicacion(?:es)? (?:web|movil(?:es)?|de escritorio|android|ios)|e-?commerce|tiendas? (?:online|virtual(?:es)?|en linea)|saas|software|sofware|chatbots?|bots?|plugins?|apis?(?![ _-]?keys?\b)|backend|frontend|microservicios?|crud|(?:plataforma|portal|sistema|panel|interfaz|proyecto) web|online (?:store|shop)|mobile app)\b/;
 // «una web», «mi primera web»; «una búsqueda web» and «tráfico web» are not one.
 const WEB_RE = /^(?:(?:un|una|la|mi|tu|su|nuestra|esta|otra|a|the|my|our)\s+)?(?:(?:nueva|pequena|gran|buena|bonita|linda|moderna|simple|sencilla|completa|profesional|mini|primera|propia|elegante|minimalista|increible|hermosa|mejor|rapida|espectacular|new|simple|small|modern)\s+)*webs?\b/;
 // «una aplicación de notas» yes; «una aplicación de la derivada», «práctica», no.
-const APPLICATION_RE = /\baplicacion(?:es)?\b(?!\s+(?:practicas?|clinicas?|reales|real|concretas?|del|de\s+(?:la|las|los|el|esta|este|estos|estas|dich[oa]s?|un|una)|al?|en\s+(?:la|el|las|los))\b)/;
+const APPLICATION_RE = /aplicacion(?:es)?\b(?!\s+(?:practicas?|clinicas?|reales|real|concretas?|del|de\s+(?:la|las|los|el|esta|este|estos|estas|dich[oa]s?|un|una)|al?|en\s+(?:la|el|las|los))\b)/;
 // «una página de ventas»; «una página de resumen» is a length.
 const PAGE_RE = /\bpaginas?\s+(?:de|para)\s+(?!(?:resumen|texto|word|introduccion|conclusion(?:es)?|ensayo|diario|cuaderno|libro|apuntes|contenido|teoria|ejercicios|portada|informe|tarea|notas|largo|extension|facebook|instagram|linkedin|tiktok|wikipedia)\b)\w/;
 // A program is software when its language, its file or what it does is said. A
@@ -69,7 +69,7 @@ function builds({ verb, said, object, no, wants }) {
   if (product && !(about && about.index < product.index)) return true;
   if (about) return false;
   const near = said.split(' ').slice(0, 14).join(' ');
-  if (/\baplicacion/.test(thing) && APPLICATION_RE.test(near)) return true;
+  if (/aplicacion/.test(thing) && APPLICATION_RE.test(near)) return true;
   if (/\bpaginas?\b/.test(thing) && PAGE_RE.test(near)) return true;
   if (PIECE_RE.test(thing) && (LANGUAGE_RE.test(said) || SOURCE_FILE_RE.test(said) || (DOES_RE.test(said) && !NOT_CODE_SCRIPT_RE.test(said)))) return true;
   return SOURCE_FILE_RE.test(thing) || (Boolean(thing) && WITH_STACK_RE.test(said));
@@ -96,6 +96,23 @@ function isSoftwareBuildRequest(text) {
   const n = normalize(text);
   if (!n || isCopyOrDataAsk(n) || isExplicitDocumentRequest(text)) return false;
   return ordersSoftware(text) || namesProduct(n);
+}
+
+// What a page cannot be, by what it is or by the language it is ordered in.
+const CODE_PIECE_RE = /\b(?:scripts?|programas?|programs?|servidor(?:es)?|servers?|apis?|endpoints?|backend|microservicios?|(?:chat)?bots?|plugins?|librerias?|library|modulos?|modules?|componentes?|components?|funcion(?:es)?|functions?|algoritmos?)\b/;
+const WEB_NOUN_RE = /\b(?:web\w*|paginas?|landings?)\b/;
+const OTHER_LANGUAGE_RE = /\b(\w+) (?:en|con|usando|utilizando|in|with|using) (?:python|django|flask|fastapi|laravel|rust|golang|java|kotlin|swift|php|ruby|c\+\+|c#|flutter|react native|visual basic)(?=$|[\s,.;:])/;
+
+/** Whether the software ordered is code that no page can be: «un script», «una API», «una app en Flutter». The rest opens in a browser. */
+function isCodeOnlyRequest(text) {
+  return readOrders(text).orders.filter(builds).some(({ said, object }) => {
+    const thing = object.join(' ');
+    const [file] = SOURCE_FILE_RE.exec(thing) || [];
+    const language = OTHER_LANGUAGE_RE.exec(said.slice(said.indexOf(thing)));
+    // Written in it: «una web en PHP». «Un juego para aprender a programar en Python» and «una landing para mis clases en Java» are about it.
+    const written = language && !/^program/.test(language[1]) && !WRITING_RE.test(language[1]) && (language.index < thing.length || !WEB_NOUN_RE.test(thing));
+    return CODE_PIECE_RE.test(thing) || Boolean(written) || Boolean(file && !file.endsWith('.html'));
+  });
 }
 
 /** «landing en React con Tailwind», without a verb; never «¿React o Vue para una página web?». */
@@ -254,11 +271,15 @@ function isOnlyARepository(raw) {
 const GIT_RE = /\bgit (?:clone|push|pull|commit|checkout|rebase|merge)\b/;
 const GIT_WORDS_RE = /\b(?:pull requests?|prs?|commits?|push|fork|checkout|(?:mi|la|una|otra|esta|nueva|the|a|my|new) (?:rama|branch)(?! de (?:la|las|los|el)\b)|(?:rama|branch) (?:main|master|principal|production\S*)|a (?:github|main|master)|ci|github actions?)\b/;
 
+// «conecta mi GitHub», «inicia sesión en GitHub», «abre GitHub»: the person's account, that the chat opens by itself.
+const ACCOUNT_RE = /^(?:(?:re)?conect|vincul|enla[zc]|autori[zc]|autenti|logue|inici|abr|acced|ingres|entr|connect|link|authoriz|log|sign|open)\S*(?: \S+){0,6}? github\b(?! (?:actions|pages)\b)/;
+
 /** Whether it orders something of a repository: «clona mi repo», «haz commit y push», «revisa el CI». */
 function ordersRepositoryWork(text) {
   const said = withoutFences(String(text || ''));
   if (repositoryToWorkOn(said) || GIT_RE.test(normalize(said))) return true;
-  return readOrders(said).orders.some(({ no, verb, said: order }) => !no && !TELLS_RE.test(verb) && (REPOSITORY_RE.test(order) || GIT_WORDS_RE.test(order)));
+  return readOrders(said).orders.some(({ no, verb, said: order }) => !no && !TELLS_RE.test(verb)
+    && (GIT_WORDS_RE.test(order) || (REPOSITORY_RE.test(order) && (!ACCOUNT_RE.test(order) || /\brepo/.test(order)))));
 }
 
 const INLINE_CODE_RE = /```(?:javascript|typescript|jsx|tsx|js|ts|python|py|ruby|rb|rust|rs|golang|go|java|kotlin|kt|swift|c|cpp|csharp|cs|php|html|css|scss|sql|bash|sh|shell|json|yaml|yml)\s*\r?\n[\s\S]*?```/i;
@@ -282,6 +303,8 @@ function readCodingRequest(text, options = {}) {
   if (COURTESY_RE.test(words(n)) && !(inProject && isAnswer(n))) return none;
   if (!inProject && (EXPLANATION_ONLY_RE.test(n) || (options.hasWorkspace && (NEGATED_CODE_RE.test(n) || ANOTHER_CODE_RE.test(n))))) return none;
   const { orders } = readOrders(said);
+  // A mini app is a page that opens in the chat, with its downloads: a project only when it has a stack.
+  if (!options.hasWorkspace && !WITH_STACK_RE.test(n) && orders.some((order) => builds(order) && /\bmini[ -]?(?:app|aplicacion)/.test(order.object.join(' ')))) return none;
   const software = ordersSoftware(said, orders) || namesProduct(n);
   if (inProject) {
     if (OWN_DOCUMENT_RE.test(n) && !software) return none;
@@ -338,4 +361,5 @@ function projectLabel(text, repositoryUrl = null) {
 module.exports = {
   normalize, isCopyOrDataAsk, isExplicitDocumentRequest, isSoftwareBuildRequest, isAnswer, chatGithubRepository, ordersRepositoryWork,
   readCodingRequest, projectLabel, NO_NAME,
+  isCodeOnlyRequest, ordersSoftware,
 };

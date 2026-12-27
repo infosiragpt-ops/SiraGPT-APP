@@ -25,7 +25,13 @@ const GIVEN = '(?:(?:adjunt|subid|cargad|anterior|attached|uploaded)\\w*|que (?:
 const TAKEN_FROM_RE = new RegExp(`\\b(?:del|(?:de|sobre|segun|desde|of|from|about) (?:el|la|los|las|un|una|este|esta|ese|esa|mi|mis|the|this|that|my|a)) (?:(?:(?!(?:en|in|as|a|al|como|para|con|y|to) )[\\w-]+ ){0,2}?(?:[\\w-]+\\.)?${FORMAT}\\b(?: ${GIVEN})?|(?:archivo|documento|informe|contrato|presentacion|planilla|file|document|report|presentation) ${GIVEN})`, 'g');
 const FILE_NAME_RE = new RegExp(`(?:^|[^\\w-])[\\w-]{1,120}\\.${FORMAT}\\b`, 'g'); // one start for each word: linear
 const GIVEN_FILE_RE = new RegExp(`\\b(?:est[ea]|es[ea]|mis?|this|that|my) (?:[\\w-]+\\.)?${FORMAT}\\b|\\b${FORMAT} ${GIVEN}`, 'g'); // «analiza este Word y dame un PDF»
-const withoutSource = (text) => text.replace(/\bfavor de (?=un)/g, 'favor ').replace(TAKEN_FROM_RE, ' ').replace(/ {2,}/g, ' ').trim();
+// «basado en Excel», «lo que está en el pdf», «los datos que tengo en Word»: where it is already. «Lo quiero en PDF» is where it has to end.
+const FORMATS_THERE = `(?: (?:el|la|los|las|un|una|mi|mis|este|esta|ese|esa|tu|the|a|an|this|that|my|your|archivos?|documentos?|hojas?|tablas?|files?|datos|data|de|del|of|from)){0,5} \\.?${FORMAT}\\b(?:(?: ?,| y| e| o| and| or)(?: (?:en|el|la|un|una|the|a|an|in))* ${FORMAT}\\b)*(?: ${GIVEN})?`;
+const WHERE_IT_IS_RE = new RegExp('\\b(?:(?:basad[oa]s?|bas[ae]ndo(?:te|se|nos|me)?|basa(?:te|rse|rte)|basese|inspirad[oa]s?|apoyad[oa]s?|apoyandote|con base|based|inspired)(?: (?:solo|unicamente|principalmente|only|mainly))? (?:en|on|in)'
+  + '|(?:a partir|en base) (?:del?|al?)|(?:que|donde|como|which|that|where)(?: (?:ya|me|te|le|nos|se|lo|la|los|las|yo|el|ella|i|we|you|he|she|is|are))* (?:esta|estan|estaba|estaban|hay|habia|tengo|tenemos|tenia|tienes?|tienen|viene|vienen|vino|aparecen?|salen?|figuran?|dicen?|mencionan?|explican?|indican?|muestran?|puse|deje|guarde|guardamos|mande|envie|subi|adjunte|hice|hicimos|escribi|arme|recibi|encontre|have|has|had|put|wrote|made|saved|sent|is|are|was)(?: (?:todo|escrito|hecho|guardad[oa]s?))? (?:en|in|on)'
+  + `|(?:guardad|contenid|incluid|registrad|almacenad|recogid|mencionad|descrit|consignad|stored|contained)(?:[oa]s?)? (?:en|in|on))${FORMATS_THERE}`, 'g');
+const withoutWhereItIs = (text) => text.replace(WHERE_IT_IS_RE, ' ');
+const withoutSource = (text) => withoutWhereItIs(text).replace(/\bfavor de (?=un)/g, 'favor ').replace(TAKEN_FROM_RE, ' ').replace(/ {2,}/g, ' ').trim();
 // «en Word», «como un archivo de Excel», «en un docuemnto word».
 const IN_A_FORMAT_RE = new RegExp(`\\b(?:en|como|a|al|in|as|to|into)(?: (?:un|una|el|la|a|an|the|de|of|nuevo|new|archivos?|docu\\w+|formatos?|hojas?|planillas?|plantillas?|libros?|presentaci\\w+|ficheros?|tablas?|files?|sheets?)){0,6} \\.?${FORMAT}\\b`);
 // «ponlo en un documento», «put them in a spreadsheet», «mándamelo en un archivito»: where it has to end, by the kind of file.
@@ -91,17 +97,38 @@ const asksItsFacts = (text) => { const at = text.search(SUBJECT_RE); return ASKS
 const OF_THE_PROGRAM_RE = /\b(?:no|nunca|won't|can't|cannot|isn't|doesn't) \w|\b(?:es|son|esta|estan|sale|salio|da|dio|deja|abre|cierra|cuelga|colgo|borro|perdi|puedo|puede|pueden|suma|cambia|reconoce|funciona|pesa|encuentro|acepta|uso|odio|encanta|gusta|tengo|llevo|tomar|aprendi|dice|vencio|is|are|was|keeps|says|i'm|frozen)\b|^(?:(?:los|las|un|una|the|a) )?(?:cursos?|clases?|examen(?:es)?|tutorial(?:es)?|atajos?|formulas?|funcion(?:es)?|macros?|tablas? dinamicas?|buscar[vx]|[vx]lookup|shortcuts?|tips?|trucos?|learning|aprender|licencias?|alternativas?|diferencias?)\b/;
 const STARTS_WITH_A_FORMAT_RE = new RegExp(`^(?:(?:un|una|unos|unas|el|la|mi|a|an|the|my|en|in|porfa|ahora|mejor|solo|nuev[oa]|buen[oa]?|simple|short|quick|archivo|documento|hoja|plantilla|planilla|file|document)[ ,]+)*${FORMAT}\\b`);
 // «word o canva», «excel me da error», «excel shortcuts», «pdf gratis»: after its name comes what happens with it, not what it is about.
-const TALKED_OF_RE = /^ (?:(?:y|e|o|u|or|and|vs|versus|no|not|ni|is|are|was|has|keeps?|says?|said|gives?|shows?|crash\w*|opens?|closes?|won't|can't|cannot|doesn't|isn't|se|me|te|le|lo|ya|nunca|siempre|esta|estan|es|son|era|sale|salen|tiene|pesa|abre|falla|dice|que (?:es|son|debe|debo|tan|me recomiendas|\w+ (?:es|son|hay|uso|conviene|me recomiendas))|donde (?:l[oa]s?|se)|gratis|gratuit[oa]s?|free|online|versiones|version|error|errores|problemas?|danad[oa]s?|corrupt[oa]s?|lent[oa]s?|pesad[oa]s?|bloquead[oa]s?|congelad[oa]s?|frozen|protegid[oa]s?|vencid[oa]s?|password|contrasena|viewer|reader|converter|editor|tips?|trucos?|atajos?|shortcuts?|formulas?|funcion(?:es)?|functions?|macros?|training|courses?|cursos?|classes|licencias?|license|download|install|help|ayuda|app|movil|mobile|mac|windows|365|20[0-2]\d|skills?|jobs?|exam|certification|tutorial(?:es)?|avanzado(?! de )|basico para|desde cero|vs\.?)(?![a-z]))/;
+const TALKED_OF_RE = /^ (?:(?:ya )?(?:list[oa]s?|terminad[oa]s?|hech[oa]s?|entregad[oa]s?|aprobad[oa]s?|enviad[oa]s?|recibid[oa]s?|ready|finished)\b(?! (?:para|pa|to) (?:imprimir|firmar|llenar|print|sign|fill))|(?:y|e|o|u|or|and|vs|versus|no|not|ni|is|are|was|has|keeps?|says?|said|gives?|shows?|crash\w*|opens?|closes?|won't|can't|cannot|doesn't|isn't|se|me|te|le|lo|ya|nunca|siempre|esta|estan|es|son|era|sale|salen|tiene|pesa|abre|falla|dice|que (?:es|son|debe|debo|tan|me recomiendas|\w+ (?:es|son|hay|uso|conviene|me recomiendas))|donde (?:l[oa]s?|se)|gratis|gratuit[oa]s?|free|online|versiones|version|error|errores|problemas?|danad[oa]s?|corrupt[oa]s?|lent[oa]s?|pesad[oa]s?|bloquead[oa]s?|congelad[oa]s?|frozen|protegid[oa]s?|vencid[oa]s?|password|contrasena|viewer|reader|converter|editor|tips?|trucos?|atajos?|shortcuts?|formulas?|funcion(?:es)?|functions?|macros?|training|courses?|cursos?|classes|licencias?|license|download|install|help|ayuda|app|movil|mobile|mac|windows|365|20[0-2]\d|skills?|jobs?|exam|certification|tutorial(?:es)?|avanzado(?! de )|basico para|desde cero|vs\.?)(?![a-z]))/;
 // What a name goes on with: its qualities, and then its subject, its data or nothing.
-const GOES_ON_RE = /^(?: [a-z][\w'-]*){0,3}(?:$|[^a-z0-9' ]| (?:de|del|sobre|acerca|con|para|pa|en|que|donde|tipo|por|dirigid[oa]|a|al|y|about|on|for|of|with|to|from|and|like|explaining|showing|listing|comparing|describing|\d+)\b)/;
+const THANKS = '(?:[ ,]+(?:por favor|porfa\\w*|plis|please|pls|gracias|thanks))*[^a-z0-9]*$';
+const GOES_ON = "(?:$|[^a-z0-9' ]| (?:de|del|sobre|acerca|con|para|pa|en|que|donde|tipo|por|dirigid[oa]|a|al|y|about|on|for|of|with|to|from|and|like|explaining|showing|listing|comparing|describing|\\d+)\\b)";
+const GOES_ON_RE = new RegExp(`^(?: [a-z][\\w'-]*){0,3}${GOES_ON}`);
 // «word o pdf con una carta de renuncia»: either will do. Not «pdf o epub para leer en kindle».
 const OR_ANOTHER_RE = new RegExp(`^(?:,? (?:o|u|y|e|or|and) (?:en |in )?${FORMAT})+(?= (?:de|del|sobre|con|of|about|with|on)\\b)`);
+// «la presentación final para mi tesis» is still to be made. «la presentación dura veinte minutos», «el Excel suma mal» are there, and this is what they do.
+const THE_ONE_THERE_RE = /(?:^|[ ,])(?:el|la|los|las|mi|mis|the|my) (?!.*\b(?:un|una|a|an) )/;
+const THERE_GOES_ON_RE = new RegExp(`^(?:${THANKS}|(?: (?:\\w+(?:al|ales|iv[oa]s?|ic[oa]s?|bles?|[ai]d[oa]s?|ari[oa]s?|os[oa]s?|er[oa]s?)|nuev[oa]s?|cort[oa]s?|larg[oa]s?|breves?|simples?|completa|completo|bonit[oa]s?|clar[oa]s?|grandes?|new|short|full|simple|big|nice|clean|printable)){0,3}${GOES_ON})`);
+/** The file it opens with, if that one is there already, and how it goes on. */
+function openingFile(text) {
+  const named = STARTS_WITH_A_FORMAT_RE.exec(text) || DELIVERED_RE.exec(text);
+  return named && { there: THE_ONE_THERE_RE.test(named[0]), rest: text.slice(named[0].length).replace(OR_ANOTHER_RE, '') };
+}
 /** «ppt de la fotosíntesis», «carta poder simple»: it opens with the file, and goes on as a name does. */
 function opensWithAFile(text) {
-  const named = STARTS_WITH_A_FORMAT_RE.exec(text) || DELIVERED_RE.exec(text);
-  const rest = named && text.slice(named[0].length).replace(OR_ANOTHER_RE, '');
-  return Boolean(named) && !TALKED_OF_RE.test(rest) && GOES_ON_RE.test(rest);
+  const file = openingFile(text);
+  return Boolean(file) && !TALKED_OF_RE.test(file.rest) && (file.there ? THERE_GOES_ON_RE : GOES_ON_RE).test(file.rest);
 }
+/** «la presentación dura veinte minutos». Not «la presentación tiene que hablar del agua». */
+function tellsOfOneThere(text) {
+  const file = openingFile(text);
+  return Boolean(file?.there) && !THERE_GOES_ON_RE.test(file.rest) && !/^ (?:(?:tiene|tienen) que|deben?|deberian?|must|should|needs?|has to)\b/.test(file.rest);
+}
+// «Carta base.docx», «el archivo se llama ventas.xlsx»: the name of one that is there. Not «una carta en .docx».
+const A_FILE_NAME_RE = /[\w)\]-]\.(?:docx?|dotx|xls[xm]?|csv|pptx?|potx|pdf|od[tsp]|rtf|txt)[^a-z0-9]*$/;
+/** «un Excel», «hoja de cálculo, por favor», «documento»: a file, and nothing of what goes in it. */
+const ONLY_A_FILE_RE = new RegExp(`^(?:(?:un|una|a|an|nuev[oa]|new|archivo|documento|file|hoja|de) )*(?:${FORMAT}|documento|presentacion|diapositivas|laminas|hojas? de calculo|planilla|document|presentation|slides|spreadsheet)${THANKS}`);
+const onlyNamesAFile = (message) => ONLY_A_FILE_RE.test(unopened(plain(message)));
+// «gantt tesis excel», «letrero en PDF», «can you also give me the pdf version». Not «este Excel viene de contabilidad».
+const FORMAT_WANTED_RE = new RegExp(`\\b(?:en|in|as|como|un|una|a|an) (?:(?:formato|archivo|documento|hoja|un|una|a|an|de) ){0,3}\\.?${FORMAT}\\b|\\b${FORMAT}(?: (?:version|file|copy|document|doc|format))?(?: (?:of|for|with|about|de|del|con|sobre) |${THANKS})`);
 // «un Excel que me mandaron», «con un Word que no abre»: there is one already.
 const THERE_IS_ONE_RE = new RegExp(`\\b(?:${FORMAT}|archivo|documento|informe|contrato) que (?:no |ya |tengo|tenia|hice|hicimos|te (?:pas|mand|envi)|se (?:me )?(?:da|bor|cerr|abr|cuel)|(?:me|nos) (?:mand|envi|pas|dio|dieron|dej|lleg|compart|sali|sale)|esta |da |sale |pesa )`);
 
@@ -126,7 +153,7 @@ const IS_MISSING_RE = new RegExp(`^(?:(?:y|pero|oye|hola|no)[ ,]+)*(?:(?:no (?:v
 function namesAFile(message) {
   const text = unopened(plain(message));
   if (IS_MISSING_RE.test(text) || AS_ANOTHER_RE.test(text) || someoneNeedsAFile(text)) return true;
-  if (tells(text)) return false; // «ya tengo el Excel armado: columna A…»
+  if (tells(text) || A_FILE_NAME_RE.test(text)) return false; // «ya tengo el Excel armado: columna A…»
   const name = text.split(/[:\n]/)[0];
   const all = text.split(/\s+/).length;
   const said = name === text && all > LONGEST_NAME ? text.split(/[,.;]/)[0] : name;
@@ -136,7 +163,7 @@ function namesAFile(message) {
   if (all <= LONGEST_DICTATED && /^(?!(?:el|la|los|las|mi|mis|the|my) )/.test(text) && DELIVERED_RE.test(said) && opensWithAFile(said)) return true;
   if (said.split(/\s+/).length > LONGEST_NAME || (name === text && all > LONGEST_NAME + 6)) return false;
   if (opensWithAFile(said) || PRINTED_RE.test(said) || DOWNLOADED_RE.test(said)) return true;
-  return FORMAT_RE.test(said) && !HAS_IT_RE.test(said) && !STARTS_WITH_A_FORMAT_RE.test(said) && !OF_THE_PROGRAM_RE.test(said); // «gantt tesis excel», «letrero en PDF»
+  return FORMAT_WANTED_RE.test(said) && !HAS_IT_RE.test(said) && !STARTS_WITH_A_FORMAT_RE.test(said) && !OF_THE_PROGRAM_RE.test(said);
 }
 
 // «another word for happy», «a 500 word essay», «to excel in my interview», «to form an LLC»: in English they are also other words.
@@ -248,7 +275,7 @@ function asksForAFile(message) {
   if (!orders.length) {
     if (IN_THE_CHAT_RE.test(words) || NO_FILE_RE.test(words)) return false;
     if (namesAFile(read)) return true;
-    if (tells(read) || LOOKED_UP_RE.test(words) || asksItsFacts(words)) return false;
+    if (tells(read) || LOOKED_UP_RE.test(words) || asksItsFacts(words) || tellsOfOneThere(words)) return false;
     // «calendario de posts de enero en CSV para subirlo, 3 por semana…» describes the file; any other format is what is spoken of.
     if (FORMAT_RE.test(words)) return describesAFile(words);
   }
@@ -289,12 +316,12 @@ function codeFileAsked(message) {
 function formatAsked(message) {
   const read = inEnglish(meantWords(calm(message)));
   const { asked, orders } = readOrders(read);
-  const words = plain(asked || read).replace(THAN_ANOTHER_RE, '');
+  const [words, whole] = [asked || read, read].map((text) => withoutWhereItIs(plain(text).replace(THAN_ANOTHER_RE, '')));
   const into = words.match(new RegExp(IN_A_FORMAT_RE, 'g'))?.at(-1); // «de Word a PDF»
   const named = (text) => NAMED.map(([format, re]) => [format, text.search(re)]).filter(([, at]) => at >= 0).sort((a, b) => a[1] - b[1])[0]?.[0];
   const kind = (text) => KINDS.find(([, re]) => re.test(text))?.[0];
   const own = withoutRefused(withoutSource(words).replace(GIVEN_FILE_RE, ' '));
-  return (into && named(into)) || codeFileAsked(message) || named(own) || kind(own) || named(words) || named(plain(read)) || kind(words) || (!orders.length && KINDS.find(([, re]) => re.test(plain(read)))?.[0]) || null;
+  return (into && named(into)) || codeFileAsked(message) || named(own) || kind(own) || named(words) || named(whole) || kind(words) || (!orders.length && kind(whole)) || null;
 }
 const THAN_ANOTHER_RE = new RegExp(` (?:que|y no|instead of|rather than|than) (?:en |un |una |in |as |a )?${FORMAT}\\b`, 'g'); // «mejor en Word que en PDF»
 
@@ -305,7 +332,7 @@ const LISTED_RE = new RegExp(`\\b(?:en|a|como|un|una|formatos?|in|as|to|into|an?
 
 /** The formats of a request that lists several, or none: a file of each one is asked for. */
 function formatsAsked(message) {
-  const [list] = LISTED_RE.exec(withoutRefused(plain(message))) || [];
+  const [list] = LISTED_RE.exec(withoutRefused(withoutWhereItIs(plain(message)))) || [];
   if (!list || !asksForAFile(message)) return [];
   const formats = KINDS_LISTED.filter(([format, words]) => new RegExp(`\\b(?:${words}${format === 'pptx' ? '|presentacion' : ''})\\b`).test(list)).map(([format]) => format);
   return formats.length > 1 ? formats : [];
@@ -328,4 +355,4 @@ function documentsBeside(message) {
 const onlyTalksOfTheProgram = (message) => !asksForAFile(message) && !readOrders(message).orders.some(({ no }) => !no)
   && (OF_THE_PROGRAM_RE.test(plain(message)) || STARTS_WITH_A_FORMAT_RE.test(plain(message)));
 
-module.exports = { asksForAFile, formatAsked, formatsAsked, documentsBeside, codeFileAsked, onlyTalksOfTheProgram };
+module.exports = { asksForAFile, formatAsked, formatsAsked, documentsBeside, codeFileAsked, onlyTalksOfTheProgram, onlyNamesAFile, withoutWhereItIs };

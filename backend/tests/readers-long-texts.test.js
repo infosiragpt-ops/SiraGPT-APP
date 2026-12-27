@@ -13,7 +13,7 @@ const { readOrders, askedIn, tells } = require('../src/services/orders-in-text')
 const { asksForAFile, formatAsked, codeFileAsked } = require('../src/services/file-request');
 const { readDocumentRequest } = require('../src/services/document-request');
 const { readComputerRequest } = require('../src/services/computer/computer-request');
-const { readCodingRequest, chatGithubRepository } = require('../src/services/agents/coding-request');
+const { readCodingRequest, chatGithubRepository, isCodeOnlyRequest } = require('../src/services/agents/coding-request');
 const { readNeeds } = require('../src/services/agents/request-needs');
 const { buildRequestBrief } = require('../src/services/request-brief');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
@@ -57,6 +57,7 @@ const READERS = {
   readCodingRequest,
   chatGithubRepository,
   aboutARepository: (said) => readCodingRequest(`${said} https://github.com/acme/tienda, ${said}`),
+  isCodeOnlyRequest: (said) => isCodeOnlyRequest(`crea una app con ${said}`), // of what is not an order to make something it reads nothing
   readNeeds,
   buildRequestBrief: (prompt) => buildRequestBrief({ prompt }),
   buildUniversalTaskContract: (said) => buildUniversalTaskContract({ rawUserRequest: said.slice(0, 12_000) }), // the most it takes

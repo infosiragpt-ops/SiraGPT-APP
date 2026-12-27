@@ -12,6 +12,7 @@ const VERSION = "token-intelligence-2026-05";
 const { fileConversionIntent } = require("../agent-runner/conversion-intent");
 const { hasNoSearchDirective } = require("../computer/web-search-directive");
 const { inOrder } = require("../../utils/calm-text");
+const { withoutWhereItIs } = require("../file-request");
 
 const PIPELINE_BY_INTENT = Object.freeze({
   visual_artifact: "VisualArtifactPipeline",
@@ -124,7 +125,7 @@ function analyzeRequestTokens({ rawUserRequest = "", fileIds = [], conversationH
   const ngrams = buildNgrams(tokens, 4);
   const terms = new Set([...tokens.map(t => t.value), ...ngrams.map(n => n.value)]);
   const evidence = buildEvidence(terms);
-  const formatEvidence = detectRequestedFormats({ tokens, terms, evidence });
+  const formatEvidence = readFormats({ normalized, tokens, terms, evidence });
   const context = buildContext({ raw, tokens, terms, evidence, fileIds, conversationHistory, requestedFormats: formatEvidence.requested_formats, textOnly: formatEvidence.textOnly });
   const intentScores = scoreIntents({ evidence, context, requestedFormats: formatEvidence.requested_formats, excludedFormats: formatEvidence.excluded_formats });
   const best = intentScores[0] || { intent: "direct_answer", score: 0.25, reasons: ["fallback"] };
@@ -202,6 +203,16 @@ function extendDeliveryLists(tokens, groups) {
       previousEnd = mention.end;
     }
   }
+}
+
+/** The formats asked for. In «un Word basado en Excel» or «la tabla que está en el PDF», the second one is what it is made from. */
+function readFormats({ normalized, tokens, terms, evidence }) {
+  const read = detectRequestedFormats({ tokens, terms, evidence });
+  const own = withoutWhereItIs(normalized);
+  if (own === normalized || !read.requested_formats.length) return read;
+  const asked = new Set(detectRequestedFormats({ tokens: tokenize(own), terms, evidence }).requested_formats.map(({ extension }) => extension));
+  const [given, requested] = [false, true].map((wanted) => read.requested_formats.filter(({ extension }) => asked.has(extension) === wanted));
+  return { ...read, requested_formats: requested, excluded_formats: [...read.excluded_formats, ...given.map((format) => ({ ...format, reason: "input_document" }))] };
 }
 
 function detectRequestedFormats({ tokens, terms, evidence }) {

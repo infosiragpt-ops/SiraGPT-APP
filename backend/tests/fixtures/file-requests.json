@@ -64,7 +64,14 @@
     "excel avanzado de control de gastos",
     "estoy buscando un excel para controlar mis gastos",
     "i would love an excel to track my expenses",
-    "my teacher asked for a word report on volcanoes"
+    "my teacher asked for a word report on volcanoes",
+    "la presentación final para mi tesis",
+    "las diapositivas de mi exposición sobre el agua",
+    "presentación sobre la independencia del Perú",
+    "documento listo para imprimir con las normas del edificio",
+    "excel de control de stock",
+    "el word gracias",
+    "can you also give me the pdf version"
   ],
   "words": [
     "¿Cuántas hojas tiene un Excel?",
@@ -116,7 +123,31 @@
     "pdf o epub para leer en kindle",
     "mi excel está mal, hazlo bien",
     "mi ppt pesa mucho",
-    "curso de excel avanzado"
+    "curso de excel avanzado",
+    "analiza los datos que tengo en excel",
+    "hazme preguntas basadas en el pdf",
+    "responde basándote en el pdf",
+    "crea un cuento basado en el pdf",
+    "Carta base.docx",
+    "TESIS 2 - REVISADA - 15JUN2026.docx",
+    "informe_final_v3.pdf",
+    "el archivo se llama ventas.xlsx",
+    "la presentación dura veinte minutos",
+    "mi presentación es mañana",
+    "el excel suma mal",
+    "el word salió en blanco",
+    "la ppt quedó muy larga",
+    "el contrato vence en marzo",
+    "la hoja de cálculo tiene tres pestañas",
+    "este excel viene de contabilidad",
+    "la presentación la vi ayer",
+    "el manual explica eso",
+    "mi ppt tiene diez láminas",
+    "this pdf belongs to my brother",
+    "the slides look blurry",
+    "presentación lista para mañana",
+    "a strong password",
+    "a 500 word essay"
   ],
   "repository": [
     "clona mi repositorio y corre las pruebas",
@@ -219,5 +250,22 @@
     ["crea un sistema web con reportes en excel y pdf", ""],
     ["crea una web donde se suban documentos word y pdf", ""],
     ["crea la página web de mi hotel", ""]
+  ],
+  "readsTheOneThere": ["resume lo que está en el pdf", "explícame lo que hay en el word", "dame un resumen basado en el word", "resume el pdf", "dame un resumen del word que te pasé"],
+  "fromAnotherFormat": [
+    ["Crear un documento Word académico profesional basado en Excel y fuentes reales con citas APA 7", "docx"],
+    ["haz un informe en Word basado en el Excel adjunto", "docx"],
+    ["crea una ppt basada en un pdf", "pptx"],
+    ["make a word report based on the excel", "docx"],
+    ["crea un excel basado en el pdf que te mando", "xlsx"],
+    ["hazme una presentación con los datos que están en excel", "pptx"],
+    ["pasa a excel la tabla que está en el pdf", "xlsx"],
+    ["quiero un pdf con la información que tengo en word", "pdf"],
+    ["hazme un resumen en word del libro que tengo en pdf", "docx"],
+    ["genera un documento word usando los datos guardados en excel", "docx"],
+    ["hazme el cronograma en excel basado en el word", "xlsx"],
+    ["crea un word basado en excel y pdf", "docx"],
+    ["convierte el informe que tengo en word a pdf", "pdf"],
+    ["crea un reporte ejecutivo en PDF, basado en datos de Excel", "pdf"]
   ]
 }

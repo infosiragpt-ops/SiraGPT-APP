@@ -760,6 +760,16 @@ function isFollowupDocumentEdit(text) {
   return OFFICE_DOC_REF_RE.test(t) || SAME_DOC_CUE_RE.test(t);
 }
 
+/**
+ * A request for software that reads or converts documents still asks for code.
+ * The chat's canonical classifier says so before any format noun is looked at;
+ * a mini app is no project for it, and it is software too.
+ */
+function asksForSoftware(text) {
+  const { detectCodingIntent, ordersSoftware } = require('../agents/software-build-intent');
+  return detectCodingIntent(text).active || ordersSoftware(text);
+}
+
 function shouldRunAgentRunner({
   files = [],
   fileIds = [],
@@ -774,9 +784,7 @@ function shouldRunAgentRunner({
   const hasFiles = documentFiles.length > 0
     || (Array.isArray(fileIds) && fileIds.length > 0);
   const t = meantWords(text);
-  // A request for software that converts documents still asks for code.
-  // Reuse the chat's canonical classifier before looking at format nouns.
-  if (require('../agents/software-build-intent').detectCodingIntent(t).active) return false;
+  if (asksForSoftware(t)) return false;
   if (isReadOnlyDocumentReview(t)) return false;
   const imageTurn = isImageMediaTurn(t, { files, priorArtifactFormat });
   // Text-only runner-only claims (create-a-doc, style/color follow-ups). The
@@ -866,7 +874,7 @@ function isCreateOrStyleRunnerOnly(text, { imageTurn = false } = {}) {
  */
 function isRunnerOnlyDocumentTurn(text, { priorArtifactFormat = null, files = [] } = {}) {
   const t = String(text || '');
-  if (require('../agents/software-build-intent').detectCodingIntent(t).active) return false;
+  if (asksForSoftware(t)) return false;
   if (isReadOnlyDocumentReview(t)) return false;
   if (fileConversionTarget(t)) return true;
   const imageTurn = isImageMediaTurn(t, { files, priorArtifactFormat });

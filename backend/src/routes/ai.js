@@ -14081,7 +14081,7 @@ router.post(
 
     // A complete page that has passed its checks. When the picked model could
     // not answer, throws its own words (`modelReply`): a page is never made without it.
-    const makePage = async (signal) => {
+    const makePage = async (signal, questionId) => {
       // Prepare web development system message
       const getWebDevSystemMessage = (provider) => {
         const baseContent = `You are an elite UI/UX designer and front-end architect, specializing in creating award-winning, visually stunning websites. Your work rivals the best designs on Dribbble, Behance, and Awwwards. Create websites that are both beautiful and highly functional.
@@ -14178,50 +14178,23 @@ Every element should feel intentionally designed, polished, and premium. The use
 
       const webDevSystemMessage = {
         role: 'system',
-        content: [getWebDevSystemMessage(provider), require('../services/style-notes').styleNote(userId, 'web')].filter(Boolean).join('\n\n')
+        content: getWebDevSystemMessage(provider)
       };
 
-      // Prepare messages array
-      const messages = [webDevSystemMessage];
-
-      // Handle images if provided
-      if (processedFiles && processedFiles.length > 0) {
-        const imageFiles = processedFiles.filter(f => f.mimeType && f.mimeType.startsWith('image/'));
-
-        if (imageFiles.length > 0) {
-          console.log(`📸 Processing ${imageFiles.length} image(s) for web dev`);
-
-          // Build content array with text and images
-          const colours = await require('../services/media/picture-colors').coloursOf(imageFiles);
-          const contentArray = [
-            { type: 'text', text: colours ? `${displayPrompt}\n\nThe colours of the pictures, measured in them: ${colours}. What has to match them uses exactly these codes.` : displayPrompt }
-          ];
-
-          // Add all images to the content
-          for (const imageFile of imageFiles) {
-            const imageContent = await aiService.prepareImageForVision(imageFile.path, imageFile.mimeType);
-            if (imageContent) {
-              contentArray.push(imageContent);
-              console.log(`✅ Added image to web dev request: ${imageFile.name}`);
-            }
-          }
-
-          messages.push({
-            role: 'user',
-            content: contentArray
-          });
-        } else {
-          messages.push({
-            role: 'user',
-            content: displayPrompt
-          });
-        }
-      } else {
-        messages.push({
-          role: 'user',
-          content: displayPrompt
-        });
-      }
+      // «Con los datos de este Excel», «con eso»: made of what is in view, as the other pieces of the chat.
+      // A file that is still being read is waited for.
+      const pictures = processedFiles.filter(({ attachmentKind }) => attachmentKind === 'image');
+      const documents = processedFiles.filter((file) => !pictures.includes(file));
+      await chatAttachmentRecovery.refreshProcessedFileExtracts(prisma, documents);
+      const colours = await require('../services/media/picture-colors').coloursOf(pictures);
+      const { request } = await require('../services/agents/piece-task').withConversation('webdev', {
+        prompt: colours ? `${displayPrompt}\n\nThe colours of the pictures, measured in them: ${colours}. What has to match them uses exactly these codes.` : displayPrompt,
+        userId, chatId, questionId, model, fileIds: documents.map(({ id }) => String(id)),
+      });
+      const seen = await Promise.all(pictures.map((picture) => aiService.prepareImageForVision(picture.path, picture.mimeType)));
+      const messages = [webDevSystemMessage, {
+        role: 'user', content: pictures.length ? [{ type: 'text', text: request }, ...seen.filter(Boolean)] : request,
+      }];
 
       // The model's own terminal error frame (ai-service's honest «<modelo>
       // no pudo responder: <causa>…» copy), caught from the buffer.
@@ -14240,10 +14213,10 @@ Every element should feel intentionally designed, polished, and premium. The use
         }
       };
 
-      const ask = (request) => aiService.generateStream({
+      const ask = (messages) => aiService.generateStream({
         provider,
         model,
-        messages: request,
+        messages,
         res: bufferedRes,
         signal,
         files: processedFiles,
@@ -14269,7 +14242,7 @@ Every element should feel intentionally designed, polished, and premium. The use
         // The model that wrote the page corrects it. Without a better
         // version, the first one stays.
         const corrected = extractDesignHtml(await ask([webDevSystemMessage, { role: 'user', content: designRepairPrompt({
-          ...design, instruction: displayPrompt, currentHtml: candidateHtml || firstPass, report: quality,
+          ...design, instruction: request, currentHtml: candidateHtml || firstPass, report: quality,
         }) }]));
         signal.throwIfAborted();
         const report = qualityReportForDesignHtml(corrected, design);
@@ -14328,7 +14301,7 @@ Every element should feel intentionally designed, polished, and premium. The use
         model,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: preparePage,
-        work: async (signal) => ({ reply: await makePage(signal) }),
+        work: async (signal, _report, questionId) => ({ reply: await makePage(signal, questionId) }),
         explain: (error) => (error?.modelReply ? { code: 'E_PROVIDER', reply: error.modelReply } : { code: 'E_WEB_PAGE' }),
         settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: userAttachedOnly(processedFiles) }),
       });
