@@ -161,6 +161,8 @@ function createRunnerClient({
           project: projectFor(project),
           cmd,
           timeoutMs: opts.timeoutMs,
+          // Never inside `cmd`: the runner gives it to that process alone.
+          gitAuth: opts.gitAuth,
         }), {
           callTimeoutMs: opts.timeoutMs ? Math.max(timeoutMs, opts.timeoutMs + 10_000) : undefined,
           signal: opts.signal,

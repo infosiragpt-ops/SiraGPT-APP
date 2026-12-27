@@ -122,7 +122,7 @@ async function syncRunBranchWithBase({ runner, projectId, baseBranch, runBranch,
   const exec = (args, opts) => runner.exec(projectId, ['git', ...args], opts);
   const oldBase = await exec(['rev-parse', '--verify', '--quiet', `${baseBranch}^{commit}`]);
   if (oldBase.exitCode !== 0) return { synced: false, reason: 'base_missing' };
-  const fetched = await exec([...harness.githubAuthConfigArgs(accessToken), 'fetch', '--depth=1', 'origin', `refs/heads/${baseBranch}`], { timeoutMs: 120_000 });
+  const fetched = await exec(['fetch', '--depth=1', 'origin', `refs/heads/${baseBranch}`], { timeoutMs: 120_000, gitAuth: harness.githubAuth(accessToken) });
   if (fetched.exitCode !== 0) return { synced: false, reason: 'fetch_failed', detail: harness.scrubCredential(fetched.stderr, accessToken).slice(0, 400) };
   const newBase = await exec(['rev-parse', 'FETCH_HEAD']);
   const from = String(oldBase.stdout || '').trim();

@@ -36,7 +36,7 @@
  *   POST /workspace/editor/save               → revision-checked single file save
  *   GET  /workspace/file?project&path          → read a text file (cap 200k)
  *   GET  /workspace/file-binary?project&path   → read binary as base64 (cap 6MB)
- *   POST /workspace/exec  { project, cmd[], timeoutMs } → allowlisted exec
+ *   POST /workspace/exec  { project, cmd[], timeoutMs, gitAuth? } → allowlisted exec
  *   GET  /workspace/engine?project             → WebSocket to the project's
  *                   workspace agent (files and processes for the coding engine).
  *   POST /workspace/export { project }                  → mirror source to
@@ -76,6 +76,7 @@ const {
   parseDevPortPool,
   createDevPool,
   buildRunnerEnv,
+  gitAuthEnv,
   buildPreflightEnabled,
   previewDocumentReady,
   isControlRequestAuthorized,
@@ -257,11 +258,11 @@ function generatedCodeEnv(projectId, overrides = {}) {
   });
 }
 
-function spawnSandboxed(projectId, cmd, options = {}) {
+function spawnSandboxed(projectId, cmd, { gitAuth = {}, ...options } = {}) {
   const identity = sandboxIdentityFor(projectId);
   return Bun.spawn(sandboxCommand(cmd, identity, SANDBOX_LIMITS), {
     ...options,
-    env: generatedCodeEnv(projectId, options.env || {}),
+    env: { ...generatedCodeEnv(projectId, options.env || {}), ...gitAuth },
   });
 }
 
@@ -1582,8 +1583,9 @@ Bun.serve({
       const rawRunId = body.run == null || body.run === "" ? null : body.run;
       const runId = rawRunId == null ? null : sanitizeRunId(rawRunId);
       const cmd = body.cmd;
+      const gitAuth = body.gitAuth == null ? {} : gitAuthEnv(cmd, body.gitAuth);
       const rejection = commandRejectionReason(cmd);
-      if (!id || (rawRunId != null && !runId) || rejection) {
+      if (!id || (rawRunId != null && !runId) || rejection || !gitAuth) {
         return Response.json({ ok: false, error: rejection || "invalid_command" }, { status: 400 });
       }
       let workspace;
@@ -1597,7 +1599,7 @@ Bun.serve({
       try {
         return await workspaceMutationGuard.run(workspace.dir, async () => {
           const started = Date.now();
-          const proc = spawnSandboxed(id, cmd, { cwd: workspace.dir, stdout: "pipe", stderr: "pipe" });
+          const proc = spawnSandboxed(id, cmd, { cwd: workspace.dir, stdout: "pipe", stderr: "pipe", gitAuth });
           const stdoutPromise = collectOutput(proc.stdout);
           const stderrPromise = collectOutput(proc.stderr);
           const { exitCode, timedOut } = await waitForExit(proc, timeoutMs);
