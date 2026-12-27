@@ -11,7 +11,8 @@ import { useEffect, useState } from "react";
  * (its consumers — CodeBlock in message-component, ArtifactPanel,
  * ArtifactCard — keep working).
  *
- * Keep the full lazy language registry and Oniguruma engine. Register
+ * Keep the full lazy language registry and Oniguruma engine, but for the
+ * two grammars that next.config.mjs leaves out for their weight. Register
  * only the two themes used by chat, artifacts, and document previews.
  *
  * Returns `null` while the highlighter loads / when highlighting fails.
@@ -57,7 +58,7 @@ const SUPPORTED_LANGS = new Set([
   "awk","ballerina","bat","batch","beancount","berry","bibtex","bicep","blade","c",
   "cadence","clarity","clojure","cmake","cobol","codeowners","codeql","coffee","cpp",
   "crystal","csharp","css","csv","cue","cypher","d","dart","dax","desktop","diff",
-  "docker","dockerfile","dotenv","dream-maker","edge","elixir","elm","emacs-lisp",
+  "docker","dockerfile","dotenv","dream-maker","edge","elixir","elm",
   "erb","erlang","fennel","fish","fluent","fortran-fixed-form","fortran-free-form",
   "fsharp","fsl","gdresource","gdscript","gdshader","genie","gherkin","git-commit",
   "git-rebase","gleam","glimmer-js","glimmer-ts","glsl","gnuplot","go","graphql",
@@ -75,13 +76,17 @@ const SUPPORTED_LANGS = new Set([
   "swift","system-verilog","systemd","tasl","tcl","templ","terraform","tex","toml",
   "ts-tags","tsv","tsx","turtle","twig","typescript","typespec","typst","v","vala",
   "vb","verilog","vhdl","viml","vue","vue-html","vyper","wasm","wenyan","wgsl","wikitext",
-  "wolfram","xml","xsl","yaml","zenscript","zig","js","ts","sh","bash","md","yml",
+  "xml","xsl","yaml","zenscript","zig","js","ts","sh","bash","md","yml",
 ]);
+
+/** Emacs Lisp takes the colours of Lisp. */
+const ALIKE: Record<string, string> = { "emacs-lisp": "lisp", elisp: "lisp" };
 
 function normaliseLang(lang: string): string {
   const l = (lang || "").toLowerCase().trim();
   if (!l) return FALLBACK_LANG;
   if (SUPPORTED_LANGS.has(l)) return l;
+  if (ALIKE[l]) return ALIKE[l];
   return FALLBACK_LANG;
 }
 

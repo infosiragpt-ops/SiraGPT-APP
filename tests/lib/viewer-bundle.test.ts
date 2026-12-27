@@ -43,6 +43,17 @@ describe("lazy viewer dependencies", () => {
     ])
   })
 
+  it("leaves the two heaviest grammars out of the page, and shows that code all the same", async () => {
+    const config = readFileSync("next.config.mjs", "utf8")
+    const { codeToHtml } = await import("shiki")
+    for (const [lang, instead, code] of [["emacs-lisp", "lisp", "(defun hola () (message \"hola\"))"], ["wolfram", "text", "f[x_] := x^2"]]) {
+      expect(config).toContain(`'@shikijs/langs/${lang}': false`)
+      const view = renderHook(() => useShikiHighlight(code, lang, "one-dark-pro"))
+      const expected = await codeToHtml(code, { lang: instead, theme: "one-dark-pro" })
+      await waitFor(() => expect(view.result.current).toEqual(expected), { timeout: 5000 })
+    }
+  }, 15_000)
+
   it.each([
     ["ts", "one-dark-pro", "const n: number = 3"],
     ["python", "github-light", "print('<dato>')"],
