@@ -1,6 +1,13 @@
 /** A 3D model on the page: it turns slowly until the person takes it, and nothing is drawn while nobody sees it move. */
 
-import type { Object3D, Mesh, MeshStandardMaterial, Texture } from "three"
+// By name, so that the page carries only these parts of the library. Whoever shows a model brings this file then.
+import {
+  Box3, CanvasTexture, DirectionalLight, Mesh, MeshBasicMaterial, NoToneMapping, PerspectiveCamera, PlaneGeometry, PMREMGenerator, Scene, Spherical, Vector3,
+  WebGLRenderer, type MeshStandardMaterial, type Object3D, type Texture,
+} from "three"
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js"
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js"
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js"
 
 export interface Stage {
   /** Its real size, in centimetres: width, height and depth. */
@@ -34,28 +41,22 @@ const materialsOf = (mesh: Mesh) => (Array.isArray(mesh.material) ? mesh.materia
  *   wheel and two fingers bring it closer; inside the chat the page scrolls over it. `onTaken`: the person turns it.
  */
 export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = false, large = false, onTaken }: { still?: boolean; large?: boolean; onTaken?: () => void } = {}): Promise<Stage> {
-  const [THREE, { GLTFLoader }, { OrbitControls }, { RoomEnvironment }] = await Promise.all([
-    import("three"),
-    import("three/examples/jsm/loaders/GLTFLoader.js"),
-    import("three/examples/jsm/controls/OrbitControls.js"),
-    import("three/examples/jsm/environments/RoomEnvironment.js"),
-  ])
   const { scene: model } = await new GLTFLoader().parseAsync(file, "")
   // A canvas gives back what it holds only once: each stage has its own.
   const canvas = document.createElement("canvas")
   canvas.className = "absolute inset-0 h-full w-full"
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "low-power" })
+  const renderer = new WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "low-power" })
   // Its colours are seen as they are: no filter over them, a soft room around it and one light from who looks.
-  renderer.toneMapping = THREE.NoToneMapping
+  renderer.toneMapping = NoToneMapping
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1))
-  const scene = new THREE.Scene()
-  const room = new THREE.PMREMGenerator(renderer)
+  const scene = new Scene()
+  const room = new PMREMGenerator(renderer)
   const around = room.fromScene(new RoomEnvironment(renderer), 0.04)
   scene.environment = around.texture
   room.dispose()
 
-  const box = new THREE.Box3().setFromObject(model)
-  const [size, centre] = [box.getSize(new THREE.Vector3()), box.getCenter(new THREE.Vector3())]
+  const box = new Box3().setFromObject(model)
+  const [size, centre] = [box.getSize(new Vector3()), box.getCenter(new Vector3())]
   model.position.sub(centre)
   scene.add(model)
   const meshes = meshesOf(model)
@@ -72,17 +73,17 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
     pen.fillStyle = fade
     pen.fillRect(0, 0, 128, 128)
   }
-  const shadow = new THREE.Mesh(
-    new THREE.PlaneGeometry(1, 1),
-    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(ink), transparent: true, depthWrite: false }),
+  const shadow = new Mesh(
+    new PlaneGeometry(1, 1),
+    new MeshBasicMaterial({ map: new CanvasTexture(ink), transparent: true, depthWrite: false }),
   )
   shadow.rotation.x = -Math.PI / 2
   shadow.position.y = -size.y / 2 - radius * 0.03
   shadow.scale.set(size.x * 1.25 + radius * 0.25, size.z * 1.25 + radius * 0.35, 1)
   scene.add(shadow)
 
-  const camera = new THREE.PerspectiveCamera(FIELD, 1, radius / 100, radius * 40)
-  const light = new THREE.DirectionalLight(0xffffff, 1)
+  const camera = new PerspectiveCamera(FIELD, 1, radius / 100, radius * 40)
+  const light = new DirectionalLight(0xffffff, 1)
   light.position.set(1, 1.4, 1.6)
   camera.add(light)
   scene.add(camera)
@@ -133,7 +134,7 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
     size: [size.x * 100, size.y * 100, size.z * 100],
     turn(sideways, up) {
       taken()
-      const at = new THREE.Spherical().setFromVector3(camera.position)
+      const at = new Spherical().setFromVector3(camera.position)
       at.theta += sideways
       at.phi = Math.min(controls.maxPolarAngle, Math.max(0.05, at.phi - up))
       camera.position.setFromSpherical(at)
@@ -146,7 +147,7 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
     async forIphone() {
       const { USDZExporter } = await import("three/examples/jsm/exporters/USDZExporter.js")
       // On its floor, and without the shadow.
-      const alone = new THREE.Scene()
+      const alone = new Scene()
       const copy = model.clone()
       copy.position.y += size.y / 2
       alone.add(copy)

@@ -13,7 +13,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { apiClient } from "@/lib/api"
 import { fetchWithPresignRetry } from "@/lib/attachment-url"
 import { androidRoom, roomViewer, sizeInWords, type Model3d } from "@/lib/chat/models-3d"
-import { openStage, type Stage } from "@/lib/chat/model-3d-stage"
+import type { Stage } from "@/lib/chat/model-3d-stage"
 import { downloadFile } from "@/lib/download-utils"
 import { cn, downloadUrlAsFile } from "@/lib/utils"
 
@@ -81,7 +81,7 @@ function ModelStage({ model, large = false, paused = false, onSize, stageRef, cl
     let stage: Stage | null = null
     setState("loading")
     void (async () => {
-      const response = await fetchWithPresignRetry(model.url)
+      const [{ openStage }, response] = await Promise.all([import("@/lib/chat/model-3d-stage"), fetchWithPresignRetry(model.url)])
       if (!response.ok) throw new Error(`the model answered ${response.status}`)
       const file = await response.arrayBuffer()
       if (leaving.signal.aborted) return

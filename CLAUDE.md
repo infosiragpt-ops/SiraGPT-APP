@@ -4594,6 +4594,9 @@ en GLB, STL (imprimir) u OBJ (editar); y se cambia con palabras («más grueso»
   con el modelo (`pictureId`): el cambio siguiente parte de ella. `GET /api/ai/generate-3d/:fileId/:tipo` convierte.
 - **Página**: `components/chat/model-3d-view.tsx` + `lib/chat/model-3d-stage.ts` (three, cargado solo cuando hay un modelo cerca).
   Un modelo lejos de lo que se ve devuelve la memoria de la pantalla y deja su última vista.
+- **Peso de la página** (`scripts/bundle-size-check.js`, el CI lo limita): three se importa por nombres, nunca con
+  `import("three")`, que lo trae entero. Las gramáticas de Emacs Lisp y Wolfram del visor de código (268 KB) quedan fuera en
+  `next.config.mjs`; ese código se ve igual (`lib/use-shiki-highlight.ts`).
 - `media/picture-file.js` usa los mismos trazos para «dámelo en SVG».
 - Tests: `backend/tests/{model-3d,model-request,raised-models,solid-from-picture}.test.js`, casos en `direct-task-http` y
   `chat-picture-in-answer-http`, `tests/components/model-3d-view.test.tsx`, `tests/lib/picture-intent.test.ts`,
