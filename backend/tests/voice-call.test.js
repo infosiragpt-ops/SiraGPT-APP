@@ -64,7 +64,7 @@ describe('the voice of a call', () => {
     assert.match(voiceFor(undefined), /^es-PE-/);
   });
 
-  it('after two failures in a row stops asking for a minute, so that the browser answers at once', async () => {
+  it('after two failures in a row leaves the service alone for a while, so that the browser answers at once', async () => {
     let time = 0;
     let broken = true;
     let asked = 0;

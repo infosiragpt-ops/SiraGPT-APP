@@ -21,9 +21,9 @@ const { synthesizeEdgeSpeech } = require('./agents/edge-tts-client');
 const VOICE_CALL_MAX_TOKENS = 700;
 const SPEECH_MAX_CHARS = 700;
 const SPEECH_TIMEOUT_MS = 8_000;
-/** After two failures in a row the browser's own voice answers at once for a while. */
+/** After two failures in a row the service is left alone for a while: the browser says it with its own voice. */
 const FAILURES_TO_REST = 2;
-const REST_MS = 60_000;
+const REST_MS = 10 * 60_000;
 
 const VOICES = Object.freeze({
   es: 'es-PE-CamilaNeural',
