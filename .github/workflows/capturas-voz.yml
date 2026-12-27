@@ -3,6 +3,7 @@ name: Capturas de la llamada
 on:
   push:
     branches: [claude/capturas-voz]
+    paths: ['qa/capturas/llamada.mjs']
 permissions:
   contents: read
 concurrency:

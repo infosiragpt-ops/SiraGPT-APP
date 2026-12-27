@@ -1,0 +1,24 @@
+# Temporary: lives only on this branch.
+name: WebKit de la llamada
+on:
+  push:
+    branches: [claude/capturas-voz]
+    paths: ['qa/capturas/webkit.mjs', 'qa/capturas/entry.ts', '.github/workflows/webkit-voz.yml', 'lib/chat/voice-call*.ts']
+permissions:
+  contents: read
+jobs:
+  webkit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
+      - run: npx playwright install --with-deps webkit chromium
+      - run: npm rebuild esbuild; node qa/capturas/webkit.mjs
