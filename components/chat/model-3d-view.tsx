@@ -58,11 +58,13 @@ interface StageProps {
   /** Another one shows it now. */
   paused?: boolean
   onSize?: (size: string) => void
+  /** It is no longer on the page. */
+  onGone?: () => void
   stageRef?: React.MutableRefObject<Stage | null>
   className?: string
 }
 
-function ModelStage({ model, large = false, paused = false, onSize, stageRef, className }: StageProps) {
+function ModelStage({ model, large = false, paused = false, onSize, onGone, stageRef, className }: StageProps) {
   const hostRef = React.useRef<HTMLDivElement>(null)
   const ownRef = React.useRef<Stage | null>(null)
   const near = useInView(hostRef, NEAR)
@@ -105,13 +107,17 @@ function ModelStage({ model, large = false, paused = false, onSize, stageRef, cl
     return () => {
       leaving.abort()
       if (!stage) return
-      setAsItWas(stage.picture())
+      if (!large) setAsItWas(stage.picture()) // the large one goes away with its window
       setState("loading")
       stage.close()
       ownRef.current = null
       if (stageRef) stageRef.current = null
     }
   }, [near, again, large, model.url, stageRef])
+
+  const goneRef = React.useRef(onGone)
+  goneRef.current = onGone
+  React.useEffect(() => () => goneRef.current?.(), [])
 
   React.useEffect(() => { ownRef.current?.rest(paused || !seen) }, [paused, seen, state])
 
@@ -230,18 +236,21 @@ function ModelActions({ model, stageRef, onLarge }: { model: Model3d; stageRef: 
 function ModelCard({ model, count }: { model: Model3d; count: number }) {
   const [size, setSize] = React.useState("")
   const [large, setLarge] = React.useState(false)
+  /** Its window is still there while it closes: neither of the two draws then, so that it goes at once. */
+  const [closing, setClosing] = React.useState(false)
+  const seeLarge = (open: boolean) => { setClosing(!open); setLarge(open) }
   const stageRef = React.useRef<Stage | null>(null)
   const largeRef = React.useRef<Stage | null>(null)
   return (
     <figure data-testid="model-3d" className={IMAGE_FRAME_WIDTH} style={imageFrame(SHAPE, { count })}>
-      <ModelStage model={model} paused={large} onSize={setSize} stageRef={stageRef} className="aspect-[4/3] w-full rounded-xl ring-1 ring-inset ring-foreground/10" />
+      <ModelStage model={model} paused={large || closing} onSize={setSize} stageRef={stageRef} className="aspect-[4/3] w-full rounded-xl ring-1 ring-inset ring-foreground/10" />
       <div className="mt-1 flex items-center gap-1">
         <figcaption className="min-w-0 flex-1 truncate px-0.5 text-xs text-muted-foreground">
           <span className="font-medium text-foreground">{model.title}</span>{size && ` · ${size}`}
         </figcaption>
-        <ModelActions model={model} stageRef={stageRef} onLarge={() => setLarge(true)} />
+        <ModelActions model={model} stageRef={stageRef} onLarge={() => seeLarge(true)} />
       </div>
-      <Dialog open={large} onOpenChange={setLarge}>
+      <Dialog open={large} onOpenChange={seeLarge}>
         <DialogContent showCloseButton={false} className="flex h-[100dvh] max-w-none flex-col gap-0 border-0 p-0 sm:h-[92dvh] sm:w-[94vw] sm:border">
           <div className="flex items-center gap-1 px-4 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
             <div className="min-w-0 flex-1">
@@ -253,7 +262,7 @@ function ModelCard({ model, count }: { model: Model3d; count: number }) {
               <X aria-hidden className={DOCUMENT_ACTION_ICON_CLASS} />
             </DialogClose>
           </div>
-          <ModelStage model={model} large stageRef={largeRef} className="min-h-0 flex-1 sm:rounded-b-xl" />
+          <ModelStage model={model} large paused={closing} onGone={() => setClosing(false)} stageRef={largeRef} className="min-h-0 flex-1 sm:rounded-b-xl" />
         </DialogContent>
       </Dialog>
     </figure>

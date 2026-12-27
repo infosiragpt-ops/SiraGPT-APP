@@ -113,8 +113,16 @@ describe("a 3D model in an answer", () => {
     await waitFor(() => expect(stage.opened).toHaveLength(2))
     expect(stage.opened[1].options.large).toBe(true)
     expect(stage.opened[0].rest).toHaveBeenLastCalledWith(true)
+    // Neither draws while its window closes, and the one in the chat goes on once it is gone.
+    const order: string[] = []
+    stage.opened[0].rest.mockImplementation((resting: boolean) => order.push(`chat ${resting}`))
+    stage.opened[1].rest.mockImplementation((resting: boolean) => order.push(`large ${resting}`))
+    stage.opened[1].close.mockImplementation(() => order.push("large gone"))
     await userEvent.click(screen.getByRole("button", { name: "Cerrar" }))
     await waitFor(() => expect(stage.opened[0].rest).toHaveBeenLastCalledWith(false))
+    expect(order.indexOf("large gone")).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf("chat false")).toBeGreaterThan(order.indexOf("large gone"))
+    expect(order).not.toContain("large false")
   })
 
   it("is downloaded for a printer or an editor, with its name", async () => {

@@ -28,6 +28,9 @@ const FROM_THE_SIDE = 24
 const FROM_ABOVE = 14
 const MARGIN = 1.04
 const ONE_TURN_S = 26
+/** Drawn slower than this, one after another, turning by itself holds up the whole page: it waits for the person then. */
+const SLOW_MS = 125
+const SLOW_IN_A_ROW = 3
 
 const meshesOf = (root: Object3D): Mesh[] => {
   const found: Mesh[] = []
@@ -98,9 +101,15 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
   if (!large) canvas.style.touchAction = "pan-y"
 
   let [frame, resting, closed, own] = [0, false, false, false]
-  const draw = () => {
+  let [last, slow] = [0, 0]
+  const draw = (now: number) => {
     frame = 0
     if (closed) return
+    if (controls.autoRotate) {
+      slow = last && now - last > SLOW_MS ? slow + 1 : 0
+      last = now
+      if (slow >= SLOW_IN_A_ROW) controls.autoRotate = false
+    }
     const moved = controls.update()
     renderer.render(scene, camera)
     if (moved || controls.autoRotate) wake()
@@ -139,7 +148,11 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
       at.phi = Math.min(controls.maxPolarAngle, Math.max(0.05, at.phi - up))
       camera.position.setFromSpherical(at)
     },
-    rest(value) { resting = value; wake() },
+    rest(value) {
+      resting = value
+      last = 0 // what it rested is not a slow frame
+      wake()
+    },
     picture() {
       renderer.render(scene, camera)
       return canvas.toDataURL("image/png")

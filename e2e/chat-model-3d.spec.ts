@@ -133,6 +133,7 @@ test("a picture asked for in 3D comes back as a model that is turned, enlarged a
   await page.waitForTimeout(400)
   await page.screenshot({ path: info.outputPath("4-ampliado.png") })
   await page.keyboard.press("Escape")
+  await expect(page.locator('[role="dialog"][data-state="open"]')).toHaveCount(0)
   await expect(large).toHaveCount(0)
 
   await card.getByRole("button", { name: /^Descargar/ }).click()
