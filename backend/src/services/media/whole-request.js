@@ -21,6 +21,8 @@ const NAME = { video: 'video', music: 'song', speech: 'audio' };
 const LONGEST = { video: 1200, music: 1900, speech: 5000 };
 // Longer than this, a text given to be sung or read is already whole.
 const LONG_ENOUGH = 700;
+/** What can be said beside a long text, and the least that says something. */
+const [MOST_BESIDE, LEAST_BESIDE] = [400, 60];
 
 const WRITES = {
   video: 'Say what is seen and what happens, in one paragraph of at most 120 words: who or what, where, how it moves, the light and the look, as far as they were said. Begin with what it is, «Un video de…» or «Un GIF de…»: what the last one was, unless the message says otherwise. For what comes next in the last one, describe the new scene with the same characters, place and look.',
@@ -121,8 +123,11 @@ async function wholeRequest({ kind, prompt, messages = [], withPicture = false, 
   if (kind === 'speech' && !ordersVoice(prompt, last)) return asIs;
   if (kind === 'video' && last && !withPicture && onlyAsksGif(prompt)) return together();
   const given = kind === 'speech' ? wordsToRead(prompt, messages) : prompt;
+  const long = kind !== 'speech' && prompt.length > LONG_ENOUGH;
+  // Lyrics or a script of theirs are never written again, nor cut: the model only says what goes before them.
+  const beside = long ? Math.min(MOST_BESIDE, LONGEST[kind] - prompt.length - 2) : 0;
   // Nothing was said before, or the text came whole with the message.
-  const whole = style ? false : kind === 'speech' ? given !== prompt && given.length > LONG_ENOUGH : !messages.length || (!last && prompt.length > LONG_ENOUGH);
+  const whole = long && beside < LEAST_BESIDE ? true : style ? false : kind === 'speech' ? given !== prompt && given.length > LONG_ENOUGH : !messages.length || (!last && long);
   if (!whole && ask) {
     const conversation = conversationText(messages, { room: 12_000 });
     const reply = readReply(await ask({
@@ -131,6 +136,7 @@ async function wholeRequest({ kind, prompt, messages = [], withPicture = false, 
         conversation && `Chat so far, the oldest message first:\n${conversation}`,
         withPicture && 'A picture goes with this message: it is what moves, and you do not see it, so say only what the person says of it. An earlier video may have shown something else: AGAIN only if the message changes that video or asks for the same as in it.',
         style && `${style}\nWrite them into a NEW one, as far as they fit it. SAME is only for when none of them does.`,
+        long && `This message is long, so it goes whole and unchanged after the text that you write. Do not repeat or sum up any of it: write only what it leaves out and has to be known from the chat${style ? ' or from the notes' : ''}, in at most ${beside} characters, or SAME when that is nothing.`,
         quoted(prompt),
       ].filter(Boolean).join('\n\n'),
       timeoutMs: 15_000,
@@ -138,10 +144,10 @@ async function wholeRequest({ kind, prompt, messages = [], withPicture = false, 
     }), kind);
     if (reply?.word === 'LAST') return { ...asIs, text: lastAnswer(messages) || given, read: true };
     if (reply?.word === 'SAME') return { ...asIs, text: given, read: true };
-    if (reply) return { text: reply.text, again: reply.word === 'AGAIN' && Boolean(last), last, read: true };
+    if (reply) return { text: long ? `${reply.text.slice(0, beside).trim()}\n\n${prompt}` : reply.text, again: reply.word === 'AGAIN' && Boolean(last), last, read: true };
   }
   if (kind === 'speech') return { ...asIs, text: given };
-  return last && at < PICTURE_IN_VIEW && leansOnTheLast(prompt, { withPicture }) ? together() : asIs;
+  return last && !long && at < PICTURE_IN_VIEW && leansOnTheLast(prompt, { withPicture }) ? together() : asIs;
 }
 
 /**
