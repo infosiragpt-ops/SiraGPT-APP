@@ -9,8 +9,6 @@ export interface Stage {
   turn: (sideways: number, up: number) => void
   /** Nothing is drawn meanwhile. */
   rest: (resting: boolean) => void
-  /** The wheel and two fingers bring it closer only once the person has taken it: the page scrolls over it. */
-  take: (taken: boolean) => void
   /** How it is seen now, to show it without the stage. */
   picture: () => string
   /** The same model as the iPhone reads it, to be put in a room. */
@@ -31,7 +29,11 @@ const meshesOf = (root: Object3D): Mesh[] => {
 }
 const materialsOf = (mesh: Mesh) => (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as MeshStandardMaterial[]
 
-export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = false }: { still?: boolean } = {}): Promise<Stage> {
+/**
+ * @param options `still`: it waits for the person instead of turning by itself. `large`: it fills the screen, so that the
+ *   wheel and two fingers bring it closer; inside the chat the page scrolls over it. `onTaken`: the person turns it.
+ */
+export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = false, large = false, onTaken }: { still?: boolean; large?: boolean; onTaken?: () => void } = {}): Promise<Stage> {
   const [THREE, { GLTFLoader }, { OrbitControls }, { RoomEnvironment }] = await Promise.all([
     import("three"),
     import("three/examples/jsm/loaders/GLTFLoader.js"),
@@ -86,13 +88,13 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
   scene.add(camera)
   const controls = new OrbitControls(camera, canvas)
   controls.enablePan = false
-  controls.enableZoom = false
+  controls.enableZoom = large
   controls.enableDamping = true
   controls.autoRotate = !still
   controls.autoRotateSpeed = 60 / ONE_TURN_S
   controls.maxPolarAngle = Math.PI * 0.92
   // A finger that goes up or down moves the page; one that goes to the side turns the model.
-  canvas.style.touchAction = "pan-y"
+  if (!large) canvas.style.touchAction = "pan-y"
 
   let [frame, resting, closed, own] = [0, false, false, false]
   const draw = () => {
@@ -119,7 +121,8 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
     renderer.render(scene, camera)
     wake()
   }
-  controls.addEventListener("start", () => { own = true; controls.autoRotate = false; wake() })
+  const taken = () => { own = true; controls.autoRotate = false; onTaken?.(); wake() }
+  controls.addEventListener("start", taken)
   controls.addEventListener("change", wake)
   const seen = new ResizeObserver(place)
   host.append(canvas)
@@ -129,16 +132,13 @@ export async function openStage(host: HTMLElement, file: ArrayBuffer, { still = 
   return {
     size: [size.x * 100, size.y * 100, size.z * 100],
     turn(sideways, up) {
-      own = true
-      controls.autoRotate = false
+      taken()
       const at = new THREE.Spherical().setFromVector3(camera.position)
       at.theta += sideways
       at.phi = Math.min(controls.maxPolarAngle, Math.max(0.05, at.phi - up))
       camera.position.setFromSpherical(at)
-      wake()
     },
     rest(value) { resting = value; wake() },
-    take(value) { controls.enableZoom = value },
     picture() {
       renderer.render(scene, camera)
       return canvas.toDataURL("image/png")

@@ -265,7 +265,7 @@ import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from '@/lib/chat/picture-intent'
 import { pictureAct } from '@/backend/src/services/media/picture-which'
 import { onlyAsksGif, videoInView, wantsGif } from '@/backend/src/services/media/gif-request'
-import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
+import { answeredPiece, askedWith, asksForModel, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
 import { imageAssetsFromMessages, pictureEdit, type PictureEdit, type PictureTarget, type WorkspaceImage } from '@/lib/image-workspace'
 import { takePictureEdit } from '@/lib/chat/pending-picture-edit'
 const ImageWorkspace = dynamic(() => import('./images/ImageWorkspace'), { ssr: false })
@@ -11205,6 +11205,10 @@ But first, you need to connect your Spotify account securely using the button be
         if (await drawPicture(drawing, cloudTurn)) markQueuedSendSucceeded();
         return;
       }
+      if (asksForModel(picture) && !besideRecording) {
+        if (await makePiece('model3d', msg, { files: filesToSend, ...onPicture(imageEditTarget?.fileId) }, cloudTurn)) markQueuedSendSucceeded();
+        return;
+      }
       if (picture?.kind === 'move' && !besideRecording) {
         const ids = picture.pictureIds || (imageIds.length ? imageIds : [String(picture.pictureId)]);
         const sent = filesToSend.filter((file: any) => ids.includes(String(file.fileId || file.id)));
@@ -12295,8 +12299,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
   /** The question and the empty reply painted at Send, and the chat that a first message still has to open. */
   type CloudTurn = Pick<Parameters<typeof makeInCloud>[1], 'question' | 'placeholderId' | 'first'>
 
-  // A voice, a song, a web page, a chart, a calculation, a floor plan, a mini app or an academic search.
+  // A voice, a song, a web page, a chart, a calculation, a floor plan, a mini app, a 3D model or an academic search.
   type AskedPiece = { files?: any[]; request?: Record<string, unknown>; idempotencyKey?: string }
+  /** Asked by replying to a picture: a model made again still is of that one. */
+  const onPicture = (repliedId?: string): AskedPiece => (repliedId ? { request: { repliedId } } : {});
   const launchPiece = (piece: CloudPiece, text: string, { files = [], request, idempotencyKey }: AskedPiece, chatId: string, questionId?: string) => {
     const turn = { chatId, ...(questionId ? { regenerate: true, userMessageId: questionId } : {}) };
     // The model of the conversation completes «más alegre» with what was asked before.
@@ -12305,6 +12311,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (piece === 'speech') return apiClient.generateSpeechMessage({ ...request, ...turn, ...reader, text });
     if (piece === 'music') return apiClient.generateMusicMessage({ ...request, ...turn, ...reader, text, background: true });
     if (piece === 'research') return apiClient.searchAcademicSources({ ...request, ...turn, query: text, idempotencyKey });
+    if (piece === 'model3d') return apiClient.makeModel3d({ ...request, ...turn, ...reader, prompt: text, fileIds: collectUploadFileIds(files) });
     const chosen = { ...turn, provider: selectProvider, model: selectedModel };
     return piece === 'webdev'
       ? apiClient.generateWebPage({
@@ -12380,6 +12387,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     const { fileId, operation, selection, replyToImage, referenceFileIds } = savedPicture(answer)?.request || {};
     const replied = fileId && (replyToImage || !referenceFileIds) && operation !== 'generate' && operation !== 'again'
       ? { fileId, operation: 'edit' as const, replyToImage: true, ...(selection ? { selection } : {}) } : null;
+    const { repliedId = replied?.fileId } = askedWith(answer) as { repliedId?: string };
     const reading = new AbortController();
     goBackTo(question, text, { id: `msg-ai-${Date.now()}`, chatId, role: 'ASSISTANT', content: localTaskCard('Leyendo tu mensaje'), timestamp: new Date().toISOString() });
     markLocalJobBusy(chatId, reading);
@@ -12389,12 +12397,12 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     }) : null;
     const read = articles ? null : await readPictureTurn(text, {
       messages: messages.slice(0, at),
-      repliedId: replied?.fileId,
+      repliedId,
       attachedIds: imageIds,
       withFiles: files.length > 0,
       ask: () => apiClient.pictureIntent({
         prompt: text, provider: selectProvider, model: selectedModel, chatId, questionId: question.id,
-        repliedId: replied?.fileId, attachedIds: collectUploadFileIds(files),
+        repliedId, attachedIds: collectUploadFileIds(files),
       }, reading.signal),
     });
     markLocalJobIdle(chatId, reading);
@@ -12411,6 +12419,10 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       await drawAgain(pictureFor(text, read, {
         messages: messages.slice(0, at + 1), imageIds, fileIds: collectUploadFileIds(files), replied,
       }), question, text);
+      return;
+    }
+    if (asksForModel(read)) {
+      await makePieceAgain('model3d', question, text, onPicture(repliedId).request);
       return;
     }
     const intent = besidePiece(classifyIntentFastPath(text) || 'text', read);
