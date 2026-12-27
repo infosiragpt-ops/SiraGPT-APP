@@ -13,6 +13,24 @@ test('explicit GitHub login requests, not explanations, negations or repo instru
   }
 });
 
+// Every one of these was answered with «La conexión con GitHub está pendiente de tu autorización» or was not read.
+test('the account to connect is the person\'s: the sign-in of an app, a text about GitHub or a link to a repository are other messages', () => {
+  for (const text of [
+    'Conecta mi cuenta de GitHub', 'loguéame en github', 'vuelve a conectar mi cuenta de github', 'ok, conecta github',
+    'necesito que conectes mi github para que veas mis repositorios', 'Dame el enlace para autorizar GitHub', 'sign in with GitHub please',
+    'abre GitHub', 'pásame el link de GitHub', '¿me puedes conectar GitHub?', 'Hola Sira, por favor conéctame con mi cuenta de GitHub',
+  ]) assert.equal(isGithubConnectRequest(text), true, text);
+  for (const text of [
+    'Corrige el login de https://github.com/acme/tienda', 'agrega login con GitHub a mi app', 'Crea una app con login de GitHub y Google',
+    'el login con github de mi app da error 401, arréglalo', 'fix the GitHub login in my app', 'Add GitHub sign in to my Next.js app',
+    'hazme un botón de iniciar sesión con GitHub', 'conecta el login de mi app con GitHub', 'conecta GitHub con Vercel', 'conecta mi repo de GitHub con Netlify',
+    '¿Por qué no puedo iniciar sesión en GitHub?', 'qué diferencia hay entre conectar github por ssh y por https',
+    'Escribe un tutorial para conectar GitHub con Vercel', 'Resume este texto: «Para empezar, conecta GitHub con tu editor e inicia sesión».',
+    'Dame un resumen de la historia de GitHub', 'Dame cinco alternativas a GitHub', 'Dame el enlace del repositorio de React en GitHub',
+    'Redacta el correo para que el equipo autorice GitHub', 'conecta GitHub y crea un repositorio llamado tienda',
+  ]) assert.equal(isGithubConnectRequest(text), false, text);
+});
+
 test('handoff recognizes only exact authentication errors from known GitHub tools', () => {
   assert.equal(needsGithubConnection('project_open_pull_request', { ok: false, code: 'github_auth_required' }), true);
   assert.equal(needsGithubConnection('github_open_repo', { code: 'E_GITHUB_CONNECT' }), true);

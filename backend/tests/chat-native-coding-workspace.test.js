@@ -117,7 +117,9 @@ test('greetings, documents, skills, explanations and modality turns never read t
 test('account, ownership and disabled-tool gates fail before any provisioning', async () => {
   for (const patch of [{ enabled: () => false }, { canUse: () => false }]) {
     const f = fixture();
-    assert.equal((await prepareChatCodingWorkspace(f.input, { ...f.deps, ...patch })).status, 403);
+    assert.equal((await prepareChatCodingWorkspace({ ...f.input, coding: true }, { ...f.deps, ...patch })).status, 403);
+    // Without Coding open, the chat answers: with the code, or with a page that opens in it.
+    assert.deepEqual(await prepareChatCodingWorkspace(f.input, { ...f.deps, ...patch }), { ok: true, active: false });
     assert.equal(f.reads.length, 0);
     assert.equal(f.creates.length, 0);
   }
@@ -145,15 +147,16 @@ test('unavailable store and failed provisioning do not invent a successful works
   assert.ok(!JSON.stringify(failed).includes('INTERNAL_SENTINEL'));
 });
 
-test('a repository request without source asks for its URL instead of creating an empty project', async () => {
+test('with no project, no repository and no code, words of programming are answered like any message', async () => {
   const f = fixture();
-  for (const [prompt, expected] of [
-    ['Revisa mi repositorio de GitHub y arregla los errores', 'coding_repository_url_required'],
-    ['Corrige la función de Python', 'coding_source_required'],
-  ]) {
-    const result = await prepareChatCodingWorkspace({ ...f.input, prompt }, f.deps);
-    assert.equal(result.error, expected);
-    assert.equal(result.status, 409);
+  for (const coding of [false, true]) {
+    for (const prompt of ['Revisa mi repositorio de GitHub y arregla los errores', 'Corrige la función de Python', 'Cambia el nombre de la app']) {
+      const { note, ...result } = await prepareChatCodingWorkspace({ ...f.input, prompt, coding }, f.deps);
+      assert.deepEqual(result, { ok: true, active: false }, prompt);
+      assert.match(note, /dirección del repositorio de GitHub o que pegue el código/, 'the model asks for what is missing');
+      // «Solo lectura» or the fast mode take nothing away from an answer.
+      assert.equal((await prepareChatCodingWorkspace({ ...f.input, prompt, coding, disableAgentic: true }, f.deps)).ok, true);
+    }
   }
   assert.equal(f.creates.length, 0);
 });

@@ -1,6 +1,7 @@
 const { isSoftwareBuildRequest, isExplicitDocumentRequest } = require('./software-build-intent');
 const { isReadOnlyDocumentReview, isReviewOnlyRequest, asksForDocumentAdvice } = require('../document-editing/review-intent');
 const { classifyAttachmentKinds } = require('./agentic-execution-profile');
+const { asksForAFile } = require('../file-request');
 
 function transcriptionToFileFormat(text) {
   try {
@@ -300,7 +301,9 @@ function classifyMode(requestText, estimatedWords, format, files = [], options =
   if (Array.isArray(files) && files.length > 0 && !explicitOutput) {
     return estimatedWords >= 900 || LONG_DELIVERABLE_RE.test(requestText) ? 'doc_suggested' : 'chat_only';
   }
-  const explicitDocument = WORDISH_RE.test(requestText) || SHEET_RE.test(requestText) || DECK_RE.test(requestText) || PDF_RE.test(requestText);
+  // «presupuesto 120», «¿qué es un PDF?», «no quiero un Word»: the words of a document, and nobody asks for one.
+  const explicitDocument = (WORDISH_RE.test(requestText) || SHEET_RE.test(requestText) || DECK_RE.test(requestText) || PDF_RE.test(requestText))
+    && asksForAFile(options.userRequest || requestText);
   // «transcribe en un docuemnto exel»: the strict SHEET/DECK/PDF regexes miss
   // the misspelled format word, but the typo-tolerant detector already knows
   // the user asked for a file — this is a required deliverable, not chat.

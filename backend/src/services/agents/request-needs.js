@@ -1,0 +1,247 @@
+'use strict';
+
+/**
+ * What an answer cannot go without: a search, a file, a calculation, running
+ * the code.
+ *
+ * The answer that comes without the tool is sent back, so this is read from what
+ * the person ORDERS (orders-in-text), never from the words of what they ask,
+ * tell, quote, forbid or bring as material: «¿qué es un PDF?», «no quiero un
+ * Word», «la función del hígado» or a dossier that says «acta» need no tool.
+ *
+ * Pure and linear.
+ */
+
+const { askedIn, readOrders } = require('../orders-in-text');
+const { asksForAFile } = require('../file-request');
+const { declinesWebSearch } = require('../computer/web-search-directive');
+const { splitPastedCode } = require('../pasted-code');
+
+const plain = (text) => String(text || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const wordCount = (text) => (text.match(/[\p{L}\p{N}]+/gu) || []).length;
+const numberCount = (text) => (text.match(/(?:^|[^\p{L}\p{N}])\d[\d.,]*/gu) || []).length;
+
+// ─── A search ────────────────────────────────────────────────────────────
+
+const SEARCHES_RE = /^(?:busc|busq|investig|recopil|rastre|averigu|indag|google|search|research|look|find)/;
+// «busca errores en mi texto», «busca en mis archivos».
+const AT_HAND_RE = /\b(?:maneras?|formas?|ideas?|nombres?|frases?|pasajes? (?:bonit|biblic|cort)\w*|versos?|versiculos?|salmos?|lemas?|eslogan(?:es)?|chistes?|adivinanzas?|refran(?:es)?|antonimos?|metaforas?|consejos?|excusas?|rimas?|mis?|my|adjunt\w*|archivos?|documentos?|texto|parrafos?|codigo|code|error(?:es)?|bugs?|faltas?|sinonimos?|palabras?|proyecto|repo\w*|chat|conversacion|errors?|files?)\b/;
+const THE_WEB_RE = /\b(?:internet|web|online|en linea|google)\b/;
+const GIVES_RE = /^(?:d(?:a|e|en|ar)(?:me|nos|le)?$|deme|haz|hag|hacer|cre[ae]|gener|elabor|prepar|redact|escrib|entreg|inclu|agreg|anad|anex|cit[ae]|respald|sustent|arm[ae]|desarroll|propor|pon|reun|consegu|consig|trae|traig|mostr|muestr|list|enumer|quiero|quisiera|necesito|give|make|create|write|include|add|cite|list|provide|want|need)/;
+// Only somewhere else: never in what the person wrote.
+const OUT_THERE_RE = /\b(?:doi|papers?|articulos? (?:cientific|academic|indexad|original|arbitrad|de (?:investigacion|revista))\w*|(?:estudios?|investigaciones|evidencia|publicaciones|datos|noticias) (?:recientes?|actual(?:es|izad[oa]s?)|cientific\w*|publicad\w*|empiric\w*)|estado del arte|revision (?:sistematica|bibliografica|de (?:la )?literatura)|metaanalisis|scielo|redalyc|dialnet|openalex|crossref|pubmed|semantic scholar|doaj|scopus|web of science|(?:estudio|investigacion) de mercado|benchmark(?:ing)?|(?:fuentes|sources) (?:oficiales|externas|confiables|recientes|actuales|official|external|reliable|recent))\b/;
+const SOURCES = '(?:fuentes?|referencias?|bibliografia|citas|enlaces?|links?|literatura|(?<!\\bopen[ -])sources?|references|citations?)';
+const SOURCES_RE = new RegExp(`\\b${SOURCES}\\b`);
+// «un párrafo sobre la importancia de las fuentes primarias»: they are what it is about.
+const ABOUT_SOURCES_RE = new RegExp(`\\b(?:sobre|acerca de|about) (?:(?!con |y |e |citando |with |and )\\w+ ){0,6}${SOURCES}\\b`);
+// «cita las siguientes fuentes», «compara estas referencias»: they are in the message.
+const THEIR_SOURCES_RE = /\b(?:est[ao]s|es[ao]s|dich[ao]s|siguientes?|anteriores?|mis|the following|these|those|my) (?:\w+ )?(?:fuentes?|referencias?|citas|enlaces?|links?|articulos?|papers?|estudios?|sources?|references)\b|\b(?:fuentes?|referencias?|articulos?|papers?|estudios?|sources?|references) (?:siguientes?|anteriores?|adjunt\w*|below|above|attached)\b/;
+const ABOUT_WORDS_RE = /^[\s¿¡]*(?:y |entonces )?(?:que (?:es|son|significa)|como|para que|por que|cual es la diferencia|what (?:is|are|does)|how|why)\b/;
+
+// «title, abstract, methods and references»: a part of what is made, as the others.
+const A_SECTION_RE = /\b(?:abstract|methods?|metodos|metodologia|introduccion|introduction|resultados?|results?|discusion|discussion|conclusion(?:es)?|conclusions?|desarrollo)\b.{0,60}\b(?:referencias?|bibliografia|references|citas|citations?)\b(?! (?:reales|verificables|verificadas|actualizadas|recientes|con (?:doi|enlaces?)|with (?:doi|links?)|real))/;
+const ONE_LINK_RE = /\b(?:el|mi|la|un|the|my|a) (?:link|enlace|cita|referencia|fuente)\b/;
+
+// What changes with time, and when it is asked for: «¿cuánto cuesta hoy el dólar?», «hay paro mañana en Bogotá?».
+const WHEN_RE = /\b(?:hoy|ahora|actual(?:es|mente)?|en la actualidad|en este momento|a esta hora|manana|esta (?:semana|noche|tarde|temporada)|este (?:mes|ano|fin de semana)|(?:ano|mes|semana) (?:que|q) viene|(?:proxim|entrante)\w*|today|tonight|tomorrow|now|current(?:ly)?|latest|this (?:week|weekend|month|year|season)|next (?:week|month|year))\b/;
+const CHANGES_RE = /\b(?:precios?|valor|cuestan?|cuanto (?:estan?|valen?|salen?|quedo|cobran)|a (?:cuanto|como) estan?|cotiza\w*|dolar(?:es)?|euros?|bitcoin|inflacion|(?:salario|sueldo) minimo|noticias?|clima|temperatura|pronostico|llueve|llovera|va a llover|paros?|huelgas?|bloqueos?|caid[oa]|presidente|president|ministr[oa]|alcaldes?|alcaldesa|gobernador\w*|entrenador\w*|ceo|partidos?|marcador|gano|ganaron|campeon\w*|(?:que|lo que) (?:paso|ocurrio|sucedio)|tendencias?|virales|pegando|what happened|trending|prices?|pricing|costs?|exchange rate|weather|forecast|news|strikes?|score|won)\b/;
+// Known only by looking, whenever it is asked.
+const TO_LOOK_AT_RE = /\b(?:tipo de cambio|exchange rate|(?:a (?:cuanto|como)|cuanto) esta el (?:dolar|euro|oro|cobre|bitcoin)|(?:que|como esta el) (?:clima|tiempo) (?:hace|hara|en)|pronostico del tiempo|weather (?:in|for|(?:gonna |going to )?be)|(?:farmacias?|notarias?) (?:esta |estan )?de turno|convocatorias abiertas|(?:ya|han) (?:salio|salieron|salido|publicaron|publicado|abrieron) (?:ya )?(?:el|la|los|las)|que noticias hay|el ultimo (?:iphone|modelo|precio)|latest (?:news|version))\b/;
+// «un hotelito en Chiquinquirá para dos noches», «vuelos de Lima a Cusco»: what there is, and free, is looked up.
+const A_STAY_RE = /^\S+ (?:(?:un|una|unos|unas|el|la|los|las|a|an|the|algun|alguna|buen|buena|some|me) ){0,3}(?:hotel\w*|hostal\w*|hospedaje|alojamiento|airbnb|vuelos?|pasajes? (?:a|de|para)|flights?|hostels?)\b/;
+const LOOKS_THERE_RE = /\b(?:mir[ae]\w*|fij[ae]te|revis[ae]\w*|consult[ae]\w*|chequ?e\w*|verifi\w+|comprueb\w+|check|look|see) (?:\w+ ){0,3}(?:en|por|on|in) (?:internet|la web|google|the web|line)\b/;
+const TELLS_ME_RE = /^(?:d(?:i|ime|inos|ices|igame|igas|a|ame|anos|as|eme)|cuent|inform|muestr|enter|tell|give|show|quiero|necesito|want|need)/;
+
+/** Whether nobody knows it without looking today. */
+const isOfToday = (said) => TO_LOOK_AT_RE.test(said) || (WHEN_RE.test(said) && CHANGES_RE.test(said));
+function asksForToday(raw, { orders, questions, askings }) {
+  if (askings.some(isOfToday) || orders.some(({ no, verb, said }) => !no && TELLS_ME_RE.test(verb) && isOfToday(said))) return true;
+  return !orders.length && !questions.length && isOfToday(askedIn(raw)); // «dólar hoy sunat»
+}
+
+function needsSearch(raw, read) {
+  const { orders, questions } = read;
+  if (declinesWebSearch(raw)) return false;
+  if (asksForToday(raw, read) || orders.some(({ no, said, wants }) => !no && wants && A_STAY_RE.test(said))) return true;
+  const text = plain(raw);
+  const short = wordCount(text) < 45; // a longer one brings its material, and «cita la fuente» is about it
+  if (wordCount(text) < 120 && LOOKS_THERE_RE.test(text)) return true; // «fíjate en internet, porque mi prima dice que lo cambiaron»
+  const outside = (said) => !THEIR_SOURCES_RE.test(said) && (OUT_THERE_RE.test(said) || (short && SOURCES_RE.test(said) && !ABOUT_SOURCES_RE.test(said)));
+  if (orders.some(({ no, verb, said, object }) => !no && (SEARCHES_RE.test(verb)
+    ? THE_WEB_RE.test(said) || OUT_THERE_RE.test(said) || !AT_HAND_RE.test(object.join(' '))
+    : GIVES_RE.test(verb) && outside(said)))) return true;
+  if (questions.some((asked) => !ABOUT_WORDS_RE.test(asked) && OUT_THERE_RE.test(asked) && !THEIR_SOURCES_RE.test(asked))) return true;
+  return !orders.length && !questions.length && short && outside(text) && !ONE_LINK_RE.test(text) && !A_SECTION_RE.test(text); // «10 artículos científicos sobre gestión»; not «para el link de la bio»
+}
+
+// ─── A file ──────────────────────────────────────────────────────────────
+
+// ─── Code ────────────────────────────────────────────────────────────────
+
+const WRITES_CODE_RE = /^(?:cre|haz|hag|hacer|gener|escrib|program|desarroll|implement|constru|codific|copi|clon|fusion|integr|refactor|reescrib|adapt|autom|comit|migr|build|write|make|create|develop|code|merge|copy)/;
+const CHANGES_CODE_RE = /^(?:corr[ie]|correg|repar|arregl|depur|optimi|mejor|prueb|prob|teste|ejecut|cambi|modific|actualiz|agreg|anad|quit|elimin|revis|complet|termin|segui|sig|continu|sub|desplieg|despleg|public|fix|debug|repair|improve|optimize|test|run|change|update|add|remove|review|deploy|continue)/;
+const CODE_RE = /\b(?:codigo(?! (?:qr|postal|civil|penal|procesal|tributario|laboral|sanitario|genetico|etico|morse|deontologico|de (?:verificacion|seguridad|acceso|descuento|barras|etica|conducta|vestimenta)))|code(?! of conduct)|codebase|software|sofware|scripts?|bugs?|backend|frontend|fullstack|github|repo(?:sitorio)?s?|openclaw|typescript|javascript|python|react|next\.?js|node\.?js|sql|html|css|web app|endpoints?|apis?|modul[eo]s?|unit tests?|e2e)\b/;
+const NOT_CODE_SCRIPT_RE = /\bscripts? (?:de|para) (?:un |una |el |la |mi )?(?:video|youtube|tiktok|reel|podcast|obra|pelicula|corto|comercial|anuncio|ventas|llamada|radio)\b/;
+const A_TEXT_RE = /^\S+ (?:(?:un|una|unos|unas|el|la|los|las|mi|este|esta|a|an|the|my|\d+|breve|corto|corta|short) )*(?:poemas?|cuentos?|ensayos?|parrafos?|cartas?|correos?|emails?|articulos?|discursos?|cancion(?:es)?|historias?|resumen(?:es)?|guion(?:es)?|posts?|publicacion(?:es)?|titulos?|eslogan(?:es)?|informes?|reportes?|tuits?|mensajes?|noticias?|biografias?|monografias?|poems?|stor(?:y|ies)|essays?|letters?|articles?|paragraphs?|speech(?:es)?|songs?|summar(?:y|ies))\b/;
+const CODE_FILE_RE = /\b[\w-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/;
+// «una función que ordene una lista»; not «la función del hígado» nor «un programa de radio».
+const A_PROGRAM_RE = /^\S+ (?:\w+ ){0,3}(?:funcion|algoritmo|programa|clase|function|algorithm|program|class)\b(?! (?:de|del|para|social|of|for)\b)/;
+// «dame código en Python», «necesito un script que…»; not «dame una explicación del código».
+const GIVES_CODE_RE = /^(?:d[ae](?:me|nos)|quiero|quisiera|necesito|prepar\w*|arm[ae]\w*|pasa(?:me|nos)|muestra(?:me|nos)|give|want|need|show|prepare)$/;
+const SOME_CODE_RE = /^(?:(?:un|una|el|la|otro|otra|a|an|the|some|me) )*(?:breve |simple |pequen[oa] |nuev[oa] )?(?:codigo(?! (?:qr|postal|civil|penal|de|del))|code|script|snippet|funcion|programa|algoritmo|clase|function|program|algorithm)\b/;
+const BRINGS_CODE_RE = /`{3}|~{3}|`[^`\n]*[(){};=<>][^`\n]*`|\bhttps?:\/\/|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/i;
+
+// «haz la cuenta con código», «saca con Python la media», «calculándola con Python»: code is how it is done, not what is asked for.
+const WITH_CODE_RE = /\b(?:con|usando|en|mediante|with|using|in) (?:un |a |el )?(?:python|javascript|codigo|code|script|pandas|numpy)\b|\b(?:ejecutando|corriendo|running|executing)\b[^,]{0,20}\b(?:codigo|code|script|python)\b/;
+const A_SUM_RE = /\b(?:cuentas?|calculos?|operacion(?:es)?|simulacion(?:es)?|medias?|moda|promedios?|total(?:es)?|sumas?|porcentajes?|cuotas?|intereses|tasa|varianza|desviacion|mediana|percentil(?:es)?|raiz|planilla|average|mean|sum|calculations?|simulations?)\b|\bcalcul(?:ando|andol[oa]s?)\b/;
+const USES_RE = /^(?:us[ae]|utiliz|utilic|emple|use)/;
+const A_PIECE_RE = /\b(?:funcion(?:es)?|programas?|scripts?|algoritmos?|clases?|apps?|webs?|functions?|programs?|algorithms?|class)\b/;
+const byCode = ({ no, verb, said }, numbers) => !no
+  && (WITH_CODE_RE.test(said) || (USES_RE.test(verb) && /^\w+ (?:python|javascript|codigo|code)\b/.test(said))) && !A_PIECE_RE.test(said.replace(WITH_CODE_RE, ' '))
+  && (A_SUM_RE.test(said) || (/l[oa]s?$/.test(verb) && numbers >= 2) || (USES_RE.test(verb) && numbers >= 4 && !/\b(?:draw|dibuj\w*)\b/.test(said)));
+// Bare or between fences.
+const bringsCode = (raw) => /`{3}[\s\S]*?\S/.test(raw) || Boolean(splitPastedCode(raw).code);
+
+const LOOKS_AT_IT_RE = /^(?:revis|review|inspect|audit|check|critic|coment|comment|le[ea]|mir[ae])/;
+const THEY_RUN_IT_RE = /\b(?:i'?ll|i will|i can|i'm going to) (?:run|test|try) (?:it|this|them)\b|\b(?:yo|ya) (?:lo|la|los|las) (?:ejecuto|corro|pruebo|prob[eo])\b|\b(?:lo|la) (?:ejecuto|corro|pruebo) (?:yo|aca|aqui|en mi)\b|\b(?:code only|solo (?:el )?codigo)\b/;
+const MARKUP_RE = /\b(?:html|css|svg|xml|markdown|regex|expresion regular)\b(?!.*\b(?:javascript|js|python|php)\b)/; // «el código HTML del botón»: to paste, with nothing to test
+/** `code`: it orders some code to be written or changed. `tests`: and there will be something to test. */
+function worksOnCode(raw, { orders, questions }, { hasFiles }) {
+  const text = plain(raw);
+  const fenced = bringsCode(raw);
+  const speaks = (said) => CODE_RE.test(said) && !NOT_CODE_SCRIPT_RE.test(said);
+  if (!orders.length) {
+    const named = !questions.length && speaks(text) && wordCount(text) < 45;
+    return { code: named, tests: named };
+  }
+  const works = { code: false, tests: false };
+  const numbers = numberCount(text);
+  // «code only, I'll run it on my side», «don't run anything»: it is not tried here.
+  const untried = THEY_RUN_IT_RE.test(text) || orders.some(({ no, verb }) => no && EXECUTES_RE.test(verb));
+  for (const { no, verb, said, object } of orders) {
+    if (no || byCode({ no, verb, said }, numbers)) continue;
+    if (WRITES_CODE_RE.test(verb) || (GIVES_CODE_RE.test(verb) && SOME_CODE_RE.test(object.join(' ')))) {
+      const about = !A_TEXT_RE.test(said);
+      works.tests ||= about && !MARKUP_RE.test(said) && (fenced || speaks(said));
+      works.code ||= about && (fenced || speaks(said) || A_PROGRAM_RE.test(said));
+    }
+    if (CHANGES_CODE_RE.test(verb) && (fenced || speaks(said) || CODE_FILE_RE.test(said))) {
+      works.code = true;
+      // With nothing to run, there is nothing to test: «corrige la función de Python», «revisa mi repositorio».
+      works.tests ||= !LOOKS_AT_IT_RE.test(verb) && (fenced || hasFiles || BRINGS_CODE_RE.test(raw));
+    }
+  }
+  if (untried) works.tests = false;
+  // «revisa esta función y no la reescribas»: nothing is to be written.
+  const given = orders.filter(({ no }) => !no);
+  if (works.code && given.some(({ verb }) => LOOKS_AT_IT_RE.test(verb)) && !given.some(({ verb }) => WRITES_CODE_RE.test(verb) || (CHANGES_CODE_RE.test(verb) && !LOOKS_AT_IT_RE.test(verb)))) works.reviews = true;
+  return works;
+}
+
+// ─── A calculation ───────────────────────────────────────────────────────
+
+const CALCULATES_RE = /^(?:calcul|comput|estim|resuelv|resolv|hall|integr|deriv|factoriz|simplific|proyect|simul|sum[ae]|promedi|cuantific|solve|estimate|simulate)/;
+const RUNS_RE = /^(?:aplic|ejecut|corr[ea]|realiz|haz|hag|hacer|gener|obten|obteng|determin|evalu|analiz|analic|proces|compar|contrast|verific|inclu|agreg|anad|elabor|constru|run|apply|perform|determine|analy[sz]e|include)/;
+const STATISTIC_RE = /\b(?:regresion|correlacion|covarianza|contingencia|anova|cronbach|spearman|pearson|chi[ -]cuadrado|t de student|prueba t|kolmogorov|shapiro|varianza|desviacion (?:estandar|tipica)|percentil(?:es)?|cuartil(?:es)?|mediana|promedios?|derivada|integral(?:es)?|determinante|autovalores?|probabilidad(?:es)?|distribucion (?:estacionaria|normal|binomial|de poisson)|regression|correlation|variance|standard deviation|median)\b/;
+const MEAN_RE = /\b(?:media|moda|promedio|total|suma|porcentajes?|cuota|interes(?:es)?|tasa|average|mean)\b/;
+const BY_HAND_RE = /\bsin (?:usar |ejecutar |escribir )?(?:codigo|herramientas|python|programar|calculadora)\b|\ba mano\b|\bmentalmente\b|\bcon lapiz y papel\b|\bwithout (?:code|tools|python)\b|\bby hand\b/;
+const byHand = (text) => BY_HAND_RE.test(text.replace(/\bno (?:\w+ )?(?:a mano|mentalmente)\b/g, ' ')); // «con Python, no a mano»
+const DATA_FILE_RE = /\.(?:xlsx?|xlsm|ods|csv|tsv|sav|dta|parquet|sas7bdat)$|spreadsheet|ms-excel|text\/csv/i;
+const READS_DATA_RE = /^(?:analiz|analic|proces|interpret|cruz|grafic|graf|limpi|tabul|resum|compar|cuent|cont|analy[sz]e|summari[sz]e|plot|clean)/;
+
+function needsCalculation(raw, { orders, questions }, { fileMetadata }) {
+  const text = plain(raw);
+  if (byHand(text)) return false;
+  const numbers = numberCount(text);
+  const data = fileMetadata.some((file) => DATA_FILE_RE.test(`${file?.name || file?.originalName || file?.filename || ''}`) || DATA_FILE_RE.test(`${file?.mimeType || file?.type || ''}`));
+  const names = (said) => STATISTIC_RE.test(said) || MEAN_RE.test(said);
+  if (orders.some(({ no, verb, said }) => !no && (
+    (CALCULATES_RE.test(verb) && (numbers >= 2 || names(said)))
+    || (RUNS_RE.test(verb) && STATISTIC_RE.test(said))
+    || (data && READS_DATA_RE.test(verb))))) return true;
+  return questions.some((asked) => !ABOUT_WORDS_RE.test(asked) && names(asked) && numberCount(asked) >= 3);
+}
+
+// ─── Something to run ────────────────────────────────────────────────────
+
+const WITH_IT = '(?:me|nos|lo|la|los|las|le|les|melo|mela)?';
+const EXECUTES_RE = new RegExp(`^(?:ejecut(?:a|ar|es|e|en)|corr(?:e|er|as|an|a)|lanz(?:a|ar)|lances|teste(?:a|ar|es)|run|execute|launch|test)${WITH_IT}$`);
+const TRIES_RE = new RegExp(`^(?:prueb(?:a|es|e)|prob(?:ar|emos)|try)${WITH_IT}$`);
+const CONFIRMS_RE = new RegExp(`^(?:verific|verifiqu|comprueb|comprob|valid|confirm|demuestr|demostr|check|verify|confirm)`);
+const TESTS_RE = /\b(?:tests?|suites?|(?:casos de )?pruebas?(?! de (?:laboratorio|sangre|embarazo|admision|aptitud|conocimientos?|campo|manejo|amor|vida|fe)))\b/;
+const RUNNABLE_RE = /\b(?:codigo|code|scripts?|notebooks?|celdas?|comandos?|commands?|snippet|algoritmos?|(?:consultas?|queries|query) sql|funcion(?:es)?|functions?|programas?(?! (?:de|del|para|social)\b)|program)\b/;
+const SUMS_RE = /\b(?:calculos?|simulacion(?:es)?|montecarlo|monte carlo|optimizacion|modelo (?:estadistico|lineal|de regresion)|analisis (?:estadistico|factorial|de (?:varianza|regresion|correlacion|datos))|calculations?|simulations?)\b/;
+
+/**
+ * What the person expressly orders to run, or null: its result can only come
+ * from running it. «Escribe un script» does not; «y ejecútalo» does.
+ */
+function ordersToRun(raw, { orders }) {
+  const text = plain(raw);
+  if (orders.some(({ no, verb }) => no && EXECUTES_RE.test(verb))) return null; // «no ejecutes nada»
+  const given = orders.filter(({ no }) => !no);
+  const brings = bringsCode(raw);
+  const code = brings || CODE_RE.test(text)
+    || given.some(({ verb, object, wants }) => (wants || WRITES_CODE_RE.test(verb)) && /\b(?:funcion(?:es)?|algoritmo|programa|functions?|webs?|apps?|aplicacion|pagina web|sitio web)\b/.test(object.join(' ')));
+  const saysTests = given.some(({ said }) => TESTS_RE.test(said)) || /\b(?:def test_|assert\b|unittest\b|pytest\b)|\b(?:describe|it|test|expect)\(/.test(brings ? raw : '');
+  const itself = (verb) => /(?:lo|la|los|las)$/.test(verb); // «pruébala», «ejecútalo»
+  for (const { verb, said } of given) {
+    if (EXECUTES_RE.test(verb)) {
+      if (TESTS_RE.test(said)) return 'tests';
+      if (SUMS_RE.test(said) || STATISTIC_RE.test(said)) return 'calculation';
+      const it = itself(verb) || /^\w+ (?:est[eoa]s?|es[eoa]s?|this|it|that|these|those|them)\b/.test(said);
+      if (code && it && saysTests) return 'tests';
+      if (RUNNABLE_RE.test(said) || (code && it)) return 'code';
+    }
+    if (TRIES_RE.test(verb) && code && (itself(verb) || RUNNABLE_RE.test(said))) return 'tests';
+    if (CONFIRMS_RE.test(verb) && /\b(?:con|mediante|with) (?:\w+ )?(?:pruebas|tests?)\b/.test(said) && code) return 'tests';
+  }
+  if (byHand(text)) return null;
+  const numbers = numberCount(text);
+  if (given.some((order) => byCode(order, numbers))) return 'calculation';
+  const calculates = ({ verb, said }) => CALCULATES_RE.test(verb) || (USES_RE.test(verb) && /\b(?:calcul|comput|estim|resolver|hallar|solve)/.test(said));
+  if (given.some((order) => (calculates(order) || CONFIRMS_RE.test(order.verb)) && (WITH_CODE_RE.test(order.said)
+    || (USES_RE.test(order.verb) && /\b(?:python|codigo|code|javascript|pandas|numpy)\b/.test(order.said))))) return 'calculation';
+  return given.some((order) => calculates(order) && (numbers >= 2 || STATISTIC_RE.test(order.said) || MEAN_RE.test(order.said))) ? 'calculation' : null;
+}
+
+/**
+ * @param {string} goal the person's message
+ * @returns {{ search: boolean, file: boolean, calculation: boolean, code: boolean, tests: boolean, run: null|'tests'|'code'|'calculation', works: boolean, own: string }}
+ *   `run`: what it orders to run; `calculation` and `tests`, what is worth
+ *   checking even when nobody said it. `works`: it orders something to be made
+ *   or changed, or only names it («1000 agentes para el backend»): not a
+ *   question, nor «explícame». `own`: the person's words, without what they
+ *   quote or paste.
+ */
+function readNeeds(goal, { hasFiles = false, fileMetadata = [] } = {}) {
+  const raw = String(goal || '');
+  const read = readOrders(raw);
+  const { orders, questions } = read;
+  return {
+    search: needsSearch(raw, read),
+    file: asksForAFile(raw),
+    calculation: needsCalculation(raw, read, { fileMetadata: Array.isArray(fileMetadata) ? fileMetadata : [] }),
+    ...worksOnCode(raw, read, { hasFiles }),
+    run: ordersToRun(raw, read),
+    works: orders.some(({ no }) => !no)
+      ? orders.some(({ no, verb }) => !no && (WRITES_CODE_RE.test(verb) || CHANGES_CODE_RE.test(verb)))
+      : !questions.length,
+    own: plain(read.text || raw),
+  };
+}
+
+/** «ejecuta este código», «corre las pruebas»: only the loop has where to run them. */
+const ordersARun = (goal) => ordersToRun(String(goal || ''), readOrders(String(goal || '')));
+
+/** The tools that a message needs to run what it asks for: a cap on the tools of the turn never leaves them out. */
+function toolsToRun(goal, { hasFiles = false, fileMetadata = [] } = {}) {
+  const { run, calculation, tests } = readNeeds(goal, { hasFiles, fileMetadata });
+  return [
+    ...(run || calculation ? ['python_exec'] : []),
+    ...(run ? ['bash_exec', 'run_javascript'] : []),
+    ...(run === 'tests' || tests ? ['run_tests'] : []),
+  ];
+}
+
+module.exports = { readNeeds, ordersARun, toolsToRun };

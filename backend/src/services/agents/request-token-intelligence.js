@@ -109,12 +109,13 @@ const LEXICON = Object.freeze({
   video: ["video", "clip", "animacion", "veo3", "veo 3", "sora", "mp4"],
   math: ["integral", "derivada", "ecuacion", "cronbach", "anova", "regresion", "probabilidad", "matriz", "varianza", "fisica", "quimica"],
   action: ["gmail", "correo", "email", "calendario", "calendar", "reserva", "reservar", "whatsapp", "telegram", "agenda"],
-  goalCommand: ["goal", "modo goal", "goal mode"],
   fileContext: ["adjunto", "adjuntos", "subido", "cargado", "uploaded", "attached", "archivo", "documento", "este", "esta", "del", "de la", "segun"],
   negation: ["no", "ni", "sin", "nunca", "jamas", "excepto"],
   strict: ["100%", "reales", "verifica", "validar", "validado", "no inventes", "sin inventar", "doi", "preciso", "precisa"],
-  longRunning: ["30 minutos", "60 minutos", "2 horas", "dos horas", "una hora", "sin parar", "sin detenerse", "autonomo", "autonoma", "autocorrige", "ejecuta pruebas", "goal", "modo goal", "goal mode"],
+  longRunning: ["30 minutos", "60 minutos", "2 horas", "dos horas", "una hora", "sin parar", "sin detenerse", "autonomo", "autonoma", "autocorrige", "ejecuta pruebas"],
 });
+// «/goal», «modo goal»; not «the goal of this essay».
+const GOAL_RE = /(?:^|\s)\/goal\b|\bmodo\s+goal\b|\bgoal\s+mode\b/i;
 
 function analyzeRequestTokens({ rawUserRequest = "", fileIds = [], conversationHistory = [] } = {}) {
   const raw = String(rawUserRequest || "");
@@ -174,7 +175,9 @@ const FILE_SUFFIXES = new Set(FORMAT_DEFINITIONS.flatMap(definition =>
 // Keep the original tokens intact. For format matching only, a final stop
 // is punctuation, an isolated ".xlsx" is a format and "sales.xlsx" a file.
 function deliveryToken(token) {
-  const value = token.value.replace(/\.+$/, "");
+  let end = token.value.length;
+  while (token.value[end - 1] === ".") end -= 1;
+  const value = token.value.slice(0, end);
   const dot = value.lastIndexOf(".");
   if (dot > 0 && FILE_SUFFIXES.has(value.slice(dot))) {
     return { ...token, value: value.slice(dot), filename: true };
@@ -393,6 +396,7 @@ function buildContext({ raw, tokens, terms, evidence, fileIds, conversationHisto
   const freshnessLookup = !noSearch && isFreshnessLookup(tokens);
   const contextualFollowup = isContextualFollowup(tokens, conversationHistory);
   const explicitPrivateFileReference = hasExplicitPrivateFileReference(tokens, textOnly);
+  const goalCommand = GOAL_RE.test(raw);
   const asksExistingDocumentQuestion = evidence.understand.present
     && (hasFiles || hasHistoryFiles || explicitPrivateFileReference)
     && !textOnly
@@ -412,8 +416,8 @@ function buildContext({ raw, tokens, terms, evidence, fileIds, conversationHisto
     has_visual_work: evidence.visual.present,
     has_math_work: evidence.math.present,
     has_external_action: evidence.action.present,
-    has_goal_command: evidence.goalCommand.present,
-    has_long_running_signal: evidence.longRunning.present || evidence.goalCommand.present,
+    has_goal_command: goalCommand,
+    has_long_running_signal: evidence.longRunning.present || goalCommand,
     asks_existing_document_question: asksExistingDocumentQuestion,
     token_density: tokens.length > 0 ? Number(((Object.values(evidence).filter(e => e.present).length) / tokens.length).toFixed(3)) : 0,
     primary_format: requestedFormats[0]?.extension || null,

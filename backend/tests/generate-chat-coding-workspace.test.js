@@ -258,7 +258,7 @@ async function fixture(testContext, options = {}) {
     },
     usageService: { calculateTextTokens: () => 1 },
     streamCache: { start: async () => null },
-    detectCodeTaskIntent: () => ({ isCodeTask: false, confidence: 0 }),
+    readCodingRequest: require('../src/services/agents/coding-request').readCodingRequest,
     artifactGenerator: {
       ...artifacts,
       generate: async (input) => {
@@ -485,8 +485,8 @@ test('greeting with a forged coding hint stays inactive through the final prefli
 
 test('disabled access, disabled tools and foreign chats reject before provisioning or quota consumption', async (testContext) => {
   const cases = [
-    { options: { enabled: false }, status: 403, error: 'coding_forbidden' },
-    { options: { allowed: false }, status: 403, error: 'coding_forbidden' },
+    { options: { enabled: false }, payload: { workspaceMode: 'coding' }, status: 403, error: 'coding_forbidden' },
+    { options: { allowed: false }, payload: { workspaceMode: 'coding' }, status: 403, error: 'coding_forbidden' },
     { payload: { disableAgentic: true }, status: 409, error: 'coding_tools_disabled' },
     { options: { foreignChat: true }, status: 404, error: 'Chat not found' },
   ];

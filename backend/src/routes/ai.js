@@ -110,7 +110,7 @@ const documentService = require('../services/document-service');
 const langPolicy = require('../services/language-policy');
 const masterPrompt = require('../services/master-prompt');
 const streamCache = require('../services/stream-cache');
-const { enqueueCodexRun, detectCodeTaskIntent } = require('../services/codex/codex-run-orchestrator');
+const { readCodingRequest } = require('../services/agents/coding-request');
 const autonomousGoalEscalation = require('../services/autonomous-goal-escalation');
 const { runParaphrasePipeline } = require('../services/paraphrase-engine');
 const {
@@ -3093,12 +3093,9 @@ router.post(
       };
       // Text is authoritative; a client flag cannot grant access or create a
       // project. Authorization has no side effects until preflight passes.
-      let codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
+      const codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
         ? { ok: true, active: false }
         : await codingWorkspaceService.prepareChatCodingWorkspace({ ...codingWorkspaceInput, provision: false });
-      if (await codingWorkspaceService.isAboutPicture(codingAccess, {
-        ...codingWorkspaceInput, pictureIntent: req.body.pictureIntent, sent: (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean),
-      })) codingAccess = { ok: true, active: false };
       if (!codingAccess.ok) return res.status(codingAccess.status).json({ error: codingAccess.error, message: codingAccess.message });
       let verifiedCodingWorkspace = codingAccess.active ? { projectId: codingAccess.projectId } : null;
       if (verifiedCodingWorkspace && !__hasResumeRequest && !require('../services/agent-harness/run-agent-turn').harnessEnabled()) {
@@ -4620,11 +4617,9 @@ router.post(
       let __conversationHistoryForUnderstanding = [];
       const __promptCount = turnProgressLib.countWordsBounded(prompt);
       const __promptWords = __promptCount.words;
-      const __promptWordsText = `${__promptCount.approx ? '~' : ''}${turnProgressLib.fmtInt(__promptWords)} ${__promptWords === 1 ? 'palabra' : 'palabras'}`;
       const __understandingHandle = turnProgress.begin('understanding', 'Analizando tu mensaje', {
         tool: 'plan',
         kind: 'thinking',
-        detail: __promptWordsText,
         meta: { words: __promptWords },
       });
       try {
@@ -4661,7 +4656,7 @@ router.post(
           if (__priorCount > 0) {
             __understandingHandle.update({
               label: 'Revisando la conversación',
-              detail: `${turnProgressLib.fmtInt(__priorCount)} ${__priorCount === 1 ? 'mensaje previo' : 'mensajes previos'} · tu mensaje: ${__promptWordsText}`,
+              detail: `${turnProgressLib.fmtInt(__priorCount)} ${__priorCount === 1 ? 'mensaje previo' : 'mensajes previos'}`,
             });
           }
         }
@@ -4832,7 +4827,7 @@ router.post(
         try { __understandingHandle.done(); } catch (_) { /* row may already be settled */ }
       }
       const __coloursNote = await require('../services/media/picture-colors').coloursNote(processedFiles, prompt);
-      for (const note of [__beforeNote, __coloursNote]) if (note) __requestBriefBlock += `\n\n${note}`;
+      for (const note of [__beforeNote, __coloursNote, codingAccess.note]) if (note) __requestBriefBlock += `\n\n${note}`;
       const browserPolicy = require('../services/computer/browser-policy');
       const mayUseTheWeb = () =>
         !pageFind && req.body.disableWebSearch !== true
@@ -7446,9 +7441,8 @@ router.post(
         ? await streamCache.start(userId, chatId, { title: typeof prompt === 'string' ? prompt.slice(0, 80) : '' })
         : null;
 
-      const codeIntent = typeof prompt === 'string'
-        ? detectCodeTaskIntent(prompt)
-        : { isCodeTask: false, confidence: 0 };
+      const isCodeTask = readCodingRequest(prompt).active;
+      const codeIntent = { isCodeTask, confidence: isCodeTask ? 0.9 : 0 };
 
       let autonomousGoalRunId = null;
       if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
@@ -7490,29 +7484,6 @@ router.post(
       }
       req._autonomousGoalRunId = autonomousGoalRunId;
 
-      let codexRunId = null;
-      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
-        if (codeIntent.isCodeTask && codeIntent.confidence >= 0.75) {
-          try {
-            const codexRun = enqueueCodexRun({
-              userId,
-              chatId,
-              goal: prompt,
-            });
-            codexRunId = codexRun.runId;
-            turnProgress.note('handoff', 'Tarea de código: iniciando el agente de programación', { tool: 'pipeline' });
-            if (cacheHandle && typeof cacheHandle.setAgentProgress === 'function') {
-              cacheHandle.setAgentProgress({ taskId: codexRunId, phase: 'plan', percent: 5 });
-            }
-            try {
-              res.write(`data: ${JSON.stringify({ type: 'codex_run_started', runId: codexRunId, chatId })}\n\n`);
-            } catch { /* headers may not be flushed yet in edge cases */ }
-          } catch (codexErr) {
-            generateLog.warnError('autonomy.codex_delegation_failed', codexErr);
-          }
-        }
-      }
-      req._codexRunId = codexRunId;
       if (cacheHandle) {
         const origWrite = res.write.bind(res);
         res.write = (payload, ...rest) => {
@@ -9682,11 +9653,7 @@ router.post(
         } catch (_rlcdFinErr) { /* fail-open: leave the answer unchanged */ }
 
         generationUsage = buildGenerationUsage(finalContent);
-        const codexMeta = req._codexRunId
-          ? { codexRunId: req._codexRunId, taskId: req._codexRunId, type: 'codex_delegated' }
-          : null;
         const assistantMeta = {
-          ...(codexMeta || {}),
           ...(excerptReview ? { source: reviewSource } : {}),
           ...(req._mediaDeliveryMetadata || {}),
           ...(req._clarificationMetadata || {}),

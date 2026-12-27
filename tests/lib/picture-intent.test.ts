@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
 import { answeredPiece, besidePiece } from "@/lib/chat/cloud-pieces"
 import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from "@/lib/chat/picture-intent"
+import { detectCodingIntent } from "@/lib/software-build-intent"
 
 const drawn = { id: "a1", role: "ASSISTANT", content: "", files: [{ type: "image", fileId: "gato-1", url: "/uploads/gato.png" }] }
 const said = (content: string, role = "USER") => ({ id: content, role, content })
@@ -142,11 +143,18 @@ describe("words of programming beside a picture", () => {
     "haz otro igual pero con la web www.mitienda.com", "haz la web más grande", "genera otra versión con el nombre de la app",
   ]
 
+  // What the composer does with both: a message that is not read as code needs nobody to say that it is not.
+  const programs = (text: string, turn: Partial<Parameters<typeof codeWordsMeanPicture>[1]> = {}) => detectCodingIntent(text).active && !beside(text, turn)
+
   it("is about the picture: replied to, attached or still in view, with no software to change", () => {
     for (const text of changes) {
-      expect(beside(text), text).toBe(true)
-      expect(beside(text, { files: [photo], messages: [] }), text).toBe(true)
+      expect(programs(text), text).toBe(false)
+      expect(programs(text, { files: [photo], messages: [] }), text).toBe(false)
       expect(beside(text, { replied: true, messages: [], hasProject: true }), text).toBe(true)
+    }
+    for (const text of ["cambia el nombre de la app", "agrega la web www.mitienda.com abajo", "haz la web más grande"]) {
+      expect(detectCodingIntent(text).active, text).toBe(true)
+      expect(programs(text, { messages: [] }), text).toBe(true)
     }
     expect(beside("cambia el nombre de la app", { messages: [drawn, said("gracias"), said("De nada.", "ASSISTANT")] })).toBe(true)
   })

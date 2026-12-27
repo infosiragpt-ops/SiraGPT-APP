@@ -27,7 +27,7 @@ export const shownPiece = (message: any): PieceKind | null => (lastPiece(message
 /** What an answer is, for the same to be made again: also one that failed. */
 export function answeredPiece(message: any): CloudPiece | null {
   const made = shownPiece(message) || turnMetadata(message?.metadata).kind || clipOf(message)?.kind
-  return Object.hasOwn(PIECE_LABELS, String(made)) ? made as CloudPiece : null
+  return Object.keys(PIECE_LABELS).includes(String(made)) ? made as CloudPiece : null
 }
 
 /** The voice, the instrument, the length… it was asked with, besides its text. */
