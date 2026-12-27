@@ -40,7 +40,10 @@ import {
   Check,
   X,
   Hand,
+  Moon,
+  Sun,
 } from "lucide-react"
+import { useTheme } from "next-themes"
 import {
   Sidebar,
   SidebarContent,
@@ -112,7 +115,7 @@ import { isAgentsHomePath, agentsHomeHref, conversationIdFromLocation, markAgent
 import { cn, downloadBlob } from "@/lib/utils"
 import Link from "next/link"
 import UpgradeModal from "./UpgradeModal"
-import { ChatSearchDialog, useChatSearchOpen } from "./ChatSearchDialog"
+import { ChatSearchDialog, useChatSearchOpen, type SearchAction } from "./ChatSearchDialog"
 import { ChatHistoryRetry } from "./chat/chat-history-retry"
 import type { SectionKey } from "@/components/settings/settings-panel"
 import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "@/lib/chat/open-settings"
@@ -275,6 +278,17 @@ const getSidebarChatTitleParts = (value: unknown) => {
 }
 
 /** One quiet scale for every row of the menu, the same in both modes. */
+// The keys of the search as this keyboard names them; a phone has none.
+function SearchKeys() {
+  const [mac, setMac] = React.useState(true)
+  React.useEffect(() => { setMac(/mac|iphone|ipad/i.test(navigator.platform)) }, [])
+  return (
+    <kbd aria-hidden="true" className="ml-auto font-sans text-[11px] text-muted-foreground/70 [@media(hover:none)]:hidden">
+      {mac ? "⌘K" : "Ctrl K"}
+    </kbd>
+  )
+}
+
 const NAV_ROW =
   "group/nav sidebar-nav-row flex h-8 w-full items-center justify-start gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-normal leading-none text-foreground/80 transition-colors duration-150 hover:bg-foreground/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
 const NAV_ROW_ACTIVE = "font-medium text-foreground"
@@ -467,6 +481,7 @@ function AgentCompanyAppsSlot() {
 export function AppSidebar() {
   const t = useTranslations("sidebar")
   const common = useTranslations("common")
+  const { resolvedTheme, setTheme } = useTheme()
   const bgStreams = useBackgroundStreams()
   const { user, logout } = useAuth()
   const cloudCodingProjects = useCloudCodingProjects(user?.id)
@@ -1306,6 +1321,18 @@ export function AppSidebar() {
 
 
 
+  // What ⌘K does besides opening a chat. Built only while it is open.
+  const dark = resolvedTheme === "dark"
+  const searchActions: SearchAction[] = !searchOpen ? [] : [
+    { id: "new", label: t("newChat"), icon: <Plus />, quick: true, run: handleNewChat },
+    { id: "library", label: t("library"), icon: <Images />, quick: true, run: () => navigate("/library") },
+    { id: "apps", label: "Apps", icon: <Plug />, quick: true, run: () => navigate("/conexiones") },
+    { id: "gpts", label: t("gpts"), icon: <LayoutGrid />, run: () => navigate("/gpts") },
+    { id: "projects", label: t("projects"), icon: <FolderKanban />, run: () => navigate("/projects") },
+    { id: "settings", label: t("settings"), icon: <Settings />, quick: true, run: () => openSettings("general") },
+    { id: "theme", label: t(dark ? "lightTheme" : "darkTheme"), icon: dark ? <Sun /> : <Moon />, quick: true, run: () => setTheme(dark ? "light" : "dark") },
+  ]
+
   // Handle edit chat title
   const handleEditClick = (chat: any, e?: React.MouseEvent) => {
     if (e) {
@@ -1578,7 +1605,7 @@ export function AppSidebar() {
             <button type="button" data-testid="workspace-search-chats" aria-keyshortcuts="Control+k Meta+k" onClick={handleSearchClick} className={NAV_ROW}>
               <Search className={NAV_ICON} />
               {t("searchChats")}
-              <kbd aria-hidden="true" className="ml-auto text-[11px] text-muted-foreground/70">⌘K</kbd>
+              <SearchKeys />
             </button>
           )}
           {state === "closed" && (
@@ -2695,6 +2722,7 @@ export function AppSidebar() {
           opens these too («+ → Skills», the menu of its title). */}
       {/* Chat Search Dialog */}
       <ChatSearchDialog
+        actions={searchActions}
         open={searchOpen}
         onOpenChange={(open) => {
           setSearchOpen(open)

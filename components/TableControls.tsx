@@ -112,29 +112,30 @@ const TableControls: React.FC<TableControlsProps> = ({ content, messageId, title
     return (
         <div
             data-copy-exclude=""
-            className="absolute top-2 right-2 z-10 flex items-center gap-0.5 rounded-full border border-border/50 bg-background/90 p-1 shadow-sm backdrop-blur-sm opacity-0 invisible group-hover:opacity-100 group-hover:visible focus-within:opacity-100 focus-within:visible transition-all duration-200 ease-out"
+            // Above the table, in the room before it: over the header it hid the last column.
+            className="absolute right-0 top-3 z-10 flex -translate-y-[calc(100%-0.125rem)] items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity duration-200 ease-out group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"
         >
             <Button
                 variant="ghost"
                 size="icon"
                 onClick={handleCopy}
-                className="h-7 w-7 rounded-full hover:bg-accent/80 transition-colors duration-200"
+                className="h-7 w-7 rounded-md hover:bg-foreground/[0.06] hover:text-foreground"
                 title="Copiar tabla"
                 aria-label="Copiar tabla"
             >
-                {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             </Button>
             <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                     <Button 
                         variant="ghost" 
                         size="icon" 
-                        className="h-7 w-7 rounded-full hover:bg-accent/80 transition-colors duration-200"
+                        className="h-7 w-7 rounded-md hover:bg-foreground/[0.06] hover:text-foreground"
                         disabled={isDownloading}
                         title="Descargar tabla"
                         aria-label="Descargar tabla"
                     >
-                        <Download className="h-4 w-4" />
+                        <Download className="h-3.5 w-3.5" />
                     </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="min-w-[160px]">
@@ -156,11 +157,11 @@ const TableControls: React.FC<TableControlsProps> = ({ content, messageId, title
                 variant="ghost" 
                 size="icon" 
                 onClick={onExpand} 
-                className="h-7 w-7 rounded-full hover:bg-accent/80 transition-colors duration-200"
+                className="h-7 w-7 rounded-md hover:bg-foreground/[0.06] hover:text-foreground"
                 title="Expandir tabla"
                 aria-label="Expandir tabla"
             >
-                <Expand className="h-4 w-4" />
+                <Expand className="h-3.5 w-3.5" />
             </Button>
         </div>
     );

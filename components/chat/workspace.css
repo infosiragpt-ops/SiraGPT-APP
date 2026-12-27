@@ -21,7 +21,21 @@
   overflow-y: auto;
   padding-block: calc(var(--chat-header-height, 64px) + 1rem) max(2rem, 9dvh);
 }
-.workspace-home { margin-block: auto; }
+.workspace-home { margin-block: auto; animation: workspace-in 420ms var(--ease-out-smooth) both; }
+/* Only light: a transform would move the box while it is measured. */
+@keyframes workspace-in { from { opacity: 0; } }
+/* A drawing board that fades out before it reaches the edges. */
+.sira-workspace .chat-initial-stage { position: relative; isolation: isolate; }
+.sira-workspace .chat-initial-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(circle, hsl(var(--foreground) / .13) .8px, transparent 1.1px) center / 1.5rem 1.5rem;
+  -webkit-mask-image: radial-gradient(ellipse 58% 52% at 50% 48%, #000, transparent);
+  mask-image: radial-gradient(ellipse 58% 52% at 50% 48%, #000, transparent);
+}
 .workspace-welcome { margin-bottom: 1.45rem; text-align: center; }
 .workspace-welcome h1 {
   font: 400 clamp(1.7rem, 2.9cqw, 2.25rem)/1.22 var(--workspace-serif);
@@ -46,11 +60,13 @@
   border-radius: .55rem;
   font-size: .8125rem;
   color: var(--workspace-subtle);
-  transition: background-color 140ms, color 140ms;
+  background: hsl(var(--background));
+  transition: background-color 140ms, color 140ms, border-color 140ms, box-shadow 140ms;
 }
 .workspace-actions button:hover, .workspace-actions button[data-state=open] {
   color: var(--workspace-ink);
-  background: var(--workspace-fill);
+  border-color: hsl(var(--foreground) / .2);
+  box-shadow: var(--shadow-xs);
 }
 .workspace-actions svg { width: .92rem; height: .92rem; stroke-width: 1.6; }
 .workspace-actions .workspace-chevron { width: .72rem; height: .72rem; opacity: .6; }
@@ -65,7 +81,10 @@
 
 /* Composer: 32px controls beside a pointer. Phones keep their own geometry. */
 @media (min-width: 768px) {
-  .sira-workspace .composer-surface { box-shadow: none; }
+  .sira-workspace .composer-surface { box-shadow: 0 1px 2px hsl(0 0% 0% / .03), 0 12px 32px -18px hsl(0 0% 0% / .16); }
+  .sira-workspace .composer-surface:focus-within { box-shadow: 0 0 0 3px hsl(var(--foreground) / .05), 0 18px 44px -20px hsl(0 0% 0% / .24); }
+  .dark .sira-workspace .composer-surface { box-shadow: inset 0 1px 0 hsl(0 0% 100% / .04), 0 18px 44px -20px hsl(0 0% 0% / .8); }
+  .dark .sira-workspace .composer-surface:focus-within { box-shadow: inset 0 1px 0 hsl(0 0% 100% / .05), 0 0 0 3px hsl(0 0% 100% / .05), 0 18px 44px -20px hsl(0 0% 0% / .8); }
   .sira-workspace .composer-surface[data-composer-layout=stacked] .composer-input-row {
     row-gap: .75rem;
     padding: .875rem .5rem .5rem !important;
@@ -123,6 +142,11 @@
     align-items: center !important;
     padding-block: calc(var(--chat-header-height, 64px) + .75rem) max(10dvh, var(--chat-mobile-bottom-clearance));
   }
+  /* Two even columns instead of rows of different lengths. */
+  .workspace-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem .5rem; }
+  .workspace-actions > button:first-of-type:nth-last-of-type(odd) { grid-column: 1 / -1; }
+  .workspace-actions > * { width: 100%; min-width: 0; }
+  .workspace-actions button { padding-inline: .8rem; }
   /* With the keyboard open the heading stays available to screen readers. */
   .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) .workspace-home { margin-bottom: 0; }
   .sira-workspace:is([data-chat-input-focused=true], [data-chat-keyboard=open]) .workspace-welcome { @apply sr-only; }
@@ -137,4 +161,23 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-icon, .workspace-actions button { transition: none; }
+  .workspace-home { animation: none; }
 }
+
+/* «+»: an opaque sheet wide enough for its descriptions. */
+.chat-tools-menu.liquid-menu-surface {
+  width: min(calc(100vw - 1.25rem), 20rem);
+  max-height: min(calc(var(--radix-dropdown-menu-content-available-height, 100dvh) - .25rem), 32rem);
+  padding: .375rem !important;
+  border: 1px solid hsl(var(--border)) !important;
+  border-radius: 1rem !important;
+  background: hsl(var(--popover)) !important;
+  box-shadow: var(--shadow-lg) !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.chat-tools-menu.liquid-menu-surface::before, .chat-tools-menu.liquid-menu-surface::after { content: none; }
+.chat-tools-menu .liquid-menu-item { padding-block: .2rem !important; }
+.chat-tools-menu .liquid-menu-item > div { gap: .75rem !important; }
+.chat-tools-menu .liquid-menu-item .liquid-label { font-size: .8125rem !important; line-height: 1.15rem; }
+.chat-tools-menu .liquid-menu-item .text-xs { font-size: .71875rem !important; line-height: 1rem; }
