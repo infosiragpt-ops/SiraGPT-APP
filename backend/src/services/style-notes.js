@@ -225,18 +225,20 @@ const LIMIT_MS = 20_000;
 /** How long a finished work waits for what was noted: it is almost always known long before. */
 const WAIT_MS = 2000;
 
-/** What is kept to compare: the last requests, what SiraGPT wrote, and what the person took away of it. */
+/** What is kept to compare: the last requests, the notes as they were (`seen`), the ones that SiraGPT wrote, and the ones that the person took away. */
 function ledgerOf(userId, kind) {
   const all = store.readUserJson({ userId, file: FILE }) || {};
-  const { requests = [], since = 0, mine = [], gone = [] } = all[kind] || {};
-  return { requests, since, mine, gone, keep: (its) => store.writeUserJson({ userId, file: FILE, value: { ...all, [kind]: its } }) };
+  const { requests = [], since = 0, seen = [], mine = [], gone = [] } = all[kind] || {};
+  return { requests, since, seen, mine, gone, keep: (its) => store.writeUserJson({ userId, file: FILE, value: { ...all, [kind]: its } }) };
 }
 
-/** What the person took away, or wrote their own way, is no longer of SiraGPT. */
-function settled({ mine, gone }, notes) {
+/** With the notes as they are now: one that is not there was taken away by the person, or written their own way. */
+function settled({ seen, mine, gone }, notes) {
+  const there = (note) => notes.includes(note);
   return {
-    mine: mine.filter((note) => notes.includes(note)),
-    gone: [...gone, ...mine.filter((note) => !notes.includes(note))].slice(-30),
+    seen: notes,
+    mine: mine.filter(there),
+    gone: [...new Set([...gone, ...mine, ...seen])].filter((note) => !there(note)).slice(-30),
   };
 }
 
@@ -292,8 +294,9 @@ async function learn({ prisma, userId, kind, asked, goesOn = false, disableMemor
     if (now.off) return null;
     const body = withChanges(now.body || intro(KINDS[kind]), found);
     save(userId, kind, body);
-    const written = found.map(({ note }) => note).filter((note) => note && notesIn(body).includes(note));
-    ledger.keep({ ...its, since: 0, mine: [...new Set([...its.mine.filter((note) => notesIn(body).includes(note)), ...written])] });
+    const kept = notesIn(body);
+    const written = found.map(({ note }) => note).filter((note) => note && kept.includes(note));
+    ledger.keep({ ...its, since: 0, seen: kept, mine: [...new Set([...its.mine.filter((note) => kept.includes(note)), ...written])] });
     return written.length ? { kind, skill: KINDS[kind].name, title: KINDS[kind].title, notes: written } : null;
   } catch (error) {
     console.warn('[style-notes] not learned:', error?.message || error);
@@ -331,7 +334,7 @@ async function keepStyle({ userId, kind, add = [], remove = [], forget = false }
     const refused = [];
     if (forget) {
       if (body) chatSkills.removeSkill({ userId, name });
-      ledger.keep({ requests: [], since: 0, mine: [], gone: [...its.gone, ...before].slice(-30) });
+      ledger.keep({ requests: [], since: 0, seen: [], mine: [], gone: [...its.gone, ...before].slice(-30) });
       return { title, notes: [], refused };
     }
     const changes = remove.flatMap((words) => before.filter((note) => alike(note, words)).map((was) => ({ was, note: null })));

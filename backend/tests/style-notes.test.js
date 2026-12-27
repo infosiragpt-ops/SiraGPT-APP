@@ -161,6 +161,25 @@ test('what they ask to be kept is theirs: what they repeat later does not change
   assert.deepEqual(notes('videos'), ['Estilo acuarela.']);
 });
 
+test('what they take away does not come back by itself, whoever wrote it and wherever they do it', async () => {
+  const { ask } = memory(({ user }) => `ADD (${[...user.matchAll(/^\[(\d+)\]/gm)].map(([, number]) => number).slice(-3).join(', ')}) Fondo blanco liso.`);
+  const repeat = async (what) => { for (const thing of ['un gato', 'un perro', 'una casa']) await says(`${thing} ${what}`, { ask }); };
+  // They kept it and took it away in the chat.
+  await styles.keepStyle({ userId: 'ana', kind: 'images', add: ['Fondo blanco liso', 'Con mi zorro'] });
+  await styles.keepStyle({ userId: 'ana', kind: 'images', remove: ['fondo blanco liso'] });
+  await repeat('con fondo blanco');
+  assert.deepEqual(notes(), ['Con mi zorro.']);
+  // They wrote it and took it away in Settings.
+  change('- Con mi zorro.\n- Fondo blanco liso.');
+  await repeat('sobre fondo blanco liso');
+  assert.deepEqual(notes(), ['Con mi zorro.', 'Fondo blanco liso.']);
+  change('- Con mi zorro.');
+  await repeat('y el fondo blanco');
+  assert.deepEqual(notes(), ['Con mi zorro.']);
+  // Their last words bring it back.
+  assert.deepEqual((await says('desde ahora siempre con fondo blanco', { ask })).notes, ['Fondo blanco liso.']);
+});
+
 test('one that they switched off stays off when part of it goes; asking for something more to be kept switches it on', async () => {
   const off = () => skills.getSkillState({ userId: 'ana' }).disabled.has('mi-estilo-imagenes');
   const keep = (change) => styles.keepStyle({ userId: 'ana', kind: 'images', ...change });
