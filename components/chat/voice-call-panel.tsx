@@ -25,7 +25,7 @@ function Presence({ call, phase, muted }: { call: VoiceCall; phase: CallPhase; m
       const { level } = call
       shown += (level - shown) * (level > shown ? 0.45 : 0.12)
       if (halo.current) {
-        halo.current.style.transform = `scale(${1 + shown * 0.55})`
+        halo.current.style.transform = `scale(${1 + shown * 0.37})`
         halo.current.style.opacity = String(0.07 + shown * 0.12)
       }
       if (mark.current) mark.current.style.transform = `scale(${1 + shown * 0.16})`
@@ -36,9 +36,9 @@ function Presence({ call, phase, muted }: { call: VoiceCall; phase: CallPhase; m
   }, [call])
   return (
     <span className="relative flex h-11 w-11 shrink-0 items-center justify-center" aria-hidden>
-      <span ref={halo} className="absolute inset-0 rounded-full bg-foreground opacity-[0.07]" />
+      <span ref={halo} className="absolute inset-1.5 rounded-full bg-foreground opacity-[0.07]" />
       <span ref={mark} className={cn("relative flex text-foreground transition-opacity", muted && phase === "listening" && "opacity-30")}>
-        <ThinkingCore size={24} active={phase === "thinking"} />
+        <ThinkingCore size={22} active={phase === "thinking"} />
       </span>
     </span>
   )
