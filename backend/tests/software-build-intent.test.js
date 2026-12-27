@@ -34,6 +34,28 @@ describe('software-build-intent', () => {
     }
   });
 
+  test('what recommends is built, and advice about a program is an answer', () => {
+    const built = [
+      'Create a movie recommendation app',
+      'Crea una app de recomendaciones de películas',
+      'Crea una app que recomiende libros',
+      'Crea una app de recetas y recomiéndame un nombre',
+      'quiero una app que me recomiende películas',
+      'quiero una web con alternativas de viaje',
+    ];
+    const answered = [
+      'necesito un software para editar video, ¿cuál me recomiendas?',
+      'recomiéndame una app para editar fotos',
+      'quiero una app para correr, ¿qué alternativas hay?',
+      'quiero crear una app, ¿cuál me recomiendas para hacerla?',
+      'necesito una app para editar videos, recomiéndame una',
+      'I need an app to edit video, which one do you recommend?',
+      'I want to build an app, which framework do you recommend?',
+    ];
+    for (const prompt of built) assert.equal(readCodingRequest(prompt).kind, 'create', prompt);
+    for (const prompt of answered) assert.equal(readCodingRequest(prompt).active, false, prompt);
+  });
+
   test('true document asks stay documents', () => {
     const docs = [
       'rédactame un informe de ventas en Word',

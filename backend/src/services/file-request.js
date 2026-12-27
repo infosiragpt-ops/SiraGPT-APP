@@ -330,9 +330,21 @@ const KINDS_LISTED = [['docx', 'word|docx'], ['pdf', 'pdf'], ['xlsx', 'excel|xls
 const ONE_KIND = `(?:(?:documento|archivo|hoja|presentacion|formato) (?:de )?|(?=presentacion))?(?:${KINDS_LISTED.map(([, words]) => words).join('|')}|presentacion)`;
 const LISTED_RE = new RegExp(`\\b(?:en|a|como|un|una|formatos?|in|as|to|into|an?|both|make|dame|hazme) ${ONE_KIND}(?: ?(?:,|y|e|and|\\+|&|mas|tambien) ?(?:(?:otro|otra|en|a|un|una|el|la|mismo|tambien|an|the|in|as) ){0,3}${ONE_KIND}){1,4}\\b`);
 
+// «un Word que explique la diferencia entre un PDF y un Excel»: the formats it is about, not the ones to deliver.
+const ABOUT_THE_LIST_RE = /\b(?:entre|sobre|acerca de|respecto a|versus|vs|explicando|que expli(?:que|quen|ca|can)|comparando|que compar[ae]n?|between|about|on|explaining|comparing|that (?:explains?|compares?))(?: (?:que es|what is))? $/;
+// «convierte un PDF y un Word a Excel»: what is converted.
+const CONVERTS_THE_LIST_RE = /(?:^|[ ¿¡(])(?:convi?[ei]r\w*|transform\w*|pas(?:a|ar|e|es|ame|arme)|convert|turn) $/;
+const INTO_ANOTHER_RE = /^[^.;:!?\n]{0,60}? (?:a|en|to|into) /;
+// «… con este texto: "Necesito un Excel y un PDF"»: its words, not the request.
+const QUOTED_RE = /"[^"]*"|«[^»]*»|“[^”]*”/g;
+
 /** The formats of a request that lists several, or none: a file of each one is asked for. */
 function formatsAsked(message) {
-  const [list] = LISTED_RE.exec(withoutRefused(withoutWhereItIs(plain(message)))) || [];
+  const said = withoutRefused(withoutWhereItIs(plain(message).replace(QUOTED_RE, ' ')));
+  const list = [...said.matchAll(new RegExp(LISTED_RE, 'g'))].find(({ 0: found, index }) => {
+    const before = said.slice(Math.max(0, index - 40), index);
+    return !ABOUT_THE_LIST_RE.test(before) && !(CONVERTS_THE_LIST_RE.test(before) && INTO_ANOTHER_RE.test(said.slice(index + found.length, index + found.length + 80)));
+  })?.[0];
   if (!list || !asksForAFile(message)) return [];
   const formats = KINDS_LISTED.filter(([format, words]) => new RegExp(`\\b(?:${words}${format === 'pptx' ? '|presentacion' : ''})\\b`).test(list)).map(([format]) => format);
   return formats.length > 1 ? formats : [];

@@ -230,7 +230,15 @@
     ["hazlo en word o en pdf", ""],
     ["explícame cómo pasar de excel a word y pdf", ""],
     ["cuanto cuesta una licencia de word y excel", ""],
-    ["hazme un excel con los precios de word y power point", ""]
+    ["hazme un excel con los precios de word y power point", ""],
+    ["Haz un Word explicando la diferencia entre un PDF y un Excel", ""],
+    ["Crea un Word con este texto: \"Necesito un Excel y un PDF\"", ""],
+    ["Haz un PDF que compare un Word y un Excel", ""],
+    ["Make a Word about the difference between a PDF and an Excel", ""],
+    ["Convierte un PDF y un Word a Excel", ""],
+    ["haz un informe que compare las ventas en Word y en PDF", "docx,pdf"],
+    ["haz una guía de la diferencia entre un PDF y un Excel en un Word y un PowerPoint", "docx,pptx"],
+    ["convierte esto en un Word y un PDF", "docx,pdf"]
   ],
   "besideAProgram": [
     ["crea la pagina web de mi hotel y tambien un manual en word de como usarla", "docx"],

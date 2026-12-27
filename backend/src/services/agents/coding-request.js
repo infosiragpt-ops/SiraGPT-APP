@@ -56,6 +56,11 @@ const WITH_STACK_RE = new RegExp(`\\b(?:con|with|usando|using|en|in)\\s+(?:(?:un
 const WRITING_RE = /\b(?:resumen|examen|cuestionario|preguntas?|lista|listado|ejercicios?|tabla|explicacion|comparacion|comparativa|curso|clases?|leccion(?:es)?|planes|plan|guia|ensayo|articulo|informe|reporte|presentacion|documento|post|hilo|texto|imagen|logo|video|mapa|glosario|roadmap|ruta|temario|tutorial|ejemplos?|analisis|busqueda|diagrama|grafic[oa]s?|nombres?|ideas?|summary|exam|quiz|questions?|list|exercises?|table|course|lesson|guide|essay|article|report|presentation|image|picture|diagram|chart|names?)\b/;
 // «necesito un software para editar video, ¿cuál me recomiendas?»
 const ADVICE_RE = /\b(?:recomiend\w*|recomendacion(?:es)?|alternativas?|cual(?:es)? (?:es|son|app|software|programa|me)|mejores\s+(?:apps?|software|programas?|paginas)|suger\w*|recommend\w*|which)\b/;
+// «una app de recomendaciones de películas», «una app que recomiende libros», «a recommendation app»: what it does, not advice that is asked for.
+const RECOMMENDS_BY_ITSELF_RE = /\b(?:de|con|para|of|with|for) (?:\w+ ){0,2}?(?:recomendacion(?:es)?|alternativas?|sugerencias?|recommendations?|suggestions?)\b|\bque (?:\w+ ){0,3}?(?:recomiende[ns]?|sugiera[ns]?)\b|\b(?:that|which) (?:\w+ )?(?:recommends|suggests)\b|\bto (?:recommend|suggest)\b|\brecommend(?:ations?|er) (?:app|system|engine|site|website|bot|tool|platform)s?\b/g;
+const asksForAdvice = (n) => ADVICE_RE.test(n.replace(RECOMMENDS_BY_ITSELF_RE, ' '));
+const WISHES_TO_RE = /\b(?:want|like|need|going) to\b/;
+const INFINITIVE_RE = /[aei]r(?:me|nos|l[oa]s?)?$/;
 const LEARNS_RE = /\b(?:aprender|saber|entender|conocer|estudiar|comprar|descargar|instalar|usar|vender|publicar|promocionar|learn|know|buy|download|install|sell)\b/;
 
 function builds({ verb, said, object, no, wants }) {
@@ -77,7 +82,11 @@ function builds({ verb, said, object, no, wants }) {
 
 /** «créame una web de ventas», «quiero una app de notas», «haz un script en Python». */
 function ordersSoftware(text, orders = readOrders(text).orders) {
-  return !ADVICE_RE.test(normalize(text)) && orders.some(builds);
+  const built = orders.filter(builds);
+  if (!built.length) return false;
+  const n = normalize(text);
+  // «crea una app de recetas y recomiéndame un nombre» orders it all the same. «necesito una app», «quiero crear una app, ¿cuál me recomiendas?» only wish for one.
+  return !asksForAdvice(n) || (!WISHES_TO_RE.test(n) && built.some(({ verb, wants }) => !wants && !WANTS.test(verb) && !INFINITIVE_RE.test(verb)));
 }
 
 function isCopyOrDataAsk(text) {
@@ -117,7 +126,7 @@ function isCodeOnlyRequest(text) {
 
 /** «landing en React con Tailwind», without a verb; never «¿React o Vue para una página web?». */
 function namesProduct(n) {
-  return n.split(' ').length <= 25 && !/[?¿]/.test(n) && !ADVICE_RE.test(n) && STACK_DELIVERABLE_RE.test(n) && STACK_HINT_RE.test(n)
+  return n.split(' ').length <= 25 && !/[?¿]/.test(n) && !asksForAdvice(n) && STACK_DELIVERABLE_RE.test(n) && STACK_HINT_RE.test(n)
     && !WRITING_RE.test(n) && !EXPLANATION_ONLY_RE.test(n);
 }
 

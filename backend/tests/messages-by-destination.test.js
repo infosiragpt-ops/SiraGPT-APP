@@ -96,3 +96,10 @@ test('«Entendí» says a file when it is one, and none when it is not', () => {
     return makes ? is(message, 'file', 'picture', 'visual') : !only('file')(message);
   }), []);
 });
+
+test('an old year next to today does not keep it from being looked up', () => {
+  const today = ['¿A cuánto está el dólar hoy comparado con 2020?', '¿Quién es el presidente actual de Perú y quién era en 2020?'];
+  const past = ['¿Quién era presidente en 2020?', '¿quién ganó el mundial de 1986?', '¿Qué pasó un día como hoy en 1980?', 'precio del dólar en marzo de 2020'];
+  for (const text of today) assert.deepEqual([readNeeds(text).today, readNeeds(text).search], [true, true], text);
+  for (const text of past) assert.equal(readNeeds(text).today, false, text);
+});

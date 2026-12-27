@@ -372,6 +372,8 @@ test('sandbox/runTests: the usual ways of writing Python tests are counted', asy
     ['asserts on their own', 'assert ordena([2, 1]) == [1, 2]\nassert ordena([]) == [], "vacía"', 2, 0],
     ['asserts in a loop', 'for dado, sale in [([2, 1], [1, 2]), ([], []), ([3], [3])]:\n    assert ordena(dado) == sale', 3, 0],
     ['an assert that fails', 'assert ordena([2, 1]) == [2, 1]\nassert ordena([]) == []', 1, 1],
+    ['a message that only a failure works out', 'errores = []\nassert not errores, errores[0]\nassert ordena([1]) == [1], 1 / 0', 2, 0],
+    ['and that a failure tells', "assert ordena([1]) == [], 'sale ' + str(ordena([1]))", 0, 1],
     ['functions that nobody calls', 'def test_orden():\n    assert ordena([2, 1]) == [1, 2]\n\ndef test_mal():\n    assert ordena([1]) == []\n\ndef ayuda(x):\n    raise RuntimeError', 1, 1],
     ['functions that call themselves', "def test_todo():\n    _check('a', ordena([2, 1]) == [1, 2])\ntest_todo()", 1, 0],
     ['unittest', 'import unittest\nclass Orden(unittest.TestCase):\n    def test_orden(self):\n        self.assertEqual(ordena([2, 1]), [1, 2])\n    def test_mal(self):\n        self.assertEqual(ordena([1]), [])\n\nif __name__ == "__main__":\n    unittest.main()', 1, 1],
@@ -384,6 +386,7 @@ test('sandbox/runTests: the usual ways of writing Python tests are counted', asy
     const r = await runTests({ language: 'python', source, testSource });
     assert.deepEqual([r.counted, r.passed, r.failed, r.ok], [true, passed, failed, passed > 0 && !failed], `${name}: ${r.stdout}${r.stderr}`);
     assert.equal(Boolean(r.note), passed + failed === 0, name);
+    if (name === 'and that a failure tells') assert.equal(r.failures[0].detail, 'sale [1]');
   }
 });
 

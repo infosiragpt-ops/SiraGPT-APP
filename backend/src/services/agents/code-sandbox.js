@@ -468,8 +468,10 @@ class _Asserts(ast.NodeTransformer):
     # An assert on its own counts as a check; inside a test function it is that function which counts.
     visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = lambda self, node: node
     def visit_Assert(self, node):
-        call = ast.Call(ast.Name('_check', ast.Load()), [ast.Constant(ast.unparse(node.test)[:120]), node.test, node.msg or ast.Constant('')], [])
-        return ast.copy_location(ast.Expr(call), node)
+        # Its message is worked out only when it fails, as Python does: «assert not errors, errors[0]».
+        def told(passed, *detail):
+            return [ast.Expr(ast.Call(ast.Name('_check', ast.Load()), [ast.Constant(ast.unparse(node.test)[:120]), ast.Constant(passed), *detail], []))]
+        return ast.copy_location(ast.If(node.test, told(True), told(False, *([node.msg] if node.msg else []))), node)
 try:
     exec(compile(ast.fix_missing_locations(_Asserts().visit(ast.parse(${JSON.stringify(testSource)}))), '<tests>', 'exec'), globals())
 except SystemExit:
