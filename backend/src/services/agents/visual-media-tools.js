@@ -487,7 +487,10 @@ const generateImage = {
       : directive.count;
     emitEvent(ctx, 'tool_call', { tool: 'generate_image', preview: prompt });
     // What they say of how they like their pictures is read while this one is drawn.
-    const noted = learn({ prisma: ctx.prisma, userId: ctx.userId, kind: 'images', asked: ctx.userQuery });
+    const noted = learn({
+      prisma: ctx.prisma, userId: ctx.userId, kind: 'images', asked: ctx.userQuery,
+      disableMemory: ctx.disableMemory === true, mayUseMemory: ctx.mayUseMemory,
+    });
 
     try {
       // Enhance prompt with Two-Tier Image Generation RAG (document/chat RAG

@@ -56,6 +56,27 @@ describe("automatic memory for documents and skill discovery", () => {
     await checkRequests(false)
   })
 
+  it("goes with every kind of work that teaches how the person likes it", async () => {
+    const asked = { prompt: "siempre con fondo blanco", chatId: "alpha", model: "gpt-6-luna", provider: "OpenAI" }
+    const make = [
+      () => apiClient.generateImage({ ...asked } as Parameters<typeof apiClient.generateImage>[0]),
+      () => apiClient.generateVideo({ ...asked } as Parameters<typeof apiClient.generateVideo>[0]),
+      () => apiClient.generateMusicMessage({ text: asked.prompt, chatId: asked.chatId, background: true }),
+      () => apiClient.makePiece("viz", asked),
+      () => apiClient.generateWebPage(asked),
+    ]
+    transport.mockImplementation(async () => Response.json({ ok: true }))
+    const said = async () => {
+      transport.mockClear()
+      for (const ask of make) await ask()
+      return transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).disableMemory)
+    }
+    const release = restrictAutomaticMemory(authSessionSignal())
+    expect(await said()).toEqual([true, true, true, true, true])
+    release()
+    expect(await said()).toEqual([undefined, undefined, undefined, undefined, undefined])
+  })
+
   it("keeps the standalone request unchanged while automatic memory is restricted", async () => {
     restrictAutomaticMemory(authSessionSignal())
     const request = { ...documentRequest, inputScope: "standalone" } as const

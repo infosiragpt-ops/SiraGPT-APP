@@ -13181,7 +13181,7 @@ router.post(
         ? { text: prompt, again: false, last: null, read: true }
         : await (await requestInChat(req, { kind: 'video', prompt, chatId, withPicture }))();
       const brief = requested.text === prompt ? null : requested.text;
-      const noted = require('../services/style-notes').learn({ prisma, userId, kind: 'videos', asked: prompt, goesOn: requested.again });
+      const noted = require('../services/style-notes').learn({ prisma, userId, kind: 'videos', asked: prompt, goesOn: requested.again, disableMemory: req.body.disableMemory === true });
       // «más lento» after «anímala»: the same picture moves again.
       const sameSource = requested.again && !withPicture;
       if (sameSource) [requested.last.file.sourceImageUrls || []].flat().forEach(addProcessedImageUrl);

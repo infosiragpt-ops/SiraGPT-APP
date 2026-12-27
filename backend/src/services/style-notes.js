@@ -119,13 +119,16 @@ function withChanges(body, changes) {
   return lines.join('\n').trim();
 }
 
-function save(userId, kind, body) {
+/** `asked`: they are saving it themselves, so it is used again if it was off. Otherwise one that they switched off stays off. */
+function save(userId, kind, body, { asked = false } = {}) {
   const { name, title, of, each } = KINDS[kind];
+  const before = skillOf(userId, kind);
   if (!notesIn(body).length && body.replace(intro(KINDS[kind]), '').trim() === '') {
-    if (skillOf(userId, kind).body) chatSkills.removeSkill({ userId, name });
+    if (before.body) chatSkills.removeSkill({ userId, name });
     return;
   }
   chatSkills.createUserSkill({ userId, name, title, description: `Cómo te gustan ${of}. Se usa en ${each}.`, body, overwrite: true });
+  if (before.off && !asked) chatSkills.setSkillEnabled({ userId, name, enabled: false });
 }
 
 // ── What they ask for ───────────────────────────────────────────────────────
@@ -240,19 +243,24 @@ function settled({ mine, gone }, notes) {
 /**
  * One more request. Never throws, and never delays the work: whoever makes it does not wait.
  *
- * @param {{ prisma: object, userId: string, kind: keyof typeof KINDS, asked: string, goesOn?: boolean|Promise<boolean>, ask?: typeof askMemory }} request
+ * @param {{ prisma: object, userId: string, kind: keyof typeof KINDS, asked: string, goesOn?: boolean|Promise<boolean>,
+ *   disableMemory?: boolean, mayUseMemory?: (userId: string) => Promise<boolean>, ask?: typeof askMemory }} request
  *   `goesOn`: it changes the last work instead of asking for another one. A promise, when it is known later.
+ *   `disableMemory`, `mayUseMemory`: what its turn says of the memory, besides the setting of the person.
  * @returns {Promise<{ kind: string, skill: string, title: string, notes: string[] }|null>}  what was written down now
  */
-async function learn({ prisma, userId, kind, asked, goesOn = false, ask = askMemory }) {
+async function learn({ prisma, userId, kind, asked, goesOn = false, disableMemory = false, mayUseMemory = null, ask = askMemory }) {
   const text = String(asked || '').replace(/\s+/g, ' ').trim().slice(0, LONGEST_REQUEST);
-  if (!userId || !KINDS[kind] || text.length < 3) return null;
-  const { readAutomaticMemory, memoryWriteCheck } = require('./memory/automatic');
-  const changes = await goesOn;
+  if (!userId || !KINDS[kind] || text.length < 3 || disableMemory) return null;
+  const { readAutomaticMemory } = require('./memory/automatic');
+  // From now on: clearing the memory while this one waits for anything ends it.
   const lease = require('./memory/erasure').begin(userId);
-  const release = await people.acquire(String(userId));
+  const allowed = async () => lease.current() && await readAutomaticMemory(prisma, userId) && (!mayUseMemory || await mayUseMemory(userId)) && lease.current();
+  let release = () => {};
   try {
-    if (!await readAutomaticMemory(prisma, userId) || !lease.current() || skillOf(userId, kind).off) return null;
+    const changes = await goesOn;
+    release = await people.acquire(String(userId));
+    if (!await allowed() || skillOf(userId, kind).off) return null;
     const ledger = ledgerOf(userId, kind);
     const again = ledger.requests.some((request) => fold(request.text) === fold(text));
     const lastWork = ledger.requests.at(-1)?.work || 0;
@@ -275,10 +283,10 @@ async function learn({ prisma, userId, kind, asked, goesOn = false, ask = askMem
         `<requests>\n${requests.map((request, index) => `[${index + 1}] (work ${request.work}) ${request.text.replace(/<\/?requests>/gi, '')}`).join('\n')}\n</requests>`,
       ].filter(Boolean).join('\n\n'),
       signal: AbortSignal.timeout(LIMIT_MS),
-      allowed: memoryWriteCheck(prisma, userId),
+      allowed,
     });
     const found = readChanges(reply, { notes: before, theirs, gone: its.gone, requests });
-    if (!found.length || !await readAutomaticMemory(prisma, userId) || !lease.current()) return null;
+    if (!found.length || !await allowed()) return null;
     // Read again: they may have it open in Settings.
     const now = skillOf(userId, kind);
     if (now.off) return null;
@@ -328,6 +336,7 @@ async function keepStyle({ userId, kind, add = [], remove = [], forget = false }
     }
     const changes = remove.flatMap((words) => before.filter((note) => alike(note, words)).map((was) => ({ was, note: null })));
     const kept = before.filter((note) => !changes.some(({ was }) => was === note));
+    const theirs = [];
     for (const words of add) {
       const note = clean(words);
       const was = note && kept.find((other) => alike(other, note));
@@ -335,15 +344,15 @@ async function keepStyle({ userId, kind, add = [], remove = [], forget = false }
       if (was !== note) changes.push({ was: was || null, note });
       if (was) kept.splice(kept.indexOf(was), 1);
       kept.push(note);
+      theirs.push(note);
     }
-    if (changes.length) {
-      const next = withChanges(body || intro(KINDS[kind]), changes);
-      save(userId, kind, next);
-      const notes = notesIn(next);
-      ledger.keep({ ...ledger, ...settled({ mine: [...its.mine, ...changes.flatMap(({ note }) => note ?? [])], gone: its.gone }, notes) });
-      return { title, notes, refused };
-    }
-    return { title, notes: before, refused };
+    if (!changes.length && !theirs.length) return { title, notes: before, refused };
+    const next = withChanges(body || intro(KINDS[kind]), changes);
+    save(userId, kind, next, { asked: theirs.length > 0 });
+    const notes = notesIn(next);
+    // What they ask to be kept is theirs, as what they write in Settings is.
+    ledger.keep({ ...ledger, ...settled({ ...its, mine: its.mine.filter((note) => !theirs.includes(note)) }, notes) });
+    return { title, notes, refused };
   } finally {
     release();
   }

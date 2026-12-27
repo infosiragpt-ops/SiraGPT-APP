@@ -111,7 +111,7 @@ async function startDirectTask(req, res, { asked, ...spec }, { db = database() }
       maxSteps: 1, maxRuntimeMs: spec.maxRuntimeMs, streamState: state,
     });
     // What it says of how they like these is read while it is made.
-    const noted = spec.wait && styles.learn({ prisma: db, userId, kind: styles.KIND_OF[spec.kind], asked: turn.displayGoal, goesOn: prepared.goesOn ?? spec.goesOn });
+    const noted = spec.wait && styles.learn({ prisma: db, userId, kind: styles.KIND_OF[spec.kind], asked: turn.displayGoal, goesOn: prepared.goesOn ?? spec.goesOn, disableMemory: req.body.disableMemory === true });
     const ended = work({ db, tasks, spec, turn, pair, task, controller, startedAt, noted })
       .catch((err) => console.error(`[direct-task] ${spec.kind} could not close its task:`, err?.message || err))
       .finally(() => running.delete(taskId));

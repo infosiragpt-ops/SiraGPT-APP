@@ -115,6 +115,19 @@ test('with the memory off, or the skill off, nothing is written or used', async 
   assert.equal(skills.getSkillState({ userId: 'ana' }).disabled.has('mi-estilo-imagenes'), true, 'it stays off');
 });
 
+test('a turn that says to remember nothing leaves nothing behind, whatever the setting of the person is', async () => {
+  const { asked, ask } = memory('ADD (1) Fondo blanco liso.');
+  assert.equal(await says('siempre fondo blanco', { ask, disableMemory: true }), null);
+  assert.equal(await says('siempre fondo blanco', { ask, mayUseMemory: async () => false }), null);
+  assert.deepEqual([asked.length, fs.existsSync(path.join(root, 'ana'))], [0, false]);
+  // Its permission ends while the model answers.
+  let may = true;
+  assert.equal(await says('siempre fondo blanco', { mayUseMemory: async () => may, ask: async () => { may = false; return 'ADD (1) Fondo blanco liso.'; } }), null);
+  assert.deepEqual(notes(), []);
+  const learned = await says('siempre con fondo blanco', { mayUseMemory: async (owner) => owner === 'ana', ask: memory('ADD (2) Fondo blanco liso.').ask });
+  assert.deepEqual(learned.notes, ['Fondo blanco liso.']);
+});
+
 test('the person says it in the chat: keep, change, take away, forget', async () => {
   const keep = (change) => styles.keepStyle({ userId: 'ana', kind: 'slides', ...change });
   assert.deepEqual(await keep({ add: ['Fondo oscuro', 'Títulos en Georgia, 36 puntos', 'Escríbeme al 987 654 321'] }),
@@ -129,6 +142,39 @@ test('the person says it in the chat: keep, change, take away, forget', async ()
   const { ask } = memory('ADD (1, 2, 3) Diez láminas.');
   for (const asked of ['ppt de ventas en 10 láminas', 'ppt de rrhh en 10 láminas', 'ppt de logística en 10 láminas']) await says(asked, { ask, kind: 'slides' });
   assert.deepEqual(notes('slides'), []);
+});
+
+test('what they ask to be kept is theirs: what they repeat later does not change it, and clearing the memory leaves it', async () => {
+  await says('siempre con fondo blanco', { ask: memory('ADD (1) Fondo blanco liso.').ask });
+  await styles.keepStyle({ userId: 'ana', kind: 'images', add: ['Fondo blanco liso, sin sombras', 'Formato cuadrado'] });
+  assert.deepEqual(notes(), ['Fondo blanco liso, sin sombras.', 'Formato cuadrado.']);
+  const { asked, ask } = memory('CHANGE 2 (2, 3, 4) Formato vertical 9:16.');
+  for (const text of ['un gato vertical 9:16', 'un perro vertical 9:16', 'una casa vertical 9:16']) await says(text, { ask });
+  assert.match(asked[0].user, /1\. THEIRS Fondo blanco liso, sin sombras\.\n2\. THEIRS Formato cuadrado\./);
+  assert.deepEqual(notes(), ['Fondo blanco liso, sin sombras.', 'Formato cuadrado.']);
+  styles.forgetStyles('ana');
+  assert.deepEqual(notes(), ['Fondo blanco liso, sin sombras.', 'Formato cuadrado.']);
+  // Also one that SiraGPT had already written with the same words.
+  await says('siempre en acuarela', { kind: 'videos', ask: memory('ADD (1) Estilo acuarela.').ask });
+  await styles.keepStyle({ userId: 'ana', kind: 'videos', add: ['Estilo acuarela'] });
+  styles.forgetStyles('ana');
+  assert.deepEqual(notes('videos'), ['Estilo acuarela.']);
+});
+
+test('one that they switched off stays off when part of it goes; asking for something more to be kept switches it on', async () => {
+  const off = () => skills.getSkillState({ userId: 'ana' }).disabled.has('mi-estilo-imagenes');
+  const keep = (change) => styles.keepStyle({ userId: 'ana', kind: 'images', ...change });
+  await says('siempre con fondo blanco', { ask: memory('ADD (1) Fondo blanco liso.').ask });
+  await keep({ add: ['Con mi zorro', 'Formato cuadrado'] });
+  skills.setSkillEnabled({ userId: 'ana', name: 'mi-estilo-imagenes', enabled: false });
+  styles.forgetStyles('ana');
+  assert.deepEqual([notes(), off(), styles.styleNote('ana', 'images')], [['Con mi zorro.', 'Formato cuadrado.'], true, '']);
+  await keep({ remove: ['formato cuadrado'] });
+  assert.deepEqual([notes(), off()], [['Con mi zorro.'], true]);
+  await keep({ add: ['Escríbeme al 987 654 321'] });
+  assert.equal(off(), true, 'what is no note changes nothing');
+  await keep({ add: ['Luz de atardecer'] });
+  assert.deepEqual([notes(), off()], [['Con mi zorro.', 'Luz de atardecer.'], false]);
 });
 
 test('a change that is only known later is still no second work', async () => {
@@ -167,6 +213,14 @@ test('clearing the memory takes away what was kept to compare and what SiraGPT w
   // Cleared while the model was reading: what it answers is not written.
   assert.equal(await says('siempre fondo azul', { ask: async () => { await clear(); return 'ADD (1) Fondo azul.'; } }), null);
   assert.deepEqual(notes(), ['Con mi zorro.']);
+  // Cleared before it was known whether it goes on with the last one.
+  let known;
+  const { asked, ask } = memory('ADD (1) Fondo azul.');
+  const learning = says('siempre fondo azul', { ask, goesOn: new Promise((resolve) => { known = resolve; }) });
+  await clear();
+  known(false);
+  assert.deepEqual([await learning, asked.length, notes()], [null, 0, ['Con mi zorro.']]);
+  assert.doesNotMatch(fs.readFileSync(path.join(root, 'ana', '.styles.json'), 'utf8'), /azul/);
 });
 
 test('the tool of the chat writes only when the person speaks of how they like their works', async () => {
