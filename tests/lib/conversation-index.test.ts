@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { conversationPrompts, promptInView, samePrompts } from "@/lib/chat/conversation-index"
+import { conversationPrompts, promptInView, readingLine, samePrompts } from "@/lib/chat/conversation-index"
 
 describe("conversation index", () => {
   it("names the person's messages on one line and leaves the answers out", () => {
@@ -21,6 +21,13 @@ describe("conversation index", () => {
     expect(samePrompts(prompts, [{ id: "u1", text: "Hola" }])).toBe(true)
     expect(samePrompts(prompts, [{ id: "u1", text: "Hola, editado" }])).toBe(false)
     expect(samePrompts(prompts, [])).toBe(false)
+  })
+
+  it("reads near the middle, and down to the last question at the end", () => {
+    expect(readingLine(800, 4000)).toBe(320)
+    expect(readingLine(800, 200)).toBe(560)
+    expect(readingLine(800, 0)).toBe(800)
+    expect(readingLine(0, 0)).toBe(0)
   })
 
   it("marks the last question above the line, or the first one mounted", () => {

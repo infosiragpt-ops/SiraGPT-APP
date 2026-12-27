@@ -16,7 +16,14 @@ const messages = questions.flatMap((content, index) => [
 ])
 const chat = { userId: user.id, id: "nav-chat", title: "Ventas del trimestre", model: model.name, createdAt: at(0), updatedAt: at(9), messages }
 
-async function open(page: Page) {
+// Past forty messages only the ones near the screen are mounted.
+const longMessages = Array.from({ length: 30 }, (_, index) => [
+  { id: `long-u${index}`, chatId: "nav-chat", role: "USER", content: `Pregunta número ${index + 1}`, timestamp: at(index * 2) },
+  { id: `long-a${index}`, chatId: "nav-chat", role: "ASSISTANT", timestamp: at(index * 2 + 1),
+    content: index === 29 ? "Aquí está." : Array.from({ length: 3 + index % 7 }, (_, line) => `Detalle ${index + 1}.${line + 1}.`).join("\n\n") },
+]).flat()
+
+async function open(page: Page, rows = messages) {
   await page.addInitScript(() => localStorage.setItem("auth-token", "nav-token"))
   const json = (route: Route, body: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) })
   const handle = (route: Route) => {
@@ -26,7 +33,7 @@ async function open(page: Page) {
     if (path === "/ai/models") return json(route, { models: [model] })
     if (path === "/payments/subscription") return json(route, { plan: "PRO", status: "active", subscription: null, apiUsage: 0, monthlyLimit: 100_000 })
     if (path === "/chats") return json(route, { chats: [{ ...chat, messages: [] }], pagination: { page: 1, limit: 20, total: 1, pages: 1 } })
-    if (path === "/chats/nav-chat") return json(route, { chat })
+    if (path === "/chats/nav-chat") return json(route, { chat: { ...chat, messages: rows } })
     return json(route, {})
   }
   await page.route("**/api/**", handle)
@@ -55,6 +62,20 @@ test("the index of the conversation takes the reader to a question", async ({ pa
   // A phone has no margin for it.
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(index).toBeHidden()
+})
+
+test("the index reaches a question that is not mounted", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await open(page, longMessages)
+  const index = page.getByTestId("conversation-index")
+  await expect(index.locator(".conversation-index-marks span")).toHaveCount(30)
+  const target = page.locator('[data-message-id="long-u4"]')
+  await expect(target).toHaveCount(0)
+  await index.hover()
+  await index.getByRole("button", { name: "Pregunta número 5", exact: true }).click()
+  await expect(target).toBeVisible()
+  await expect.poll(async () => (await target.boundingBox())?.y ?? 0).toBeLessThan(200)
+  await expect.poll(async () => (await target.boundingBox())?.y ?? 0).toBeGreaterThan(40)
 })
 
 test("the tools of a table leave its header in sight", async ({ page }) => {
