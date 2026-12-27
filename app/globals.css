@@ -521,7 +521,8 @@ div[style*="position: fixed"][style*="z-index"][style*="opacity"] {
   inset: 0 0 -16px;
   z-index: -1;
   pointer-events: none;
-  background: hsl(var(--background) / 0.78);
+  /* Dense enough that a black code block under it is no dark smudge. */
+  background: hsl(var(--background) / 0.95);
   -webkit-backdrop-filter: blur(18px) saturate(1.6);
   backdrop-filter: blur(18px) saturate(1.6);
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 20px), transparent);
