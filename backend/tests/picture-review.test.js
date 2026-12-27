@@ -61,12 +61,12 @@ test('a fault that can be put right on the same picture is told from one that ca
 test('a large picture is also seen close up, and its words are read against the ones that were meant', async () => {
   const words = wordsIn('A poster. The title "Gran Pollada" at the top, «Sábado 3 pm» below, and “Gran Pollada” once. Call it «the supplied picture». A frame of "—".');
   assert.deepEqual(words, ['Gran Pollada', 'Sábado 3 pm']);
-  const { question } = await review('YES', { result: await picture(2048, 1152), words });
-  assert.deepEqual(await sizes(question), [[1024, 576], ...Array.from({ length: 4 }, () => [1024, 576])]);
+  const { question } = await review('YES', { result: await picture(2000, 1000), words });
+  assert.deepEqual(await sizes(question), Array.from({ length: 5 }, () => [1024, 512]));
   assert.match(question.system, /The last four images are parts of that same picture/);
   assert.match(question.user[0].text, /meant for it: «Gran Pollada», «Sábado 3 pm»\./);
   // A change is compared whole with what it changes.
-  const { question: change } = await review('YES', { result: await picture(2048, 1152), original: await picture(2048, 1152), words });
+  const { question: change } = await review('YES', { result: await picture(2000, 1000), original: await picture(2000, 1000), words });
   assert.equal((await sizes(change)).length, 2);
   assert.doesNotMatch(change.user[0].text, /meant for it/);
 });

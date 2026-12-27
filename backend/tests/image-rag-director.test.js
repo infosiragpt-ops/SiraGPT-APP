@@ -599,6 +599,7 @@ test('a word in passing does not decide how a picture is made', () => {
   const { searchVisualDirectionCorpus } = require('../src/services/media/image-rag-corpus');
   const kindOf = (request) => searchVisualDirectionCorpus(request).primary.id;
   assert.equal(kindOf('3 gatos negros sobre un sofá rojo'), 'faithful_subject_focus');
+  assert.equal(kindOf('crea una imagen de 3 gatos negros sobre un sofá rojo'), 'faithful_subject_focus');
   assert.equal(kindOf('un señor vendiendo fruta en el mercado'), 'faithful_subject_focus');
   assert.notEqual(kindOf('una mujer tomando café en Miraflores'), 'culinary_gastronomy');
   assert.notEqual(kindOf('un niño leyendo un libro'), 'childrens_storybook_whimsical');

@@ -565,6 +565,9 @@ const SAID_AS = {
   childrens_storybook_whimsical: /\b(?:cuentos?|infantil(?:es)?|ilustra\w+|dibuj\w+|fabulas?|storybooks?|children|illustrat\w+|fairy|crayola|crayones)\b/,
 };
 
+// «crea una imagen de…»: the order is not the subject.
+const ORDER_RE = /^(?:cre[ae]\w*|gener\w+|haz\w*|hacer|dibuj[ae]\w*|disen[ae]\w*|pint[ae]\w*|quiero|necesito|dame|muestra\w*|imagen(?:es)?|fotos?|por|favor|please|create|make|draw|generate|design|paint|want|need|show|images?|pictures?|photos?)$/;
+
 /**
  * Whether the request is about that kind of picture, and does not only mention a
  * word of it. «3 gatos negros sobre un sofá rojo» came out as a 3D diorama for
@@ -654,7 +657,7 @@ function searchVisualDirectionCorpus(query, opts = {}) {
   const normQuery = normalizeFacetQuery(rawQuery);
   const rawHits = index.search(rawQuery, { topK: 6 });
   // A number is how many there are. Each word is one, with all of its forms.
-  const words = [...new Set(normQuery.split(/[^\p{L}\p{N}]+/u))].filter((word) => !/^\d+$/.test(word)).map(tokenizeVisualCorpus).filter((forms) => forms.length);
+  const words = [...new Set(normQuery.split(/[^\p{L}\p{N}]+/u))].filter((word) => !/^\d+$/.test(word) && !ORDER_RE.test(word)).map(tokenizeVisualCorpus).filter((forms) => forms.length);
   const scoreMap = new Map(rawHits.filter(({ id }) => isAbout(id, normQuery, words)).map((h) => [h.id, h.score]));
 
   const styleKey = String(opts.style || '').trim().toLowerCase();

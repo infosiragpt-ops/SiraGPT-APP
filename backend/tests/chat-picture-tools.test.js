@@ -296,7 +296,7 @@ test('a picture drawn inside an answer is painted in high quality and looked at 
     engine.generateImage = painter('generate', '#c02020');
     engine.editImage = painter('edit', '#2040c0');
     const questions = [];
-    const result = await run('generate_image', { prompt: 'un afiche que diga "Gran Pollada"' }, context({
+    const result = await run('generate_image', { prompt: 'una taza roja que diga "Gran Pollada"' }, context({
       catalog: [CATALOG[1]], userQuery: 'escribe un cuento y dibújalo', pictureReader: async () => async (question) => { questions.push(question); return verdicts.shift() || 'YES'; },
     }));
     assert.equal(result.ok, true, result.error);
