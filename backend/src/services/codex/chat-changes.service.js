@@ -17,7 +17,7 @@
 const workspaceChanges = require('./workspace-changes');
 const opencodeHarness = require('./opencode-harness');
 const selfHosting = require('./self-hosting');
-const { assertCodexAccess, storedGithubToken, resolveDeps } = require('./chat-preview.service');
+const { projectOfChat, storedGithubToken, resolveDeps } = require('./chat-preview.service');
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/; // mirrors git-workflow.RUN_ID_RE
 
 const DIFF_SUMMARY_CHARS = 20_000;
@@ -45,10 +45,8 @@ function errorToResult(err, fallbackCode = 'internal') {
 }
 
 async function resolveRepoProject({ userId, chatId }, d) {
-  const project = await d.binding.findProjectForChat({ userId, chatId, db: d.db, projects: d.projectService }).catch(() => null);
-  if (!project || !project.id) {
-    return { error: fail('no_project', 'Este chat aún no tiene proyecto vinculado. Clona primero el repositorio con project_clone_repo.') };
-  }
+  const { project, error } = await projectOfChat({ userId, chatId }, d);
+  if (error) return { error };
   const sc = project.sourceControl && typeof project.sourceControl === 'object' ? project.sourceControl : null;
   const repoUrl = sc && (sc.webUrl || sc.repository);
   if (!sc || !repoUrl) {
@@ -155,8 +153,6 @@ async function openPullRequestForChat({ userId, chatId, title, body = '', branch
   }
   const cleanTitle = String(title || '').trim().slice(0, 120);
   if (!cleanTitle) return fail('invalid_title', 'El PR necesita un título (máx. 120 caracteres).');
-  const access = await assertCodexAccess({ userId, db: d.db, env: d.env });
-  if (!access.ok) return access;
   const resolved = await resolveRepoProject({ userId, chatId }, d);
   if (resolved.error) return resolved.error;
   const { project, repoUrl, fullName, baseBranch } = resolved;

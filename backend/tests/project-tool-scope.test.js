@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { codingTools, prepareChatCodingWorkspace } = require('../src/services/codex/chat-coding-workspace');
 const { _internal: { depsFromCtx } } = require('../src/services/agents/project-preview-tools');
+const { PROGRAMMER } = require('./helpers/programming-account');
 
 const project = { id: 'original', name: 'Sample', status: 'ready', chatId: 'chat-1' };
 const scope = { userId: 'owner', chatId: 'chat-1' };
@@ -32,7 +33,7 @@ for (const [condition, result] of fixtures) {
   test('tools cannot silently retarget a project that is ' + condition, async () => {
     const actions = [];
     const runner = new Proxy({}, { get(_target, name) { return () => { actions.push(name); return { ok: true }; }; } });
-    const ctx = { ...scope, codingWorkspace: { projectId: project.id },
+    const ctx = { ...scope, prisma: PROGRAMMER, codingWorkspace: { projectId: project.id },
       projectTools: { runner, binding: { findProjectForChat: async () => result } } };
     for (const [name, args] of [
       ['project_list', {}], ['project_read', { path: 'app.js' }],
@@ -40,7 +41,7 @@ for (const [condition, result] of fixtures) {
     ]) {
       const tool = codingTools().find(item => item.name === name);
       const outcome = await tool.execute(args, ctx);
-      assert.equal(outcome.ok, false, name);
+      assert.deepEqual([outcome.ok, outcome.code], [false, 'project_changed'], name);
     }
     assert.deepEqual(actions, []);
     const binding = depsFromCtx(ctx).binding;

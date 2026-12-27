@@ -31,13 +31,14 @@ const WORK_MS = 25 * 60_000;
 const REMARK_CHARS = 200;
 
 /** The engine was not to blame, and going without it would not help. */
-const NOT_ITS_FAULT = new Set(['engine_busy', 'project_changed', 'project_not_found']);
+const NOT_ITS_FAULT = new Set(['engine_busy', 'codex_forbidden', 'project_changed', 'project_not_found']);
 const SAVED = 'Lo hecho hasta aquí está guardado en el proyecto.';
 const CANCELLED = 'La tarea se canceló antes de completarse.';
 const REASONS = {
   time: `Este pedido necesita más tiempo del que dura un turno. ${SAVED} Escribe «continúa» y sigo desde aquí.`,
   engine_busy: 'Este proyecto todavía está con otro pedido. Espera a que termine, o detenlo, y vuelve a enviar este mensaje.',
   project_changed: 'El proyecto de este chat cambió mientras trabajaba y me detuve. Revisa cuál está vinculado y vuelve a pedirlo.',
+  codex_forbidden: `Tu cuenta ya no tiene permiso para programar y me detuve. ${SAVED} Pide el acceso a un administrador.`,
   project_not_found: 'No encontré los archivos de este proyecto en su entorno. Ábrelo de nuevo desde el panel Código y vuelve a pedirlo.',
   runner_unreachable: `El entorno del proyecto dejó de responder. ${SAVED} Vuelve a intentarlo en un momento.`,
   runner_refused: `El entorno del proyecto dejó de responder. ${SAVED} Vuelve a intentarlo en un momento.`,
@@ -152,7 +153,7 @@ async function runCodingTurn(client, loop, { history = [], context = '', guidanc
       async authorize() {
         // Without the signal of the turn: stopping a command needs the connection too.
         const { error } = await resolveBoundProject({ ...ctx, signal: undefined });
-        if (error) throw Object.assign(new Error(error.message), { code: 'project_changed' });
+        if (error) throw Object.assign(new Error(error.message), { code: Object.hasOwn(REASONS, error.code) ? error.code : 'project_changed' });
       },
     },
     model: gateway.respond,
