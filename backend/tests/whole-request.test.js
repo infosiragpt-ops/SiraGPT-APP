@@ -47,6 +47,25 @@ test('nothing is asked at the start of a chat, nor for a text that is already wh
   assert.ok((await read('music', lyric, afterSong, 'SAME')).asked);
 });
 
+test('long lyrics are sung whole, whatever is said beside them', async () => {
+  const lyric = `${'Bajo la lluvia te esperé '.repeat(40)}y el último verso es este`;
+  const style = 'The person keeps these notes of how they like their songs:\n<notes>\n- Con guitarra y voz de mujer.\n</notes>';
+  const styled = await read('music', lyric, [], 'NEW\nBalada con guitarra y voz de mujer.', { style });
+  assert.equal(styled.text, `Balada con guitarra y voz de mujer.\n\n${lyric}`);
+  assert.match(styled.asked.user, /goes whole and unchanged after the text that you write\.[^\n]*from the chat or from the notes, in at most 400 characters/);
+  // What goes beside them never takes their room.
+  const longer = 'la '.repeat(500).trim();
+  const both = await read('music', longer, afterSong, `AGAIN\n${'Una canción triste sobre el mar. '.repeat(30)}`);
+  assert.ok(both.again && both.text.endsWith(`\n\n${longer}`) && both.text.length <= 1900);
+  // As long as the page lets it be: nothing is added, and nobody is asked.
+  const longest = `${'Otra vez la lluvia '.repeat(103)}y el último verso.`;
+  assert.deepEqual(await read('music', longest, afterSong, 'NEW\nOtra', { style }).then(({ text, asked, again }) => [text, asked, again]), [longest, null, false]);
+  const script = `Un video largo: ${'el gato camina, mira y sigue. '.repeat(45)}Fin.`;
+  assert.equal((await read('video', script, [], 'NEW\nCon luz dorada.', { style })).text, script);
+  // Nor when nobody answers: «otra vez» is part of the lyrics.
+  assert.equal((await read('music', `${lyric}, otra vez`, afterSong)).text, `${lyric}, otra vez`);
+});
+
 test('without an answer the last request goes with the new words, unless they are about another thing', async () => {
   for (const reply of [null, '', 'AGAIN', 'Una canción alegre sobre el mar', 'LAST']) {
     const made = await read('music', 'más alegre', afterSong, reply);

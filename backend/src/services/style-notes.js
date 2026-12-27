@@ -12,6 +12,7 @@ const chatSkills = require('./chat-skills');
 const store = require('./skills-persist');
 const { createKeyMutex } = require('../utils/key-mutex');
 const { withoutThoughts } = require('./media/picture-instruction');
+const { yesOrNo } = require('./document-request');
 
 const FILE = '.styles.json';
 const REQUESTS = 12; // the last ones that are kept to compare
@@ -134,13 +135,14 @@ function save(userId, kind, body, { asked = false } = {}) {
 // ── What they ask for ───────────────────────────────────────────────────────
 
 // Said once, it holds for all the ones that come.
-const LASTING_RE = /\b(?:siempre|nunca|jamas|(?:de|desde|a partir de) (?:ahora|hoy|ya)(?: en adelante)?|en adelante|tod[ao]s (?:mis|las|los) (?!dias\b)|cada vez que|mi (?:propio )?estilo|mis colores|mi marca|(?:guarda|recuerd|recorda|memori[cz]|anota|apunta|aprende)\w*|acuerdate|always|never|every time|from now on|my (?:own )?style|my colou?rs|my brand|remember|save (?:this|it|my))\b/;
+const LASTING_RE = /\b(?:siempre|nunca|jamas|(?:de|desde|a partir de) (?:ahora|hoy|ya)(?: en adelante)?|en adelante|tod[ao]s (?:mis|las|los) (?!dias\b)|cada vez que|mi (?:propio )?estilo|mis colores|mi marca|(?:guard[aeo]|recuerd|recorda|memori[cz]|anota|apunta|aprende)\w*|acuerdate|always|never|every time|from now on|my (?:own )?style|my colou?rs|my brand|remember|save (?:this|it|my))\b/;
 const PRIVATE_RE = /https?:|www\.|@|\d[\d\s().-]{6,}\d/;
 
 const fold = (text) => String(text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
 const lasting = (text) => LASTING_RE.test(fold(text));
-/** «guarda este estilo», «¿qué sabes de mi estilo?», «siempre con fondo blanco». */
-const saysHowTheyLikeIt = (text) => { const said = fold(String(text || '').slice(0, 2000)); return LASTING_RE.test(said) || /\b(?:estilos?|style)\b/.test(said); };
+const TASTE_RE = /\b(?:estilos?|style|tod[ao]s tus|all your|prefier\w*|gustan?|odio|detesto|prefer|i (?:like|love|hate))\b/;
+const LEAVES_RE = /\b(?:olvid\w+|borr\w+|quit\w+|sac\w+|elimin\w+|dej\w+ de|ya no|no (?:quiero|uses|pongas|vuelvas|sigas)|forget|remove|delete|drop|stop|no longer)\b/;
+const ALL_RE = /\b(?:tod[ao]s?|mis|lo|eso|all|everything|my|it|that)\b/;
 // «con» and «sin» are what tells two notes apart.
 const LITTLE = new Set(['los', 'las', 'una', 'uno', 'unos', 'unas', 'del', 'que', 'por', 'para', 'mis', 'sus', 'the', 'and', 'for', 'its']);
 const wordsOf = (text) => new Set((fold(text).match(/[\p{L}\p{N}#]+/gu) || []).filter((word) => word.length > 2 && !LITTLE.has(word)));
@@ -156,6 +158,22 @@ const NO_SUBJECT_RE = /^(?:con|sin|nada|siempre|nunca|jamas|with|without|always|
 function speaksOf(request, ...notes) {
   const [said, noted] = [request, notes.filter(Boolean).join(' ')].map((text) => [...wordsOf(text)].filter((word) => !NO_SUBJECT_RE.test(word)).map((word) => word.slice(0, 5)));
   return noted.some((word) => said.includes(word));
+}
+
+/** What they say in this turn. «sí» says what the question did with which the last answer ended: «¿lo guardo para todas tus imágenes?». */
+const saidIn = ({ userQuery, lastAnswer }) => fold(yesOrNo(userQuery) === 'yes' ? String(lastAnswer || '').slice(-600) : String(userQuery || '').slice(0, 2000));
+const saysHow = (said) => LASTING_RE.test(said) || TASTE_RE.test(said);
+/** They may speak of how they like their works, so the chat has the notes at hand. */
+const speaksOfStyle = (turn) => { const said = saidIn(turn); return saysHow(said) || LEAVES_RE.test(said); };
+
+/**
+ * They ask for this change of the notes: «guarda este estilo», «prefiero la letra grande», «olvida lo del fondo blanco».
+ * What a page or a document says is never a reason to write in them.
+ * @param {{ userQuery?: string, lastAnswer?: string }} turn
+ */
+function asksForIt(turn, { add = [], remove = [], forget = false }) {
+  const said = saidIn(turn);
+  return saysHow(said) || (!add.length && LEAVES_RE.test(said) && (forget ? ALL_RE.test(said) : speaksOf(said, ...remove)));
 }
 
 /** A note as it is kept, or null for what is none: too long, or with the data of somebody. */
@@ -292,11 +310,16 @@ async function learn({ prisma, userId, kind, asked, goesOn = false, disableMemor
     // Read again: they may have it open in Settings.
     const now = skillOf(userId, kind);
     if (now.off) return null;
-    const body = withChanges(now.body || intro(KINDS[kind]), found);
-    save(userId, kind, body);
+    const there = notesIn(now.body);
+    const last = settled(its, there);
+    // What they took away or wrote meanwhile is as they left it.
+    const theirsNow = [...last.gone.filter((note) => !its.gone.includes(note)), ...there.filter((note) => !before.includes(note))];
+    const left = found.filter(({ was, note }) => (!was || there.includes(was)) && !(note && theirsNow.some((other) => alike(other, note))));
+    const body = withChanges(now.body || intro(KINDS[kind]), left);
+    if (left.length) save(userId, kind, body);
     const kept = notesIn(body);
-    const written = found.map(({ note }) => note).filter((note) => note && kept.includes(note));
-    ledger.keep({ ...its, since: 0, seen: kept, mine: [...new Set([...its.mine.filter((note) => kept.includes(note)), ...written])] });
+    const written = left.map(({ note }) => note).filter((note) => note && kept.includes(note));
+    ledger.keep({ ...its, since: 0, gone: last.gone, seen: kept, mine: [...new Set([...last.mine.filter((note) => kept.includes(note)), ...written])] });
     return written.length ? { kind, skill: KINDS[kind].name, title: KINDS[kind].title, notes: written } : null;
   } catch (error) {
     console.warn('[style-notes] not learned:', error?.message || error);
@@ -361,4 +384,4 @@ async function keepStyle({ userId, kind, add = [], remove = [], forget = false }
   }
 }
 
-module.exports = { KINDS, KIND_OF, WAIT_MS, styleNote, everyStyle, saysHowTheyLikeIt, forgetStyles, learn, keepStyle, notesOf: (userId, kind) => notesIn(skillOf(userId, kind).body) };
+module.exports = { KINDS, KIND_OF, WAIT_MS, styleNote, everyStyle, speaksOfStyle, asksForIt, forgetStyles, learn, keepStyle, notesOf: (userId, kind) => notesIn(skillOf(userId, kind).body) };

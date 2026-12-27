@@ -1309,6 +1309,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (toolContext && typeof toolContext === 'object') {
       toolContext.userQuery = toolContext.userQuery || userQuery;
       toolContext.goal = toolContext.goal || userQuery;
+      toolContext.lastAnswer = textFromMessageContent(Array.isArray(history) ? history.findLast((message) => message?.role === 'assistant')?.content : '');
     }
     const { historyHasRecentImage } = require('./media/image-followup-context');
     const { isImageAttachment } = require('./agents/media-intent');
@@ -4333,6 +4334,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const picked = toolSelector.selectTools({
           tools: gated,
           userQuery,
+          lastAnswer: opts.toolContext?.lastAnswer,
           decision: sel.decision || null,
           intent: sel.intent || (sel.decision && sel.decision.intent) || null,
           signals: {

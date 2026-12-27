@@ -8,7 +8,7 @@
  */
 
 const { z } = require('zod');
-const { KINDS, keepStyle, saysHowTheyLikeIt } = require('../../style-notes');
+const { KINDS, keepStyle, asksForIt } = require('../../style-notes');
 
 const inputSchema = z.object({
   kind: z.enum(Object.keys(KINDS)).describe('The kind of work: images, videos, music, web (pages and small apps), charts, documents (Word, PDF), slides (PowerPoint), sheets (Excel).'),
@@ -35,8 +35,7 @@ function buildMyStyleTool() {
     },
     execute: async ({ kind, add = [], remove = [], forget = false } = {}, ctx = {}) => {
       if (!ctx.userId) return { ok: false, error: 'Inicia sesión para guardar tu estilo.' };
-      // What a page or a document says is never a reason to write in them.
-      if ((add.length || remove.length || forget) && !saysHowTheyLikeIt(ctx.userQuery)) {
+      if ((add.length || remove.length || forget) && !asksForIt(ctx, { add, remove, forget })) {
         return { ok: false, error: 'The message of the person says nothing of how they like their works. Ask them first.' };
       }
       try {
