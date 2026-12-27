@@ -44,7 +44,7 @@ const NAMES_THE_DOCUMENT_RE = /\b(?:documento|archivo|word|docx|excel|xlsx|power
 const PICTURE_IN_A_PART_RE = /\b(?:imagen|foto\w*|logo\w*|firma|sello|escudo|captura|figura|grafico)\b[^.;\n]{0,40}?\b(?:en|de|del|al?|sobre|bajo)\s+(?:(?:el|la|los|las|mi|cada)\s+)?(?:portada|encabezado|pie|titulo|subtitulo|tabla|grafico|autor(?:a|es|as)?)\b/
 
 function isForTheDocument(prompt: string): boolean {
-  const text = prompt.replace(/"[^"\n]*"|“[^”\n]*”|«[^»\n]*»/g, " ").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  const text = prompt.replace(/"[^"\n]*"|“[^“”\n]*”|«[^«»\n]*»/g, " ").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
   return NAMES_THE_DOCUMENT_RE.test(text) || PICTURE_IN_A_PART_RE.test(text)
 }
 
@@ -62,7 +62,7 @@ const occurrencePeriod = new RegExp(
 
 function hasLiteralDocumentReplacement(prompt: string): boolean {
   const text = prompt.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-  const quoted = /"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g
+  const quoted = /"[^"\n]*"|'[^'\n]*'|“[^“”\n]*”|«[^«»\n]*»/g
   const values = text.match(quoted) || []
   if (values.length < 2) return false
   const command = text.replace(quoted, "<literal>").replace(occurrencePeriod, "$1$2 ")

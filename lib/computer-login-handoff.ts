@@ -5,7 +5,9 @@
  * SiraGPT / the model never receives those keystrokes.
  */
 
-import { permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
+import { EXAMPLE_AUTHENTICATED_TASKS, readComputerRequest } from "../backend/src/services/computer/computer-request"
+
+export { EXAMPLE_AUTHENTICATED_TASKS }
 
 export const LOGIN_HANDOFF_EVENT = "computer_login_handoff"
 export const LOGIN_HANDOFF_WINDOW_EVENT = "siragpt:computer-login-handoff"
@@ -46,29 +48,6 @@ export const LOGIN_HANDOFF_POLICY_ES = [
   "Abre la computadora del agente de ESTE chat. El usuario inicia sesión en el overlay. SiraGPT no ve tu contraseña.",
   "No inventes integraciones por sitio. Usa el navegador real de la computadora.",
 ].join("\n")
-
-export const EXAMPLE_AUTHENTICATED_TASKS = [
-  "activa los servicios (luz, agua, internet) del departamento nuevo",
-  "renueva mi licencia en el DMV",
-  "agenda la cita de pasaporte y sube la foto",
-  "reclama el reembolso del seguro con las facturas",
-  "busca un médico in-network cerca y agenda",
-  "renueva el registro del auto",
-  "escribe al landlord y contrasta con la póliza de renter",
-  "filtra departamentos en portales y contacta a los que calzan",
-  "reordena este producto a partir de la foto",
-  "coordina recoger el paquete en la sucursal",
-  "cancela estos boletos y pide el reembolso",
-  "agenda al veterinario y sube el historial",
-  "arma el reembolso médico con los recibos",
-  "avísame y compra en el drop de reventa",
-  "evalúa estos candidatos y arma el informe para hiring",
-  "manda las facturas a contabilidad",
-  "responde las consultas de alquiler con disponibilidad",
-  "tramita el permiso de pequeño negocio",
-  "cierra los action items del portal de proveedores",
-  "analiza la campaña de anuncios en el panel del anunciante",
-] as const
 
 export type LoginHandoffKind = "password" | "otp" | "captcha" | "sso" | "payment" | "username"
 
@@ -249,52 +228,14 @@ export function isPasswordPasteRequest(text: string): boolean {
   )
 }
 
-const OPEN_COMPUTER_RE = /\b(abre|abrir|enciende|usa|usar|abre(?:me|la)?)\b.{0,48}\b(?:tu |la |el |mi )?(computadora|ordenador|navegador|browser|overlay)\b/i
-const LIVE_BROWSE_RE = /\b(busca(?:r|me|le)? en vivo|buscar en vivo|en el navegador|live (?:search|browse)|navega(?:r)? (?:a|en|por)|en tu computadora|busca(?:r|me)? (?:información|informacion)(?:\s+\S+){0,16}|busca(?:r|me)? en (?:internet|la web|google|el navegador)|investiga(?:r)? en (?:internet|la web|l[ií]nea))\b/i
-const OPEN_URL_RE = /\b(abre|abrir|entra(?:r)? (?:a|en)|visita|navega(?:r)? a)\b[\s\S]{0,80}https?:\/\/[^\s]+/i
-const SHOPPING_RE = /\b(ofertas?|prendas? de vestir|shopping|comprar ropa|tienda de ropa|ropa de (?:mujer|hombre|ni[nñ][oa]s?))\b/i
-const BOOKING_RE = /\b(reserva(?:r)?(?: un[oa]?| el| la)? (?:vuelo|hotel|mesa|cita|restaurante|turno)|hacer una reserva|booking)\b/i
-const APPOINTMENT_RE = /\b(agend(?:a|ar)(?: una| la)? cita|pedir cita|saca(?:r)? una cita|cita (?:m[eé]dica|en el|para|del|de ))\b/i
-const PORTAL_ALWAYS_RE = /\b(dmv|pasaporte|passport)\b/i
-
-export function isAuthenticatedComputerTask(prompt: string): boolean {
-  const t = permittedWebInstruction(prompt)
-  if (!t.trim()) return false
-  const matched = EXAMPLE_AUTHENTICATED_TASKS.some((ex) => t.includes(ex.slice(0, 18).toLowerCase()))
-  const portal =
-    /\b(dmv|pasaporte|passport|seguro|insurance|reembolso|landlord|arrendador|veterinari|vet\b|departamento|apartamento|utilities|luz|agua|internet|registro del auto|in-network|m[eé]dico|boletos|tickets|permiso|proveedor|vendor|campa[nñ]a|anuncios|ads manager|hiring|candidatos|facturas|contabilidad|reventa|drop)\b/i.test(
-      t,
-    )
-  const action =
-    /\b(renueva|agenda|tramita|reclama|activa|cancela|coordina|escribe|filtra|reordena|manda|eval[uú]a|analiza|compra|cierra|avisa|busca|contacta)\b/i.test(
-      t,
-    )
-  return matched || (portal && action)
-}
+export const isAuthenticatedComputerTask = (prompt: string): boolean => readComputerRequest(prompt).errand
 
 // A request for public information can mention "la web" without asking
 // for a remote desktop. Keep the stronger live/browser/login signals for
 // the composer when the generic classifier also suggests a web search.
-export function requestsInteractiveComputer(prompt: string): boolean {
-  const t = permittedWebInstruction(prompt)
-  return OPEN_COMPUTER_RE.test(t) || OPEN_URL_RE.test(t) || SHOPPING_RE.test(t) ||
-    BOOKING_RE.test(t) || APPOINTMENT_RE.test(t) || PORTAL_ALWAYS_RE.test(t) ||
-    /\b(?:en vivo|en (?:el|mi|tu) navegador|live (?:search|browse)|navega(?:r)? (?:a|en|por)|en tu computadora)\b/i.test(t) ||
-    isAuthenticatedComputerTask(t)
-}
+export const requestsInteractiveComputer = (prompt: string): boolean => readComputerRequest(prompt).interactive
 
-export function isLiveComputerUsePrompt(prompt: string): boolean {
-  const t = permittedWebInstruction(prompt)
-  if (!t.trim()) return false
-  if (OPEN_COMPUTER_RE.test(t)) return true
-  if (LIVE_BROWSE_RE.test(t)) return true
-  if (OPEN_URL_RE.test(t)) return true
-  if (SHOPPING_RE.test(t)) return true
-  if (BOOKING_RE.test(t)) return true
-  if (APPOINTMENT_RE.test(t)) return true
-  if (PORTAL_ALWAYS_RE.test(t)) return true
-  return isAuthenticatedComputerTask(t)
-}
+export const isLiveComputerUsePrompt = (prompt: string): boolean => readComputerRequest(prompt).live
 
 export function routeAuthenticatedComputerTask(prompt: string): {
   useComputer: boolean

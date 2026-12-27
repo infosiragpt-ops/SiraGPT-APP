@@ -93,13 +93,23 @@ async function assertCodexAccess({ userId, db, env }) {
       where: { id: String(userId) },
       select: { id: true, isAdmin: true, isSuperAdmin: true, deletedAt: true },
     });
-  } catch (err) {
-    return fail('runner_unreachable', `No se pudo comprobar el acceso: ${String(err?.message || err)}`);
+  } catch {
+    // Without an answer nothing runs. The reason of the database stays out of the chat.
+    return fail('runner_unreachable', 'No se pudo comprobar el acceso de la cuenta. Vuelve a intentarlo en unos segundos.');
   }
   if (!canUseCodexAgent(user, env)) {
-    return fail('codex_forbidden', 'Esta cuenta no tiene habilitada la ejecución de proyectos en el servidor (gate del agente de código). Un administrador debe añadirla a CODEX_AGENT_ALLOWED_USER_IDS.');
+    return fail('codex_forbidden', 'La programación no está habilitada para esta cuenta: aquí no puedo abrir ni ejecutar un repositorio. Pide el acceso a un administrador.');
   }
   return { ok: true, user };
+}
+
+/** The project of this chat, for an account that may program: checked before every use. */
+async function projectOfChat({ userId, chatId }, d) {
+  const access = await assertCodexAccess({ userId, db: d.db, env: d.env });
+  if (!access.ok) return { error: access };
+  const project = await d.binding.findProjectForChat({ userId, chatId, db: d.db, projects: d.projectService }).catch(() => null);
+  return project?.id ? { project }
+    : { error: fail('no_project', 'Este chat aún no tiene proyecto vinculado. Clona primero el repositorio con project_clone_repo.') };
 }
 
 async function storedGithubToken(githubApi, userId) {
@@ -329,12 +339,8 @@ function compactStatus(status) {
  */
 async function startPreviewForChat({ userId, chatId, preferredPort, env: devEnv, waitMs } = {}, deps = {}) {
   const d = resolveDeps(deps);
-  const access = await assertCodexAccess({ userId, db: d.db, env: d.env });
-  if (!access.ok) return access;
-  const project = await d.binding.findProjectForChat({ userId, chatId, db: d.db, projects: d.projectService }).catch(() => null);
-  if (!project || !project.id) {
-    return fail('no_project', 'Este chat aún no tiene proyecto vinculado. Clona primero el repositorio con project_clone_repo.');
-  }
+  const { project, error } = await projectOfChat({ userId, chatId }, d);
+  if (error) return error;
   const runner = d.runner;
   try {
     const live = await runner.devStatus(project.id).catch(() => null);
@@ -403,8 +409,8 @@ async function startPreviewForChat({ userId, chatId, preferredPort, env: devEnv,
 
 async function previewStatusForChat({ userId, chatId, waitMs } = {}, deps = {}) {
   const d = resolveDeps(deps);
-  const project = await d.binding.findProjectForChat({ userId, chatId, db: d.db, projects: d.projectService }).catch(() => null);
-  if (!project || !project.id) return fail('no_project', 'Este chat aún no tiene proyecto vinculado.');
+  const { project, error } = await projectOfChat({ userId, chatId }, d);
+  if (error) return error;
   try {
     let status = await d.runner.devStatus(project.id);
     const n = Number(waitMs);
@@ -426,8 +432,8 @@ async function previewStatusForChat({ userId, chatId, waitMs } = {}, deps = {}) 
 
 async function stopPreviewForChat({ userId, chatId } = {}, deps = {}) {
   const d = resolveDeps(deps);
-  const project = await d.binding.findProjectForChat({ userId, chatId, db: d.db, projects: d.projectService }).catch(() => null);
-  if (!project || !project.id) return fail('no_project', 'Este chat aún no tiene proyecto vinculado.');
+  const { project, error } = await projectOfChat({ userId, chatId }, d);
+  if (error) return error;
   try {
     await d.runner.stopDev(project.id);
     return { ok: true, project: { id: project.id, name: project.name || null }, stopped: true };
@@ -442,6 +448,7 @@ module.exports = {
   previewStatusForChat,
   stopPreviewForChat,
   assertCodexAccess,
+  projectOfChat,
   storedGithubToken,
   resolveDeps,
   _internal: { publicOrigin, absolutePreviewUrl, previewBasePath, waitForPreviewReady, compactStatus, resolveDeps, sanitizeDevEnv, clampWaitMs },

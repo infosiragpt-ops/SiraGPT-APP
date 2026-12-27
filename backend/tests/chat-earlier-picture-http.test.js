@@ -241,10 +241,11 @@ test('words of programming about a picture are answered, never refused', async (
     chat(['USER', 'hola'], ['ASSISTANT', 'Hola.']);
     assert.equal(await say(prompt, { files: [poster] }), 'answered', `${prompt}, with the picture attached`);
   }
-  // Software is still software: by itself, when the model says so, or with something to build.
+  // Without a project nothing is refused: the chat answers, also an account that may not program.
   chat(['USER', 'hola'], ['ASSISTANT', 'Hola.']);
-  assert.equal(await say('cambia el nombre de la app'), 'coding_forbidden');
+  assert.equal(await say('cambia el nombre de la app'), 'answered');
   drawn();
-  assert.equal(await say('cambia el nombre de la app', { pictureIntent: 'words' }), 'coding_forbidden');
-  assert.equal(await say('crea una pagina web para mi tienda', { pictureIntent: 'about' }), 'coding_forbidden');
+  assert.equal(await say('cambia el nombre de la app', { pictureIntent: 'words' }), 'answered');
+  // With Coding open, it says why it does not program.
+  assert.equal(await say('crea una pagina web para mi tienda', { workspaceMode: 'coding' }), 'coding_forbidden');
 });

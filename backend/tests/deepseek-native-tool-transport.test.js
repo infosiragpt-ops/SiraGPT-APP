@@ -10,6 +10,7 @@ const { promisify } = require('node:util');
 const { run } = require('../src/services/react-agent');
 const { prepareDeepSeekDirectToolRequest, withDeepSeekDirectModelIds } = require('../src/services/ai/deepseek-billing-failover');
 const { safeReadEditorFile, safeSaveEditorFile } = require('../../scripts/code-runner-fs-helper');
+const { PROGRAMMER } = require('./helpers/programming-account');
 
 const call = (id, name, args = {}) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 const forced = (name) => ({ type: 'function', function: { name } });
@@ -212,7 +213,7 @@ test('DeepSeek default/high thinking edits, rereads and executes the same real p
       const result = await require('../src/services/agentic-chat-stream').runAgenticChat({
         openai: withDeepSeekDirectModelIds(direct), model: 'deepseek-v4-pro', provider: 'DeepSeek',
         userQuery: 'Cambia app.js a 2, relee y comprueba con node.', res, toolsOverride: [], maxSteps: plan.length, ...effort,
-        toolContext: { userId: 'u1', chatId: 'owned-chat', permission: 'workspace', codingWorkspace: { projectId: 'persistent-project' }, projectTools: { runner, binding } },
+        toolContext: { userId: 'u1', chatId: 'owned-chat', prisma: PROGRAMMER, permission: 'workspace', codingWorkspace: { projectId: 'persistent-project' }, projectTools: { runner, binding } },
       });
       assert.equal(result.stoppedReason, 'finalized');
       assert.equal(await fs.readFile(path.join(root, 'app.js'), 'utf8'), after);

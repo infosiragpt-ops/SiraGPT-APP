@@ -94,7 +94,9 @@ test('harness registers both tools, the loop labels them, the policy line teache
   const loop = read('src/services/agentic-chat-stream.js');
   assert.match(loop, /search_skills_marketplace: \['buscar skills en el marketplace'/);
   assert.match(loop, /install_skill: \['instalar una skill'/);
-  assert.match(loop, /busca con `search_skills_marketplace` y, solo cuando lo pida, instala con `install_skill`/);
+  const taught = /busca con `search_skills_marketplace` y, solo cuando lo pida, instala con `install_skill`/;
+  assert.match(chatSkills.skillsPolicy({ tools: ['use_skill', 'search_skills_marketplace', 'install_skill'] }), taught);
+  assert.doesNotMatch(chatSkills.skillsPolicy({ tools: ['use_skill'] }), taught);
   const { selectTools } = require('../src/services/agents/tool-selector');
   const tools = ['web_search', 'read_url', 'use_skill', 'install_skill', 'search_skills_marketplace', ...Array.from({ length: 30 }, (_, i) => `misc_tool_${i}`)].map((name) => ({ name, description: name }));
   for (const q of ['¿hay una skill para hacer backups de postgres?', 'instala esta skill de clawhub', 'busca en el marketplace una habilidad para notion']) {

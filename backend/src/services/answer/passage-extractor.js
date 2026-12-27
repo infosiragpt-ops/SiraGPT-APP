@@ -17,9 +17,9 @@ function cleanText(input) {
   // Remove fenced code blocks and inline code (rarely citable prose).
   s = s.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]*`/g, ' ');
   // Markdown links/images → keep the visible text.
-  s = s.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');
+  s = s.replace(/!\[[^[\]]*\]\([^)]*\)/g, ' ').replace(/\[([^[\]]*)\]\([^)]*\)/g, '$1');
   // HTML tags → space.
-  s = s.replace(/<[^>]+>/g, ' ');
+  s = s.replace(/<[^<>]+>/g, ' ');
   // Markdown emphasis / headers / list markers / blockquotes.
   s = s.replace(/^[#>\-*+\s]{0,6}/gm, ' ').replace(/[*_~]{1,3}/g, '');
   // HTML entities (common).

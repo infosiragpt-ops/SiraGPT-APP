@@ -66,7 +66,7 @@ const CHIP_ALIASES = Object.freeze({
 
 const CODE_EXT_RE = /\.(?:js|jsx|ts|tsx|mjs|cjs|py|go|rs|java|rb|php|swift|kt|kts|cs|c|cc|cpp|h|hpp|hh|sh|bash|zsh|sql|vue|svelte|r|scala|kt|dart|lua|pl|pm|ex|exs|erl|hs|clj|cljs|gradle|makefile)$/i;
 const CODE_MIME_RE = /^(?:text\/(?:javascript|typescript|x-python|x-sh|x-java|css)|application\/(?:javascript|typescript|x-python|json))/i;
-const SOURCE_PATH_RE = /\b[\w./@-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|go|rs|java|rb|php|swift|kt|cs|c|cc|cpp|h|hpp|sh|sql|vue|svelte)\b/i;
+const SOURCE_PATH_RE = /\b[\w./@-]{1,200}\.(?:js|jsx|ts|tsx|mjs|cjs|py|go|rs|java|rb|php|swift|kt|cs|c|cc|cpp|h|hpp|sh|sql|vue|svelte)\b/i;
 const CODE_SIGNAL_RE = /\b(?:diff|stacktrace|traceback|stack\s*trace|git\s+(?:diff|status|log|clone|commit|push|rebase)|repositorio|repo\b|pull\s*request)\b/i;
 const H1_VERB_RE = /\b(?:arregla|arreglar|implementa|implementar|refactoriza|refactorizar|haz(?:me)?\s+pr|abre\s+pr|pull\s*request|fix(?:es|ing)?|implement|refactor|cambia(?:r)?\s+el\s+archivo|edita(?:r)?\s+el\s+archivo|corrige|corregir)\b/i;
 const PLAN_REQUEST_RE = /\b(?:haz(?:me)?\s+un\s+plan|arma(?:me)?\s+un\s+plan|planifica(?:r)?|un\s+plan\s+para|plan\s+para|prepara(?:me)?\s+un\s+plan)\b/i;

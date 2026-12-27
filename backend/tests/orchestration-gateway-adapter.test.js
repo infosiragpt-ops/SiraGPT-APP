@@ -37,6 +37,18 @@ test('webSearchPlanned: the route announces «Buscando en la web» only when a s
   assert.equal(webSearchPlanned('noticias de hoy en Lima'), true);
   assert.equal(webSearchPlanned('¿qué hay en esta imagen?', { mode: 'dedicated' }), true);
   assert.equal(webSearchPlanned('investiga Tesis20', { directUrlGrounding: true }), true);
+  // An order to search is for the agent of the turn, which says what to look for, and when.
+  assert.equal(webSearchPlanned('En este proyecto revisa app.js y busca en la web Panel solar site:docs.example.org'), false);
+  assert.equal(webSearchPlanned('busca en la web cómo se renueva el DNI'), false);
+  // What goes on with something of today is read with its chat; nothing is searched for it without one.
+  for (const prompt of ['¿y mañana?', 'y hoy?', '¿y para la próxima semana?', '¿y el dólar?', 'y el dólar', '¿y en euros?', 'and tomorrow?',
+    'agrega a tu respuesta la temperatura de hoy', 'añade el precio del dólar de hoy a la tabla']) {
+    assert.deepEqual([webSearchPlanned(prompt, { chatId: 'chat-1' }), webSearchPlanned(prompt)], [true, false], prompt);
+  }
+  for (const prompt of ['¿y por qué?', 'y tú?', '¿y si x = 3?', 'hazlo para mañana', 'mañana', 'y ponlo en inglés', 'y ahora en inglés', 'gracias, y hasta mañana',
+    '¿y el tercero?', '¿y cuál es la diferencia?', 'agrega que mañana sube el precio', 'redacta un correo avisando que mañana hay paro']) {
+    assert.equal(webSearchPlanned(prompt, { chatId: 'chat-1' }), false, prompt);
+  }
 });
 
 test('enrichWithWebSearch returns null for non-fresh queries', async function() {

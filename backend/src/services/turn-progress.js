@@ -801,7 +801,9 @@ function createTurnProgress({
       status,
     };
     if (step === 'tool_call' && state.kind) extra.kind = state.kind;
-    if (state.detail) extra.detail = state.detail;
+    // A detail that no longer holds is cleared on the page too: without it the page keeps the last one.
+    if (state.detail || state.detailShown) extra.detail = state.detail || '';
+    state.detailShown = Boolean(state.detail);
     if (state.meta) extra.meta = { ...state.meta };
     return extra;
   }
@@ -1181,6 +1183,7 @@ function createTurnProgress({
             return;
           }
           case 'first_byte': {
+            context.onFirstByte?.();
             const name = labelFor(ev.model);
             if (modelHandle && modelHandle.open) {
               modelHandle.done(modelEventLabel(ev, name), { detail: contextNote() });

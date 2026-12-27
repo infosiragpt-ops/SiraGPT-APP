@@ -13,6 +13,8 @@ function currentWebInstruction(input) {
 // Scope a refusal to public lookup. A refusal to search local files does
 // not override a separate request to look something up on the web.
 const DECLINES_WEB = /\b(?:sin|no(?: (?:quiero|necesito|deseo|autorizo|permito)(?: que)?)?) (?:me )?(?:(?:busca(?:r|s)?|busques?|consult(?:ar|es?)|investig(?:ar|ues?)|us(?:ar|es?)|utili(?:zar|ces?)|naveg(?:ar|ues?)|acced(?:er|as?)|hacer|hagas?|realiz(?:ar|es?))(?: nada)? )?(?:(?:en|por|a) )?(?:la |una |ninguna )?(?:web|internet|google|busquedas? (?:en (?:la )?)?web|fuentes externas)\b/;
+// «no navegues», said alone: of the sea or a site they say where.
+const DECLINES_BROWSING = /\b(?:sin navegar|no naveg(?:ar|ues?)|(?:without|no) browsing|(?:do not|don['’]t|never) browse)(?= ?(?:$|[.,;:!?)]|(?:y|ni|o|and|or) ))/;
 const DECLINES_WEB_EN = /\b(?:(?:do not|don['’]t|never|without|no) (?:(?:search(?:ing)?|brows(?:e|ing)|us(?:e|ing)|check(?:ing)?|access(?:ing)?) (?:on )?)?(?:the )?(?:web|internet|online|external sources))\b/;
 
 // "Only this source" may accompany a URL the user explicitly wants read.
@@ -29,20 +31,28 @@ const NO_DISCOVERY_EN = /\b(?:do not|don['’]t|without|no) (?:(?:consult(?:ing)
 const NEGATED = /\b(?:no|sin|ni|not|don't|don’t|never)(?: (?:quiero|necesito|deseo|una|respuesta|que|te|me|uses|usar|utilices|utilizar|digas|respondas|emplees|consultes|consideres|bases|limites|cinas|a|en|con|rely|on|use|consult|answer|reply)){0,6} $/;
 const EXAMPLE = /\b(?:(?:ejemplo|example) *:|(?:frase|expresion|que significa|phrase|what does) *:?) (?:(?:usa|utiliza|emplea|consulta|use|rely on) )?$/;
 
+// «usa solo el dossier siguiente», «solo estos datos»: what the message brings, unless it brings a link.
+const MATERIAL = '(?:dossier|textos?|datos|informacion|material(?:es)?|fuentes|documentos?|extractos?|fragmentos?|articulos?|notas?|tabla|text|data|information|sources?|documents?|notes?)';
+const IN_THE_MESSAGE = [
+  new RegExp(`^(?:(?:el|la|los|las|the) (?:siguientes?|following)|est[eao]s?|estos|this|these) ${MATERIAL}\\b`),
+  new RegExp(`^(?:(?:el|la|los|las|the) )?${MATERIAL}(?: [a-z]+){0,3}? (?:siguientes?|de abajo|adjunt[oa]s?|pegad[oa]s?|a continuacion|que (?:te )?(?:doy|paso|pego|adjunto|comparto|proporciono|sigue|siguen)|below|attached|i (?:give|paste|attach))\\b`),
+];
+
 function priorSourcesOnly(text) {
+  const material = /https?:\/\/|\bwww\./.test(text) ? PRIOR_MATERIAL : [...PRIOR_MATERIAL, ...IN_THE_MESSAGE];
   for (const pattern of [ONLY_EXISTING, NO_DISCOVERY, NO_DISCOVERY_EN]) {
     for (const match of text.matchAll(pattern)) {
       const before = text.slice(Math.max(0, match.index - 96), match.index);
       if (EXAMPLE.test(before) || NEGATED.test(before)) continue;
       const start = match.index + match[0].length;
-      if (pattern !== ONLY_EXISTING || PRIOR_MATERIAL.some(rule => rule.test(text.slice(start, start + 120)))) return true;
+      if (pattern !== ONLY_EXISTING || material.some(rule => rule.test(text.slice(start, start + 120)))) return true;
     }
   }
   return false;
 }
 
 function declined(text) {
-  return DECLINES_WEB.test(text) || DECLINES_WEB_EN.test(text) || priorSourcesOnly(text);
+  return DECLINES_WEB.test(text) || DECLINES_WEB_EN.test(text) || DECLINES_BROWSING.test(text) || priorSourcesOnly(text);
 }
 
 function declinesWebSearch(input) {

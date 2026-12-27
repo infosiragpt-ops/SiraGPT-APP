@@ -118,7 +118,7 @@ function prepareContextRequest(request) {
   if (input.length > 6000 || /[§\uE000\uE001]/u.test(input)) return null;
   const { sourceInstruction } = documentOutputIntent(input);
   const values = [];
-  let raw = sourceInstruction.replace(/"([^"\r\n]*)"|“([^”\r\n]*)”|«([^»\r\n]*)»|‘([^’\r\n]*)’|'([^'\r\n]*)'/gu, (_, ...items) => {
+  let raw = sourceInstruction.replace(/"([^"\r\n]*)"|“([^“”\r\n]*)”|«([^«»\r\n]*)»|‘([^‘’\r\n]*)’|'([^'\r\n]*)'/gu, (_, ...items) => {
     values.push(items.slice(0, 5).find(s => typeof s === 'string'));
     return '§' + (values.length - 1) + '§';
   }).normalize('NFC').replace(/[ \t]+/g, ' ')

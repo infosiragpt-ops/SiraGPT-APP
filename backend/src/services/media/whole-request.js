@@ -75,7 +75,7 @@ const VOICE_ORDER_RE = /^(?:(?:por favor|porfa|please|ahora|y|quiero|now) )*(?:q
 const CHANGE_OF_VOICE_RE = /^(?:(?:y|pero|ahora|mejor|no|and|now|but) )*(?:otra vez|de nuevo|repite|repitelo|traduc|mas (?:cort|larg|lent|rapid|formal|alegre)|menos |en (?:ingles|espanol|portugues|frances|aleman|italiano|quechua)(?: por favor)?$|que (?:diga|suene|sea)|con (?:voz|tono|acento)|cambia|quita|agrega|again|in english|in spanish|shorter|longer|translate)/;
 
 /** A stored answer as it is read aloud: without its marks, tables of code and links. */
-const readAloud = (text) => String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+const readAloud = (text) => String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/!?\[([^[\]]*)\]\([^)]*\)/g, '$1')
   .replace(/^[ \t]*(?:#{1,6}|[-*•]|\d+\.)[ \t]+/gm, '').replace(/[*_`|]{1,3}/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 
 const lastAnswer = (messages) => readAloud(messages.filter(({ role }) => role !== 'USER').map(wordsOf).find(Boolean)).slice(0, LONGEST.speech);

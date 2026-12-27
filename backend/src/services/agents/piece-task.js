@@ -53,12 +53,16 @@ async function documentsOf(messages, userId) {
     where: { id: { in: ids }, userId, deletedAt: null },
     select: { id: true, originalName: true, extractedText: true },
   });
-  return new Map(files.map(({ id, originalName, extractedText }) => [id, `[file «${originalName}»]\n${String(extractedText || '').trim()}`]));
+  return new Map(files.map(({ id, originalName, extractedText }) => [id, `[file «${originalName}»]\n${String(extractedText || '').trim() || '(no text could be read from it)'}`]));
 }
 
-/** What the generator receives: the request with what the chat says and shows before it, and how the person likes new ones. */
-async function withConversation(kind, { prompt, userId, chatId, questionId, model }) {
+/**
+ * What the generator receives: the request with what the chat says and shows before it, the documents
+ * sent with it (`fileIds`), and how the person likes new ones.
+ */
+async function withConversation(kind, { prompt, userId, chatId, questionId, model, fileIds = [] }) {
   const messages = await readChat(prisma, { userId, chatId, before: questionId, take: MESSAGES_IN_VIEW });
+  messages.unshift({ role: 'USER', content: '', fileIds });
   const inView = messages.find(({ piece }) => piece)?.piece || null;
   const conversation = conversationText(messages, {
     documents: await documentsOf(messages, userId),
@@ -125,4 +129,4 @@ const pieceRequestRules = [
   body('userMessageId').optional().isString(),
 ];
 
-module.exports = { launchPiece, pieceRequestRules, documentsOf };
+module.exports = { launchPiece, pieceRequestRules, documentsOf, withConversation };

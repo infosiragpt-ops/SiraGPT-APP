@@ -114,7 +114,7 @@ export function snapshotDocumentEditTargets(attachments: readonly unknown[]): Ar
 const HIGHLIGHT_EDIT_RE = /\b(?:resalt|subray)\w*\b[^.;\n]{0,60}?\b(?:celdas?|filas?|columnas?|titulos?|subtitulos?|encabezados?|parrafos?|palabra|frase|linea)\b|\b(?:resalt|subray)\w*\b[^.;\n]{0,60}?\ben\s+(?:amarillo|verde|rojo|azul|naranja|rosado|celeste|negrita|cursiva)\b|\b(?:resalt|subray)\w*\s+["'“«]/
 
 const EDIT_COURTESY_RE = /^(?:(?:por favor|ahora|quiero que|necesito que|te pido que|deseo que|quiero|necesito|puedes|podrias|podras|me puedes|me podrias)\s*[, :]?\s*)+/
-const QUOTED_EDIT_TEXT_RE = /"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g
+const QUOTED_EDIT_TEXT_RE = /"[^"\n]*"|'[^'\n]*'|“[^“”\n]*”|«[^«»\n]*»/g
 
 // «Resume en 2 párrafos y agrégalo al inicio», «traduce el resumen y ponlo al
 // final del documento»: the leading verb reads, but the second clause places
@@ -236,7 +236,7 @@ export function fuzzyLooksLikeDocumentEdit(prompt: string): boolean {
   // content, never an instruction.
   if (/^\s*[¿]?\s*(?:puedes|podrias|podras|me puedes|me podrias|sabes|se puede|es posible)\b[^?]*\?\s*$/.test(raw)) return false
   const text = raw
-    .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, " ")
+    .replace(/"[^"\n]*"|'[^'\n]*'|“[^“”\n]*”|«[^«»\n]*»/g, " ")
     .replace(/\\_/g, "_").replace(/#+\s*/g, " ")
     .replace(/\S{1,200}\.(?:docx?|xlsx?|xlsm|pptx?|pdf|odt|ods|odp|csv|rtf)\b/g, " ")
     .replace(/[^a-z0-9ñ\s]/g, " ").replace(/\s+/g, " ").trim()

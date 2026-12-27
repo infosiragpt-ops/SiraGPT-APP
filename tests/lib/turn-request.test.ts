@@ -57,6 +57,15 @@ describe("the request of a message that waits", () => {
     }
   })
 
+  // «en rosado» after a presentation changes it: the server has the conversation and says what a short message needs.
+  it("leaves with its tools however short it is, unless the person chose an answer only", async () => {
+    for (const prompt of ["en rosado", "sí", "los dos", "Ejecútalo", "ahora en inglés", "gracias"]) {
+      expect(composeTurn({ content: prompt, messages: talk, owner: "ana", picker }).envelope).not.toHaveProperty("disableAgentic")
+      expect((await waitingTurn(row(prompt), talk, picker))?.request).not.toHaveProperty("disableAgentic")
+    }
+    expect(composeTurn({ content: "en rosado", messages: talk, owner: "ana", picker, choices: { answerOnly: true } }).envelope).toMatchObject({ disableAgentic: true })
+  })
+
   it("«resúmelo» after a document brings that document", async () => {
     const messages = [{ role: "USER", content: "Mira este informe", files: [word] }, { role: "ASSISTANT", content: "Listo." }]
     const { fileIds, attachedIds } = composeTurn({ content: "Resume el documento", messages, owner: "ana", picker })

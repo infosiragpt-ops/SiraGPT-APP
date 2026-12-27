@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const os = require('node:os');

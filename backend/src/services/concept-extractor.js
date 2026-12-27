@@ -235,7 +235,7 @@ function extractEntities(text, opts = {}) {
   }
 
   // Filenames / paths.
-  const paths = safeText(text).match(/\b[\w.-]+\.(?:js|ts|tsx|jsx|json|md|py|java|go|rb|css|html|yml|yaml|sh|sql|csv|xml)\b/g) || [];
+  const paths = safeText(text).match(/\b[\w.-]{1,120}\.(?:js|ts|tsx|jsx|json|md|py|java|go|rb|css|html|yml|yaml|sh|sql|csv|xml)\b/g) || [];
   for (const p of paths.slice(0, 12)) {
     out.push(makeConcept({
       type: 'entity',

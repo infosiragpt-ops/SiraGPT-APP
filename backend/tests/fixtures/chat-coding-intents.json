@@ -440,37 +440,51 @@
   },
   {
     "text": "pon el fondo azul",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "que sea azul",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "quiero que se vea más moderno",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "añádele un carrito",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "agrégale un botón al formulario",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "ahora conecta la base de datos",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "haz que funcione el login",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
@@ -505,72 +519,102 @@
   },
   {
     "text": "pon el fondo azul en Word",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "añádele un carrito a la presentación",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "quiero que se vea más moderno el documento",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "Explícame cómo conecta la base de datos",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "No quiero que conectes la base de datos",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "No pongas el fondo azul",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "No quiero que se vea más moderno",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "hola",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "pon música",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "pon el fondo azul",
-    "options": { "hasWorkspace": true, "modality": "image" },
+    "options": {
+      "hasWorkspace": true,
+      "modality": "image"
+    },
     "kind": null
   },
   {
     "text": "pon el fondo azul",
-    "options": { "hasWorkspace": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "hasAttachments": true
+    },
     "kind": null
   },
   {
     "text": "Continúa en este mismo proyecto. Conserva lo ya creado, comprueba el backend y termina la validación. npm run build ya compiló correctamente. La vista previa está iniciada. No crees otro proyecto ni uses servicios de pago.",
-    "options": { "hasWorkspace": true },
-    "kind": "create"
+    "options": {
+      "hasWorkspace": true
+    },
+    "kind": "followup"
   },
   {
     "text": "Continúa en este mismo proyecto. No crees otro proyecto.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "Continúa en este mismo proyecto",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
@@ -580,237 +624,934 @@
   },
   {
     "text": "No crees otro proyecto",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "Continúa en este mismo proyecto. No modifiques el código.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "Continúa en este mismo proyecto. No crees otro proyecto y no programes.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "No crees código nuevo, solo revisa el backend.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "Explícame este proyecto. No crees otro proyecto.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "Continúa en este mismo proyecto. No crees otro proyecto.",
-    "options": { "hasWorkspace": true, "modality": "image" },
+    "options": {
+      "hasWorkspace": true,
+      "modality": "image"
+    },
     "kind": null
   },
   {
     "text": "Continue in this project. Don't create another project.",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": "followup"
   },
   {
     "text": "¿por qué falla al guardar?",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "explica cómo funciona el carrito",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "¿qué hace este archivo?",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "más grande",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "ahora en azul",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "no me gusta el menú",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "agrega un botón para exportar a PDF",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "que las ventas se descarguen en Excel",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "añade un gráfico de barras al panel",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "no hagas cambios, solo dime qué falta",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "usa este logo en la cabecera",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": "followup"
   },
   {
     "text": "haz la página como esta captura",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": "followup"
   },
   {
     "text": "implementa lo que dice este PDF",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": "followup"
   },
   {
     "text": "hola",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "gracias",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "genera una imagen de un gato",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "hazme un Excel de ventas",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "por favor prepara un informe en Word",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "resume este documento",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": null
   },
   {
     "text": "corrige la ortografía de este Word",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": null
   },
   {
     "text": "transcribe este audio",
-    "options": { "hasWorkspace": true, "coding": true, "hasAttachments": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true,
+      "hasAttachments": true
+    },
     "kind": null
   },
   {
     "text": "¿por qué falla al guardar?",
-    "options": { "coding": true },
+    "options": {
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "ahora en azul",
-    "options": { "coding": true },
+    "options": {
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "¿por qué falla al guardar?",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "¡Hola!",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "¡gracias!",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "ok, gracias",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "¿Cómo estás?",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "sí",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "Dale!",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "ok",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "no",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "sí, gracias",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "Azul",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "2",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "```js\nexport const total = 2;\n```",
-    "options": { "hasWorkspace": true, "coding": true },
+    "options": {
+      "hasWorkspace": true,
+      "coding": true
+    },
     "kind": "followup"
   },
   {
     "text": "sí",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "sí",
-    "options": { "coding": true },
+    "options": {
+      "coding": true
+    },
     "kind": null
   },
   {
     "text": "ok, gracias",
-    "options": { "hasWorkspace": true },
+    "options": {
+      "hasWorkspace": true
+    },
     "kind": null
   },
   {
     "text": "¡Hola!",
     "options": {},
     "kind": null
+  },
+  {
+    "text": "Prueba de análisis causal y sensibilidad. Calcula las tasas crudas, explica la paradoja de Simpson y da la función del peso leve.",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Prueba matemática avanzada. Determina la distribución estacionaria; luego la función generadora y los momentos.",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Verifica la función de distribución acumulada de esta variable",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Genera una función de densidad para estos datos",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Hazme un plan de negocios para una app de delivery",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Haz un programa de ejercicios para 4 semanas",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Genera 5 preguntas sobre Java",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Hazme un examen de JavaScript con 10 preguntas",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Necesito entender la aplicación de la derivada en economía",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Analiza la aplicación de la ley 30364",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Analiza el código civil peruano sobre alquileres",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Haz una búsqueda web de los países de la Comunidad Andina",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Analiza el impacto del software libre en la educación",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Busca en el repositorio institucional de la universidad tesis de marketing y analiza tres",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Crea un logo para mi app",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Quiero aprender a crear una app",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Necesito un software para editar video, ¿cuál me recomiendas?",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Cambia el programa de la ceremonia por este",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Escribe un cuento sobre un programador que crea una app",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "El profesor crea una app y sus alumnos la prueban. Resume la historia.",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "¿Qué es mejor para una página web, React o Vue?",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Crea un script de ventas para llamadas telefónicas",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Implementa una función que sume números",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Crea una miniapp de conversión de temperatura",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Ábreme la aplicación de Música",
+    "options": {},
+    "kind": null
+  },
+  {
+    "text": "Hola, buenas tardes. ¿Podrías hacerme una página web para vender ropa?",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "Quiero que me hagas una app de notas",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "Me gustaría una landing para mi curso",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "Desarrolla un chatbot para mi tienda",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "Crea un programa que calcule el IMC",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "I need a web app for my gym",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "No solo crea una web para la empresa, también explica la arquitectura",
+    "options": {},
+    "kind": "create"
+  },
+  {
+    "text": "En mi repositorio, corrige el error de login",
+    "options": {},
+    "kind": "repository"
+  },
+  {
+    "text": "Dame en local https://github.com/example/bikes",
+    "options": {},
+    "kind": "repository"
+  },
+  {
+    "text": "Mejora el backend sin tocar la interfaz",
+    "options": {},
+    "kind": "edit"
+  },
+  {
+    "text": "Please fix the bug in the function login()",
+    "options": {},
+    "kind": "edit"
+  },
+  {
+    "text": "Revisa mi web",
+    "options": {},
+    "kind": "review"
+  },
+  {
+    "text": "Agrega un gráfico de barras con las ventas de cada ciudad",
+    "options": {
+      "hasWorkspace": true
+    },
+    "kind": null
+  },
+  {
+    "text": "Agrega un gráfico de barras al panel de mi app",
+    "options": {
+      "hasWorkspace": true
+    },
+    "kind": "edit"
+  },
+  {
+    "text": "¿Cómo se instala https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Es seguro instalar https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Mi jefe trabaja con https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Mi equipo trabaja con https://github.com/acme/tienda, ¿qué opinas?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Dime si https://github.com/acme/tienda corre en un servidor pequeño",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Is it safe to install https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "How do I run https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "No instales nada: explícame https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "No quiero que ejecutes https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Escribe un post de LinkedIn: mi empresa trabaja en https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Haz un resumen de https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Haz una tabla con las funciones de https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Hazme un tutorial para instalar https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Necesito ayuda para instalar https://github.com/acme/tienda en mi Mac",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Verifica si https://github.com/acme/tienda tiene licencia MIT",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "No instales el repo acme/tienda: explícame para qué sirve",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿El repo acme/tienda corre en Windows?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Cambia el botón de pago; mira cómo lo hacen en https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Arregla esto, la documentación está en https://github.com/expressjs/express",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Agrega https://github.com/chartjs/Chart.js a mi app",
+    "options": {},
+    "kind": "edit",
+    "repository": false
+  },
+  {
+    "text": "Corrige el error de app.js, es el mismo de https://github.com/nodejs/node/issues/123",
+    "options": {},
+    "kind": "edit",
+    "repository": false
+  },
+  {
+    "text": "Crea una web como https://github.com/acme/tienda",
+    "options": {},
+    "kind": "create",
+    "repository": false
+  },
+  {
+    "text": "Corrige el login de https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Dame en local https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Quiero trabajar en https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Instala https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "¿Puedes clonar https://github.com/acme/tienda?",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "En https://github.com/acme/tienda corrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Mira https://github.com/acme/tienda y arregla los errores",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Mi repo es https://github.com/acme/tienda, corrige el error del carrito",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Usa https://github.com/acme/tienda como base y agrega un carrito",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Migra https://github.com/acme/tienda a TypeScript",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Work on https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda\nCorrige los errores y sube los cambios",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Haz un pull request en https://github.com/acme/tienda con el arreglo",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda clona este repositorio",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda revisa el código",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda cambia el color del botón a azul",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda clone it",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda corrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Mi repo es https://github.com/acme/tienda, corrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Este es mi repositorio: https://github.com/acme/tienda. Agrega un botón de login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda\ncorrige el error del login",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda arregla los tests",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda fix the login bug",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Aquí está el repo https://github.com/acme/tienda haz un commit con los cambios",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda ejecuta las pruebas",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda dámelo en local",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Corre https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Necesito que levantes https://github.com/acme/tienda",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "¿Me ayudas a instalar https://github.com/acme/tienda?",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "Run https://github.com/acme/tienda locally",
+    "options": {},
+    "kind": "repository",
+    "repository": true
+  },
+  {
+    "text": "https://github.com/acme/tienda ¿es seguro instalarlo?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda qué hace este proyecto",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "mira https://github.com/acme/tienda no lo instales, solo dime si vale la pena",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda me gustó mucho",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "https://github.com/acme/tienda explícame qué hace",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Cómo se ejecuta https://github.com/acme/tienda?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Sin ejecutar nada, dime qué hace https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "¿Por qué https://github.com/acme/tienda ya no corre en Node 22?",
+    "options": {},
+    "kind": null,
+    "repository": false
+  },
+  {
+    "text": "Mi profesor trabaja con https://github.com/acme/tienda",
+    "options": {},
+    "kind": null,
+    "repository": false
   }
 ]

@@ -168,3 +168,20 @@ test('Cowork skill auto-matching & catalog hint resolve matching playbooks witho
   assert.match(autoBlock, /### Skill: PDF \(pdf\)/);
   assert.match(autoBlock, /### Skill: CSV \(csv\)/);
 });
+
+test('the agent is told of the skill tools it has, and of no other', () => {
+  const { skillsPolicy } = chatSkills;
+  const root = tmpRoot();
+  const all = ['use_skill', 'save_skill', 'my_style', 'search_skills_marketplace', 'install_skill'];
+  assert.equal(skillsPolicy({ root }), '');
+  assert.equal(skillsPolicy({ root, tools: ['web_search', 'save_skill'] }), '', 'without use_skill there is nothing to load');
+  for (const missing of all.slice(1)) {
+    const said = skillsPolicy({ root, tools: all.filter((name) => name !== missing) });
+    assert.ok(!said.includes(`\`${missing}\``), missing);
+    assert.ok(said.includes('`use_skill`'), missing);
+  }
+  const said = skillsPolicy({ root, active: ['docx'], tools: all });
+  for (const name of all) assert.ok(said.includes(`\`${name}\``), name);
+  assert.match(said, /pptx \(PowerPoint:/);
+  assert.doesNotMatch(said, /docx \(Word:/, 'its playbook is in the prompt already');
+});

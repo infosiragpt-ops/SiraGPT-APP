@@ -861,7 +861,7 @@ function relayStage(event) {
  */
 function isContentGeneratingOfficeRequest(instruction) {
   const text = String(instruction || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-  const quoted = /"[^"\n]{2,}"|'[^'\n]{2,}'|«[^»\n]{2,}»|“[^”\n]{2,}”/g;
+  const quoted = /"[^"\n]{2,}"|'[^'\n]{2,}'|«[^«»\n]{2,}»|“[^“”\n]{2,}”/g;
   const literal = (text.match(quoted) || []).length >= 1 && /\b(?:reempla\w*|sustitu\w*|cambia\w*|pon|coloca\w*|escribe|escribir)\b/.test(text);
   if (literal) return false;
   const adds = /\b(?:agreg\w*|anad\w*|insert\w*|incorpor\w*|cre\w*|redact\w*|genera\w*|complet\w*|llen\w*|rellen\w*|desarroll\w*|escrib\w*|propon\w*|sugier\w*|amplia\w*|explica\w*|resum\w*|mejora\w*)\b/;
@@ -881,7 +881,7 @@ function extensionOf(name) {
 }
 
 function unquotedInstruction(instruction) {
-  return String(instruction || '').replace(/"[^"\r\n]*"|“[^”\r\n]*”|«[^»\r\n]*»|'[^'\r\n]*'|‘[^’\r\n]*’|`[^`\r\n]*`/gu, ' ')
+  return String(instruction || '').replace(/"[^"\r\n]*"|“[^“”\r\n]*”|«[^«»\r\n]*»|'[^'\r\n]*'|‘[^‘’\r\n]*’|`[^`\r\n]*`/gu, ' ')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 }
 
@@ -908,7 +908,7 @@ function isExplicitBatch(instruction) {
 function quotedReplacementCount(instruction) {
   // Count replacement pairs, not verbs: "cambia A por B y C por D" has
   // two mutations. Quoted contents stay opaque, including "por" or filenames.
-  const text = String(instruction || '').replace(/"[^"\r\n]*"|“[^”\r\n]*”|«[^»\r\n]*»|'[^'\r\n]*'|‘[^’\r\n]*’|`[^`\r\n]*`/gu, '\uE000');
+  const text = String(instruction || '').replace(/"[^"\r\n]*"|“[^“”\r\n]*”|«[^«»\r\n]*»|'[^'\r\n]*'|‘[^‘’\r\n]*’|`[^`\r\n]*`/gu, '\uE000');
   return [...text.matchAll(/\uE000\s*(?:por|con|a|to|with|→|->)\s*\uE000/giu)].length;
 }
 
@@ -922,13 +922,13 @@ function isMultiOperationRequest(instruction) {
 // Batch scope chooses the files, not a second mutation. Remove only recognized
 // scope/closing phrases outside quoted document values before the strict parser.
 function precisionInstruction(instruction) {
-  return String(instruction || '').replace(/"[^"\r\n]*"|“[^”\r\n]*”|«[^»\r\n]*»|'[^'\r\n]*'|‘[^’\r\n]*’|`[^`\r\n]*`|\b(?:en\s+)?(?:ambos|ambas|(?:todos|todas)(?:\s+(?:los|las))?|cada)\s+(?:archivos?|documentos?|words?|docx)\b|\b(?:solo|solamente|[uú]nicamente)\s+(?:modifica|cambia|corrige)\s+(?:ello|eso|esto)(?=[\s.!]*$)/giu,
+  return String(instruction || '').replace(/"[^"\r\n]*"|“[^“”\r\n]*”|«[^«»\r\n]*»|'[^'\r\n]*'|‘[^‘’\r\n]*’|`[^`\r\n]*`|\b(?:en\s+)?(?:ambos|ambas|(?:todos|todas)(?:\s+(?:los|las))?|cada)\s+(?:archivos?|documentos?|words?|docx)\b|\b(?:solo|solamente|[uú]nicamente)\s+(?:modifica|cambia|corrige)\s+(?:ello|eso|esto)(?=[\s.!]*$)/giu,
     (match) => /^["“«'‘`]/u.test(match) ? match : ' ');
 }
 
 function sourceSelectionText(instruction) {
   const text = documentOutputIntent(instruction).sourceInstruction;
-  const value = '(?:"[^"\\r\\n]*"|“[^”\\r\\n]*”|«[^»\\r\\n]*»|\'[^\'\\r\\n]*\'|‘[^’\\r\\n]*’|`[^`\\r\\n]*`)';
+  const value = '(?:"[^"\\r\\n]*"|“[^“”\\r\\n]*”|«[^«»\\r\\n]*»|\'[^\'\\r\\n]*\'|‘[^‘’\\r\\n]*’|`[^`\\r\\n]*`)';
   // Later pairs may share the first verb: "cambia A por B y C por D".
   // Inspect only the gap before each pair. A later "en A.docx con B.xlsx"
   // remains a source selector even when preceded by a literal replacement.

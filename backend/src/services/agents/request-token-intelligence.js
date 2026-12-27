@@ -12,6 +12,7 @@ const VERSION = "token-intelligence-2026-05";
 const { fileConversionIntent } = require("../agent-runner/conversion-intent");
 const { hasNoSearchDirective } = require("../computer/web-search-directive");
 const { inOrder } = require("../../utils/calm-text");
+const { withoutWhereItIs } = require("../file-request");
 
 const PIPELINE_BY_INTENT = Object.freeze({
   visual_artifact: "VisualArtifactPipeline",
@@ -109,12 +110,13 @@ const LEXICON = Object.freeze({
   video: ["video", "clip", "animacion", "veo3", "veo 3", "sora", "mp4"],
   math: ["integral", "derivada", "ecuacion", "cronbach", "anova", "regresion", "probabilidad", "matriz", "varianza", "fisica", "quimica"],
   action: ["gmail", "correo", "email", "calendario", "calendar", "reserva", "reservar", "whatsapp", "telegram", "agenda"],
-  goalCommand: ["goal", "modo goal", "goal mode"],
   fileContext: ["adjunto", "adjuntos", "subido", "cargado", "uploaded", "attached", "archivo", "documento", "este", "esta", "del", "de la", "segun"],
   negation: ["no", "ni", "sin", "nunca", "jamas", "excepto"],
   strict: ["100%", "reales", "verifica", "validar", "validado", "no inventes", "sin inventar", "doi", "preciso", "precisa"],
-  longRunning: ["30 minutos", "60 minutos", "2 horas", "dos horas", "una hora", "sin parar", "sin detenerse", "autonomo", "autonoma", "autocorrige", "ejecuta pruebas", "goal", "modo goal", "goal mode"],
+  longRunning: ["30 minutos", "60 minutos", "2 horas", "dos horas", "una hora", "sin parar", "sin detenerse", "autonomo", "autonoma", "autocorrige", "ejecuta pruebas"],
 });
+// «/goal», «modo goal»; not «the goal of this essay».
+const GOAL_RE = /(?:^|\s)\/goal\b|\bmodo\s+goal\b|\bgoal\s+mode\b/i;
 
 function analyzeRequestTokens({ rawUserRequest = "", fileIds = [], conversationHistory = [] } = {}) {
   const raw = String(rawUserRequest || "");
@@ -123,7 +125,7 @@ function analyzeRequestTokens({ rawUserRequest = "", fileIds = [], conversationH
   const ngrams = buildNgrams(tokens, 4);
   const terms = new Set([...tokens.map(t => t.value), ...ngrams.map(n => n.value)]);
   const evidence = buildEvidence(terms);
-  const formatEvidence = detectRequestedFormats({ tokens, terms, evidence });
+  const formatEvidence = readFormats({ normalized, tokens, terms, evidence });
   const context = buildContext({ raw, tokens, terms, evidence, fileIds, conversationHistory, requestedFormats: formatEvidence.requested_formats, textOnly: formatEvidence.textOnly });
   const intentScores = scoreIntents({ evidence, context, requestedFormats: formatEvidence.requested_formats, excludedFormats: formatEvidence.excluded_formats });
   const best = intentScores[0] || { intent: "direct_answer", score: 0.25, reasons: ["fallback"] };
@@ -174,7 +176,9 @@ const FILE_SUFFIXES = new Set(FORMAT_DEFINITIONS.flatMap(definition =>
 // Keep the original tokens intact. For format matching only, a final stop
 // is punctuation, an isolated ".xlsx" is a format and "sales.xlsx" a file.
 function deliveryToken(token) {
-  const value = token.value.replace(/\.+$/, "");
+  let end = token.value.length;
+  while (token.value[end - 1] === ".") end -= 1;
+  const value = token.value.slice(0, end);
   const dot = value.lastIndexOf(".");
   if (dot > 0 && FILE_SUFFIXES.has(value.slice(dot))) {
     return { ...token, value: value.slice(dot), filename: true };
@@ -199,6 +203,16 @@ function extendDeliveryLists(tokens, groups) {
       previousEnd = mention.end;
     }
   }
+}
+
+/** The formats asked for. In «un Word basado en Excel» or «la tabla que está en el PDF», the second one is what it is made from. */
+function readFormats({ normalized, tokens, terms, evidence }) {
+  const read = detectRequestedFormats({ tokens, terms, evidence });
+  const own = withoutWhereItIs(normalized);
+  if (own === normalized || !read.requested_formats.length) return read;
+  const asked = new Set(detectRequestedFormats({ tokens: tokenize(own), terms, evidence }).requested_formats.map(({ extension }) => extension));
+  const [given, requested] = [false, true].map((wanted) => read.requested_formats.filter(({ extension }) => asked.has(extension) === wanted));
+  return { ...read, requested_formats: requested, excluded_formats: [...read.excluded_formats, ...given.map((format) => ({ ...format, reason: "input_document" }))] };
 }
 
 function detectRequestedFormats({ tokens, terms, evidence }) {
@@ -393,6 +407,7 @@ function buildContext({ raw, tokens, terms, evidence, fileIds, conversationHisto
   const freshnessLookup = !noSearch && isFreshnessLookup(tokens);
   const contextualFollowup = isContextualFollowup(tokens, conversationHistory);
   const explicitPrivateFileReference = hasExplicitPrivateFileReference(tokens, textOnly);
+  const goalCommand = GOAL_RE.test(raw);
   const asksExistingDocumentQuestion = evidence.understand.present
     && (hasFiles || hasHistoryFiles || explicitPrivateFileReference)
     && !textOnly
@@ -412,8 +427,8 @@ function buildContext({ raw, tokens, terms, evidence, fileIds, conversationHisto
     has_visual_work: evidence.visual.present,
     has_math_work: evidence.math.present,
     has_external_action: evidence.action.present,
-    has_goal_command: evidence.goalCommand.present,
-    has_long_running_signal: evidence.longRunning.present || evidence.goalCommand.present,
+    has_goal_command: goalCommand,
+    has_long_running_signal: evidence.longRunning.present || goalCommand,
     asks_existing_document_question: asksExistingDocumentQuestion,
     token_density: tokens.length > 0 ? Number(((Object.values(evidence).filter(e => e.present).length) / tokens.length).toFixed(3)) : 0,
     primary_format: requestedFormats[0]?.extension || null,

@@ -388,8 +388,24 @@ function recommendSkillsForTurn({
 }
 
 /**
- * Compact catalog index injected into `skillsPolicyLine` so Cowork/agent turns
- * know every enabled skill up front without a blind `use_skill({})` roundtrip.
+ * What the agent of a turn is told about skills: only of the tools it has this
+ * turn, and of the skills whose playbook is not in its prompt already.
+ */
+function skillsPolicy({ userId = null, active = [], tools = [], persist = null, root = undefined } = {}) {
+  const has = (name) => tools.includes(name);
+  if (!has('use_skill')) return '';
+  return [
+    'Skills: antes de crear o editar un Word, PowerPoint, Excel, PDF o CSV, o si la tarea encaja con una skill del usuario (las suyas o las que instaló en Ajustes → Skills), carga su playbook con `use_skill` (sin nombre lista las disponibles) y sigue sus instrucciones. No la cargues si ya está activa en este turno.',
+    has('save_skill') && 'Si el usuario quiere convertir un procedimiento repetible en una skill, redáctala con él y, cuando la apruebe, guárdala con `save_skill`.',
+    has('my_style') && 'Si dice cómo quiere todas sus imágenes, documentos u otros trabajos de ahora en adelante, pregunta qué sabes de su estilo o quiere cambiarlo, usa `my_style`.',
+    has('search_skills_marketplace') && has('install_skill') && 'Marketplace: si pregunta si existe una skill para algo, quiere explorar o añadir skills de la comunidad (ClawHub), o pega un enlace de ClawHub/GitHub/SKILL.md para instalarla, busca con `search_skills_marketplace` y, solo cuando lo pida, instala con `install_skill` (pide confirmación; las skills bloqueadas por el marketplace se rechazan). Nunca afirmes que una skill quedó instalada sin haber llamado a la herramienta.',
+    buildAvailableSkillsCatalogHint({ userId, excludeNames: active, persist, root }).trim(),
+  ].filter(Boolean).join(' ');
+}
+
+/**
+ * Compact catalog index of `skillsPolicy`, so agent turns know every enabled
+ * skill up front without a blind `use_skill({})` roundtrip.
  */
 function buildAvailableSkillsCatalogHint({ userId = null, excludeNames = [], persist = null, root = undefined } = {}) {
   try {
@@ -722,5 +738,6 @@ module.exports = {
   selectedSkillsSuffix,
   recommendSkillsForTurn,
   buildAvailableSkillsCatalogHint,
+  skillsPolicy,
   formatSkillsCatalog,
 };

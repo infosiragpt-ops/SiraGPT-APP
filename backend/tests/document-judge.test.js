@@ -57,6 +57,20 @@ test('«cámbialo a color rosado» after a presentation is that presentation, an
   assert.equal(talk.asked.length, 0);
 });
 
+test('«agrégale una gráfica» after the only file goes into it, and nobody has to be asked', async () => {
+  const asks = ['agrégale una gráfica', 'add a chart to it', 'now add a chart to that', 'put a chart in it', 'add another sheet to it', 'quítale los decimales', 'agrégale una hoja con los invitados'];
+  const budget = chat([person('hazme un excel con el presupuesto de mi boda'), app('Listo, aquí tienes el presupuesto.', [file('ccc333ccc333', 'Boda.xlsx')])], { says: 'ANSWER' });
+  for (const prompt of asks) assert.equal(await budget.says(prompt), 'change Boda.xlsx', prompt);
+  assert.equal(budget.asked.length, 0);
+  // Music and the calendar are other tools, with two files it has to be said which, and after an answer it can be the answer.
+  assert.equal(await budget.says('ponle música'), 'words');
+  assert.equal(await budget.says('add that to my calendar'), null);
+  assert.equal(budget.asked.length, 1);
+  const two = chat([person('hazme el presupuesto en excel y en word'), app('Listo, aquí tienes los dos.', [file('ccc333ccc333', 'Boda.xlsx'), file('ddd444ddd444', 'Boda.docx')])], { says: 'CHANGE [1]' });
+  assert.equal(await two.says('agrégale una gráfica'), 'change Boda.xlsx');
+  assert.equal(two.asked.length, 1);
+});
+
 test('the model of the turn reads what the words leave open, with the conversation and the files it can be about', async () => {
   const talk = chat(MADE, { says: 'CHANGE agrega ejemplos de empresas del Perú en cada diapositiva' });
   const read = await talk.read('con ejemplos del Perú');

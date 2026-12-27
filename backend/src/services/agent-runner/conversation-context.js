@@ -254,7 +254,7 @@ function threadLines({ thread, asks, from, request, documents = [] }) {
         ? `The document is made of ${NAMED_FILES(documents)}, made earlier in this chat: read it first, take everything from what it says and add no other topic. Do not deliver that file.`
         : 'The document is made of what was just said in this conversation: put all of it there, complete, unless the request asks for less, and add no other topic.',
     ] : asks === 'new' && documents.length ? [
-      `${NAMED_FILES(documents)} was made earlier in this chat. The new document takes its design, structure and length from it, never its topic. Do not deliver that file.`,
+      `${NAMED_FILES(documents)} was made earlier in this chat. The new document takes its design, structure and length from it. When the request names another topic, nothing of the earlier one stays; when it only says for whom, for when or how («another one for my sister»), it says the same, adapted to that. Do not deliver that file.`,
     ] : []),
     ...(asks === 'change' && documents.length ? [
       `The request is about ${NAMED_FILES(documents)}, made in this chat. Deliver that SAME document with what was asked applied: same topic, same content, same slides or sections, except for what the request changes. Words such as a colour, a size or a language are how it has to look or read, never its topic. Do not make a different document.`,

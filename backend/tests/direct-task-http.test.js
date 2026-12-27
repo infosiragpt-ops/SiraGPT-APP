@@ -450,6 +450,26 @@ test('web page: what has to match a picture gets its exact colours', async () =>
   const { body } = await launch('webdev', { files: [await shown()] }, 'una web para mi tienda, como esta imagen');
   assert.equal((await ended(body.taskId)).status, 'completed');
   assert.match(h.generations.at(-1).context, /como esta imagen\\n\\nThe colours of the pictures, measured in them: «zapatillas»: red #FF0000 \(100 %\)\. What has to match/);
+  assert.match(h.generations.at(-1).context, /"type":"image_url"/);
+  assert.doesNotMatch(h.generations.at(-1).context, /no text could be read/, 'a picture is looked at, not read');
+});
+
+test('web page: it is made of its files and of what the chat says, also when it is corrected', async () => {
+  const sent = (originalName, fields) => h.prisma.file.create({ data: { userId: 'owner', originalName, filename: originalName, mimeType: 'application/octet-stream', size: 150, path: path.join(h.root, originalName), extractedText: null, deletedAt: null, ...fields } });
+  const { id } = await sent('carta.xlsx', { processingStage: 'extracting' });
+  const plan = await sent('plano.dwg');
+  setTimeout(() => h.prisma.file.update({ where: { id }, data: { processingStage: 'ready', extractedText: 'Plato;Precio\nTacu tacu de la casa;38 soles la porción' } }), 50);
+  say('USER', 'Abrimos de martes a domingo.');
+  say('ASSISTANT', 'Entendido.');
+  provider = { ...provider, instant: true, drafts: [PAGE.replace(/<script>.*<\/script>/, ''), PAGE] };
+  const goal = 'crea una web con los datos de este Excel y ese horario';
+  const { body } = await launch('webdev', { files: [id, plan.id] }, goal);
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  assert.equal(provider.asked.length, 2);
+  for (const { context } of provider.asked) {
+    assert.match(context, /PERSON: Abrimos de martes a domingo\.[^]*\[file «carta\.xlsx»\][^]*Tacu tacu de la casa;38[^]*\[file «plano\.dwg»\][^]*\(no text could be read from it\)[^]*REQUEST:/);
+    assert.equal(context.split(goal).length, 2, 'the request is there once');
+  }
 });
 
 test('image: a change shows the picture it starts from, and keeps the request that draws it again', async () => {

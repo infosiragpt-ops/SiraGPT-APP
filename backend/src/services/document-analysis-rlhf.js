@@ -26,15 +26,7 @@ function isCodingOrPreviewTurn(prompt) {
     /* fail-open */
   }
   try {
-    const { isSoftwareBuildRequest } = require('./agents/software-build-intent');
-    if (isSoftwareBuildRequest(text)) return true;
-  } catch {
-    /* fail-open */
-  }
-  try {
-    const { detectCodeTaskIntent } = require('./codex/codex-run-orchestrator');
-    const intent = detectCodeTaskIntent(text);
-    if (intent && intent.isCodeTask && Number(intent.confidence) >= 0.75) return true;
+    if (require('./agents/coding-request').readCodingRequest(text).active) return true;
   } catch {
     /* fail-open */
   }

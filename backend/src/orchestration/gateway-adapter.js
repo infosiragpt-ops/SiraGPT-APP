@@ -6,6 +6,7 @@ const { createLangfuseTracer } = require('./observability');
 const { searchFreshContext, needsFreshWebContext } = require('./web-search-tools');
 const { WEB_ADDRESS, directPageLimit, extractHttpUrls, readerSelection, sanitizeUrlForSearch, sanitizeWebSearchQuery } = require('./web-address');
 const { declinesWebSearch } = require('../services/computer/web-search-directive');
+const { goesOnToToday } = require('../services/agents/request-needs');
 const { createMemoryAdapter } = require('./memory-adapter');
 const { runWithTimeout } = require('../services/agents/web-search/provider-deadline');
 const DIRECT_READ_MS = 15_000;
@@ -369,7 +370,8 @@ async function buildGitHubRepositoryContext(prompt, opts = {}) {
 function webSearchPlanned(prompt, opts = {}) {
   if (declinesWebSearch(prompt)) return false;
   const mode = String(opts.mode || 'auto').toLowerCase();
-  return mode === 'dedicated' || opts.directUrlGrounding === true || needsFreshWebContext(prompt);
+  return mode === 'dedicated' || opts.directUrlGrounding === true || needsFreshWebContext(prompt)
+    || Boolean(opts.chatId && goesOnToToday(prompt)); // «¿y mañana?» (services/web/search-in-chat.js says what to search, or nothing)
 }
 
 // A count, deserialized source list or transcript is never proof of a lookup.

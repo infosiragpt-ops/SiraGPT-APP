@@ -26,7 +26,7 @@ const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim();
 /** What a person reads in a stored message: no task state and no file links. */
 const readableText = (content) => oneLine(String(content || '')
   .replace(TASK_STATE_RE, ' ')
-  .replace(/!?\[([^\]]*)\]\([^)\s]*\)/g, '$1')
+  .replace(/!?\[([^[\]]*)\]\([^)\s]*\)/g, '$1')
   .replace(OWN_LINK_RE, ' '));
 
 const fileIdOf = (file) => {

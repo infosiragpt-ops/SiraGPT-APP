@@ -38,7 +38,8 @@ const CHANGED_RE = /\b(?:cambi|modific|edit|corr[ie]g|arregl|mejor|quit|borr|eli
 const WORKED_RE = /\b(?:complet|llen|sum|orden|un(?=ir|e\b)|pas(?=ar|a\b)|calcul)\w*/;
 const NO_BACKGROUND_RE = /\b(?:quita|saca|elimina|borra)(?:le|les)?\s+(?:(?:el|ese|todo|su)\s+){1,2}fondo\b/;
 // Things of the account, the agenda or the memory: other tools change them.
-const NOT_OF_A_FILE_RE = new RegExp(`\\b(?:${CHANGE})\\s+(?:[^\\s,.;:]+\\s+){0,3}?(?:cuenta|contrasena|suscripcion|memorias?|recuerdos?|historial|chats?|conversacion(?:es)?|modelo|calendario|agenda|eventos?|recordatorios?|alarmas?|temporizador|reunion(?:es)?|musica|cancion(?:es)?)\\b`);
+const NOT_OF_A_FILE = '(?:cuenta|contrasena|suscripcion|memorias?|recuerdos?|historial|chats?|conversacion(?:es)?|modelo|calendario|agenda|eventos?|recordatorios?|alarmas?|temporizador|reunion(?:es)?|musica|cancion(?:es)?)';
+const NOT_OF_A_FILE_RE = new RegExp(`\\b(?:${CHANGE})\\s+(?:[^\\s,.;:]+\\s+){0,3}?${NOT_OF_A_FILE}\\b`);
 const ORDER_RE = new RegExp(`\\b(${MAKE}|haz|${CHANGE})\\b`);
 // In a question only what opens a sentence is an order: «¿cambias el título? corrige la fecha».
 const ORDER_IN_QUESTION_RE = new RegExp(`(?:^|[¿?¡!.,;:]\\s*)(?:(?:hola+|buenas|buenos\\s+dias|tardes|noches|hey|oye|por\\s+favor|porfa|ahora|ok|entonces|listo|dale|bueno|ya|si|y)\\s+){0,4}(${MAKE}|${CHANGE})\\b`);
@@ -132,4 +133,11 @@ function worksOnFile(text, { attached = false, format = null } = {}) {
   return (attached && verb !== 'haz') || Boolean(made) || OF_THE_FILE_RE.test(t) || LIKE_IT_RE.test(t);
 }
 
-module.exports = { WORK_RE, onlyTells, asksForWords, worksOnFile };
+// «agrégale una gráfica», «add a sheet to it»: to what is there, not «agrega» to anything.
+const TO_WHAT_IS_THERE_RE = /\b(?:agreg|anad|insert|inclu|suma|met|coloc|quit|sac|borr|elimin|pon)\w*?les?\b|\b(?:add|put|insert|include|remove|delete)\b[^.,;:!?\n]{0,60} (?:to|in|into|on|from) (?:it|this|that)\b/;
+const goesToWhatIsThere = (text) => {
+  const t = normalize(text);
+  return TO_WHAT_IS_THERE_RE.test(t) && !new RegExp(`\\b${NOT_OF_A_FILE}\\b`).test(t);
+};
+
+module.exports = { WORK_RE, onlyTells, asksForWords, worksOnFile, goesToWhatIsThere };

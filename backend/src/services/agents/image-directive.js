@@ -99,6 +99,12 @@ const FUZZY_STOP_WORDS = new Set([
   'illustrations', 'artwork', 'video', 'videos', 'song', 'songs', 'music', 'audio', 'voice', 'render',
   'poster', 'sticker', 'avatar', 'icon', 'icons', 'cover', 'scene', 'same', 'make', 'create', 'generate',
   'draw', 'design', 'build', 'want', 'need', 'give',
+  // Real words one letter away that are something else: «quiero un postre», «focos led», «un músico para mi boda»,
+  // «vender mis tortas», «una rutina de cintura», «una sanción», «el retraso». Listed with the dictionary of lib/writing.
+  ...('general genero logro postre crema cream musical musico musicos votos gender reader judio poseer posted tender vender acudio creia crean creas creta corea roster retraso retracto retrata pintora pintara '
+    + 'tintura cintura fender animo anima animen anise ponte ponce motos focos foros rotos fosos cotos lotos fetos porter poste postes postor coster zoster poser potter foster cortada portaba portado portara rendir '
+    + 'fideo fideos sancion sanciones audit aludio ardio venera geneva quieto quiebro ticker stocker slicker acatar avalar lender sender ender bender mender pender prender renter vides anidacion locacion elocucion '
+    + 'labora foton disnea longo musita musca creeme cuadraba cuadrara').split(' '),
 ]);
 const FUZZY_LEXICON_SET = new Set(FUZZY_LEXICON);
 

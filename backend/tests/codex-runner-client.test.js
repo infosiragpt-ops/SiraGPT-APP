@@ -74,6 +74,13 @@ test('exec POSTs { project, cmd, timeoutMs } and returns the runner payload verb
   assert.deepEqual(calls[0].body, { project: 'p1', cmd: ['git', 'status'], timeoutMs: 5000 });
 });
 
+test('exec sends the credential of a repository apart from the command', async () => {
+  const { impl, calls } = fakeFetch(() => jsonResponse({ ok: true, exitCode: 0 }));
+  const client = createRunnerClient({ fetchImpl: impl, baseUrl: 'http://runner:4097' });
+  await client.exec('p1', ['git', 'fetch', 'origin'], { gitAuth: 'AUTHORIZATION: basic eA==' });
+  assert.deepEqual(calls[0].body, { project: 'p1', cmd: ['git', 'fetch', 'origin'], gitAuth: 'AUTHORIZATION: basic eA==' });
+});
+
 test('readFile URL-encodes project and path', async () => {
   const { impl, calls } = fakeFetch(() => jsonResponse({ ok: true, path: 'a b.txt', content: 'x' }));
   const client = createRunnerClient({ fetchImpl: impl, baseUrl: 'http://runner:4097' });

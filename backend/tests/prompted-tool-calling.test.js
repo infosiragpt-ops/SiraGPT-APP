@@ -182,9 +182,10 @@ test('capToolsForPrompted is a no-op for already-small toolsets', () => {
 test('parsePromptedToolCalls strips an unknown-tool fenced block instead of leaking its markup', () => {
   const known = new Set(['web_search']);
   const text = 'Here is the answer.\n```tool_call\n{"tool":"made_up_tool","arguments":{}}\n```\nDone.';
-  const { toolCalls, cleanedContent } = parsePromptedToolCalls(text, known);
+  const { toolCalls, unknown, cleanedContent } = parsePromptedToolCalls(text, known);
   // Unknown tool is NOT executed…
   assert.equal(toolCalls.length, 0);
+  assert.deepEqual(unknown.map((call) => call.function.name), ['made_up_tool'], 'whoever runs the turn can say so to the model');
   // …but its protocol markup must not survive into the user-visible answer.
   assert.doesNotMatch(cleanedContent, /tool_call|made_up_tool/);
   assert.match(cleanedContent, /Here is the answer/);

@@ -11,7 +11,7 @@ const FULL_REVIEW = /\b(?:documento|archivo|informe|texto|libro|word|pdf|hoja|ta
 // intent detection. Descriptive nouns like "mejoras" are not imperatives.
 const CHANGE = /(?:[,;.]|\by\b|\be\b|\bluego\b|\bdespues\b)\s*(?:tambien\s+)?(?:cambia|edita|modifica|corrige|reemplaza|reescribe|elimina|agrega|anade|inserta|actualiza|mejora|arregla|completa|sustituye|borra|quita|traduce|haz|hazlo|hazme|aplica|exporta|crea|genera|guarda|convierte|devuelve|elabora|prepara|redacta|pasa|incorpora|adjunta|rellena|entrega|incluye|transforma|escribe|acepta|rechaza|resuelve|fusiona|resalta|marca|unifica|adapta)(?:r|me|le|lo|la|los|las|melo|mela)?\b/;
 
-const CONTENT = /"[^"\r\n]*"|“[^”\r\n]*”|«[^»\r\n]*»|‘[^’\r\n]*’|'[^'\r\n]*'|`[^`\r\n]*`/gu;
+const CONTENT = /"[^"\r\n]*"|“[^“”\r\n]*”|«[^«»\r\n]*»|‘[^‘’\r\n]*’|'[^'\r\n]*'|`[^`\r\n]*`/gu;
 const COMPARISON = /^(?:(?:me )?(?:puedes|podrias) )?(?:compara(?:r|me)?|contrasta(?:r|me)?)\b/;
 const DOCUMENTS = /\b(?:archivos?|documentos?|informes?|version(?:es)?|copias?|original(?:es)?|word|docx|adjuntos?|textos?|ambos|ambas)\b/;
 const TOPIC = /\b(?:contradiccion(?:es)?|inconsistencias?|discrepancias?|cambios?|diferencias?|comentarios?|errores?|mejoras?|correcciones|correccion)\b/;

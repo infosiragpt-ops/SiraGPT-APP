@@ -2,7 +2,7 @@
 
 // Output names are occurrences in an explicit delivery clause, not a global
 // exclusion list: the same name may also identify the original elsewhere.
-const QUOTED = '"[^"\\r\\n]*"|“[^”\\r\\n]*”|«[^»\\r\\n]*»|\'[^\'\\r\\n]*\'|‘[^’\\r\\n]*’|`[^`\\r\\n]*`';
+const QUOTED = '"[^"\\r\\n]*"|“[^“”\\r\\n]*”|«[^«»\\r\\n]*»|\'[^\'\\r\\n]*\'|‘[^‘’\\r\\n]*’|`[^`\\r\\n]*`';
 const EXT = '(?:docx?|xlsx?|xlsm|pptx?|pdf|csv|txt|md)';
 // Keep the backtick escape in the regular expression. Decoding it in this
 // template literal makes the optimized browser chunk syntactically invalid.

@@ -198,3 +198,10 @@ test('a long message is read in a moment', () => {
   yesOrNo('sí '.repeat(2000));
   assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 500);
 });
+
+test('«add a chart to it» and «una de las hojas» speak of the document that is there', () => {
+  all('change?', ['add a chart to it']);
+  // What is wrong with it is for whoever has the conversation to say; it is not one more.
+  all('null?', ['una de las hojas está vacía', 'one of the slides is empty']);
+  all('new?', ['hazme una de los incas']);
+});

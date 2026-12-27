@@ -15,6 +15,10 @@ const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = requi
 const { hasNoSearchDirective } = require('../computer/web-search-directive');
 const { pictureRequest, asksForWords } = require('../media/media-request');
 const { inOrder } = require('../../utils/calm-text');
+const { asksForAFile, formatAsked, codeFileAsked, withoutWhereItIs } = require('../file-request');
+const { readNeeds } = require('./request-needs');
+const { askedIn } = require('../orders-in-text');
+const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./coding-request');
 
 const CONTRACT_VERSION = 'universal-task-contract-2026-04';
 
@@ -584,7 +588,7 @@ function hasOutputFormatMention(n, keywords) {
 
 function detectRequestedOutputFormats(raw, tokenAnalysis = null) {
   if (hasTextOnlyDirective(raw, tokenAnalysis)) return [];
-  const n = normalize(raw);
+  const n = withoutWhereItIs(normalize(raw));
   const seen = new Set();
   const formats = [];
   for (const format of OUTPUT_FORMAT_PATTERNS) {
@@ -603,7 +607,8 @@ function inferImplicitDeliverableExtension(n) {
   if (/\b(documentacion tecnica completa|documentación técnica completa|openapi|api rest)\b/.test(n) && /\b(prepara|preparame|prepárame|genera|haz|crea|documentacion|documentación)\b/.test(n)) {
     return '.pdf';
   }
-  if (/\b(tesis universitaria|tesis|monografia|monografía|ensayo academico|ensayo académico|manual de usuario|contrato de prestacion|contrato de prestación|plan de marketing)\b/.test(n)) {
+  if (/\b(tesis universitaria|tesis|monografia|monografía|ensayo academico|ensayo académico|manual de usuario|contrato de prestacion|contrato de prestación|plan de marketing)\b/.test(n)
+    || (/\b(?:informes?|reportes?|documentos?)\b/.test(n) && /\b(?:descargables?|para (?:descargar|imprimir)|imprimibles?)\b/.test(n))) {
     return '.docx';
   }
   return null;
@@ -611,10 +616,17 @@ function inferImplicitDeliverableExtension(n) {
 
 function inferExplicitExtension(raw, tokenAnalysis = null) {
   if (hasTextOnlyDirective(raw, tokenAnalysis)) return null;
+  // «presupuesto 120», «¿cómo sumo en Excel?», «no quiero un Word»: the words of a file, and no order to make one.
+  if (!asksForAFile(raw)) return inferCodeKeyword(normalize(raw));
+  // «main.py que imprima hola», «un script que lea un Excel»: the file is the program.
+  if (codeFileAsked(raw)) return `.${formatAsked(raw)}`;
+  // «la presentación para sustentar mi tesis» is slides, «gantt tesis excel» a workbook, «pásamelo en un archivo de word» a Word.
+  const format = formatAsked(raw);
+  if (format) return `.${format}`;
+  const excludedExtensions = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats[0].extension;
   }
-  const excludedExtensions = new Set((tokenAnalysis?.excluded_formats || []).map((item) => item.extension));
   const n = normalize(raw);
   const requestedFormats = detectRequestedOutputFormats(raw, tokenAnalysis);
   // A fact mentioned inside an attached document is source content, not an
@@ -644,6 +656,10 @@ function inferExplicitExtension(raw, tokenAnalysis = null) {
     return implicitDeliverableExtension;
   }
 
+  return inferCodeKeyword(n);
+}
+
+function inferCodeKeyword(n) {
   for (const [keyword, [ext]] of Object.entries(CODE_EXTENSIONS)) {
     if (new RegExp(`\\b${keyword}\\b`, 'i').test(n)) return ext;
   }
@@ -689,18 +705,11 @@ function extractSourceRequirements(raw, tokenAnalysis = null, { hasFiles = false
   if (/\b(semantic scholar|semantic)\b/.test(n)) providers.push('Semantic Scholar');
 
   const noSearch = Boolean(tokenAnalysis?.context?.has_no_search_directive) || hasNoSearchDirective(raw);
-  const freshnessLookup = Boolean(tokenAnalysis?.context?.has_freshness_lookup) || (!noSearch && matchAny(raw, [
-    inOrder(/\b(?:qu[eé]|cu[aá]l|qui[eé]n|cu[aá]ndo|d[oó]nde|precio|resultado|marcador|noticias?)\b/i, /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current|202[0-9])\b/i),
-    inOrder(/\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current)\b/i, /\b(?:noticias?|pas[oó]|ocurri[oó]|precio|estado|resultado|marcador|avance)\b/i),
-  ]));
-  const tokenResearch = !noSearch && Boolean(tokenAnalysis?.context?.has_research_requirement || tokenAnalysis?.evidence?.research?.present);
   const privateDocumentOnlySource =
     hasFiles &&
     (PRIVATE_ATTACHMENT_SOURCE_RE.test(raw) || PRIVATE_ATTACHMENT_SOURCE_RE.test(n)) &&
     !(EXPLICIT_EXTERNAL_SOURCE_RE.test(raw) || EXPLICIT_EXTERNAL_SOURCE_RE.test(n));
-  const sourceRequired = !noSearch && !privateDocumentOnlySource && (tokenResearch || freshnessLookup || matchAny(raw, [
-    /\b(busca|buscar|investiga|investigar|fuentes|referencias|citas|art[ií]culos?|papers?|doi|scopus|wos|openalex|crossref|pubmed|doaj|scielo|cient[ií]fic[oa]s?|acad[eé]mic[oa]s?)\b/i,
-  ]));
+  const sourceRequired = !noSearch && !privateDocumentOnlySource && readNeeds(raw, { hasFiles }).search;
   const strict = Boolean(tokenAnalysis?.evidence?.strict?.present) || matchAny(raw, [/\b(100%|reales|verifica|validar|doi|open access|acceso abierto|no invent|precis[ao]|art[ií]culos cient[ií]ficos)\b/i]);
   const exclusions = [];
   if (/\b(no incluir libros|sin libros|no libros)\b/.test(n)) exclusions.push('books');
@@ -717,7 +726,27 @@ function extractSourceRequirements(raw, tokenAnalysis = null, { hasFiles = false
   };
 }
 
-function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
+// «créame una página web», also after a title: «Landing para créame…». Not «un resumen de la web».
+const MAKES_A_WEB_RE = /\b(?:cre[ae]|crear|creame|haz|hazme|hacer|gener[ae]|generar|generame|desarrolla|desarrollar|programa|programar|construye|construir|implementa|implementar|disena|disenar|make|build|create|design|develop)(?:me)? (?:(?:un|una|mi|la|el|otra|otro|a|an|my|the) )?(?:\w+ ){0,2}(?:web|website|sitio|landing|frontend|react|next\.?js|saas|e-?commerce|tienda online)\b/;
+const buildsSoftware = (raw) => isSoftwareBuildRequest(raw) || MAKES_A_WEB_RE.test(normalize(raw));
+const FILE_PIPELINES = new Set(['DocumentPipeline', 'SpreadsheetPipeline', 'SlidePipeline', 'VisualArtifactPipeline', 'MultiIntentPipeline']); // the last one: several formats
+
+/** Whether the person orders what the words made think of: the words alone launched a document or a program. */
+function isOrdered(pipeline, raw, needs) {
+  if (FILE_PIPELINES.has(pipeline)) return asksForAFile(raw);
+  if (pipeline === 'CodePipeline') return needs.code || needs.run !== null || buildsSoftware(raw) || ordersRepositoryWork(raw) || Boolean(codeFileAsked(raw));
+  return true;
+}
+
+function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null, needs = readNeeds(raw, { hasFiles: fileIds.length > 0 }) }) {
+  const route = routeByWords({ raw, fileIds, tokenAnalysis });
+  if (isOrdered(route.pipeline, raw, needs)) return route;
+  return fileIds.length > 0
+    ? { primary_intent: 'document_understanding', pipeline: 'RAGDocumentUnderstandingPipeline' }
+    : { primary_intent: 'direct_answer', pipeline: 'DirectAnswerPipeline' };
+}
+
+function routeByWords({ raw, fileIds = [], tokenAnalysis = null }) {
   const n = normalize(raw);
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
   const textOnly = hasTextOnlyDirective(raw, tokenAnalysis);
@@ -739,6 +768,7 @@ function inferIntentAndPipeline({ raw, fileIds = [], tokenAnalysis = null }) {
   const privateFile = !textOnly && (hasFiles || matchAny(raw, [/\b(este archivo|este documento|adjunto|cargado|pdf|docx|xlsx|pptx|segun mis archivos|según mis archivos)\b/i]));
   const plainTranscription = isPlainTranscriptionRequest(raw, explicitExt);
 
+  if (explicitExt && codeFileAsked(raw)) return { primary_intent: 'code_generation', pipeline: 'CodePipeline' };
   if (explicitExt === '.svg') {
     const svgAsCode = code && /\bcodigo|código|source|xml\b/i.test(n);
     return { primary_intent: svgAsCode ? 'code_generation' : 'visual_artifact', pipeline: svgAsCode ? 'CodePipeline' : 'VisualArtifactPipeline' };
@@ -794,7 +824,7 @@ function inferSecondaryIntents(raw, primary) {
 }
 
 function inferRequestedArtifacts(raw, tokenAnalysis = null) {
-  if (hasTextOnlyDirective(raw, tokenAnalysis)) return [];
+  if (hasTextOnlyDirective(raw, tokenAnalysis) || !asksForAFile(raw)) return [];
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats.map(({ extension, pipeline, intent }) => ({ ext: extension, pipeline, intent }));
   }
@@ -886,15 +916,16 @@ function buildValidationPlan({ raw, requiredExtension, primaryIntent, artifactRe
   return dedupeById(plan);
 }
 
-function buildRequiredTools({ pipeline, requiredExtension, sourceRequirements, hasFiles, primaryIntent }) {
+function buildRequiredTools({ pipeline, requiredExtension, sourceRequirements, hasFiles, primaryIntent, needs = null, downloadable = false }) {
   const tools = new Set();
   if (sourceRequirements.required) tools.add('web_search');
   if (hasFiles || pipeline === 'RAGDocumentUnderstandingPipeline') tools.add(primaryIntent === 'document_understanding' ? 'self_rag_answer' : 'rag_retrieve');
-  if (requiredExtension) {
+  // A test that the model writes itself does not show that the software of the person changed: the changed file does.
+  if (requiredExtension && (FORMAT_SOVEREIGNTY[requiredExtension] || downloadable || (needs?.tests && needs.elsewhere))) {
     tools.add('create_document');
     tools.add('verify_artifact');
   }
-  if (pipeline === 'CodePipeline' || primaryIntent === 'code_generation') tools.add('run_tests');
+  if (needs ? needs.tests || needs.run === 'tests' || needs.software : pipeline === 'CodePipeline' || primaryIntent === 'code_generation') tools.add('run_tests');
   if (sourceRequirements.required && requiredExtension === '.xlsx') tools.add('python_exec');
   tools.add('finalize');
   return Array.from(tools);
@@ -980,7 +1011,9 @@ function inferAmbiguityScore({ raw, requiredExtension, pipeline, sourceRequireme
   // concrete REFERENCE to it ("edita mi documento: …"), not ambiguity; that
   // turn must execute, not stall on a clarifying question.
   const attached = hasFiles || Boolean(requestTokenAnalysis?.context?.has_files);
-  if (/\b(archivo|documento|haz algo|lo que sea|cualquier cosa)\b/.test(n) && !requiredExtension && !attached) return 0.85;
+  if (!requiredExtension && !attached && (/\b(haz algo|lo que sea|cualquier cosa)\b/.test(n)
+    // «hazme un archivo» asks for one without saying which; «perdí mi documento de identidad» asks for none.
+    || (/\b(archivo|documento)\b/.test(n) && asksForAFile(raw) && !formatAsked(raw)))) return 0.85;
   if (sourceRequirements.required && /\b(articulos|fuentes|papers)\b/.test(n) && !/\b(\d{1,5}|varios|algunos|lista)\b/.test(n)) return 0.45;
   if (pipeline === 'DirectAnswerPipeline') return 0.15;
   return requiredExtension || sourceRequirements.required ? 0.12 : 0.3;
@@ -1018,8 +1051,10 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
   const sourceRequirements = extractSourceRequirements(raw, requestTokenAnalysis, { hasFiles });
   const textOnly = hasTextOnlyDirective(raw, requestTokenAnalysis);
-  const explicitExt = inferExplicitExtension(raw, requestTokenAnalysis);
-  const route = inferIntentAndPipeline({ raw, fileIds, tokenAnalysis: requestTokenAnalysis });
+  const needs = { ...readNeeds(raw, { hasFiles }), software: buildsSoftware(raw) };
+  const route = inferIntentAndPipeline({ raw, fileIds, tokenAnalysis: requestTokenAnalysis, needs });
+  const said = inferExplicitExtension(raw, requestTokenAnalysis);
+  const explicitExt = FORMAT_SOVEREIGNTY[said] || needs.code || route.pipeline === 'CodePipeline' ? said : null;
 
   let requiredExtension = explicitExt;
   let mimeType = null;
@@ -1036,10 +1071,11 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   } else if (route.pipeline === 'CodePipeline' && !textOnly) {
     const code = inferCodeExtension(raw);
     requiredExtension = explicitExt || code.ext;
-    mimeType = FORMAT_SOVEREIGNTY[requiredExtension]?.mime_type || code.mime;
+    mimeType = FORMAT_SOVEREIGNTY[requiredExtension]?.mime_type || Object.values(CODE_EXTENSIONS).find(([ext]) => ext === requiredExtension)?.[1] || (requiredExtension === code.ext ? code.mime : 'text/plain');
     artifactType = 'code';
     outputFormat = requiredExtension.replace('.', '').toUpperCase();
-    deliveryMode = /\b(archivo|file|descarga|download)\b/i.test(normalized) ? 'downloadable-file' : 'inline-chat';
+    // «corre el archivo main.py» names one, and asks for none.
+    deliveryMode = asksForAFile(raw) || (/\b(archivo|file|descarga|download)\b/i.test(normalized) && needs.run === null) ? 'downloadable-file' : 'inline-chat';
   } else if (route.pipeline === 'CodePipeline' && textOnly) {
     artifactType = 'text-answer';
     outputFormat = 'text';
@@ -1084,6 +1120,8 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
     sourceRequirements,
     hasFiles,
     primaryIntent,
+    needs,
+    downloadable: deliveryMode === 'downloadable-file',
   });
   const ambiguityScore = inferAmbiguityScore({
     raw,

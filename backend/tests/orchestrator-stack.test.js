@@ -17,6 +17,8 @@ const memoryLayer = require("../src/services/ai-product-os/memory-layer");
 const browser = require("../src/services/ai-product-os/browser-agent");
 const orchestrator = require("../src/services/ai-product-os/orchestrator");
 const intentRouter = require("../src/services/ai-product-os/semantic-intent-router");
+const { modelSupportsVision } = require("../src/services/ai/vision-runtime");
+const { resolveModelCapabilities } = require("../src/services/agent-harness/model-capabilities");
 
 function expect(actual) {
   return {
@@ -34,6 +36,17 @@ function expect(actual) {
 
 // ── Model Router ────────────────────────────────────────────────────
 
+// The router chooses by the profile of each model that its catalog carries.
+// Whether a model thinks before answering, or reads pictures, is asked here of
+// the tables that decide it for real turns, not of that same profile. It says
+// that the router agrees with the rest of the server; it does not try a provider.
+const PROVIDERS = { openrouter: "OpenRouter", openai: "OpenAI", google: "Gemini", deepseek: "DeepSeek" };
+const abilities = ({ id, provider }) => resolveModelCapabilities(id, { provider: PROVIDERS[provider] });
+const readsPictures = (model) => modelSupportsVision(PROVIDERS[model.provider], model.id) && abilities(model).supportsImages;
+/** It thinks, and no other one reasons better and uses the tools as well. */
+const isTopReasoner = (model) => abilities(model).supportsReasoning
+  && !modelRouter.listModels().some(({ capabilities: other }) => other.reasoning > model.capabilities.reasoning && other.tools >= model.capabilities.tools);
+
 describe("model-router", () => {
   test("integrity is clean", () => {
     const r = modelRouter.integrity();
@@ -48,8 +61,7 @@ describe("model-router", () => {
       max_cost: "high", latency: "normal",
     });
     expect(r.model).toBeTruthy();
-    // Top-tier reasoning models — any of these is acceptable.
-    expect(["gpt-5", "claude-opus-4.7", "gemini-2.5-pro"].includes(r.model.id)).toBe(true);
+    expect(isTopReasoner(r.model)).toBe(true);
   });
 
   test("low-budget fast task prefers a cheap fast model", () => {
@@ -102,8 +114,28 @@ describe("model-router", () => {
       complexity: "medium", requires_vision: true,
       max_cost: "medium",
     });
-    // gpt-4o, gemini-2.5-pro / flash and claude-haiku all have vision
-    expect(["gpt-4o", "gemini-2.5-flash", "gemini-2.5-pro", "claude-haiku-4.5", "gpt-5-mini"].includes(r.model.id)).toBe(true);
+    expect(readsPictures(r.model)).toBe(true);
+    expect(r.model.cost_tier === "high").toBe(false);
+  });
+
+  test("those two checks refuse a wrong pick", () => {
+    const [best] = modelRouter.listModels().sort(({ capabilities: a }, { capabilities: b }) => b.reasoning - a.reasoning || b.tools - a.tools);
+    expect(isTopReasoner(best)).toBe(true);
+    expect(isTopReasoner({ ...best, capabilities: { ...best.capabilities, reasoning: best.capabilities.reasoning - 0.01 } })).toBe(false);
+    expect(isTopReasoner({ ...best, id: "gpt-4o", provider: "openai" })).toBe(false); // it answers without thinking
+    expect(readsPictures({ id: "gpt-4o", provider: "openai" })).toBe(true);
+    expect(readsPictures({ id: "deepseek-v4-pro", provider: "deepseek" })).toBe(false);
+    // The catalog gives 0.86 to its vision, and the chat never sends it a picture.
+    expect(readsPictures({ id: "moonshotai/kimi-k2.6", provider: "openrouter" })).toBe(false);
+  });
+
+  test("each requirement favours the ability it names", () => {
+    const [profile] = modelRouter.listModels();
+    const score = (ability, value, need) => modelRouter.scoreModel({ ...profile, capabilities: { ...profile.capabilities, [ability]: value } }, need).score;
+    const weight = (ability, need) => score(ability, 1, need) - score(ability, 0, need);
+    for (const ability of ["reasoning", "tools", "vision", "code", "long_context"]) {
+      expect(weight(ability, { [`requires_${ability}`]: true })).toBeGreaterThan(weight(ability, {}));
+    }
   });
 
   test("reqFromDecision derives sensible request shape", () => {

@@ -12,6 +12,7 @@ const { authorizeChatCoding, codingTools } = require('../src/services/codex/chat
 const { authorizeComposerTool } = require('../src/services/composer-permission');
 const { projectListTool } = require('../src/services/agents/project-workspace-tools');
 const { RunnerError } = require('../src/services/codex/runner-client');
+const { PROGRAMMER } = require('./helpers/programming-account');
 const input = { user: { id: 'u1' }, chatId: 'chat1', db: { chat: { findFirst: async ({ where }) => where.userId === 'u1' && where.id === 'chat1' ? { id: 'chat1' } : null } } };
 const deps = { enabled: () => true, canUse: () => true, binding: { findProjectForChat: async () => ({ id: 'p1' }) } };
 
@@ -59,7 +60,7 @@ test('coding research reuses only audited read-only public web tools', async () 
 });
 
 test('project_list filters secrets and reports runner failure honestly', async () => {
-  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
+  const context = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
   assert.deepEqual((await projectListTool.execute({}, context)).files, ['src/app.js']);
   context.projectTools.runner.exec = async () => ({ ok: false });
   assert.equal((await projectListTool.execute({}, context)).ok, false);
@@ -124,7 +125,7 @@ test('chat ReAct recovers a preflight rejection and tests the SAME project after
     const result = await require('../src/services/agentic-chat-stream').runAgenticChat({
       openai, model: 'grok-4.6', provider: 'xAI', userQuery: 'Cambia el valor a 2 y comprueba la prueba.',
       res, history, toolsOverride: [], maxSteps: 8,
-      toolContext: { userId: 'u1', chatId: 'chat1', permission: 'workspace', codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: deps.binding } },
+      toolContext: { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, permission: 'workspace', codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: deps.binding } },
     });
     assert.equal(await fs.readFile(path.join(root, 'app.js'), 'utf8'), 'module.exports = 2;\n');
     assert.deepEqual(new Set(runnerCalls), new Set(['p1']));
@@ -168,20 +169,4 @@ test('real coding loop forwards ready preview metadata without its URL or token'
     assert.deepEqual(events.filter(event => event.type === 'coding_preview_ready'), [{ type: 'coding_preview_ready', chatId: 'chat1', projectId: 'p1' }]);
     assert.ok(!JSON.stringify(events.filter(event => event.type === 'coding_preview_ready')).includes('TOKEN'));
   } finally { res.destroy(); }
-});
-
-test('a refusal to program is only for software, not for a picture in view', async () => {
-  const { isAboutPicture } = require('../src/services/codex/chat-coding-workspace');
-  const files = JSON.stringify([{ type: 'image', url: '/uploads/images/a.png', fileId: 'a' }]);
-  const chat = (rows) => ({ chat: { findFirst: async () => ({ id: 'chat-1' }) }, message: { findMany: async () => rows } });
-  const about = (error, prompt, options = {}) => isAboutPicture({ ok: false, error }, {
-    prompt, user: { id: 'user-1' }, chatId: 'chat-1', sent: [], db: chat([{ role: 'ASSISTANT', content: '', files }]), ...options,
-  });
-  // An account that may program is asked for a repository instead.
-  for (const error of ['coding_forbidden', 'coding_source_required', 'coding_repository_url_required']) assert.equal(await about(error, 'agrega el logo de github'), true, error);
-  for (const error of ['coding_unavailable', 'coding_project_not_ready', 'coding_tools_disabled']) assert.equal(await about(error, 'cambia el nombre de la app'), false, error);
-  for (const prompt of ['crea una app de tareas', 'revisa el repositorio https://github.com/acme/tienda', 'corrige este codigo:\n```js\nconst a = 1\n```']) assert.equal(await about('coding_forbidden', prompt), false, prompt);
-  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { pictureIntent: 'words' }), false);
-  assert.equal(await about('coding_forbidden', 'cambia el nombre de la app', { db: chat([{ role: 'ASSISTANT', content: 'Hola.', files: null }]) }), false);
-  assert.equal(await isAboutPicture({ ok: true, active: true }, {}), false);
 });

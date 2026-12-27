@@ -109,6 +109,7 @@ function readEscalationScore(analysis) {
 const BARE_DELIVERABLES = new Set([
   'informe', 'informes', 'reporte', 'reportes', 'documento', 'documentos', 'doc', 'word', 'excel', 'pdf',
   'ppt', 'pptx', 'powerpoint', 'presentacion', 'presentaciones', 'diapositivas', 'slides', 'plan', 'planes',
+  'hoja', 'hojas', 'calculo', 'planilla', 'planillas', 'laminas',
   'resumen', 'resumenes', 'tabla', 'tablas', 'grafico', 'graficos', 'imagen', 'imagenes', 'foto', 'fotos',
   'logo', 'logos', 'video', 'videos', 'cancion', 'canciones', 'musica', 'audio', 'idea', 'ideas', 'lista',
   'listas', 'contenido', 'material', 'texto', 'textos', 'articulo', 'ensayo', 'carta', 'correo', 'email',

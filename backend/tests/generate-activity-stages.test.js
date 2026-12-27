@@ -37,7 +37,7 @@ test('generate route announces attachments, web search, vision and the model pha
   assert.match(src, /turnProgressLib\.sourcesNote\(webSearchSources\)/);
   assert.match(src, /turnProgress\.begin\('vision'/);
   // The model row comes from the stream's own attempts (modelSink).
-  const streamAt = src.indexOf("const out = await aiService.generateStream({");
+  const streamAt = src.indexOf("let out = await aiService.generateStream({");
   assert.ok(streamAt > 0);
   const streamCall = src.slice(streamAt, streamAt + 2500);
   assert.match(streamCall, /onProgress: turnProgress\.modelSink\(/);
@@ -78,7 +78,7 @@ test('route rows claim only what happened (attachments, memory, web, faithfulnes
   assert.doesNotMatch(src, /'Comprobación de respaldo terminada'/);
   // The model row names the model that answers; the reasoning level comes
   // from ai-service (what the provider really got), not from the route.
-  const streamAt = src.indexOf('const out = await aiService.generateStream({');
+  const streamAt = src.indexOf('let out = await aiService.generateStream({');
   const sinkCall = src.slice(src.indexOf('onProgress: turnProgress.modelSink({', streamAt), src.indexOf('maxOutputTokens:', streamAt));
   assert.match(sinkCall, /modelId: actualModel,/);
   assert.match(sinkCall, /modelLabel: turnProgressLib\.displayNameFor\(actualModel, actualProvider\)/);

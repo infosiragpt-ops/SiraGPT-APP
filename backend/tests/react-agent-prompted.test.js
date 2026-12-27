@@ -168,6 +168,17 @@ test('prompted mode ignores hallucinated tool names and lets the loop continue',
   assert.equal(result.stoppedReason, 'plain_text_finalize');
 });
 
+test('prompted mode tells the model that a tool it called does not exist, and the person never reads the call', async () => {
+  const requests = [];
+  const openai = makePromptedFakeOpenAI([
+    assistantText('Sigo.\n```tool_call\n{"tool": "made_up_tool", "args": {}}\n```'),
+    assistantText('```tool_call\n{"tool": "finalize", "args": {"answer": "La respuesta."}}\n```'),
+  ], requests);
+  const result = await reactAgent.run(openai, { query: 'q', tools: [ECHO_TOOL], model: 'mistral-small', maxSteps: 4, toolCallMode: 'prompted' });
+  assert.deepEqual([result.stoppedReason, result.finalAnswer], ['finalized', 'La respuesta.']);
+  assert.match(JSON.stringify(requests[1].messages), /unknown_tool: made_up_tool/);
+});
+
 test('native mode is unchanged: tools + tool_choice still sent', async () => {
   const requests = [];
   const openai = {

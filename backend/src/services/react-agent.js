@@ -39,6 +39,7 @@ const { calculateCost } = require('./observability/llm-cost');
 const { createHash } = require('node:crypto');
 const { normalizeToolCalls, collectToolCallIds } = require('./agents/tool-call-normalizer');
 const { oneMessagePerTurn } = require('./chat-thread');
+const { RUNS_CODE } = require('./agents/execution-record');
 const {
   attachToolFailureCircuit,
   circuitSessionKeyOf,
@@ -528,6 +529,20 @@ function recordMediaToolOutcome(name, result, ctx) {
 function isReportedToolFailure(result) {
   return Boolean(result && typeof result === 'object' && !Array.isArray(result)
     && (result.error || result.ok === false || result.isError === true));
+}
+
+// What is read of a result when the turn is taken up again: how it ended, and the last of what it printed.
+const ENDING_FIELDS = ['ok', 'isError', 'error', 'code', 'exitCode', 'timedOut', 'aborted', 'passed', 'failed', 'counted', 'warning', 'executedTool', 'changed', 'artifactId', 'validation'];
+function howItEnded(result) {
+  const ending = {};
+  for (const field of ['stdout', 'stderr']) if (typeof result?.[field] === 'string' && result[field]) ending[field] = result[field].slice(-1000);
+  for (const field of ENDING_FIELDS) {
+    const value = result?.[field];
+    if (value === undefined) continue;
+    if (typeof value === 'string') ending[field] = value.slice(0, 300);
+    else if (value === null || typeof value !== 'object' || JSON.stringify(value).length <= 500) ending[field] = value;
+  }
+  return ending;
 }
 
 /**
@@ -1360,9 +1375,10 @@ async function run(openai, opts) {
   const usedToolCallIds = collectToolCallIds(messages);
 
   // Serializable snapshot of the loop state at a step boundary. Observations
-  // inside `steps` records are truncated — the guard only needs tool names +
-  // gist, while the full context lives in `messages` (already bounded by
-  // compaction).
+  // inside `steps` records are truncated — the guard only needs tool names,
+  // how each one ended and the gist, while the full context lives in
+  // `messages` (already bounded by compaction). Cut to a bare text, a failed
+  // run with a long output counted as done once the turn was taken up again.
   const buildCheckpoint = (stepsCompleted) => ({
     v: 2,
     stepsCompleted,
@@ -1375,11 +1391,14 @@ async function run(openai, opts) {
       thought: typeof s.thought === 'string' ? s.thought.slice(0, 500) : '',
       actions: (s.actions || []).map((a) => ({
         tool: a.tool,
-        args: typeof a.args === 'string' ? a.args.slice(0, 500) : a.args,
+        // The program that ran is what tells, later, what it worked out.
+        args: typeof a.args === 'string' ? a.args.slice(0, RUNS_CODE.has(a.tool) ? 8000 : 500) : a.args,
         observation: (() => {
           try {
             const raw = typeof a.observation === 'string' ? a.observation : JSON.stringify(a.observation);
-            return raw && raw.length > 2000 ? `${raw.slice(0, 2000)}…[truncado]` : a.observation;
+            if (!raw || raw.length <= 2000) return a.observation;
+            const cut = `${raw.slice(0, 2000)}…[truncado]`;
+            return typeof a.observation === 'string' ? cut : { ...howItEnded(a.observation), truncated: cut };
           } catch { return null; }
         })(),
       })),
@@ -1765,9 +1784,11 @@ async function run(openai, opts) {
     if (prompted && (!msg.tool_calls || msg.tool_calls.length === 0)
         && promptedTC.hasPromptedToolCalls(msg.content)) {
       const parsed = promptedTC.parsePromptedToolCalls(msg.content, registryNames);
-      if (parsed.toolCalls.length > 0) {
+      // A tool that is not in the list is told to the model, as with a native call; the person never reads the call.
+      const calls = parsed.toolCalls.length > 0 ? parsed.toolCalls : parsed.unknown;
+      if (calls.length > 0) {
         msg.content = parsed.cleanedContent;
-        msg.tool_calls = parsed.toolCalls.map((c, i) => ({
+        msg.tool_calls = calls.map((c, i) => ({
           ...c,
           id: `call_p${step}_${i}_${c.function.name}`.slice(0, 60),
         }));
@@ -2125,6 +2146,7 @@ async function run(openai, opts) {
               tool: toolName,
               failures,
               lastError: observation.error,
+              ...(typeof observation.stderr === 'string' ? { stderr: observation.stderr.slice(-1000) } : {}),
               message: `The tool "${toolName}" failed ${failures} times in a row and is now unavailable. Stop calling it. Provide the best possible answer to the user directly (use other tools or your own reasoning), then call finalize.`,
             };
           }

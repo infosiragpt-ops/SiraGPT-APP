@@ -7,18 +7,21 @@ import {
   FIRST_PARTY_LOGO_BY_ID,
   MENTION_COPY,
   buildPickerApps,
+  canonicalAppId,
   detectAtMention,
   filterPickerApps,
   groupPickerApps,
   insertMention,
   mentionAppLogoSources,
   mentionPayloadForGenerate,
+  normalizeMentionKey,
   parseMentionedNames,
   resolveMentionAppLogo,
   resolveMentionedApps,
   toPickerApp,
 } from "../lib/apps-mentions"
 import { resolveConnectPlan } from "../lib/gpts-apps-connect"
+import { GPT_STORE_APPS } from "../lib/gpts-apps-catalog"
 
 function source(file: string) {
   return readFileSync(path.join(process.cwd(), file), "utf8")
@@ -44,6 +47,24 @@ describe("apps @ mentions", () => {
       "x",
     ])
     assert.doesNotMatch(JSON.stringify(payload), /token|gho_|Bearer /i)
+  })
+
+  it("reads a message that names no app without going over the catalog", () => {
+    let read = 0
+    const catalog = new Proxy([], { get(target, key, self) { read += 1; return Reflect.get(target, key, self) } })
+    const none = { mentionedApps: [], connectedAppIds: [], needsConnect: [], unavailable: [] }
+    assert.deepEqual(resolveMentionedApps("Hazme un resumen de la célula", [], { github: "connected" }, catalog), none)
+    assert.equal(read, 0)
+  })
+
+  it("finds an app by its name or its id, the first of the catalog that has it", () => {
+    for (const app of GPT_STORE_APPS) {
+      for (const said of [app.id, app.name]) {
+        const key = normalizeMentionKey(said)
+        const first = GPT_STORE_APPS.find((other) => normalizeMentionKey(other.id) === key || normalizeMentionKey(other.name) === key)
+        assert.equal(canonicalAppId(said), canonicalAppId(first!.id), said)
+      }
+    }
   })
 
   it("groups Conectadas first and keeps catalog apps unavailable to connect", () => {

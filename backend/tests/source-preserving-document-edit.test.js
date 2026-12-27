@@ -1,3 +1,4 @@
+require('./helpers/no-network'); // what has no double here never reaches a real service
 const assert = require('node:assert/strict');
 const { describe, it } = require('node:test');
 const { createHash, randomBytes } = require('node:crypto');

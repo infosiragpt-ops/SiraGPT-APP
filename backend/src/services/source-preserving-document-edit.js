@@ -205,7 +205,7 @@ function isSourcePreservingEditRequest(prompt, files = []) {
   const appendLocation = /\b(al final|final|anexo|anexos|apendice|ultima pagina|ultima hoja|nueva hoja|nueva pagina|nueva diapositiva|nuevas?\s+diapositiv\w*)\b/.test(text);
   const sameDocumentCue = /\b(?:estas?|estos?)\s+(?:mism[oa]s?|mim[oa]s)\s+(?:ppt|pptx|ppts?|powerpoint|presentaci[oó]n|diapositiv\w*|laminas?|archivo|documento|word|docx|excel|xlsx|pdf)\b/.test(text)
     || /\ben\s+(?:estas?|estos?|la|el|mi)\s+(?:mism[oa]s?|mim[oa]s\s+)?(?:ppt|pptx|diapositiv\w*|presentaci[oó]n|documento|archivo|word|excel)\b/.test(text)
-    || /##\s*\S+\.(?:pptx?|docx?|xlsx?|pdf)\b/.test(text)
+    || /##\s*\S{1,200}\.(?:pptx?|docx?|xlsx?|pdf)\b/.test(text)
     || /\b(?:agreg\w*|anad\w*|insert\w*|inclu\w*|incorpor\w*)\s+\d+\s+(?:ppt|ppts?|slides?|diapositiv\w*|laminas?)\s+m[aá]s\b/.test(text);
   const preservation = /\b(sin cambiar|no cambies|no modificar lo demas|mismo word|mismo documento|conservar|preservar|mantener)\b/.test(text);
   // Adding charts/rows to a newly requested workbook describes its contents;
@@ -7860,7 +7860,7 @@ function officeLocationClause(clause, format, sheets) {
   return /^(?:(?:diapositiva|l[aá]mina|slide)\s*(?:#\s*)?\d{1,3}|(?:primer[ao]?|segund[ao]|tercer[ao]?|cuart[ao]|quint[ao]|sext[ao]|s[eé]ptim[ao]|octav[ao]|noven[ao]|d[eé]cim[ao])\s+(?:diapositiva|l[aá]mina|slide)|portada|car[aá]tula)$/iu.test(location);
 }
 
-const OFFICE_QUOTED_LITERAL = /"[^"]*"|“[^”]*”|'[^']*'|‘[^’]*’|«[^»]*»/gu;
+const OFFICE_QUOTED_LITERAL = /"[^"]*"|“[^“”]*”|'[^']*'|‘[^‘’]*’|«[^«»]*»/gu;
 
 function officeLiteralCommand(clause, format, sheets) {
   let command = clause.replace(/^edita\s+(?:este|el|mi)\s+(?:excel|xlsx|archivo|documento)\s*:\s*/iu, '');
@@ -7880,7 +7880,7 @@ function officeLiteralCommand(clause, format, sheets) {
 }
 
 function isCompleteOfficeReplacement(command) {
-  const literal = '(?:"[^"\\n]*"|“[^”\\n]*”|\'[^\'\\n]*\'|‘[^’\\n]*’|«[^»\\n]*»)';
+  const literal = '(?:"[^"\\n]*"|“[^“”\\n]*”|\'[^\'\\n]*\'|‘[^‘’\\n]*’|«[^«»\\n]*»)';
   return new RegExp(`^(?:reemplaz\\w*|sustitu\\w*|cambi\\w*|modific\\w*|corrig\\w*)\\s+${literal}\\s+(?:por|con|al|a\\s+(?:la|el)|a)\\s+${literal}[.!]?$`, 'iu').test(command);
 }
 
@@ -9075,7 +9075,7 @@ function buildBatchEditResult({ attempts = [], requestText = '' } = {}) {
 // writer and its byte/operation proofs without asking a content model. Unknown
 // qualifiers or a second action decline the whole shortcut.
 async function tryApplyLiteralDocxTitleEdit({ input, requestText = '' } = {}) {
-  const value = '(?:"[^"\\r\\n]+"|“[^”\\r\\n]+”|«[^»\\r\\n]+»|\\d{3,12})';
+  const value = '(?:"[^"\\r\\n]+"|“[^“”\\r\\n]+”|«[^«»\\r\\n]+»|\\d{3,12})';
   const grammar = new RegExp(`^\\s*(?:cambia|reemplaza|sustituye)\\s+(?:en\\s+)?(?:el\\s+)?t[ií]tulo\\s+(?:de\\s+)?(${value})\\s+(?:al?|por)\\s+(${value})(?:\\s+en\\s+(?:mi|el|este)\\s+(?:mismo\\s+)?(?:word|documento))?[\\s.!]*$`, 'iu');
   const match = grammar.exec(requestText);
   if (!match) return null;

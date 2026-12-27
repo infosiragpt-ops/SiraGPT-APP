@@ -668,3 +668,10 @@ test('a new picture starts from the one in view only when the words say so', () 
   // Without a verdict that asks for a new one, the attached picture is worked on as always.
   assert.equal(startsFromPicture('dibuja un gato', undefined), true);
 });
+
+test('a real word one letter away from «póster», «logo» or «fotos» is not a slip of it', () => {
+  const kinds = (text) => detectMediaIntents(text).filter(({ confidence }) => confidence !== 'low').map(({ kind }) => kind);
+  for (const text of ['quiero un postre facil', 'necesito unos focos led', 'quiero un musico para mi boda', 'quiero vender mi carro', 'hazme una rutina para la cintura', 'redacta una carta por una sancion', 'crea un discurso para pedir votos',
+    'quiero un logro para mi curriculum', 'necesito comprar unas motos', 'hazme una carta por el retraso', 'crea una lista de logros']) assert.deepEqual(kinds(text), [], text);
+  for (const text of ['cre aun aimgen de un gato', 'hazme un dibuo de un perro', 'crea un psoter de cine', 'hazme una fotografa de un lago', 'crea una canion de amor']) assert.equal(kinds(text).length, 1, text);
+});

@@ -126,6 +126,18 @@ describe('selectTools — the picture tools survive when a picture is wanted', (
   });
 });
 
+describe('selectTools — what makes the file that is asked for is never left out', () => {
+  const pick = (userQuery, lastAnswer) => names(sel.selectTools({ tools: ALL, userQuery, lastAnswer, intent: 'research_question', signals: { needsResearch: true } }, deps));
+
+  test('the closing check demands it, so the turn has it', () => {
+    for (const message of ['investiga la sequía del Chaco y dame un informe en Word', 'busca los precios de hoy y pásamelos en un Excel']) {
+      const kept = pick(message);
+      assert.ok(kept.includes('create_document') && kept.includes('verify_artifact'), message);
+    }
+    assert.equal(pick('investiga la sequía del Chaco').includes('create_document'), false);
+  });
+});
+
 describe('selectTools — document_edit survives on attachment turns', () => {
   const withEdit = [...BASE, { name: 'document_edit', schema: {}, handler: () => {} }];
 
