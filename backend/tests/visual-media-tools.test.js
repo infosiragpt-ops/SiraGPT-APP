@@ -5,6 +5,7 @@
  * mocking external services (ai-service, code-sandbox).
  */
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
