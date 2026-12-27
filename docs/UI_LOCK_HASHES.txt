@@ -294,7 +294,6 @@
 3d19e1f2583c92dcd0927d75a46cd41e9b1d3eabfb43fcbb01e3310cf5e6046a  lib/documents/pdf-marks.ts
 3d8813a87b60943d0cf922537a569b8ef780087c6452ec37a921a5d96e82542f  components/codex/power-selector.tsx
 3de848fc481f490b92fc6d85b061d21192fd9dbaae4b51d1dba7fc34c770e7ef  lib/chat/research-actions.tsx
-3dfbab240caaa578d29fc573e4a57aee0273c4551cdf8f316252d0dc5ac42f0b  lib/chat/voice-call-voice.ts
 3dfe5ce93cea09fbb4106c2f4aed65870244534accc749d98ce5c318e0b6c4d6  components/chat/studio-sav-study.tsx
 3e15f020f4800d267874798dc02728775542e7929893e316442c9d6d16968de5  lib/i18n/locales.ts
 3ef0ee17d9493fa8550e8e9d00e749f469580f65862243f9905731fdb822e45e  lib/gpts-apps-catalog.ts
@@ -812,6 +811,7 @@ af4e7f632f1cb4b33d94aec8bc19f5fbdd487ce56dfbfa54f8e2c887747912e9  lib/admin/use-
 affbb67ef70fb865818fffba68f37fe4160ce070c7bbc438d241140e722dbfb6  lib/documents/review-text.ts
 b042d9427055fe7c538f841ea196a72e910751137424f7b4ec5d874416b02585  lib/chat/use-voice-call.ts
 b095b8077b99e47678722a003ca319f8d309d338b562f5aa227c640d05fe2fab  components/sources-panel.tsx
+b097d892281c2a454285f58172b950339434576241e22717c60401080b3567e4  lib/chat/voice-call-voice.ts
 b0c7244c05c2833ae165b282677f48c6fd769060fc621cc5cf0df92e0ad2d3e2  lib/api.ts
 b10c38a5dd4498075f65b721d41a66309ef291ec71122ef7c9c95a6500108cd6  lib/chat/open-settings.ts
 b14599031dce2aeb8b17a393b82cf498ffaa71597b328da6fcb5e4511c9009b9  app/openclaw/native/[[...path]]/route.ts

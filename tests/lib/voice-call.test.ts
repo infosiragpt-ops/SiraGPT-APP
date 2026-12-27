@@ -238,6 +238,34 @@ describe("a voice call", () => {
     call.hangUp()
   })
 
+  it("speaks with the voice of the browser when the service has none, in its language, and does not hear itself", async () => {
+    mute = true
+    const lines: { text: string; lang: string; voice: unknown }[] = []
+    vi.stubGlobal("SpeechSynthesisUtterance", class { onend = () => {}; lang = ""; voice = null; volume = 1; constructor(readonly text: string) {} })
+    vi.stubGlobal("speechSynthesis", {
+      getVoices: () => [{ lang: "en-US", name: "Samantha", voiceURI: "s", localService: true, default: true }],
+      addEventListener: () => {}, removeEventListener: () => {}, cancel: () => {},
+      speak: (line: { text: string; lang: string; voice: unknown; onend: () => void }) => {
+        if (!line.text.trim()) return
+        lines.push({ text: line.text, lang: line.lang, voice: line.voice })
+        setTimeout(() => line.onend(), 1_500)
+      },
+    })
+    const call = await start()
+    const turn = await ask("¿Me oyes bien?")
+    call.answer(turn, "Sí, te oigo muy bien. Y también puedo contarte algo más sobre la ciudad de Lima, si quieres.", "done")
+    await pass(300)
+    texts = ["Sí, te oigo muy bien"]
+    await talk(900)
+    await hush(1_500)
+    expect(sent).toHaveLength(1)
+    await pass(2_000)
+    expect(lines.map(({ text }) => text.trim()).join(" ")).toBe("Sí, te oigo muy bien. Y también puedo contarte algo más sobre la ciudad de Lima, si quieres.")
+    expect(lines.every(({ lang, voice }) => lang.startsWith("es") && voice === null)).toBe(true)
+    expect(call.current().phase).toBe("listening")
+    call.hangUp()
+  })
+
   it("closes the microphone when nobody talks, and when the device takes it away", async () => {
     await start()
     await pass(5 * 60_000 + 2_000)

@@ -169,7 +169,9 @@ export class Voice {
     const locale = languageToLocale(this.language as SupportedLanguage)
     const line = new SpeechSynthesisUtterance(text)
     line.lang = locale
-    line.voice = pickBestVoice(voices, locale)
+    // With no voice of that language, the browser knows better than a voice of another one.
+    const voice = pickBestVoice(voices, locale)
+    line.voice = voice?.lang.slice(0, 2).toLowerCase() === locale.slice(0, 2) ? voice : null
     // For the ear of the call, this line is as deaf as the ones that follow.
     const before = this.borrowed
     this.borrowed = true
