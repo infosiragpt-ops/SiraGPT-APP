@@ -45,7 +45,8 @@ const database = () => require('../../config/database');
  * @param {() => Promise<{ refusal?: { status: number, body: object }, files?: object[], fileIds?: string[] }>} [spec.prepare]
  * @param {(signal: AbortSignal, report: (event: object) => void, questionId: string) => Promise<{ artifact?: object, reply?: string, files?: object[], tokens?: number, metadata?: object }>} spec.work
  *        artifact is shown in the card; files are drawn by the page with the reply;
- *        report tells how it goes, for a card that draws more than its single step. `{ type: 'wait', names, units }`: now it is known what it takes
+ *        report tells how it goes, for a card that draws more than its single step. `{ type: 'wait', names, units }`: now it is known what it
+ *        takes. `{ type: 'doing', label }`: what it does now
  * @param {() => object|null} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would return it
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
@@ -173,6 +174,7 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt, 
       spec.wait = { ...spec.wait, ...(names ? { names } : {}), ...(units ? { units } : {}) };
       event = waitEvent(spec, startedAt, done);
     }
+    if (event.type === 'doing') event = { type: 'step.updated', id: STEP, label: event.label };
     state = tasks.reduceAgentState(state, event);
     tasks.appendTaskEvent(task, event, state);
   };

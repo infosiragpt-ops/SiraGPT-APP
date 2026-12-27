@@ -259,25 +259,14 @@ async function unsupportedEditMessage(ctx = {}, model) {
 async function drawWithActiveModel(ctx, { model, ...job }, draw) {
   const named = ctx.imageModel || model;
   if (named || typeof ctx.prisma?.aiModel?.findMany !== 'function') return draw(named || undefined, Boolean(named));
-  const { imageModelForTurn, nextImageModel, NO_MODEL } = require('../media/active-image-model');
-  const options = { prisma: ctx.prisma, plan: ctx.userPlan, ...job };
-  let choice = await imageModelForTurn(options);
-  if (!choice) return { ok: false, ...NO_MODEL };
-  for (;;) {
-    // eslint-disable-next-line no-await-in-loop
-    const result = await draw(choice.model);
-    // eslint-disable-next-line no-await-in-loop
-    const next = result.ok ? null : await nextImageModel(choice, result, options);
-    if (!next) return result;
-    choice = next;
-  }
+  return require('../media/active-image-model').withActiveModel({ prisma: ctx.prisma, plan: ctx.userPlan, ...job }, draw);
 }
 
 /**
  * The rule of /generate-image inside the chat: pictures come with a paid plan.
  * A scheduled or spawned run brings none, so it is read from the account.
  */
-async function planRefusal(ctx) {
+async function planRefusal(ctx, feature = 'image_generation') {
   const { hasPaidAccess, upgradeMessageEs } = require('../../middleware/require-paid-plan');
   let paid = ctx.paidMedia;
   if (paid === undefined && ctx.userId && typeof ctx.prisma?.user?.findUnique === 'function') {
@@ -287,7 +276,7 @@ async function planRefusal(ctx) {
     }).catch(() => null);
     if (account) paid = hasPaidAccess(account);
   }
-  return paid === false ? { ok: false, code: 'UPGRADE_REQUIRED', error: upgradeMessageEs('image_generation') } : null;
+  return paid === false ? { ok: false, code: 'UPGRADE_REQUIRED', error: upgradeMessageEs(feature) } : null;
 }
 
 /** A delivered picture costs the same from the chat, or a scheduled run, as from /generate-image. */
@@ -8998,4 +8987,4 @@ const __test_helpers = {
 // once, inside media/image-engine).
 require('../observability/generation-outcome').instrumentGenerationTools(VISUAL_MEDIA_TOOLS, { only: ['generate_video'] });
 
-module.exports = { VISUAL_MEDIA_TOOLS, __test_helpers };
+module.exports = { VISUAL_MEDIA_TOOLS, planRefusal, __test_helpers };

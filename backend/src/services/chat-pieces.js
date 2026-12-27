@@ -26,6 +26,7 @@ const KINDS = {
   viz: ['chart or diagram', ({ format, title, explanation, ...file }) => ({ format, title, explanation, payload: PAYLOADS[format]?.(file) })],
   plan: ['floor plan', ({ plan }) => plan],
   artifact: ['small interactive app', ({ title, explanation, jsx }) => ({ title, explanation, jsx })],
+  model3d: ['3D model', ({ title, made }) => ({ title, ...made })],
 };
 
 /** The files of a message, stored as JSON or already read. */
@@ -47,6 +48,9 @@ function pieceOf(file) {
 
 /** The last piece of a stored message, or null. */
 const lastPiece = (message) => fileList(message).map(pieceOf).filter(Boolean).at(-1) || null;
+
+/** The 3D models that a stored answer gave, with what each one was made from and how. */
+const modelsIn = (message) => fileList(message).filter((file) => file?.type === 'model3d' && file.fileId);
 
 const describePiece = ({ name, title }) => `${name}${title ? ` «${title}»` : ''}`;
 
@@ -129,4 +133,4 @@ function pieceRequest(kind, { prompt, conversation = '', piece = null }) {
   ].join('\n\n');
 }
 
-module.exports = { fileList, pieceOf, lastPiece, clipOf, describePiece, readablePiece, wordsOf, conversationText, pieceRequest };
+module.exports = { fileList, pieceOf, lastPiece, modelsIn, clipOf, describePiece, readablePiece, wordsOf, conversationText, pieceRequest };

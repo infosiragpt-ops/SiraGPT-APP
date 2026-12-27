@@ -13,6 +13,7 @@ export const PIECE_LABELS = {
   music: "Componiendo música",
   webdev: "Creando la página web",
   research: "Buscando en índices académicos",
+  model3d: "Modelando en 3D",
 } as const
 export type CloudPiece = keyof typeof PIECE_LABELS
 
@@ -21,7 +22,7 @@ const MADE_FOR: Partial<Record<ChatIntent, CloudPiece>> = {
 }
 export const pieceFor = (intent: ChatIntent): CloudPiece | null => MADE_FOR[intent] || null
 
-/** The chart, plan or app that a message shows. */
+/** The chart, plan, app or 3D model that a message shows. */
 export const shownPiece = (message: any): PieceKind | null => (lastPiece(message)?.kind as PieceKind) || null
 
 /** What an answer is, for the same to be made again: also one that failed. */
@@ -33,11 +34,16 @@ export function answeredPiece(message: any): CloudPiece | null {
 /** The voice, the instrument, the length… it was asked with, besides its text. */
 export const askedWith = (message: any) => turnMetadata(turnMetadata(message?.metadata).request)
 
-/** Where a message goes, once it was read beside a chart, a plan or an app. */
+/** A 3D model, or a change of the one in view. */
+export const asksForModel = (read: PictureVerdict | null): boolean =>
+  read?.kind === "model3d" || (read?.kind === "change" && read.piece === "model3d")
+
+/** Where a message goes, once it was read beside a chart, a plan, an app or a 3D model. */
 export function besidePiece(intent: ChatIntent, read: PictureVerdict | null): ChatIntent {
   if (!read?.piece) return intent
-  if (read.kind === "change") return read.piece
+  const beside = read.piece === "model3d" ? null : read.piece
+  if (read.kind === "change" && beside) return beside
   // «ahora uno de los gastos» does not name a chart, and «ahora explícame qué es un KPI» asks for none.
-  if (read.kind === "another") return intent === "text" || intent === "ambiguous" ? read.piece : intent
+  if (read.kind === "another") return beside && (intent === "text" || intent === "ambiguous") ? beside : intent
   return pieceFor(intent) && intent !== "math" ? "text" : intent
 }

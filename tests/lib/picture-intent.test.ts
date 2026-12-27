@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { PictureVerdict } from "@/lib/api"
-import { answeredPiece, besidePiece } from "@/lib/chat/cloud-pieces"
+import { answeredPiece, asksForModel, besidePiece } from "@/lib/chat/cloud-pieces"
 import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from "@/lib/chat/picture-intent"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 
@@ -236,5 +236,34 @@ describe("a message beside a chart, a plan or a mini app", () => {
     const beside = { replied: false, files: [], messages: [app], hasProject: false }
     expect(codeWordsMeanPicture("cambia el nombre de la app", beside)).toBe(true)
     expect(codeWordsMeanPicture("cambia el nombre de la app", { ...beside, messages: [] })).toBe(false)
+  })
+})
+
+describe("something asked for in 3D", () => {
+  const model = { id: "a2", role: "ASSISTANT", content: "Aquí está tu zorro.", files: [{ type: "model3d", fileId: "m1", title: "Zorro", url: "/uploads/zorro.glb" }] }
+
+  it("is a 3D model when the picked model says so, of the picture in view", async () => {
+    const verdict: PictureVerdict = { kind: "model3d", pictureId: "gato-1" }
+    expect(await read("genera esta imagen en 3D", { messages: [drawn], says: verdict })).toEqual({ verdict, asked: true })
+    expect(asksForModel(verdict)).toBe(true)
+  })
+
+  it("is one too when nobody answers and the words order it", async () => {
+    for (const [text, turn, pictureId] of [
+      ["quiero que generes esta imagen en 3D", { messages: [drawn] }, "gato-1"], ["conviértelo en 3D", { repliedId: "gato-1" }, "gato-1"],
+      ["hazlo en 3D", { attachedIds: ["foto-1"] }, "foto-1"], ["un zorro con mochila en 3D", {}, null], ["ahora un gato en 3D", { messages: [model] }, null],
+    ] as const) expect((await read(text, turn as object)).verdict, text).toEqual({ kind: "model3d", pictureId })
+    expect((await read("dibuja un gato con estilo 3D")).verdict?.kind).toBe("draw")
+    for (const text of ["¿qué es un modelo 3D?", "dame ideas para imprimir en 3D"]) expect(asksForModel((await read(text)).verdict), text).toBe(false)
+  })
+
+  it("changes the one in view", async () => {
+    expect((await read("ahora en rojo", { messages: [model], says: { kind: "change", piece: "model3d" } })).verdict).toMatchObject({ kind: "change", piece: "model3d" })
+    const unread = (await read("cámbiale el color a rojo", { messages: [model] })).verdict
+    expect(asksForModel(unread)).toBe(true)
+    expect(asksForModel({ kind: "change", piece: "viz" })).toBe(false)
+    expect(answeredPiece(model)).toBe("model3d")
+    // It is no chart: nothing goes to the maker of charts.
+    expect(besidePiece("viz", { kind: "words", piece: "model3d" })).toBe("text")
   })
 })

@@ -52,6 +52,7 @@ const FEATURE_LABELS_ES = Object.freeze({
   image_generation: 'La generación de imágenes',
   image_upscale: 'La mejora de resolución de imágenes',
   image_variation: 'La creación de variaciones de imágenes',
+  model_3d: 'La creación de modelos 3D',
   music_generation: 'La generación de música',
   thesis_generation: 'La generación de tesis',
   video_generation: 'La generación de video',

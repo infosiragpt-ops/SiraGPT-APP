@@ -10,7 +10,7 @@
 
 const { _internal: { isImageEntry } } = require('./image-followup-context');
 const { askedPicture, namesExercise, linkedPictures, PICTURE_IN_VIEW } = require('./media-request');
-const { fileList, lastPiece, clipOf } = require('../chat-pieces');
+const { fileList, lastPiece, modelsIn, clipOf } = require('../chat-pieces');
 
 const LONGEST_READ = 60;
 const MOST_PICTURES = 8;
@@ -65,7 +65,7 @@ function picturesOf(message, files) {
  * those `before` a question, when that question is answered again. An unknown
  * chat, one of somebody else or a failed read is empty.
  *
- * @returns {Promise<Array<{ role: string, content: string, text: string, piece: object|null, clip: object|null, pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
+ * @returns {Promise<Array<{ role: string, content: string, text: string, piece: object|null, clip: object|null, models: object[], pictures: Array<{ id: string, drawn: boolean, figure?: boolean, about: string, text: string }>, fileIds: string[], fileNames: string[] }>>}
  */
 async function readChat(prisma, { userId, chatId, before = null, take = LONGEST_READ } = {}) {
   if (!userId || !chatId || !prisma?.chat?.findFirst || !prisma.message?.findMany) return [];
@@ -87,6 +87,7 @@ async function readChat(prisma, { userId, chatId, before = null, take = LONGEST_
         text: readableText(message.content),
         piece: lastPiece(message),
         clip: clipOf(message),
+        models: modelsIn(message),
         pictures: picturesOf(message, files),
         fileIds: files.map(fileIdOf).filter(Boolean),
         fileNames: files.filter((file) => !isImageEntry(file)).map((file) => oneLine(file?.name || file?.originalName || file?.filename)).filter(Boolean),

@@ -376,6 +376,7 @@ const LIVE_DECISION_VERBS = {
   rename_speaker: ['renombrar un hablante', (n) => `renombrar ${n} hablantes`],
   automations: ['programar una automatización', (n) => `gestionar ${n} automatizaciones`],
   my_style: ['revisar tu estilo', (n) => `revisar tu estilo ${n} veces`],
+  create_3d_model: ['crear un modelo 3D', (n) => `crear ${n} modelos 3D`],
   search_skills_marketplace: ['buscar skills en el marketplace', (n) => `hacer ${n} búsquedas en el marketplace de skills`],
   install_skill: ['instalar una skill', (n) => `instalar ${n} skills`],
   web_extract: ['extraer una página', (n) => `extraer ${n} páginas`],
@@ -869,7 +870,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
   const text = String(prompt || '').trim();
   if (!text) return false;
   // The model of the turn read an order for a picture: only the loop has its tools.
-  if (['draw', 'edit', 'both'].includes(pictureIntent)) return true;
+  if (['draw', 'edit', 'both', 'model3d'].includes(pictureIntent)) return true;
   // «sí», «la segunda», «hazlo» after «¿la paso a PDF?» or «puedo buscarlo»:
   // what was offered needs the tools that would have made it.
   const lastAnswer = Array.isArray(history) ? history.findLast((message) => message?.role === 'assistant') : null;
@@ -2372,6 +2373,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           // RLCD × Jev tool guard reads the user's request to judge each call.
           userQuery: typeof userQuery === 'string' ? userQuery : null,
           composerPermission,
+          models3d: Boolean(toolContext.models3d) && customGptCapabilities?.imageGeneration !== false,
         });
         if (codingWorkspace && !__harness) throw Object.assign(new Error('No está disponible el control de permisos del proyecto.'), { code: 'coding_harness_unavailable' });
         if (__harness) tools = __harness.tools;
@@ -2707,6 +2709,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (canTranscribeUrl && isLinkTranscription) {
       const transcribeBudget = require('./agent-harness/tools/transcribe-url-tool').toolTimeoutMs(process.env);
       maxRuntimeOverride = Math.max(maxRuntimeOverride, transcribeBudget + 5 * 60 * 1000);
+    }
+    // A 3D model is drawn and built for minutes: the turn has its time, and room to answer.
+    if (mediaIntents.some(({ kind }) => kind === 'model-3d')) {
+      maxRuntimeOverride = Math.max(maxRuntimeOverride, require('./agent-harness/tools/model-3d-tool').TIMEOUT_MS + 3 * 60 * 1000);
     }
     // Prompted mode: budgets enforced in code, not prompts. Weak models drift
     // on long horizons; a tighter step budget converges to finalize sooner

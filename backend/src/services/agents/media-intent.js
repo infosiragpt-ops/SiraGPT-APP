@@ -31,6 +31,7 @@
  */
 
 const { pictureRequest, pictureCount, recordingRequest, asksForWords, turnsIntoText, onlyAsksPicture } = require('../media/media-request');
+const { alsoOrders3d } = require('../media/model-request');
 
 // ── Text normalisation (accent + case insensitive) ───────────────────────
 
@@ -270,6 +271,7 @@ const KIND_TO_TOOL = {
   video: 'generate_video',
   audio: 'generate_speech',
   music: 'generate_music',
+  'model-3d': 'create_3d_model',
 };
 
 // ── Image EDIT detection (img2img) ────────────────────────────────────────
@@ -726,7 +728,7 @@ const MAKES_PICTURE = new Set(['draw', 'edit', 'both']);
  * with kind 'image-edit' / tool 'edit_image'.
  *
  * @param {string} text raw user message
- * @param {{hasImageAttachment?: boolean, hasRecentImage?: boolean, picture?: 'draw'|'edit'|'both'|'about'|'words'|null}} [opts]
+ * @param {{hasImageAttachment?: boolean, hasRecentImage?: boolean, picture?: 'draw'|'edit'|'both'|'about'|'words'|'model3d'|null}} [opts]
  * @returns {Array<{kind: string, tool: string, confidence: string, hasCreateVerb: boolean, specs: object, reason: string}>}
  */
 function detectMediaIntents(text, opts = {}) {
@@ -742,6 +744,10 @@ function detectMediaIntents(text, opts = {}) {
   // The generic "audio" noun loses to music ("audio de una canción" is a song).
   if (!kinds.includes('music') && AUDIO_NOUNS.test(made)) kinds.push('audio');
 
+  // What the model of the turn read; beside something written, the words say that it is no drawing.
+  if (opts.picture === 'model3d' || (opts.picture === 'both' && alsoOrders3d(raw))) {
+    return [{ kind: 'model-3d', tool: KIND_TO_TOOL['model-3d'], confidence: 'high', hasCreateVerb: true, specs: {}, reason: 'read-by-model' }];
+  }
   const image = pictureOperation(raw, opts);
   if (image.operation === 'edit' || image.operation === 'reframe') kinds.push('image-edit');
   else if (image.operation === 'generate') kinds.push('image');
@@ -802,6 +808,7 @@ const KIND_LABEL_ES = {
   video: 'un video',
   audio: 'un audio (voz / narración)',
   music: 'música (una canción)',
+  'model-3d': 'un modelo 3D de verdad',
 };
 
 // «explícame qué es un volcán con una imagen»: the picture never replaces the words.
@@ -873,6 +880,8 @@ function buildMediaIntentHint(intent) {
     if (s.genre) params.push(`- género/estilo: "${s.genre}"`);
     params.push('- prompt: describe la canción (tema, instrumentos, ánimo) a partir del mensaje del usuario.');
   }
+
+  if (intent.kind === 'model-3d') params.push('- request: lo que pide, con sus palabras y lo que añade la conversación. La herramienta encuentra sola las imágenes y los modelos del chat. Si te devuelve una pregunta (`ask`), házsela a la persona.');
 
   if (params.length) lines.push(...params);
   else lines.push('- (sin parámetros explícitos: infiere valores razonables del mensaje).');

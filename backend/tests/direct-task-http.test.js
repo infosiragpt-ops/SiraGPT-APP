@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * A picture, a voice, a song, a web page, a chart, a calculation, a floor plan,
- * a mini app or an academic search belongs to its chat, not to the page that asked
+ * A picture, a voice, a song, a web page, a chart, a calculation, a floor plan, a
+ * mini app, a 3D model or an academic search belongs to its chat, not to the page that asked
  * for it. The real routes run here; the providers, the account and the database are
  * fixtures.
  */
@@ -43,6 +43,7 @@ require('../src/services/searchBrain/agenticBatch').runAgenticBatch = async func
 const { generateHttpApp } = require('./helpers/generate-http-app');
 const { publicTaskMetadata } = require('../src/services/agents/task-presentation');
 
+const SOLID = require('../src/services/media/glb').writeGlb([{ colour: '#C2410C', position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array(6), index: new Uint32Array([0, 1, 2]) }]);
 const PAGE = `<!doctype html><html lang="es"><head><meta name="viewport" content="width=device-width"><title>Café</title><style>body{color:#111;background:#fff}@media(max-width:600px){main{padding:8px}}</style></head><body><header><nav><a href="#menu">Menú</a></nav></header><main><h1>Café Luna</h1><section id="menu"><h2>Menú</h2><p>${'Café de altura. '.repeat(60)}</p><button>Reservar</button></section></main><footer aria-label="Lugar">Lima</footer><script>document.querySelector('button').addEventListener('click', () => alert('Listo'))</script></body></html>`;
 // What the model answers for each piece, in the shape its generator asks for.
 const BARS = { format: 'chartjs', title: 'Ventas', explanation: 'Ventas de enero y febrero.',
@@ -55,6 +56,11 @@ const PIECES = {
     rooms: [{ name: 'Sala', polygon: [[250, 250], [5750, 250], [5750, 3750], [250, 3750], [250, 250]] }] },
   artifact: { title: 'Calculadora', explanation: 'Suma dos números.', jsx: 'const App = () => <div>0</div>' },
 };
+/** Which 3D models a message asks for (media/model-3d.js), as the test says. */
+function modelsAsked(messages) {
+  provider.questions.push(messages.map(({ content }) => (typeof content === 'string' ? content : content[0].text)).join('\n'));
+  return { choices: [{ finish_reason: 'stop', message: { content: provider.models } }] };
+}
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(read, what) {
   for (let i = 0; i < 400; i += 1) {
@@ -77,6 +83,7 @@ before(async () => {
         await provider.reading;
         return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
       }
+      if (/how a real 3D model is made/.test(params.messages[0].content)) return modelsAsked(params.messages);
       provider.asked.push(params);
       await new Promise((resolve, reject) => {
         provider.finish = resolve;
@@ -165,9 +172,16 @@ before(async () => {
   Object.assign(images, { generateImage: draw, editImage: draw, canEditImage: () => true });
   Object.assign(require('../src/services/media/active-image-model'), {
     imageModelForTurn: async () => ({ model: 'gpt-image-2', provider: 'OpenAI' }), nextImageModel: async () => null,
+    withActiveModel: async (options, make) => make('gpt-image-2'),
+  });
+  const built = engine('');
+  Object.assign(require('../src/services/media/solid-from-picture'), {
+    solidMaker: async () => (provider.withoutMaker ? null : {}),
+    buildSolid: async (sides, { signal }) => { await built({ sides, signal }); return SOLID; },
   });
   // The eyes lent to a model that does not see pictures.
   require('../src/services/agent-runner').buildVisionLadderClient = () => ({ chat: { completions: { create: async ({ messages }) => {
+    if (/how a real 3D model is made/.test(messages[0].content)) return modelsAsked(messages);
     provider.read.push(JSON.stringify(messages));
     return { choices: [{ message: { content: provider.read.length % 2 ? 'Turn the shoes into a 3D render.' : 'DONE' } }] };
   } } } });
@@ -207,8 +221,9 @@ const requests = {
   ...Object.fromEntries(Object.keys(PIECES).map((kind) => [kind, [kind === 'math' ? '/api/math/solve' : `/api/${kind}/generate`,
     (goal) => ({ prompt: goal, provider: 'DeepSeek', model: 'deepseek-v4-flash' })]])),
 };
+const model3d = ['/api/ai/generate-3d', (goal) => ({ prompt: goal, chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' })];
 async function launch(kind, fields = {}, goal = 'Buenos días, equipo.') {
-  const [url, body] = requests[kind];
+  const [url, body] = requests[kind] || model3d;
   provider.piece ??= PIECES[kind];
   const res = await h.api(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ chatId: 'chat-1', background: true, idempotencyKey: `key-${count += 1}`, ...body(goal), ...fields }) });
@@ -502,6 +517,100 @@ test('image: every picture of a set is seen as soon as it is ready, and a Stop l
   assert.deepEqual(JSON.parse(later.files).map(({ url, index, count }) => [url, index, count]), [[ready.url, 1, 1]]);
   await until(() => charged.length, 'the usage');
   assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]], 'only what was drawn');
+});
+
+test('3D model: it is drawn, built and kept in its chat, and what is asked next changes that same one', async () => {
+  Object.assign(provider, { instant: true, models: 'TITLE: Zorro con mochila\nMAKE: SOLID\nPICTURE: NONE | a red fox with a green backpack\nSIZE: 25\nFORMAT: STL\nREPLY: Aquí está tu zorro, listo para imprimir.' });
+  const { status, body } = await launch('model3d', {}, 'un zorro con mochila en 3D para imprimir');
+  assert.equal(status, 202);
+  assert.deepEqual([body.metadata.kind, card(body).steps[0].label], ['model3d', 'Modelando en 3D']);
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  const later = await opened();
+  assert.equal(later.content, 'Aquí está tu zorro, listo para imprimir.');
+  const [model, print] = JSON.parse(later.files);
+  assert.deepEqual([model.type, model.title, model.name, model.mimeType, model.made], ['model3d', 'Zorro con mochila', 'zorro-con-mochila.glb', 'model/gltf-binary', { make: 'solid', size: 25 }]);
+  assert.match(model.url, /^\/uploads\/images\/generated-.*\.glb$/);
+  assert.ok(model.pictureId && model.posterUrl, 'the picture that it was built from is kept');
+  assert.deepEqual([print.type, print.name], ['document', 'zorro-con-mochila.stl']);
+  assert.deepEqual(provider.asked.map((job) => (job.sides ? 'build' : 'draw')), ['draw', 'build']);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'model-3d', 2000]]);
+
+  // The menu of the viewer gives it in the other types of file, only to its owner.
+  const file = (path) => h.api(`/api/ai/generate-3d/${path}`);
+  const obj = await file(`${model.fileId}/obj`);
+  assert.deepEqual([obj.status, obj.headers.get('content-disposition')], [200, 'attachment; filename="zorro-con-mochila.obj"']);
+  assert.match(await obj.text(), /^v /m);
+  assert.deepEqual([(await file('another/stl')).status, (await file(`${model.fileId}/exe`)).status], [404, 400]);
+
+  provider.models = 'MAKE: SAME\nSIZE: 10\nREPLY: Ahora mide 10 cm.';
+  const next = await launch('model3d', {}, 'que mida 10 cm');
+  await ended(next.body.taskId);
+  assert.match(provider.questions.at(-1), /There is a 3D model in the chat:\n«Zorro con mochila», SOLID, 25 cm long, made from image 1/);
+  const [smaller] = JSON.parse((await opened()).files);
+  assert.deepEqual([smaller.title, smaller.made.size, smaller.pictureId], ['Zorro con mochila', 10, model.pictureId]);
+  assert.equal(provider.asked.length, 2, 'nothing is drawn nor built again');
+  assert.equal(charged.length, 1);
+});
+
+/** A picture of the chat with a shape in it. */
+async function shownDrawing() {
+  const fileId = await shown();
+  await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#fff"/><path d="M40 40h200v50H100v70H40z" fill="#14234B"/></svg>')).png().toFile(path.join(h.root, 'generated-shoes.png'));
+  return fileId;
+}
+
+test('3D model: the picture that is replied to is raised as it is, and made again it is the same request', async () => {
+  const fileId = await shownDrawing();
+  Object.assign(provider, { instant: true, models: 'TITLE: Zapatillas\nMAKE: FLAT\nPICTURE: 1 | ASIS\nFORMAT: STL\nREPLY: Tus zapatillas en relieve.\n\nTITLE: Taza\nMAKE: SOLID\nPICTURE: NONE | a white mug' });
+  provider.withoutMaker = false;
+  const { body } = await launch('model3d', { repliedId: fileId, fileIds: [fileId] }, 'esta en 3D y una taza en 3D');
+  assert.equal(body.metadata.request.repliedId, fileId);
+  await until(() => provider.asked.length, 'the mug being drawn');
+  await ended(body.taskId);
+  assert.match(provider.questions.at(-1), /Image 1: the one that the person is replying to, drawn in this chat for «unas zapatillas»/);
+  assert.doesNotMatch(provider.questions.at(-1), /Image 2:/, 'it came with the message too, and is one picture');
+  const question = h.db.rows.findLast(({ role }) => role === 'USER');
+  assert.deepEqual(JSON.parse(question.files).map(({ fileId: id, url }) => [id, url]), [[fileId, '/uploads/images/generated-shoes.png']], 'its question shows it from where it is');
+  const first = await opened();
+  const made = JSON.parse(first.files).filter(({ type }) => type === 'model3d');
+  assert.deepEqual(made.map(({ title }) => title), ['Zapatillas', 'Taza']);
+  assert.equal(made[0].pictureId, fileId, 'the same picture is not kept twice');
+  assert.equal(made[1].made.make, 'solid');
+
+  // Drawn again from its question: it says the same again, and the question is not written twice.
+  const again = await launch('model3d', { repliedId: fileId, userMessageId: body.userMessageId }, 'esta en 3D y una taza en 3D');
+  assert.equal(again.body.userMessageId, body.userMessageId);
+  await ended(again.body.taskId);
+  assert.match(provider.questions.at(-1), /Image 1: the one that the person is replying to/);
+  assert.doesNotMatch(provider.questions.at(-1), /There is a 3D model in the chat|There are \d+ 3D models/);
+});
+
+test('3D model: what cannot be made is named beside what could', async () => {
+  const fileId = await shownDrawing();
+  Object.assign(provider, { instant: true, withoutMaker: true, models: 'TITLE: Zapatillas\nMAKE: FLAT\nPICTURE: 1 | ASIS\nREPLY: Tus zapatillas en relieve.\n\nTITLE: Taza\nMAKE: SOLID\nPICTURE: NONE | a white mug' });
+  const { body } = await launch('model3d', { repliedId: fileId }, 'esta en 3D y una taza en 3D');
+  await ended(body.taskId);
+  const { content, files } = await opened();
+  assert.match(content, /^Tus zapatillas en relieve\.\n\nFaltó «Taza»\. No pude crear el modelo 3D: el servicio que les da volumen/);
+  assert.equal(JSON.parse(files).length, 1);
+  await until(() => titles.length, 'the end');
+  assert.deepEqual(charged, [], 'a drawing that is raised here costs nothing');
+});
+
+test('3D model: what is missing is asked for, and what cannot be made is said before it is drawn', async () => {
+  Object.assign(provider, { instant: true, models: 'ASK: ¿Me adjuntas tu logo? Con él hago el modelo.' });
+  const asked = await launch('model3d', {}, 'mi logo en 3D');
+  await ended(asked.body.taskId);
+  const later = await opened();
+  assert.deepEqual([later.content, JSON.parse(later.files || '[]')], ['¿Me adjuntas tu logo? Con él hago el modelo.', []]);
+
+  Object.assign(provider, { withoutMaker: true, models: 'TITLE: Zorro\nMAKE: SOLID\nPICTURE: NONE | a red fox' });
+  const refused = await launch('model3d', {}, 'un zorro en 3D');
+  const end = await ended(refused.body.taskId);
+  assert.notEqual(end.status, 'completed');
+  assert.match(JSON.stringify(await opened()), /el servicio que les da volumen a las cosas no está disponible/);
+  assert.deepEqual([provider.asked.length, charged.length], [0, 0]);
 });
 
 test('image: an earlier one comes back as it was, without drawing or charging', async () => {

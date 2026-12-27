@@ -61,7 +61,7 @@ function publicPicture({ request, ...card }) {
 
 // What a voice, a song or a search was asked with, besides its text.
 function publicRequest(request) {
-  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize topic others');
+  const again = fields(request, 'model modelId language accent effect stability voiceId durationSeconds style mood influence topK target batchSize topic others repliedId');
   if (request?.voiceSettings) again.voiceSettings = fields(request.voiceSettings, 'stability similarity_boost style use_speaker_boost');
   return again;
 }
@@ -128,6 +128,7 @@ const allowedErrors = {
   E_MESSAGE_PERSISTENCE: 'No se pudo confirmar el guardado del mensaje.',
   E_SERVER_RESTART: 'El servidor se reinició antes de terminar. Vuelve a enviarlo.',
   E_IMAGE: 'No se pudo crear la imagen. Intenta de nuevo en unos segundos.',
+  E_MODEL_3D: 'No se pudo crear el modelo 3D. Intenta de nuevo en unos minutos.',
   E_VOICE: 'No se pudo generar el audio. Intenta de nuevo en unos segundos.',
   E_VOICE_BUSY: 'Sira Voz está ocupado con otra generación. Intenta de nuevo en unos segundos.',
   E_MUSIC: 'No se pudo generar la música. Intenta de nuevo en unos segundos.',

@@ -129,4 +129,4 @@ const pieceRequestRules = [
   body('userMessageId').optional().isString(),
 ];
 
-module.exports = { launchPiece, pieceRequestRules, withConversation };
+module.exports = { launchPiece, pieceRequestRules, documentsOf, withConversation };

@@ -73,6 +73,11 @@ const labels = new Map([
   ['Plano listo', 'create'],
   ['Creando la mini app', 'create'],
   ['Mini app lista', 'create'],
+  ['Modelando en 3D', 'create'],
+  ['Dibujando la pieza', 'create'],
+  ['Dándole volumen', 'create'],
+  ['Sigo con otro servicio 3D', 'create'],
+  ['Modelo 3D listo', 'create'],
   ['Buscando en índices académicos', 'search'],
   ['Investigación completada', 'search'],
 ]);

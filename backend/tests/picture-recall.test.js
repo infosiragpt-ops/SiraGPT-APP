@@ -52,6 +52,10 @@ test('a message says which pictures from before it speaks of, and what each one 
     // Known by what it shows.
     'cambia el color de las zapatillas moradas que hicimos ayer': 'base drawn 0-2d color,zapatillas,moradas',
     'haz un afiche con el perro que dibujaste': 'part drawn perro,dibujaste',
+    // As a real 3D model.
+    'haz en 3D el gato que hicimos ayer': 'base drawn 0-2d gato',
+    'quiero en 3D las zapatillas que te mandé ayer': 'base sent 0-2d zapatillas',
+    'mi logo en 3D': 'part logo logo',
   })) assert.equal(brief(read(text)), expected, text);
 });
 

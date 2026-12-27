@@ -3975,7 +3975,11 @@ router.post(
           if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
             const said = await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal });
             // A chart, a plan, an app or a video is made with the tools of the chat.
-            pictureIntent = { change: 'words', another: 'words', move: 'words', join: 'edit', again: 'about' }[said?.kind] || said?.kind || null;
+            // A 3D model, or a change of the one in view, has its own.
+            const { orders3d } = require('../services/media/model-request');
+            const inThreeD = said ? said.kind === 'model3d' || (said.kind === 'change' && said.piece === 'model3d') : orders3d(prompt);
+            pictureIntent = inThreeD ? 'model3d'
+              : { change: 'words', another: 'words', move: 'words', join: 'edit', again: 'about' }[said?.kind] || said?.kind || null;
             if (said?.kind === 'again' && said.pictureId) {
               const again = await require('../services/media/picture-card').picturesAgain(said.pictureIds || [said.pictureId], {
                 access: { prisma, userId, chatId, signal, requireChatOwnership: true, anyChat: true }, prompt,
@@ -8369,6 +8373,15 @@ router.post(
                     chargePictures: ({ model: imageModel, count }) => recordApiUsage({ prisma, userId, model: imageModel, tokens: 1000 * count }),
                     // Whoever sees the pictures of a change made inside an answer.
                     pictureReader: () => pictureReader(req, { provider, model, signal }),
+                    // Who reads what a 3D model has to be, and how it is shown with the answer.
+                    models3d: {
+                      reads: askPickedModel(req, { provider, model, signal }),
+                      everywhere: () => readAutomaticMemory(prisma, userId, req.body),
+                      show: (made) => {
+                        __shownPictures = [...__shownPictures, ...made];
+                        res.write(`data: ${JSON.stringify({ type: 'answer_pictures', files: __shownPictures })}\n\n`);
+                      },
+                    },
                     permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
@@ -13016,7 +13029,82 @@ router.post(
     }
   }
 );
+
 // Add this route after the existing generate-image route (around line 580)
+
+// ── Real 3D models ────────────────────────────────────────────────────────
+
+/**
+ * What a message asks for in 3D: a model that is turned round, downloaded and
+ * printed, made as a task of its chat (services/media/model-task.js).
+ */
+router.post('/generate-3d', [
+  body('prompt').isString().trim().isLength({ min: 1, max: 4000 }),
+  body('chatId').isString().trim().notEmpty(),
+  body('chatProvider').optional().isString().trim().isLength({ max: 120 }),
+  body('chatModel').optional().isString().trim().isLength({ max: 200 }),
+  body('fileIds').optional().isArray({ max: 20 }),
+  body('fileIds.*').isString().isLength({ min: 1, max: 160 }),
+  // The picture that the person is replying to.
+  body('repliedId').optional().isString().isLength({ min: 1, max: 160 }),
+  body('timeZone').optional({ nullable: true }).isString().isLength({ max: 64 }),
+  // The question of a model that is made again is already in the chat.
+  body('userMessageId').optional().isString().isLength({ min: 1, max: 160 }),
+], authenticateToken, requirePaidPlan({ feature: 'model_3d' }), async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ error: 'El pedido no es válido.', errors: errors.array() });
+  const { prompt, chatId, chatProvider: provider, chatModel: model, repliedId, timeZone, userMessageId: questionId } = req.body;
+  const userId = req.user.id;
+  const models = require('../services/media/model-task');
+  let view;
+  return startDirectTask(req, res, {
+    kind: 'model3d', chatId, goal: prompt, questionId,
+    tool: 'create_3d_model',
+    labels: ['Modelando en 3D', 'Modelo 3D listo'],
+    model, asked: ['repliedId'], wait: { names: [] },
+    maxRuntimeMs: DIRECT_TASK_MAX_MS,
+    prepare: async () => {
+      const quotaCap = checkPaidTokenCap(req.user);
+      if (!quotaCap.ok) return { refusal: quotaCap };
+      if (!await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { id: true } })) {
+        return { refusal: { status: 404, body: { error: 'Esta conversación ya no está disponible.' } } };
+      }
+      // Read now: the question that is about to be saved is not part of it.
+      view = await models.readView({ userId, chatId, before: questionId, sentIds: (req.body.fileIds || []).map(resolveFileId).filter(Boolean), repliedId });
+      return { files: models.asSent(view.sent, userId), fileIds: view.sent.map(({ id }) => id), goesOn: view.models.length > 0 };
+    },
+    work: (signal, report) => models.makeAsked({
+      userId, chatId, plan: req.user.plan, prompt, view, timeZone, signal,
+      sees: () => pictureReader(req, { provider, model, signal }).catch(() => null),
+      reads: model ? askPickedModel(req, { provider, model, signal }) : null,
+      everywhere: () => readAutomaticMemory(prisma, userId, req.body),
+      doing: (label) => report({ type: 'doing', label }),
+      expect: (way, units) => report({ type: 'wait', names: [way], units }),
+    }),
+    explain: (error) => ({ code: 'E_MODEL_3D', reply: models.whyNot(error) || undefined }),
+    settle: async (made) => {
+      if (made.tokens) await recordApiUsage({ prisma, userId, model: 'model-3d', tokens: made.tokens });
+      await nameChat({ userId, chatId, prompt });
+    },
+  });
+});
+
+/** The same model in the type of file that a printer or an editor needs. */
+router.get('/generate-3d/:fileId/:type', authenticateToken, async (req, res) => {
+  const { fileId, type } = req.params;
+  if (!['stl', 'obj'].includes(type)) return res.status(400).json({ error: 'Ese tipo de archivo no está disponible.', code: 'E_PARAMS' });
+  const { signal } = bindRequestAbort(req, res);
+  try {
+    const made = await require('../services/media/model-task').inAnotherType(req.user.id, fileId, type, signal);
+    if (!made) return res.status(404).json({ error: 'No encontré ese modelo.', code: 'not_found' });
+    res.set({ 'Content-Type': made.mimeType, 'Content-Disposition': `attachment; filename="${made.name.replace(/[^\w.-]+/g, '-')}"` });
+    return res.send(made.buffer);
+  } catch (error) {
+    if (signal.aborted) return undefined;
+    console.warn(`[model-3d] ${fileId} has no ${type}:`, error?.message);
+    return res.status(422).json({ error: 'No pude preparar ese archivo. Descárgalo en GLB.', code: 'E_CONVERT' });
+  }
+});
 
 // ✅ Generate AI video response (New Video Generation Route)
 // Replace the existing video generation route with this corrected version:

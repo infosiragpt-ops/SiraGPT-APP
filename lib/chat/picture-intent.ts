@@ -6,6 +6,7 @@ import { collectImageUploadFileIds } from "@/lib/chat/image-references"
 import { detectCodingIntent } from "@/lib/software-build-intent"
 import { linkedPictures, ordersWriting, pictureDoubt, pictureRequest, PICTURE_IN_VIEW, recordingRequest } from "../../backend/src/services/media/media-request"
 import { recalledPictures } from "../../backend/src/services/media/picture-recall"
+import { orders3d } from "../../backend/src/services/media/model-request"
 import { onlyAsksGif, videoInView } from "../../backend/src/services/media/gif-request"
 
 export interface PictureTurn {
@@ -43,7 +44,7 @@ export async function readToolTurn(text: string, ask: () => Promise<PictureVerdi
   return said.kind === "make" ? null : { kind: said.kind === "draw" ? "draw" : "words" }
 }
 
-/** What the chat shows last, and a message may be about without naming it: a chart, plan or app, or a picture. */
+/** What the chat shows last, and a message may be about without naming it: a chart, plan, app or 3D model, or a picture. */
 function inView(messages: any[]): PieceKind | "picture" | null {
   for (const message of messages.slice(-PICTURE_IN_VIEW).reverse()) {
     const piece = shownPiece(message)
@@ -78,7 +79,7 @@ export function codeWordsMeanPicture(text: string, { replied, files, messages, h
 
 /**
  * Null when the message has nothing to do with a picture, nor with the chart,
- * plan or app in view. The words settle what is plain, without waiting;
+ * plan, app or 3D model in view. The words settle what is plain, without waiting;
  * anything else is asked, and without an answer the words decide too.
  */
 export async function readPictureTurn(text: string, turn: PictureTurn): Promise<PictureVerdict | null> {
@@ -90,7 +91,8 @@ export async function readPictureTurn(text: string, turn: PictureTurn): Promise<
   const doubt = pictureDoubt(text, { inView: shown === "picture" ? "picture" : Boolean(piece) })
   if (!doubt) return null
   const said = await turn.ask()
-  if (piece && !said) {
+  const inThreeD = !said && doubt === "any" && orders3d(text)
+  if (piece && !said && !inThreeD) {
     const kind = ordersChange(text) ? "change" : doubt === "answer" ? "words" : null
     if (kind) return { kind, piece }
   }
@@ -100,6 +102,7 @@ export async function readPictureTurn(text: string, turn: PictureTurn): Promise<
   const pictureId = fromBefore ? null : said?.pictureId || repliedId || attachedIds[0] || latestAnswerPicture(messages, text)
   // «junta esta con la foto que te mandé ayer»: the server finds the other one, or shows it.
   if (said && fromBefore) return { kind: FROM_BEFORE[said.kind] || said.kind, ...(said.piece ? { piece: said.piece } : {}), pictureId }
+  if (inThreeD) return { kind: "model3d", pictureId }
   // What is changed, joined or animated has to be here.
   if (said && (!ON_A_PICTURE.has(said.kind) || pictureId || (said.kind === "edit" && recalled))) return { ...said, pictureId }
   const plain = doubt === "any" && !recalled ? plainPictureOrder(text, messages, repliedId ? [repliedId] : attachedIds) : null

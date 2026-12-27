@@ -350,14 +350,14 @@ export type SkillDetail = ChatSkillSummary & { body: string; enabled?: boolean }
 /**
  * What a message wants with a picture: a new one, a change of the one in view,
  * several made into one, an earlier one again, one that moves, both a picture
- * and words, words about it, or nothing to do with it. Beside a chart, a plan
- * or an app: a change of that one, or another.
+ * and words, words about it, a real 3D model, or nothing to do with it. Beside
+ * a chart, a plan, an app or a model: a change of that one, or another.
  */
-export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another" | "make"
+export type PictureIntent = "draw" | "edit" | "join" | "again" | "move" | "both" | "about" | "words" | "change" | "another" | "make" | "model3d"
 /** A tool of the composer that stays on: what is only described is made with it. */
 export type MediaTool = "video" | "music" | "speech"
-/** What the chat draws from data: a chart or diagram, a floor plan, a mini app. */
-export type PieceKind = "viz" | "plan" | "artifact"
+/** What an answer shows besides pictures: a chart or diagram, a floor plan, a mini app, a 3D model. */
+export type PieceKind = "viz" | "plan" | "artifact" | "model3d"
 export type PictureVerdict = {
   kind: PictureIntent
   pictureId?: string | null
@@ -4016,6 +4016,37 @@ class ApiClient {
     });
   }
 
+  /** A logo, a picture or some words as a 3D model, or a change of the one in view: a task of the chat too. */
+  async makeModel3d(data: {
+    prompt: string;
+    chatId: string;
+    chatProvider?: string;
+    chatModel?: string;
+    /** All that was sent with the message. */
+    fileIds?: string[];
+    /** The picture that the person is replying to. */
+    repliedId?: string;
+    /** The question of a model that is made again: it is already in the chat. */
+    userMessageId?: string;
+  }): Promise<{ content?: string }> {
+    return this.request('/ai/generate-3d', {
+      method: 'POST',
+      headers: { ...freshGenerateHeaders() },
+      body: JSON.stringify({ ...data, ...memoryChoice(), timeZone: resolveClientTimeZone() }),
+      // Repeating it is safe: the same key gets the same task.
+      maxRetries: 1,
+    });
+  }
+
+  /** The same model in the type of file that a printer or an editor needs. */
+  async downloadModel3d(fileId: string, type: 'stl' | 'obj'): Promise<Blob> {
+    const response = await this.authenticatedFetch(`${this.baseURL}/ai/generate-3d/${encodeURIComponent(fileId)}/${type}`, {
+      headers: { ...(this.token && { Authorization: `Bearer ${this.token}` }) },
+    });
+    if (!response.ok) throw new Error('No se pudo preparar ese archivo');
+    return response.blob();
+  }
+
   // A turn with an app reads, thinks and acts: it takes its time, and sent twice it would create the same event twice.
   private readonly appTurn = { method: 'POST', timeoutMs: 100_000, maxRetries: 0 } as const;
 
@@ -5511,7 +5542,7 @@ class ApiClient {
    * makes it as a task of the chat, with the conversation in view and the
    * model the person chose, and answers at once with its receipt.
    */
-  async makePiece(kind: PieceKind | "math", data: {
+  async makePiece(kind: Exclude<PieceKind, "model3d"> | "math", data: {
     prompt: string;
     chatId: string;
     provider?: string;

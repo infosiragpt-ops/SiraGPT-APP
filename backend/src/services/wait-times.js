@@ -20,6 +20,7 @@ const SAFE = 0.75;
 const USUAL_S = {
   image: 35, 'image/edit': 45, 'image/joined': 6, video: 120, 'video/gif': 20, music: 50, speech: 12,
   webdev: 80, viz: 30, math: 25, plan: 45, artifact: 60, research: 40, document: 150,
+  model3d: 90, 'model3d/same': 12, 'model3d/flat': 15, 'model3d/flat-drawn': 60, 'model3d/solid': 90, 'model3d/solid-drawn': 140,
 };
 const USUAL_OTHER_S = 45;
 

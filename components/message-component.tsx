@@ -80,9 +80,14 @@ const ChartComponent = dynamic(() => import('./chart-component'), {
   ssr: false,
   loading: () => <div className="h-64 w-full animate-pulse bg-muted/30 rounded" aria-hidden="true" />,
 });
+const Model3dDisplay = dynamic(() => import('./chat/model-3d-view').then((view) => view.Model3dDisplay), {
+  ssr: false,
+  loading: () => <div className="mt-4 aspect-[4/3] w-full max-w-[533px] animate-pulse rounded-xl bg-muted/30" aria-hidden="true" />,
+});
 import { FigmaDiagramDisplay } from './figma-diagram-component';
 import { PlanArtifactDisplay } from './plan/plan-artifact-display';
 import { VizArtifactDisplay } from './viz/viz-artifact-display';
+import { modelsOf } from '@/lib/chat/models-3d';
 import { DocArtifactDisplay } from './doc/doc-artifact-display';
 import { DOCUMENT_ACTION_CLASS, DOCUMENT_ACTION_ICON_CLASS, DOCUMENT_CARD_CLASS, DocumentArtifactIcon } from './doc/document-artifact-chrome';
 import { InteractiveArtifactDisplay } from './artifact/interactive-artifact-display';
@@ -1982,6 +1987,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
     const parsedFiles: any[] = useMemo(() => {
         return parseMessageFilesForRender(message.files)
     }, [message.files])
+    const models3d = useMemo(() => (message.role === 'ASSISTANT' ? modelsOf(parsedFiles) : []), [message.role, parsedFiles])
     const visibleMessageContent = useMemo(() => contentWithoutHiddenImages(message.content, message.files), [message.content, message.files])
     const viewerImages = useMemo(() => imageAssetsFromMessages([message]), [message])
     const openImage = (url: string, file?: any) => {
@@ -3495,6 +3501,7 @@ const MessageComponent = ({ message, user, onRegenerate, onBranch, reviewPromptI
                                     <ChartDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} fullResponse={message.fullResponse} onImageClick={(url) => setSelectedImage(url)} />
                                     <FigmaDiagramDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
                                     <PlanArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
+                                    {models3d.length > 0 && <Model3dDisplay models={models3d} />}
                                     <VizArtifactDisplay files={Array.isArray(parsedFiles) ? parsedFiles : []} />
                                     <DocArtifactDisplay
                                         chatId={message.chatId}

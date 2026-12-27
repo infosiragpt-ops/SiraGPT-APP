@@ -98,6 +98,9 @@ const DETAILED_BYTES = 250_000;
 
 /** The shapes of the picture in flat colours, sharp at any size; a transparent background stays so. */
 async function vector(buffer) {
+  const { flatShapes, svgOf } = require('./flat-picture');
+  const drawing = await flatShapes(buffer).catch(() => null);
+  if (drawing) return Buffer.from(svgOf(drawing));
   const { vectorize, ColorMode, Hierarchical, PathSimplifyMode } = require('@neplex/vectorizer');
   const { width, height } = await read(buffer).metadata();
   const flat = (scale) => read(buffer)

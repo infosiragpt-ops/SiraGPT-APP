@@ -111,4 +111,23 @@ async function nextImageModel(failed, failure, options) {
   return next ? { model: next.model, provider: next.provider } : null;
 }
 
-module.exports = { activeImageModel, imageModelForTurn, nextImageModel, cannotDraw, NO_MODEL, _resting: resting };
+/**
+ * One picture by the active model that can do the job, or by the next one when its provider refuses.
+ * @param {{ prisma: object, editing?: boolean, background?: 'transparent', plan?: string }} options
+ * @param {(model: string) => Promise<object>} draw  one attempt with the image engine
+ * @returns {Promise<object>} what the engine answered, or that no image model is active
+ */
+async function withActiveModel(options, draw) {
+  let choice = await imageModelForTurn(options);
+  if (!choice) return { ok: false, ...NO_MODEL };
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await draw(choice.model);
+    // eslint-disable-next-line no-await-in-loop
+    const next = result.ok ? null : await nextImageModel(choice, result, options);
+    if (!next) return result;
+    choice = next;
+  }
+}
+
+module.exports = { activeImageModel, imageModelForTurn, nextImageModel, withActiveModel, cannotDraw, NO_MODEL, _resting: resting };

@@ -22,6 +22,7 @@
 const { meantWords } = require('../meant-words');
 const { asksOnlyForFormat } = require('./picture-format');
 const { recalledPictures } = require('./picture-recall');
+const { speaksOf3d } = require('./model-request');
 
 const LONGEST = 4000;
 // Lower case, no accents, chat shorthand spelled out, and what a picture must
@@ -497,6 +498,9 @@ function pictureDoubt(text, { inView = false } = {}) {
   if (inView === 'picture' && asksOnlyForFormat(text)) return 'any';
   const raw = fold(text);
   if (inView === 'picture' && bindsPictures(text)) return 'any';
+  const onlyAsks = () => clausesOf(raw).map(withoutLead).every((clause) => (QUESTION_RE.test(clause) || ANSWERS_RE.test(clause)) && !THEN_ORDER_RE.test(clause));
+  // «hazlo en 3D», «dámelo en STL»: a picture that looks so, a real model or words.
+  if (raw && String(text).length <= LONGEST && speaksOf3d(text)) return !onlyAsks() ? 'any' : inView ? 'answer' : null;
   // A Word or a presentation, with or without the picture in it, goes to the
   // tools that make files. «cambia el título por Asesoría de Tesis» over a
   // poster only names one.
@@ -513,7 +517,7 @@ function pictureDoubt(text, { inView = false } = {}) {
   const clauses = clausesOf(raw);
   if (!clauses.length || isSmallTalk(clauses.join(' '))) return null;
   if (HOW_IT_LOOKS_RE.test(raw) || SUGGESTED_RE.test(raw)) return 'any';
-  return clauses.map(withoutLead).every((clause) => (QUESTION_RE.test(clause) || ANSWERS_RE.test(clause)) && !THEN_ORDER_RE.test(clause)) ? (inView ? 'answer' : null) : 'any';
+  return onlyAsks() ? (inView ? 'answer' : null) : 'any';
 }
 
 const ORDINALS = { primer: 0, segund: 1, tercer: 2, cuart: 3, quint: 4, sext: 5, septim: 6, octav: 7, noven: 8, decim: 9, undecim: 10, duodecim: 11,
