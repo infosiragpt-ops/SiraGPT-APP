@@ -15,6 +15,8 @@ const { conversationText, pieceRequest } = require('../chat-pieces');
 const { publicGenerationError } = require('../ai/structured-generation');
 const { getContextLimit } = require('../context-window');
 const { resolvePickedModelLabel } = require('../ai/picked-model-label');
+const { leansOnTheLast } = require('../media/whole-request');
+const { KIND_OF, styleNote } = require('../style-notes');
 
 const MAX_RUNTIME_MS = 10 * 60 * 1000;
 const MESSAGES_IN_VIEW = 8;
@@ -54,7 +56,7 @@ async function documentsOf(messages, userId) {
   return new Map(files.map(({ id, originalName, extractedText }) => [id, `[file «${originalName}»]\n${String(extractedText || '').trim()}`]));
 }
 
-/** What the generator receives: the request with what the chat says and shows before it. */
+/** What the generator receives: the request with what the chat says and shows before it, and how the person likes new ones. */
 async function withConversation(kind, { prompt, userId, chatId, questionId, model }) {
   const messages = await readChat(prisma, { userId, chatId, before: questionId, take: MESSAGES_IN_VIEW });
   const inView = messages.find(({ piece }) => piece)?.piece || null;
@@ -64,7 +66,11 @@ async function withConversation(kind, { prompt, userId, chatId, questionId, mode
     // As many characters as the model reads tokens: about a third of its window.
     room: Math.min(LONGEST_CONVERSATION, getContextLimit(model)),
   });
-  return pieceRequest(kind, { prompt, conversation, piece: inView });
+  const orChange = inView?.kind === kind;
+  return {
+    goesOn: orChange && leansOnTheLast(prompt),
+    request: [styleNote(userId, KIND_OF[kind], { orChange }), pieceRequest(kind, { prompt, conversation, piece: inView })].filter(Boolean).join('\n\n'),
+  };
 }
 
 function launchPiece(kind) {
@@ -80,7 +86,7 @@ function launchPiece(kind) {
     const prompt = req.body.prompt.trim();
     const userId = req.user.id;
     const questionId = req.body.regenerate === true ? req.body.userMessageId : undefined;
-    let request;
+    let read;
     return startDirectTask(req, res, {
       kind, chatId, goal: prompt, tool, labels, model, questionId,
       maxRuntimeMs: MAX_RUNTIME_MS,
@@ -90,12 +96,12 @@ function launchPiece(kind) {
         const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { id: true } });
         if (!chat) return { refusal: { status: 404, body: { error: 'Esta conversación ya no está disponible.' } } };
         // Read now: the question that is about to be saved is not part of it.
-        request = await withConversation(kind, { prompt, userId, chatId, questionId, model });
-        return {};
+        read = await withConversation(kind, { prompt, userId, chatId, questionId, model });
+        return { goesOn: read.goesOn };
       },
       work: async (signal) => {
         try {
-          const { content, file } = await make({ prompt: request, model, signal });
+          const { content, file } = await make({ prompt: read.request, model, signal });
           return { reply: content, files: file ? [file] : [] };
         } catch (error) {
           signal.throwIfAborted();

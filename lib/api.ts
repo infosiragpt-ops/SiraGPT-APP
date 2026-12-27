@@ -382,12 +382,15 @@ export function resolveClientTimeZone(): string | undefined {
   }
 }
 
+/** Switched off a moment ago, or not known yet: nothing of what is asked for is remembered. */
+const memoryChoice = (session = authSessionSignal()) => (automaticMemoryRestricted(session) ? { disableMemory: true } : {})
+
 /** What a turn sends, whoever makes the request: this page now, or the cloud once its chat is free. */
 function sealGenerateRequest(data: GenerateStreamRequest, session: AbortSignal) {
   const locked = pinGenerateRequest({ model: data.model, provider: data.provider })
   return {
     ...data,
-    ...(automaticMemoryRestricted(session) ? { disableMemory: true } : {}),
+    ...memoryChoice(session),
     provider: locked.provider,
     model: clampDeepSeekModel(locked.model) || locked.model,
     idempotencyKey: data.idempotencyKey?.trim() || safeUUID(),
@@ -4004,7 +4007,7 @@ class ApiClient {
       body: JSON.stringify({
         ...data,
         // «el logo que te pasé ayer»: their yesterday, and only if they let it be remembered.
-        ...(automaticMemoryRestricted(authSessionSignal()) ? { disableMemory: true } : {}),
+        ...memoryChoice(),
         timeZone: resolveClientTimeZone(),
         asTask: true,
       }),
@@ -5128,7 +5131,7 @@ class ApiClient {
     return this.request('/ai/generate-music', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify(pinGenerateRequest(data)),
+      body: JSON.stringify({ ...pinGenerateRequest(data), ...memoryChoice() }),
       // A finished song can take minutes. Only a task is safe to repeat: the
       // same key gets the same one, never a second charge.
       timeoutMs: 300000,
@@ -5248,6 +5251,7 @@ class ApiClient {
       method: 'POST',
       body: JSON.stringify(pinGenerateRequest({
         ...data,
+        ...memoryChoice(),
         model: data.model,
         provider: (data as { provider?: string }).provider,
       })),
@@ -5519,7 +5523,7 @@ class ApiClient {
     return this.request(kind === 'math' ? '/math/solve' : `/${kind}/generate`, {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), ...memoryChoice(), background: true }),
       // Repeating it is safe: the same key gets the same task.
       maxRetries: 1,
     });
@@ -5563,7 +5567,7 @@ class ApiClient {
     return this.request('/ai/generate-webdev', {
       method: 'POST',
       headers: { ...freshGenerateHeaders() },
-      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), background: true }),
+      body: JSON.stringify({ ...pinGenerateRequest({ ...data, model: clampDeepSeekModel(data.model) || data.model }), ...memoryChoice(), background: true }),
       maxRetries: 1,
     });
   }

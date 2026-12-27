@@ -117,9 +117,10 @@ test('wiring: /generate injects and records, 👎 reasons record, the agentic lo
   const ai = fs.readFileSync(path.join(root, 'routes/ai.js'), 'utf8');
   assert.match(ai, /buildLearnedPreferencesBlock\(__learned\.loadLearnedPreferences\(_userPrefetch\)\)/);
   assert.match(ai, /__learned\.traitsFromRepair\(__repairDet\)/);
-  // Profile + learned preferences ride under the priority header; the
-  // system-derived notes (lexicon, coreference, repair) go as plain context.
-  assert.match(ai, /userContextBlock: agenticUserContext\.priority,/);
+  // Profile + learned preferences ride under the priority header, with what
+  // they keep of how they like each kind of work; the system-derived notes
+  // (lexicon, coreference, repair) go as plain context.
+  assert.match(ai, /userContextBlock: \[agenticUserContext\.priority, require\('\.\.\/services\/style-notes'\)\.everyStyle\(userId\)\]/);
   assert.match(ai, /supportContextBlock: agenticUserContext\.support,/);
   assert.match(ai, /const isPriority = \(b\) => b\.kind !== 'extra-block' \|\| b\.text\.startsWith\('## PREFERENCIAS APRENDIDAS'\);/);
   const chats = fs.readFileSync(path.join(root, 'routes/chats.js'), 'utf8');

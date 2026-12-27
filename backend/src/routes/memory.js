@@ -202,6 +202,7 @@ async function clearAll(req, res, userId, ticket) {
   // layer is distinct from the legacy document and the PostgreSQL facts.
   try {
     require('../services/active-memory').clearUserMemory(userId);
+    require('../services/style-notes').forgetStyles(userId);
   } catch {
     req.log?.error?.('memory: context clear incomplete');
     return res.status(500).json({ error: 'memory_context_clear_failed', partial: true,

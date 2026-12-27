@@ -12,6 +12,7 @@ console.log = console.info = console.warn = console.error = () => {};
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 const sharp = require('sharp');
@@ -868,6 +869,60 @@ test('a change of a song is made from all that was asked for it, and each one re
   await ended(body.taskId);
   assert.match(provider.asked.at(-1).prompt, /^Una canción muy alegre sobre el mar\./);
   assert.equal(provider.questions[2].includes('mucho más alegre'), true);
+});
+
+test('a new work follows the notes of how they like it, and says what was kept this time', async (t) => {
+  const styles = require('../src/services/style-notes');
+  process.env.SIRAGPT_USER_SKILLS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'styles-'));
+  t.after(() => {
+    fs.rmSync(process.env.SIRAGPT_USER_SKILLS_DIR, { recursive: true, force: true });
+    delete process.env.SIRAGPT_USER_SKILLS_DIR;
+  });
+  for (const [kind, note] of [['music', 'Voz de mujer.'], ['charts', 'Barras azul marino #14234B.'], ['web', 'Fondo oscuro.']]) {
+    await styles.keepStyle({ userId: 'owner', kind, add: [note] });
+  }
+  const learned = [];
+  const noted = { kind: 'music', skill: 'mi-estilo-canciones', title: 'Mi estilo de canciones', notes: ['Siempre en bachata.'] };
+  t.mock.method(styles, 'learn', async ({ kind, asked, goesOn }) => {
+    learned.push([kind, asked, await goesOn]);
+    return /^siempre/.test(asked) ? noted : null;
+  });
+  provider.instant = true;
+  const model = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+  const make = async (kind, goal, fields) => {
+    const { body } = await launch(kind, fields, goal);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return opened();
+  };
+
+  provider.whole = 'NEW\nUna bachata sobre el mar, con voz de mujer.';
+  const song = await make('music', 'siempre en bachata: una canción sobre el mar', model);
+  assert.match(provider.questions[0], /<notes>\n- Voz de mujer\.\n<\/notes>/, 'also when nothing was said before');
+  assert.match(provider.asked.at(-1).prompt, /^Una bachata sobre el mar, con voz de mujer\./);
+  assert.deepEqual(song.metadata.styleNoted, { title: noted.title, notes: noted.notes }, 'the page can say it');
+
+  provider.whole = 'AGAIN\nUna bachata alegre sobre el mar, con voz de mujer.';
+  assert.equal((await make('music', 'más alegre', model)).metadata.styleNoted, undefined);
+
+  await make('viz', 'un gráfico de barras de las ventas de enero, 10, y febrero, 20');
+  const chart = JSON.stringify(provider.asked.at(-1).messages);
+  assert.match(chart, /- Barras azul marino #14234B\./);
+  assert.doesNotMatch(chart, /They are for a new one/);
+  await make('viz', 'cámbiale el color a rojo');
+  assert.match(JSON.stringify(provider.asked.at(-1).messages), /They are for a new one: a change keeps what the last one already is/);
+
+  await make('webdev', 'una página para mi café');
+  assert.match(h.generations.at(-1).context, /- Fondo oscuro\./);
+  provider.piece = PIECES.math;
+  await make('math', 'cuánto es 2 + 2');
+  assert.deepEqual(learned, [
+    ['music', 'siempre en bachata: una canción sobre el mar', false],
+    ['music', 'más alegre', true],
+    ['charts', 'un gráfico de barras de las ventas de enero, 10, y febrero, 20', false],
+    ['charts', 'cámbiale el color a rojo', true],
+    ['web', 'una página para mi café', undefined],
+    [undefined, 'cuánto es 2 + 2', false],
+  ]);
 });
 
 test('a voice says what it is told to say, never the order, and takes as long as that', async (t) => {

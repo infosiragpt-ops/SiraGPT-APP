@@ -32,6 +32,7 @@ const MAX_SKILL_PROMPT_CHARS = 8000;
 const MAX_TOTAL_PROMPT_CHARS = 16000;
 const MAX_USER_SKILLS = 40;
 const MAX_DESCRIPTION_CHARS = 160;
+const MAX_TITLE_CHARS = 80;
 
 const BUILTIN_DIR = path.join(__dirname, 'sandbox', 'skills');
 const BUILTIN_CATEGORY = 'Archivos y documentos';
@@ -108,6 +109,7 @@ function parseSkillMarkdown(raw, fallbackName = '') {
   }
   return {
     name,
+    title: String(meta.title || '').trim().slice(0, MAX_TITLE_CHARS) || name,
     description: description.slice(0, MAX_DESCRIPTION_CHARS),
     body: body.trim(),
   };
@@ -149,7 +151,7 @@ function listUserSkills({ userId, persist = null, root = undefined } = {}) {
       if (!loaded || !loaded.ok) continue;
       const parsed = parseSkillMarkdown(loaded.body, item.name);
       if (!parsed || BUILTIN_BY_NAME.has(parsed.name)) continue;
-      out.push({ ...parsed, title: parsed.name, source: 'biblioteca', updatedAt: item.updatedAt || null });
+      out.push({ ...parsed, source: 'biblioteca', updatedAt: item.updatedAt || null });
     } catch {
       /* one unreadable skill never hides the others */
     }
@@ -258,7 +260,7 @@ function loadChatSkill({ userId = null, name, persist = null, root = undefined, 
       const loaded = store.loadPersistedSkill(root ? { userId: uid, name: clean, root } : { userId: uid, name: clean });
       if (loaded && loaded.ok) {
         const parsed = parseSkillMarkdown(loaded.body, clean);
-        if (parsed && parsed.body) return { ...parsed, title: parsed.name, source: 'biblioteca' };
+        if (parsed && parsed.body) return { ...parsed, source: 'biblioteca' };
       }
     } catch {
       /* fall through to the catalog */
@@ -557,12 +559,15 @@ function userSkillExists({ userId, name, persist, root }) {
   return listUserSkills({ userId, persist, root }).some((s) => s.name === name);
 }
 
-/** «Escribir instrucciones» / «Subir una skill» / the agent's save_skill. */
-function createUserSkill({ userId, name, description, body, overwrite = false, persist = null, root = undefined } = {}) {
+/** «Escribir instrucciones» / «Subir una skill» / the agent's save_skill. Without a title, it keeps the one it had. */
+function createUserSkill({ userId, name, title = '', description, body, overwrite = false, persist = null, root = undefined } = {}) {
   const uid = String(userId || '').trim();
   if (!uid) throw skillError(401, 'auth_required', 'Inicia sesión para guardar skills.');
   const input = validateSkillInput({ name, description, body });
-  const exists = userSkillExists({ userId: uid, name: input.name, persist, root });
+  const before = listUserSkills({ userId: uid, persist, root }).find((skill) => skill.name === input.name);
+  const exists = Boolean(before);
+  const named = String(title || before?.title || '').replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_CHARS);
+  if (named && named !== input.name) input.title = named;
   if (ROUTE_RESERVED_NAMES.has(input.name) && !exists) {
     throw skillError(409, 'name_reserved', `«${input.name}» es un nombre reservado. Elige otro.`);
   }
@@ -685,7 +690,7 @@ function removeSkill({ userId, name, persist = null, root = undefined } = {}) {
 /** SKILL.md text for «Descargar». */
 function exportSkillMarkdown(skill) {
   if (!skill || !skill.body) return '';
-  return `---\nname: ${skill.name}\ndescription: ${String(skill.description || '').replace(/\n/g, ' ')}\n---\n\n${skill.body}\n`;
+  return `---\nname: ${skill.name}\n${skill.title && skill.title !== skill.name ? `title: ${skill.title}\n` : ''}description: ${String(skill.description || '').replace(/\n/g, ' ')}\n---\n\n${skill.body}\n`;
 }
 
 module.exports = {

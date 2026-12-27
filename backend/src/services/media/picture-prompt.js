@@ -62,19 +62,20 @@ function line({ role, text, pictures = [] }) {
  * The art direction of a picture that is made from nothing.
  *
  * @param {{ ask: (question: { system: string, user: string, timeoutMs: number, maxTokens: number, temperature: number }) => Promise<string|null>,
- *   request: string, count?: number, canvas?: string|null, note?: string|null,
+ *   request: string, count?: number, canvas?: string|null, note?: string|null, style?: string,
  *   before?: Array<{ role: string, text: string, pictures?: object[] }>, documents?: Array<{ name: string, text: string }>, material?: Buffer[] }} picture
- *   `canvas`: the format, by name, when the person asked for one. `note`: what is particular of that place or file.
+ *   `canvas`: the format, by name, when the person asked for one. `note`: what is particular of that place or file. `style`: how the person likes their pictures (style-notes.js).
  *   `before`: the conversation, oldest first. `material`: the pictures it is made with, for an `ask` that sees.
  *   `count`: how many the words say, when they do.
  * @returns {Promise<{ pieces: Array<{ name: string, text: string, prompt: string }>, alike: boolean, canvas: object|null, colours: object|null }>}
  *   one piece for each picture (picture-set.js), or none when nobody could write them: the rules do.
  */
-async function writePicturePrompts({ ask, request, count = 1, canvas = null, note = null, before = [], documents = [], material = [] }) {
+async function writePicturePrompts({ ask, request, count = 1, canvas = null, note = null, style = '', before = [], documents = [], material = [] }) {
   const asked = [
     before.length && ['The conversation so far:', ...before.map(line)].join('\n'),
     ...documents.map(({ name, text }) => `The document «${name}» that they sent says:\n${text.slice(0, LONGEST_DOCUMENT)}`),
     material.length && MATERIAL(material.length, await measured(material)),
+    style,
     [canvas && `The canvas: ${canvas}.`, note].filter(Boolean).join(' '),
     count > 1 && `They want ${count} pictures.`,
     quoted(request),

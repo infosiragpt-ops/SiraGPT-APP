@@ -65,7 +65,7 @@ function assertInsideRoot(file, root) {
   return resolved;
 }
 
-function persistUserSkill({ userId, name, description = '', body = '', root = skillsRoot() } = {}) {
+function persistUserSkill({ userId, name, title = '', description = '', body = '', root = skillsRoot() } = {}) {
   if (!String(userId || '').trim()) throw Object.assign(new Error('userId es obligatorio'), { code: 'user_required' });
   const clean = assertSkillName(name);
   const dir = path.join(userRoot(userId, root), clean);
@@ -78,7 +78,7 @@ function persistUserSkill({ userId, name, description = '', body = '', root = sk
   if (textRaw.length > MAX_BODY) throw Object.assign(new Error('payload_too_long'), { code: 'payload_too_long' });
   const desc = descRaw;
   const text = textRaw;
-  const md = `---\nname: ${clean}\ndescription: ${desc}\n---\n${text}\n`;
+  const md = `---\nname: ${clean}\n${title ? `title: ${title}\n` : ''}description: ${desc}\n---\n${text}\n`;
   const file = path.join(dir, 'SKILL.md');
   assertInsideRoot(file, userRoot(userId, root));
   fs.writeFileSync(file, md, { encoding: 'utf8', mode: 0o600 });
@@ -193,28 +193,35 @@ function cleanImports(value) {
   return out;
 }
 
-function readSkillState({ userId, root = skillsRoot() } = {}) {
-  if (!String(userId || '').trim()) return normalizeSkillState(null);
-  const file = path.join(userRoot(userId, root), STATE_FILE);
-  assertInsideRoot(file, userRoot(userId, root));
+/** What the app keeps of a person beside their skills: null when there is none. */
+function readUserJson({ userId, file, root = skillsRoot() }) {
+  if (!String(userId || '').trim()) return null;
+  const from = path.join(userRoot(userId, root), file);
+  assertInsideRoot(from, userRoot(userId, root));
   try {
-    return normalizeSkillState(JSON.parse(fs.readFileSync(file, 'utf8')));
+    return JSON.parse(fs.readFileSync(from, 'utf8'));
   } catch {
-    return normalizeSkillState(null);
+    return null;
   }
 }
 
-function writeSkillState({ userId, state, root = skillsRoot() } = {}) {
+function writeUserJson({ userId, file, value, root = skillsRoot() }) {
   if (!String(userId || '').trim()) throw Object.assign(new Error('userId es obligatorio'), { code: 'user_required' });
   const dir = userRoot(userId, root);
-  const file = path.join(dir, STATE_FILE);
-  assertInsideRoot(file, dir);
+  const to = path.join(dir, file);
+  assertInsideRoot(to, dir);
   fs.mkdirSync(dir, { recursive: true });
+  // Atomic replace: a crash mid-write never leaves a truncated file.
+  const tmp = `${to}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, to);
+}
+
+const readSkillState = ({ userId, root } = {}) => normalizeSkillState(readUserJson({ userId, file: STATE_FILE, root }));
+
+function writeSkillState({ userId, state, root } = {}) {
   const clean = normalizeSkillState(state);
-  // Atomic replace: a crash mid-write never leaves a truncated state file.
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(clean), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeUserJson({ userId, file: STATE_FILE, value: clean, root });
   return clean;
 }
 
@@ -243,6 +250,8 @@ function searchPersistedSkills({ userId, query, limit = 8, root = skillsRoot() }
 
 module.exports = {
   searchPersistedSkills,
+  readUserJson,
+  writeUserJson,
   readSkillState,
   writeSkillState,
   normalizeSkillState,

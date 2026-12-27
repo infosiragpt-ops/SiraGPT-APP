@@ -31,6 +31,7 @@ let defaultSkillAdapter = null;
 try { defaultSkillAdapter = require('../skill-tool-adapter'); } catch (_) { defaultSkillAdapter = null; }
 const { browserPins } = require('../computer/browser-policy');
 const { mentionsAutomation } = require('../automations/cues');
+const { speaksOfStyle } = require('../style-notes');
 const { wantsPicture } = require('../media/media-request');
 // A turn about a moment / stretch / speaker of a recording (transcript tools).
 const TRANSCRIPT_FOLLOWUP_RE = /\b(?:minutos?|min\.?\s*\d|hora\s+\d|transcri\w*|trascri\w*|hablantes?|speakers?|grabaci[oó]n|audios?|v[ií]deos?|se\s+(?:escuch|oy|entend)\w*\s+mal|no\s+se\s+(?:entiende|escucha|oye))\b|\b\d{1,2}:\d{2}\b/i;
@@ -199,6 +200,7 @@ function selectTools(rawInput, deps = {}) {
     // «recuérdame…», «cada lunes…», «todos los días a las 8…»: the automations
     // tool must survive the cap whatever the intent label (automations/cues).
     if (n === 'automations' && (signals.automations || mentionsAutomation(input.userQuery))) coreSet.add(toName(t));
+    if (n === 'my_style' && speaksOfStyle(input)) coreSet.add(toName(t));
     // «¿hay una skill para…?», «instala esta skill», «clawhub»: the marketplace
     // tools (and use_skill) must survive the cap whatever the intent label.
     if (/^(install_skill|search_skills_marketplace|use_skill)$/.test(n) && /\bskills?\b|habilidad|clawhub|marketplace/i.test(String(input.userQuery || ''))) coreSet.add(toName(t));

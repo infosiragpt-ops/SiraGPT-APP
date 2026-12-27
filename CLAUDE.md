@@ -3363,6 +3363,28 @@ hay que hacerle caso». Todo está en `backend/src/services/media/picture-colors
 - Tests: `backend/tests/picture-colors.test.js`, casos en `image-generation-workflow`, `chat-picture-tools`,
   `picture-{instruction,prompt,review}`, `chat-earlier-picture-http` y `tests/components/message-markdown-render.test.tsx`.
 
+## Mi estilo: skills que se guardan solas (added 2026-12-26)
+
+Pedido de Luis: «guardar memoria… por si el usuario ya tiene un estilo», «skills para todo tipo de tareas… que se vayan
+guardando en su memoria». `backend/src/services/style-notes.js` guarda cómo le gusta a cada persona cada tipo de trabajo
+(imágenes, videos, canciones, páginas y mini apps, gráficos, documentos, presentaciones, hojas de cálculo) en una skill
+suya: «Mi estilo de imágenes» (`mi-estilo-imagenes`), que ve, edita o apaga en Ajustes → Skills.
+- **Qué se anota**: lo que dice que vale siempre («siempre con fondo blanco», «mis colores son…»), al instante; lo que pide
+  en dos trabajos distintos, al leer sus últimos pedidos cada tres. Un cambio del mismo trabajo no cuenta como otro
+  (`goesOn`). Lo escribe el modelo interno de la memoria, en líneas `ADD (2, 5) …` / `CHANGE 1 (5) …` / `REMOVE 3 (6)`, y cada
+  una se comprueba contra los pedidos que cita. Nunca datos de nadie ni de qué trata un trabajo.
+- **Lo suyo manda**: lo que la persona escribe o quita en Ajustes solo cambia si lo dice en su último mensaje. Apagar la
+  memoria o la skill detiene todo; «Borrar toda la memoria» quita lo que anotó SiraGPT y los pedidos guardados
+  (`forgetStyles`), no lo que ella escribió. Los pedidos (12 por tipo) viven en `.styles.json`, junto a sus skills.
+- **Quién lo usa**: solo un trabajo NUEVO; un cambio conserva lo que hay. `styleNote(userId, tipo)` va a quien escribe la
+  imagen, el video, la canción, la página, el gráfico o el documento; `everyStyle` al chat y a los pasos de una meta con
+  varios documentos (que ahora también reciben las skills elegidas en «+ → Skills»).
+- **En el chat**: bajo el trabajo se lee «Anotado en «Mi estilo de imágenes»: …» (`styleNoted` en la metadata,
+  `components/chat/style-noted-line.tsx`) y abre Ajustes. «Guarda este estilo», «¿qué sabes de mi estilo?» u «olvida lo del
+  fondo blanco» usan la herramienta `my_style`, que solo escribe si lo dice la persona y no una página que se leyó.
+- Tests: `backend/tests/style-notes.test.js`, casos en `direct-task-http`, `image-generation-workflow` y
+  `agent-runner-f4-orchestrator`, y `tests/components/style-noted-line.test.tsx`.
+
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 
 Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro

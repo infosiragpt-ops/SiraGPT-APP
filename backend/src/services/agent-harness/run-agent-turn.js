@@ -45,10 +45,11 @@ function buildHarnessTools(existingNames, opts = {}) {
   const { buildApplyDeploymentFixTool } = require('./tools/apply-deployment-fix-tool');
   const { buildUseSkillTool } = require('./tools/use-skill-tool');
   const { buildSaveSkillTool } = require('./tools/save-skill-tool');
+  const { buildMyStyleTool } = require('./tools/my-style-tool');
   const { buildTranscribeUrlTool } = require('./tools/transcribe-url-tool');
   const { buildAutomationsTool } = require('./tools/automations-tool');
   const { buildSearchSkillsMarketplaceTool, buildInstallSkillTool } = require('./tools/skills-marketplace-tools');
-  for (const build of [buildWebFetchTool, buildRunJavascriptTool, buildCreateArtifactTool, buildWebSearchTool, buildReadDeploymentLogsTool, buildApplyDeploymentFixTool, buildUseSkillTool, buildSaveSkillTool, buildTranscribeUrlTool, buildAutomationsTool, buildSearchSkillsMarketplaceTool, buildInstallSkillTool]) {
+  for (const build of [buildWebFetchTool, buildRunJavascriptTool, buildCreateArtifactTool, buildWebSearchTool, buildReadDeploymentLogsTool, buildApplyDeploymentFixTool, buildUseSkillTool, buildSaveSkillTool, buildMyStyleTool, buildTranscribeUrlTool, buildAutomationsTool, buildSearchSkillsMarketplaceTool, buildInstallSkillTool]) {
     try {
       const def = build();
       if (!existingNames.has(def.name)) defs.push(def);

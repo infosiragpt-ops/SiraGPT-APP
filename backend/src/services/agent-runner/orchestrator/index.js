@@ -249,6 +249,7 @@ async function runOrchestrator({
   tokenBudget = null,
   creditCeiling = null,
   startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold, repairMaxAttempts,
+  systemAppend = '',
   env = process.env,
 } = {}) {
   const task = String(instruction || '').trim();
@@ -471,7 +472,7 @@ async function runOrchestrator({
           // inherit the parent turn's restricted store, even for reads.
           memoryStore,
           persistMemory: false,
-          systemAppend: rolePrompt(node.role),
+          systemAppend: [rolePrompt(node.role), systemAppend].filter(Boolean).join('\n\n'),
           // Only buffers added from this node's dependencies are deliveries.
           // Files in the original request are reference material.
           verificationStart: node.role === 'verifier' ? files.length : null,
@@ -686,6 +687,8 @@ async function deliverRun({
   persist = persistOutputs,
   memoryStore = null,
   persistMemory = true,
+  // Agent Skills picked in the composer («+ → Skills»): names only.
+  skills = [],
 }, lease) {
   const completion = withholdCompletion(onEvent);
   const run = await runOrchestrator({
@@ -710,6 +713,10 @@ async function deliverRun({
     tokenBudget,
     creditCeiling,
     startedAtMs, turnDeadlineMs, toolTimeoutOverrides, errorBudgetMax, toolCircuitThreshold, repairMaxAttempts,
+    systemAppend: [
+      require('../../chat-skills').selectedSkillsSuffix({ userId, names: skills }),
+      require('../../style-notes').everyStyle(userId),
+    ].filter(Boolean).join('\n\n'),
   });
   if (!run.ok) {
     // Honest failure — no partial-run persistence, no success claim, and the

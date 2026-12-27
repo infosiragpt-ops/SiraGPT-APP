@@ -160,6 +160,7 @@ function classifiesAsWrite(toolName, args) {
   // missing, invalid or unknown operation is never assumed to be a read.
   if (tool === 'workspace_memory') return args?.action !== 'recall';
   if (tool === 'automations') return args?.action !== 'list';
+  if (tool === 'my_style') return Boolean(args?.add?.length || args?.remove?.length || args?.forget);
   if (tool.startsWith('mcp__')) return true;
   // Project commands and dev servers can rewrite the same files that
   // project_write protects. An approval never carries to the next command.

@@ -80,6 +80,7 @@ function publicTaskMetadata(input) {
   if (row.documentPolicy) result.documentPolicy = policy(row.documentPolicy);
   if (row.picture) result.picture = publicPicture(row.picture);
   if (row.request) result.request = publicRequest(row.request);
+  if (row.styleNoted) result.styleNoted = { ...fields(row.styleNoted, 'title'), notes: strings(row.styleNoted.notes) };
   // What an academic search found is shown with its report, as the search made it.
   if (row.kind === 'research' && row.selectedSources) Object.assign(result, { selectedSources: row.selectedSources, stats: row.stats });
   if (row.workspaceDelivery) result.workspaceDelivery = fields(row.workspaceDelivery, 'status workspaceId imported');
