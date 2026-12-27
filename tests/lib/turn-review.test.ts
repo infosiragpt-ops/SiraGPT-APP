@@ -73,17 +73,6 @@ describe("read-only history check for an unconfirmed turn", () => {
     expect(recoverReviewedTurn(ticket, owner, chat, pair("interrupted", { ok: false, code: "CANCELLED" }))).toBeUndefined()
   })
 
-  it("a question that the server knows as failed says why, and can be sent again unless it had done something", () => {
-    const saved = (failure: object) => ({ ...server, messages: [{ ...question, metadata: { ...question.metadata, turnFailure: failure } }] })
-    const why = "GPT 6 Luna no pudo responder: su proveedor no está respondiendo ahora."
-    const reply = recoverReviewedTurn(ticket, owner, chat, saved({ code: "provider_unavailable", message: why }))?.messages[1]
-    expect(reply).toMatchObject({ role: "ASSISTANT", content: "", error: why })
-    expect(reply?.turnReview).toBeUndefined()
-    expect(recoverReviewedTurn(ticket, owner, chat, saved({ message: why, acted: true }))?.messages[1].turnReview).toEqual({ mode: "blocked" })
-    expect(recoverReviewedTurn(ticket, owner, chat, { ...saved({ message: why }), userId: "bob" })).toBeUndefined()
-    expect(recoverReviewedTurn(ticket, owner, chat, { ...server, messages: [question] })).toBeUndefined()
-  })
-
   it("does not overwrite an unrelated message id", () => {
     const before = { ...question, id: answer.id, metadata: { idempotencyKey: "before" } }
     expect(recoverReviewedTurn(ticket, owner, { ...chat, messages: [before, ...chat.messages] }, server)).toBeUndefined()

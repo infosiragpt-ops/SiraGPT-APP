@@ -315,9 +315,7 @@ test('GET replay is never registered for a POST rejected by plan quota or provid
     })), 503);
     assert.equal(unavailable.error, 'provider_unavailable');
     assert.equal(opens, 0);
-    // Each question stays in its chat with the reason that its sender was given, and nothing passes for an answer.
-    assert.deepEqual(h.db.rows.slice(-2).map(({ role, metadata }) => [role, metadata.turnFailure.message]), [['USER', rejected.message], ['USER', unavailable.message]]);
-    assert.deepEqual(delta(start), [0, 0, 2, 0, 1]);
+    assert.deepEqual(delta(start), [0, 0, 0, 0, 1]);
   } finally {
     Object.assign(user, { monthlyLimit, apiUsage });
     store.open = open;

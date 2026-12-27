@@ -77,7 +77,6 @@ import {
   type PendingRetryResult,
 } from "./pending-messages"
 import { GENERATE_ERROR_COPY, describeGenerateFailure, type GenerateFailureKind } from "./generate-retry-policy"
-import { showUnanswered, turnFailureOf } from "./chat/unanswered-turns"
 import { attachOptimisticReply, confirmedTurnPair, currentReview, recoverReviewedTurn, reviewForFailure, type OptimisticTurn, type TurnReview } from "./chat/turn-review"
 import { contextRetry, checkContextRetry, type ContextRetry } from "./chat/context-retry"
 import { devLog } from "./dev-log"
@@ -2484,11 +2483,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         markTurnTerminal(msg.chatId, pendingTurnKey, version, 'superseded')
         return 'defer'
       }
-      // The server has the question and knows that nothing answered it: sent
-      // again with its key, it stays one question.
-      const failure = turnFailureOf(messages[pendingTurn.userIndex])
-      if (msg.inFlightTabId || ((!failure || failure.acted) && (alreadyEchoed ||
-          messages.some(row => parseMessageMetadata(row?.metadata).idempotencyKey === pendingTurnKey)))) {
+      if (msg.inFlightTabId || alreadyEchoed ||
+          messages.some(row => parseMessageMetadata(row?.metadata).idempotencyKey === pendingTurnKey)) {
         // Covers older clients and a write failure during acceptance. A USER
         // row or an abandoned lease can stop replay but never proves success.
         markTurnTerminal(msg.chatId, pendingTurnKey, version,
@@ -2834,7 +2830,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ? await apiClient.getChat(chatId, { signal: session, cache: 'no-store', readOnly: true })
           : await apiClient.getChat(chatId)
         if (reads.get(chatId) !== visit || !sameAccount()) return
-        const chat = showUnanswered(response.chat)
+        const chat = response.chat
         if (!chat || chat.id !== chatId || (chat.userId && chat.userId !== owner)) throw new Error("Unexpected chat identity")
         setCurrentChat(prev => {
           if (latestSelectedChatIdRef.current !== chatId || !focused()) return prev
@@ -2887,10 +2883,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           return !!pending && canCheckPendingTurn(pending, owner, chatId) && samePendingSubmission(pending, row)
         }
         // The server took this document with its question: it always answers here.
-        // And it has the message that failed, with the reason.
         const inCloud = (row: PendingMessage) => {
           const question = (chat.messages || [])[findPendingTurnMatch(chat.messages, row).userIndex]
-          return Boolean(parseMessageMetadata(question?.metadata).documentEdit || turnFailureOf(question))
+          return Boolean(parseMessageMetadata(question?.metadata).documentEdit)
         }
         const unresolved = checks.filter(row => {
           if (!stillPending(row)) return false

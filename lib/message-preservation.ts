@@ -1,5 +1,4 @@
 import { mergeMessageFileLists, parseMessageFiles, resolveUploadFileId } from './chat/composer-files';
-import { showUnanswered } from './chat/unanswered-turns';
 
 export type ChatMessageLike = {
   id?: string;
@@ -793,9 +792,9 @@ export function mergeChatPreservingUserMessages<TChat extends ChatLike>(
   incomingChat: TChat,
   localChat: TChat | null | undefined,
 ): TChat {
-  if (!incomingChat) return incomingChat;
-  incomingChat = showUnanswered(incomingChat, localChat);
-  if (!localChat) return incomingChat;
+  if (!incomingChat || !localChat) {
+    return incomingChat;
+  }
   const idsMatch = incomingChat.id === localChat.id;
   if (!idsMatch && !shouldAdoptTempLocalChat(incomingChat, localChat)) {
     return incomingChat;

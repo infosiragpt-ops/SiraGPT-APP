@@ -73,7 +73,6 @@ import {
   RESTART_MAX_WAIT_MS,
   RESTART_POLL_INTERVAL_MS,
   RETRY_AFTER_CAP_MS,
-  STOPPED_ON_THE_WAY_CODE,
   TURN_IN_PROGRESS_ACTIVITY,
   TURN_IN_PROGRESS_MAX_WAIT_MS,
   classifyGenerateFailure,
@@ -3002,9 +3001,7 @@ class ApiClient {
     const turnStartedAt = Date.now();
     let lastTurnActivityAt = turnStartedAt;
     const reportedTurnReasons = new Set<string>();
-    // Of the last answer of the server: with it, its own log is found.
-    let lastRequestId: string | null = null;
-    const reportTurn = (reason: ClientTurnReason, message: string, extra: { status?: number | null; code?: string | null; idleMs?: number } = {}) => {
+    const reportTurn = (reason: ClientTurnReason, message: string, extra: { status?: number | null; idleMs?: number } = {}) => {
       if (reportedTurnReasons.has(reason) || signal?.aborted) return;
       reportedTurnReasons.add(reason);
       try {
@@ -3015,10 +3012,8 @@ class ApiClient {
           message,
           endpoint: "/ai/generate",
           status: extra.status ?? null,
-          requestId: lastRequestId,
           turn: {
             reason,
-            code: extra.code ?? null,
             chatId: data.chatId || null,
             streamId: data.streamId || null,
             idempotencyKey: turnKey,
@@ -3073,11 +3068,9 @@ class ApiClient {
           decorated.retryable = false;
         }
       }
-      const { status = null, code = null } = delivered as GenerateStreamError;
       reportTurn(
-        /No se pudo conectar/i.test(String(delivered?.message || '')) ? 'connect_failed' : status && status >= 400 ? 'http_error' : 'stream_error',
+        /No se pudo conectar/i.test(String(delivered?.message || '')) ? 'connect_failed' : 'stream_error',
         String(delivered?.message || 'stream error'),
-        { status, code },
       );
       onError(delivered);
     };
@@ -3291,12 +3284,10 @@ class ApiClient {
         }
         if (signal?.aborted) { onError(new Error('Request aborted')); return; }
 
-        lastRequestId = getResponseHeader(response, 'X-Request-Id');
         if (!response.ok) {
-          let details: any = null;
+          let details: any = {};
           try { details = await response.json(); } catch { }
-          // SiraGPT always answers with JSON: a refusal in anything else was written on the way.
-          if (!details || typeof details !== 'object') details = response.status < 500 ? { code: STOPPED_ON_THE_WAY_CODE } : {};
+          if (!details || typeof details !== 'object') details = {};
           const message = String(details.message || details.error || '');
 
           try {

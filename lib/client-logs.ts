@@ -42,8 +42,6 @@ export type ClientTurnSignal = {
   model?: string | null
   attempts?: number | null
   hasContent?: boolean
-  /** The code of the refusal or of the failure. */
-  code?: string | null
   elapsedMs?: number | null
   idleMs?: number | null
 }
@@ -69,7 +67,6 @@ function cleanTurn(turn: ClientTurnSignal | null | undefined): ClientTurnSignal 
     model: typeof turn.model === "string" ? turn.model.slice(0, 80) : null,
     attempts: typeof turn.attempts === "number" && Number.isFinite(turn.attempts) ? turn.attempts : null,
     hasContent: turn.hasContent === true,
-    code: cleanTurnId(turn.code),
     elapsedMs: typeof turn.elapsedMs === "number" && Number.isFinite(turn.elapsedMs) ? Math.round(turn.elapsedMs) : null,
     idleMs: typeof turn.idleMs === "number" && Number.isFinite(turn.idleMs) ? Math.max(0, Math.round(turn.idleMs)) : null,
   }

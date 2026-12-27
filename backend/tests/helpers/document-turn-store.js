@@ -46,7 +46,6 @@ function turnStore(chatId = 'chat-1', owner = 'owner') {
         return chat;
       },
       update: async () => ({}),
-      updateMany: async ({ where }) => ({ count: chats.has(where.id) && where.userId === owner ? 1 : 0 }),
     },
     message: {
       findFirst: async ({ where }) => structuredClone(rows.find(r => matches(r, where)) || null),
@@ -66,11 +65,6 @@ function turnStore(chatId = 'chat-1', owner = 'owner') {
         return rows.at(-1);
       },
       update: async ({ where, data }) => Object.assign(rows.find(r => matches(r, where)), structuredClone(data)),
-      updateMany: async ({ where, data }) => {
-        const found = rows.filter(r => matches(r, where));
-        for (const row of found) Object.assign(row, structuredClone(data));
-        return { count: found.length };
-      },
     },
     $queryRaw: async (sql, id, uid) => {
       assert.match(sql.join('?'), /FROM "chats"[^]*"userId"[^]*"deletedAt" IS NULL FOR UPDATE/);
