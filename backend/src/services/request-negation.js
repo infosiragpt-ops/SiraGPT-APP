@@ -67,6 +67,7 @@ function tokenize(folded) {
   for (const match of folded.matchAll(/[a-z0-9]+|[.,;:!?¿¡()[\]{}"«»\n]/g)) {
     tokens.push({ text: match[0], start: match.index, end: match.index + match[0].length, word: /^[a-z0-9]/.test(match[0]) });
   }
+  tokens.lastQuestion = tokens.findLastIndex(({ text }) => text === '?');
   return tokens;
 }
 
@@ -87,7 +88,7 @@ function starterAt(tokens, i) {
     // «porque» without its accent is «por qué» only in a question («¿porque
     // no lo pones en Word?»); otherwise it is «because» («porque no lo quiero
     // en Word» refuses).
-    const asking = tokens.slice(i).some(t => t.text === '?');
+    const asking = tokens.lastQuestion > i;
     if (before && (before.text === '¿' || before.text === 'why'
       || (before.text === 'porque' && asking)
       || (before.text === 'que' && tokens[i - 2]?.text === 'por' && asking))) return 0;
@@ -142,9 +143,13 @@ function negatedRanges(folded) {
 /** The folded text with every refused stretch blanked (same length, for pattern tests). */
 function withoutRefused(text) {
   const folded = foldRequest(text);
-  let out = folded;
-  for (const { start, end } of negatedRanges(folded)) out = out.slice(0, start) + ' '.repeat(end - start) + out.slice(end);
-  return out;
+  const out = [];
+  let read = 0;
+  for (const { start, end } of negatedRanges(folded)) {
+    out.push(folded.slice(read, start), ' '.repeat(Math.max(end - Math.max(start, read), 0)));
+    read = Math.max(read, end);
+  }
+  return out.join('') + folded.slice(read);
 }
 
 /**
@@ -157,9 +162,10 @@ function splitMentions(text, re) {
   const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
   const refused = [];
   const asked = [];
+  let next = 0;
   for (const match of folded.matchAll(new RegExp(re.source, flags))) {
-    const at = match.index;
-    (ranges.some(range => at >= range.start && at < range.end) ? refused : asked).push(match[0]);
+    while (next < ranges.length && ranges[next].end <= match.index) next += 1;
+    (match.index >= ranges[next]?.start ? refused : asked).push(match[0]);
   }
   return { refused, asked };
 }

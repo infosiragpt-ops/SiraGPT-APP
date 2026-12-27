@@ -16,7 +16,7 @@ function failure(code, message) { return { error: { code: `DOCX_EDIT_${code}`, m
 
 function quotedInstruction(raw) {
   const values = [];
-  const text = raw.replace(/"([^"\r\n]*)"|“([^”\r\n]*)”|«([^»\r\n]*)»|'([^'\r\n]*)'|‘([^’\r\n]*)’|`([^`\r\n]*)`/gu, (...args) => {
+  const text = raw.replace(/"([^"\r\n]*)"|“([^“”\r\n]*)”|«([^«»\r\n]*)»|'([^'\r\n]*)'|‘([^‘’\r\n]*)’|`([^`\r\n]*)`/gu, (...args) => {
     const value = args.slice(1, 7).find((item) => item !== undefined);
     values.push(value);
     return `\uE000${values.length - 1}\uE001`;

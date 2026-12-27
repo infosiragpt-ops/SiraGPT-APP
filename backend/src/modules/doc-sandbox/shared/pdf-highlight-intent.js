@@ -2,7 +2,7 @@
 
 const { readScope } = require('./pdf-selection');
 
-const quotes = /«([^»]+)»|“([^”]+)”|"([^"]+)"|'([^']+)'/gu;
+const quotes = /«([^«»]+)»|“([^“”]+)”|"([^"]+)"|'([^']+)'/gu;
 const inks = { amarillo: 'amber', amarilla: 'amber', yellow: 'amber', verde: 'mint', green: 'mint', azul: 'blue', blue: 'blue' };
 const clarify = Object.freeze({ kind: 'highlight_clarify' });
 const fold = s => s.normalize('NFD').replace(/\p{Mark}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();

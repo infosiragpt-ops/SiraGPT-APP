@@ -68,7 +68,7 @@ function isTemplateTransformRequest(prompt = '', files = []) {
   // (usa\w* used to fire). "usa esta plantilla" still matches via templateCue.
   const passCue = /\b(pasa\w*|aplica\w*|convierte\w*|traslad\w*|transplant\w*)\b/.test(text);
   const useTemplate = /\b(usa\w*|usar)\b/.test(text) && /\b(plantilla|template|formato|format|upn)\b/.test(text);
-  const hashNames = (String(prompt || '').match(/##\s*\S+\.docx/gi) || []).length >= 2;
+  const hashNames = (String(prompt || '').match(/##\s*\S{1,200}\.docx/gi) || []).length >= 2;
   if (count >= 2 && (templateCue || passCue || useTemplate || hashNames)) return true;
   if (count >= 1 && templateCue && passCue) return true;
   // Recent-attachment turn: fileIds empty, prompt still names the transform.

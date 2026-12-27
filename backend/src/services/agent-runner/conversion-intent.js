@@ -7,7 +7,7 @@ const DESTINATION_PREFIX = new RegExp(DESTINATION.source + '$');
 /** Explicit conversions use the original file bytes, not a new generated scene or speech. */
 function fileConversionIntent(prompt = '') {
   let text = String(prompt).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/"[^"\n]*"|'[^'\n]*'|“[^”\n]*”|«[^»\n]*»/g, ' ')
+    .replace(/"[^"\n]*"|'[^'\n]*'|“[^“”\n]*”|«[^«»\n]*»/g, ' ')
     .trim().replace(/^[¿¡]\s*/, '');
   if (/^(?:como|que|por que|explica|explicame|describe|dime si|se puede|es posible)\b/.test(text)
     || /\b(?:no|sin)\s+(?:conviert\w*|convert\w*|transform\w*|extra\w*)\b/.test(text)) return null;

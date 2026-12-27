@@ -674,7 +674,7 @@ const NON_DOC_OBJECT_RE = /\b(?:tu|su|la|esta|esa)\s+(?:respuesta|explicacion|me
 // Code/web targets belong to the coding/software paths, not the office runner.
 const SOFTWARE_TARGET_RE = /\b(?:codigo|code|pagina\s+web|sitio\s+web|web|landing|app|aplicacion|componente|interfaz|frontend|backend|api|repo|repositorio|html|css|script|python)\b/;
 const OFFICE_DOC_REF_RE = /\b(ppt|pptx|ppts|powerpoint|presentacion(?:es)?|diapositivas?|laminas?|slides?|deck|word|docx|documento|informe|excel|xlsx|hoja\s+de\s+calculo|planilla|libro\s+de\s+(?:excel|calculo)|pdf|presentation|document|report|spreadsheet|workbook)\b|\S\.(?:pptx?|docx?|xlsx?|pdf)\b/;
-const SAME_DOC_CUE_RE = /\b(?:la|el|esta|este|esa|ese|en\s+la|en\s+el)\s+mism[oa]s?\b|##\s*\S+\.(?:pptx?|docx?|xlsx?|pdf)\b/;
+const SAME_DOC_CUE_RE = /\b(?:la|el|esta|este|esa|ese|en\s+la|en\s+el)\s+mism[oa]s?\b|##\s*\S{1,200}\.(?:pptx?|docx?|xlsx?|pdf)\b/;
 const FOLLOWUP_EDIT_VERB_RE = /\b(agreg\w*|anad\w*|insert\w*|modific\w*|quit\w*|actualiz\w*|complet\w*|incorpor\w*|incluy\w*|incluir\w*|sac\w*le|sacal[ao]s?|elimin\w*|borr\w*|reemplaz\w*|sustitu\w*|corrig\w*|correg\w*|arregl\w*|edit\w*|ajust\w*)\b/;
 
 // Questions and requests for advice are answered in the chat, never executed

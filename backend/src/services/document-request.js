@@ -205,11 +205,11 @@ const isOrder = (kind) => kind === 'change' || kind === 'make' || kind === 'tell
 /** The words of a message, without what it quotes: a title in quotes is content. */
 function wordsIn(prompt) {
   const text = COMPOUNDS.reduce((said, [pattern, word]) => said.replace(pattern, word), fold(meantWords(String(prompt || '').slice(0, LONGEST_READ))));
-  const quoted = /["“«]([^"”»]{2,})["”»]/.test(text);
+  const quoted = /["“«]([^“«"”»]{2,})["”»]/.test(text);
   const words = [];
   const paused = []; // whether a sign comes before each one
   let sign = false;
-  for (const [part] of text.replace(/["“«][^"”»]*["”»]/g, ' " ').replace(/#[\da-f]{6}\b/g, ' azul ').replace(/\bcalidad total\b/g, 'calidadtotal').matchAll(/[a-z]+|\d+|[^a-z\d\s]/g)) {
+  for (const [part] of text.replace(/["“«][^“«"”»]*["”»]/g, ' " ').replace(/#[\da-f]{6}\b/g, ' azul ').replace(/\bcalidad total\b/g, 'calidadtotal').matchAll(/[a-z]+|\d+|[^a-z\d\s]/g)) {
     if (!/[a-z\d]/.test(part)) { sign = true; continue; }
     words.push(part);
     paused.push(sign);

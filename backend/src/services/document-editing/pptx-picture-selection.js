@@ -15,7 +15,7 @@ const unclear = /\b(?:penultim[oa]|antepenultim[oa]|siguiente|anterior|next|prev
 // back to the only picture if the user explicitly requested another one.
 function selectPicture(images, request) {
   const text = maskDocumentFilenames(request)
-    .replace(/["“«][^"”»]*["”»]/g, ' ')
+    .replace(/["“«][^“«"”»]*["”»]/g, ' ')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ');
   const scope = resolveSlideScope(request);
   const { slideNumber } = scope;

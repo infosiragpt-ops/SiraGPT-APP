@@ -99,13 +99,13 @@ const CHANGES_CODE_RE = /^(?:corr[ie]|correg|repar|arregl|depur|optimi|mejor|pru
 const CODE_RE = /\b(?:codigo(?! (?:qr|postal|civil|penal|procesal|tributario|laboral|sanitario|genetico|etico|morse|deontologico|de (?:verificacion|seguridad|acceso|descuento|barras|etica|conducta|vestimenta)))|code(?! of conduct)|codebase|software|sofware|scripts?|bugs?|backend|frontend|fullstack|github|repo(?:sitorio)?s?|openclaw|typescript|javascript|python|react|next\.?js|node\.?js|sql|html|css|web app|endpoints?|apis?|modul[eo]s?|unit tests?|e2e)\b/;
 const NOT_CODE_SCRIPT_RE = /\bscripts? (?:de|para) (?:un |una |el |la |mi )?(?:video|youtube|tiktok|reel|podcast|obra|pelicula|corto|comercial|anuncio|ventas|llamada|radio)\b/;
 const A_TEXT_RE = /^\S+ (?:(?:un|una|unos|unas|el|la|los|las|mi|este|esta|a|an|the|my|\d+|breve|corto|corta|short) )*(?:poemas?|cuentos?|ensayos?|parrafos?|cartas?|correos?|emails?|articulos?|discursos?|cancion(?:es)?|historias?|resumen(?:es)?|guion(?:es)?|posts?|publicacion(?:es)?|titulos?|eslogan(?:es)?|informes?|reportes?|tuits?|mensajes?|noticias?|biografias?|monografias?|poems?|stor(?:y|ies)|essays?|letters?|articles?|paragraphs?|speech(?:es)?|songs?|summar(?:y|ies))\b/;
-const CODE_FILE_RE = /\b[\w-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/;
+const CODE_FILE_RE = /\b[\w-]{1,80}\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/;
 // «una función que ordene una lista»; not «la función del hígado» nor «un programa de radio».
 const A_PROGRAM_RE = /^\S+ (?:\w+ ){0,3}(?:funcion|algoritmo|programa|clase|function|algorithm|program|class)\b(?! (?:de|del|para|social|of|for)\b)/;
 // «dame código en Python», «necesito un script que…»; not «dame una explicación del código».
 const GIVES_CODE_RE = /^(?:d[ae](?:me|nos)|quiero|quisiera|necesito|prepar\w*|arm[ae]\w*|pasa(?:me|nos)|muestra(?:me|nos)|give|want|need|show|prepare)$/;
 const SOME_CODE_RE = /^(?:(?:un|una|el|la|otro|otra|a|an|the|some|me) )*(?:breve |simple |pequen[oa] |nuev[oa] )?(?:codigo(?! (?:qr|postal|civil|penal|de|del))|code|script|snippet|funcion|programa|algoritmo|clase|function|program|algorithm)\b/;
-const BRINGS_CODE_RE = /`{3}|~{3}|`[^`\n]*[(){};=<>][^`\n]*`|\bhttps?:\/\/|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/i;
+const BRINGS_CODE_RE = /`{3}|~{3}|`[^`\n]*[(){};=<>][^`\n]*`|\bhttps?:\/\/|\b[\w-]{1,80}\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|php|sql|sh|html|css)\b/i;
 
 // «haz la cuenta con código», «saca con Python la media», «calculándola con Python»: code is how it is done, not what is asked for.
 const WITH_CODE_RE = /\b(?:con|usando|en|mediante|with|using|in) (?:un |a |el )?(?:python|javascript|codigo|code|script|pandas|numpy)\b|\b(?:ejecutando|corriendo|running|executing)\b[^,]{0,20}\b(?:codigo|code|script|python)\b/;

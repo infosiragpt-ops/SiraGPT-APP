@@ -25,7 +25,7 @@ function rank(value) {
 }
 
 function readScope(instruction, { strict = false } = {}) {
-  let text = String(instruction || '').replace(/«[^»]*»|“[^”]*”|"[^"]*"|'[^']*'/gu, ' QUOTE ')
+  let text = String(instruction || '').replace(/«[^«»]*»|“[^“”]*”|"[^"]*"|'[^']*'/gu, ' QUOTE ')
     .normalize('NFD').replace(/\p{Mark}/gu, '').toLowerCase();
   if (text.length > 32000 || /\b(?:excepto|salvo|except|menos|excluye|excluyendo|exceptuando|exceptuar|excluding|penultim[ao]|antepenultim[ao])\b/.test(text)) return null;
   const every = /\b(?:(?:todas|todos)(?: las| los)? (?:apariciones|veces|coincidencias|menciones|instancias|ocurrencias|paginas|quote)|(?:all|each|every)(?: the)? (?:occurrences?|instances?|matches|pages?|quote)|everywhere|globalmente|en todo el (?:pdf|documento))\b/.test(text);

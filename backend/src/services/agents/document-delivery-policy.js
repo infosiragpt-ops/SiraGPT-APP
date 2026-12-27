@@ -169,7 +169,7 @@ function wantsNewPresentationDeliverable(text) {
   const addMoreSlides = /\b(?:agreg\w*|anad\w*|insert\w*|inclu\w*|incorpor\w*)\s+\d+\s+(?:ppt|ppts?|slides?|diapositiv\w*|laminas?)\s+m[aá]s\b/.test(t);
   const sameDeckCue = /\b(?:estas?|estos?|mism[oa]s?|mim[oa]s)\s+(?:ppt|pptx|ppts?|powerpoint|presentaci[oó]n|diapositiv\w*|laminas?)\b/.test(t)
     || /\ben\s+(?:estas?|estos?|la|el|mi)\s+(?:mism[oa]s?|mim[oa]s\s+)?(?:ppt|pptx|diapositiv\w*|presentaci[oó]n)\b/.test(t)
-    || /##\s*\S+\.(?:pptx?|ppt)\b/.test(t);
+    || /##\s*\S{1,200}\.(?:pptx?|ppt)\b/.test(t);
   if (addMoreSlides || sameDeckCue) return false;
   // Explicit edit of an existing deck → not a *new* deliverable.
   const editExistingDeck = /\b(?:mi|mismo|misma|este|esta|ese|esa|estas|estos)\s+(?:ppt|pptx|ppts?|power\s*point|powerpoint|presentaci[oó]n|diapositiv\w*)\b/.test(t)

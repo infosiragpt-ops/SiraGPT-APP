@@ -9,7 +9,7 @@ const { setImmediate: yieldTurn } = require('node:timers/promises');
 const MAX_PIXELS = 12 * 1024 * 1024;
 
 // Only analyse commands outside literal copy.
-const LITERAL = /"([^"\n]+)"|«([^»\n]+)»|“([^”\n]+)”|‘([^’\n]+)’|(?<![\p{L}\d])'([^'\n]+)'(?![\p{L}\d])/gu;
+const LITERAL = /"([^"\n]+)"|«([^«»\n]+)»|“([^“”\n]+)”|‘([^‘’\n]+)’|(?<![\p{L}\d])'([^'\n]+)'(?![\p{L}\d])/gu;
 
 const REMOVE = /\b(?:(?:quita(?:le|rle|r|me|s)?|quites|elimina(?:le|rle|r|me|s)?|elimines|borra(?:le|r|me)?|borres|remueve(?:le)?|retira(?:le|r)?|saca(?:le|r)?) (?:solo |unicamente )?(?:(?:el|su|este) )?fondo|(?:remove|erase|delete|strip) (?:(?:the|this|its|image|photo) ){0,2}background|background removal)\b/;
 const ALPHA = /\b(?:sin (?:el )?fondo|fondo (?:(?:sea|quede) )?(?:totalmente )?transparente|transparente (?:el |su )?fondo|transparent background|background transparent|without (?:a |the )?background|no background)\b/;

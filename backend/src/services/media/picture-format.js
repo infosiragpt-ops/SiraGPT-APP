@@ -19,7 +19,7 @@
 
 const plain = (text) => String(text ?? '')
   // What goes in quotes is written in the picture, it does not describe it.
-  .replace(/"[^"]*"|«[^»]*»|“[^”]*”/g, ' ')
+  .replace(/"[^"]*"|«[^«»]*»|“[^“”]*”/g, ' ')
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
   .toLowerCase()
   .replace(/[¡¿]/g, ' ')
@@ -212,7 +212,7 @@ const PIECES = [
   { re: /\bimagen(?:es)? destacadas?\b|\bfeatured images?\b|\bog ?:? ?image\b|\bopen graph\b|\bvista previa del? enlace\b/, format: px('imagen destacada', 1200, 630), loose: true },
   { re: /\bfavicons?\b/, format: { ...px('favicon', 512, 512), note: NOTES.icon }, redesign: true },
   { re: /\biconos? (?:de |para |del )(?:mi |la |una |el )?(?:app|aplicacion|apps)\b|\bapp icons?\b/, format: { ...px('icono de app', 1024, 1024), note: NOTES.icon }, redesign: true },
-  { re: /\bfotos? (?:tamano |tipo |de |para )*(?:el |la |mi )?(?:carnet|carne|pasaporte|visa|dni|documento de identidad)\b|\bpassport photos?\b/, format: { ...paper('foto carnet', 3.5, 4.5), width: 827, height: 1063, dpi: 600, note: 'An official photo: face and shoulders from the front, centred, plain white background, even light, no smile.' }, loose: true },
+  { re: /\bfotos? (?:tamano |tipo |de |para ){0,4}(?:el |la |mi )?(?:carnet|carne|pasaporte|visa|dni|documento de identidad)\b|\bpassport photos?\b/, format: { ...paper('foto carnet', 3.5, 4.5), width: 827, height: 1063, dpi: 600, note: 'An official photo: face and shoulders from the front, centred, plain white background, even light, no smile.' }, loose: true },
   { re: /\b(?:roll ?ups?|roller ?ups?|banners? (?:de pie|parados?|vertical con estructura))\b/, format: paper('roll up', 85, 200) },
   { re: /\b(?:vallas?(?: publicitarias?)?|gigantografias?|espectacular(?:es)? publicitarios?|billboards?|lonas?|pancartas?|pasacalles?)\b/, format: paper('valla', 300, 150) },
   { re: /\b(?:diplomas?|certificados?|reconocimientos?|constancias?|certificates?)\b/, format: paper('diploma', 29.7, 21), redesign: true },
@@ -228,7 +228,7 @@ const PIECES = [
   { re: /\bminiaturas?\b|\bminaturas?\b|\bthumbnails?\b/, format: { ...px('miniatura', 1280, 720), note: NOTES.length } },
   { re: /\breels?\b|\bstor(?:y|ies)\b|\bshorts?\b/, format: { ...px('historia', ...STORY), note: NOTES.story } },
   // «la historia del Perú», «una historia de terror» tell something.
-  { re: /(?<=\b(?:una|mis?|formato|tamano|modo|para|como|en)(?: (?:una|mis?|de))* )histori(?:a|as)\b(?! (?:de|del|sobre|acerca|que)\b)/, format: { ...px('historia', ...STORY), note: NOTES.story } },
+  { re: /(?<=\b(?:una|mis?|formato|tamano|modo|para|como|en)(?: (?:una|mis?|de)){0,3} )histori(?:a|as)\b(?! (?:de|del|sobre|acerca|que)\b)/, format: { ...px('historia', ...STORY), note: NOTES.story } },
   { re: /(?<=\bmis? )estados?\b(?! de\b)/, format: { ...px('estado', ...STORY), note: NOTES.story } },
   { re: /\b(?:posts?|publicacion(?:es)?|feed|carrusel(?:es)?)\b/, format: px('publicación', ...POST) },
   { re: /\b(?:portadas?|postadas?|covers?|banners?|cabeceras?|encabezados?|headers?)\b/, format: shape('portada', 16, 9) },
@@ -279,14 +279,14 @@ const SHAPE_WORDS = [
   ['square', /\b(?:cuadrad[oa]s?|cuadrao|square)\b/g],
   ['portrait', /\b(?:vertical(?:es)?|mas alt[oa]s? que anch[oa]s?|portrait|(?:pero|en|formato|a|como|modo) retrato)\b/g],
   // «dibuja un rectángulo» is a shape in the picture, «que sea un rectángulo» is the picture.
-  ['landscape', /\b(?:horizontal(?:es)?|rectangular(?:es)?|apaisad[oa]s?|panoramic[oa]s?|landscape|widescreen|mas anch[oa]s? que alt[oa]s?)\b|(?<=\b(?:sea|quede|en|como|formato|forma|version|hazl[ao]|ponl[ao]|dejal[ao]|vuelvel[ao])(?: (?:un|en|de|mas|formato|forma))* )(?:rectangulo|alargad[oa]|anch[oa])\b/g],
+  ['landscape', /\b(?:horizontal(?:es)?|rectangular(?:es)?|apaisad[oa]s?|panoramic[oa]s?|landscape|widescreen|mas anch[oa]s? que alt[oa]s?)\b|(?<=\b(?:sea|quede|en|como|formato|forma|version|hazl[ao]|ponl[ao]|dejal[ao]|vuelvel[ao])(?: (?:un|en|de|mas|formato|forma)){0,4} )(?:rectangulo|alargad[oa]|anch[oa])\b/g],
 ];
 const CINEMA_RE = /\b(?:formato (?:de )?cine|cinemascope|ultra ?wide|ultra ?panoramic[oa]|21 ?: ?9)\b/;
 
 function spokenShape(text) {
   for (const [name, re] of SHAPE_WORDS) {
     for (const match of text.matchAll(re)) {
-      const previous = text.slice(0, match.index).trim().split(' ').pop();
+      const previous = text.slice(Math.max(0, match.index - 40), match.index).trim().split(' ').pop();
       if (!NOT_A_FRAME.has(previous)) return name;
     }
   }
@@ -367,7 +367,7 @@ const readNewFormat = (text, current) => read(text, { editing: true, current });
 // ── Several formats in one message ────────────────────────────────────────
 
 const MOST_FORMATS = 8;
-const EVERY_FORMAT_RE = /\b(?:en|a|para|los|las|mis|todos|varios|distintos|diferentes)\s+(?:(?:todos|todas|los|las|mis|varios|distintos|diferentes|principales)\s+)*(?:formatos|tamanos|medidas)\b(?!\s+de\s+(?:archivo|imagen))|\btodas (?:las |mis )?redes\b|\bkit (?:de |para )?(?:mis |las )?redes\b|\b(?:all|every) (?:the )?(?:formats?|sizes?|social networks?)\b/;
+const EVERY_FORMAT_RE = /\b(?:en|a|para|los|las|mis|todos|varios|distintos|diferentes)\s+(?:(?:todos|todas|los|las|mis|varios|distintos|diferentes|principales)\s+){0,4}(?:formatos|tamanos|medidas)\b(?!\s+de\s+(?:archivo|imagen))|\btodas (?:las |mis )?redes\b|\bkit (?:de |para )?(?:mis |las )?redes\b|\b(?:all|every) (?:the )?(?:formats?|sizes?|social networks?)\b/;
 const EVERY_FORMAT = [
   px('publicación', ...POST), px('publicación cuadrada', ...SQUARE), { ...px('historia', ...STORY), note: NOTES.story }, px('horizontal', 1920, 1080),
 ];
@@ -420,9 +420,9 @@ function readFormats(text, readOne) {
 // ── File types ────────────────────────────────────────────────────────────
 
 const FILE_TYPES = 'png|jpe?g|webp|avif|gif|tiff?|ico|svg|pdf';
-const FILE_RE = new RegExp(`\\b(?:en|formato|archivo|como|a|extension|version|tipo|un|una|as|in|to)\\s+(?:(?:formato|archivo|un|una|a|an)\\s+)*\\.?(${FILE_TYPES})\\b|\\.(${FILE_TYPES})\\b|\\b(${FILE_TYPES})\\s*(?:por favor|porfavor|porfa|please|transparente|sin fondo)?\\s*[.!]?$`);
+const FILE_RE = new RegExp(`\\b(?:en|formato|archivo|como|a|extension|version|tipo|un|una|as|in|to)\\s+(?:(?:formato|archivo|un|una|a|an)\\s+){0,4}\\.?(${FILE_TYPES})\\b|\\.(${FILE_TYPES})\\b|\\b(${FILE_TYPES})\\s*(?:por favor|porfavor|porfa|please|transparente|sin fondo)?\\s*[.!]?$`);
 
-const ALSO_FILE_RE = new RegExp(`\\b(${FILE_TYPES})\\s*(?:,|y|e|and|o|\\+|/)\\s*(?:(?:en|un|a|tambien)\\s+)*(?=\\.?(?:${FILE_TYPES})\\b)|(?<=\\b(?:${FILE_TYPES})\\s*(?:,|y|e|and|o|\\+|/)\\s*(?:(?:en|un|a|tambien)\\s+)*\\.?)(${FILE_TYPES})\\b`, 'g');
+const ALSO_FILE_RE = new RegExp(`\\b(${FILE_TYPES})\\s*(?:,|y|e|and|o|\\+|/)\\s*(?:(?:en|un|a|tambien)\\s+){0,4}(?=\\.?(?:${FILE_TYPES})\\b)|(?<=\\b(?:${FILE_TYPES})\\s*(?:,|y|e|and|o|\\+|/)\\s*(?:(?:en|un|a|tambien)\\s+){0,4}\\.?)(${FILE_TYPES})\\b`, 'g');
 
 const VECTOR_RE = /\ben (?:formato |archivo )?vector(?:es|ial(?:es)?|izad[oa]s?)?\b|\b(?:formato|archivo) vectorial\b|\bvectori(?:za|zar|zado|zada|zalo|zala|ce|zame|zamelo|zamela|zarlo|zarla)\b|\bvectori[sz]e\b/;
 // Types that are not made here, and the one that the same programs open.

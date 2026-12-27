@@ -17,6 +17,26 @@ const { readCodingRequest, chatGithubRepository } = require('../src/services/age
 const { readNeeds } = require('../src/services/agents/request-needs');
 const { buildRequestBrief } = require('../src/services/request-brief');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
+const { needsFreshWebContext } = require('../src/orchestration/web-search-tools');
+const { withoutRefused } = require('../src/services/request-negation');
+const { routeTurn } = require('../src/services/turn-router');
+const { extractConcepts } = require('../src/services/concept-extractor');
+const pictureFormat = require('../src/services/media/picture-format');
+const { readableText } = require('../src/services/media/chat-pictures');
+const { backgroundIntent } = require('../src/services/media/image-cutout');
+const { leansOnTheLast } = require('../src/services/media/whole-request');
+const agentic = require('../src/services/agents/agentic-trigger');
+const { fileConversionIntent } = require('../src/services/agent-runner/conversion-intent');
+const { documentOutputIntent } = require('../src/services/document-editing/document-output-intent');
+const { parseDocxPrecisionRequest } = require('../src/services/document-editing/docx-precision-intent');
+const { resolveSlideScope, parsePresentationTitleEdit } = require('../src/services/document-editing/presentation-title-intent');
+const { isReadOnlyDocumentReview, wordReviewScope } = require('../src/services/document-editing/review-intent');
+const { localWordInstruction, isContentGeneratingOfficeRequest } = require('../src/services/document-editor/chat-document-editor');
+const { isSectionReplacement } = require('../src/services/docx-engine/section-request');
+const { isSourcePreservingEditRequest } = require('../src/services/source-preserving-document-edit');
+const { parseHighlightRequest } = require('../src/modules/doc-sandbox/shared/pdf-highlight-intent');
+
+const WORD = [{ originalName: 'informe.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }];
 
 const READERS = {
   readOrders,
@@ -31,8 +51,33 @@ const READERS = {
   readNeeds,
   buildRequestBrief: (prompt) => buildRequestBrief({ prompt }),
   buildUniversalTaskContract: (said) => buildUniversalTaskContract({ rawUserRequest: said.slice(0, 12_000) }), // the most it takes
+  needsFreshWebContext,
+  withoutRefused,
+  routeTurn: (said) => routeTurn({ text: said }),
+  extractConcepts,
+  readFormat: pictureFormat.readFormat,
+  readFormats: (said) => pictureFormat.readFormats(said, pictureFormat.readFormat),
+  readFileTypes: pictureFormat.readFileTypes,
+  readableText,
+  backgroundIntent,
+  leansOnTheLast,
+  isAgenticActionRequest: agentic.isAgenticActionRequest,
+  isArtifactDeliverableRequest: agentic.isArtifactDeliverableRequest,
+  isDocumentEditRequest: (said) => agentic.isDocumentEditRequest(said, WORD),
+  fileConversionIntent,
+  documentOutputIntent,
+  parseDocxPrecisionRequest,
+  resolveSlideScope,
+  parsePresentationTitleEdit,
+  isReadOnlyDocumentReview,
+  wordReviewScope,
+  localWordInstruction,
+  isContentGeneratingOfficeRequest,
+  isSectionReplacement,
+  isSourcePreservingEditRequest: (said) => isSourcePreservingEditRequest(said, WORD),
+  parseHighlightRequest,
 };
-const REPEATED = ['.', '-', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d '];
+const REPEATED = ['.', '-', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d ', 'a.', 'a-', 'a\n', 'a/', 'de ', 'no ', 'la imagen ', '#', '[', '![', '<'];
 const LONG = 12_000;
 const SLOW = 60; // milliseconds: what takes less than this at the double cannot be growing too fast
 
