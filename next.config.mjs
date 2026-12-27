@@ -287,6 +287,10 @@ const nextConfig = {
       ...config.resolve.alias,
       canvas: false,
       '@aws-sdk/client-s3': false,
+      // The two heaviest grammars of the code viewer, for languages that are
+      // hardly ever seen here (lib/use-shiki-highlight.ts shows them without).
+      '@shikijs/langs/emacs-lisp': false,
+      '@shikijs/langs/wolfram': false,
     }
     // Inline eval-source-maps in dev push individual chunks past 7 MB,
     // which the Replit preview proxy truncates at ~1 MB. That truncation
