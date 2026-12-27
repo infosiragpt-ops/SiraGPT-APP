@@ -41,3 +41,13 @@ jobs:
           npx next start --port 3005 > /tmp/next.log 2>&1 &
           for i in $(seq 1 60); do curl -sf -o /dev/null http://localhost:3005/auth/login && break; sleep 1; done
           node qa/capturas/llamada.mjs
+  voz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: npm --prefix backend ci --prefer-offline --no-audit --no-fund --ignore-scripts
+      - run: node qa/capturas/voz.cjs
