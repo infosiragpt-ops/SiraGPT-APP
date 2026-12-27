@@ -13,6 +13,7 @@ const { cutoutBackground } = require('./image-cutout');
 const { writeGlb } = require('./glb');
 
 const LONGEST_SIDE = 2048; // of the picture that covers it
+const BLANK = 2; // how much the colours of an empty sheet change
 
 const read = (buffer) => sharp(buffer, { limitInputPixels: 80 * 1024 * 1024 });
 
@@ -30,6 +31,8 @@ async function raiseDrawing(buffer, { name, paper = 'auto', depth = 1, finish, s
     const { parts, size } = await solid(flat);
     return { glb: writeGlb(parts.map((part) => ({ ...part, colour: flat.colours[part.label] })), { name, finish }), colours: [...new Set(parts.map(({ label }) => flat.colours[label]))], size };
   }
+  // A sheet with nothing on it.
+  if ((await read(buffer).stats()).channels.every(({ stdev }) => stdev < BLANK)) return null;
   const outline = await flatShapes(await cutoutBackground(buffer, { signal }) || buffer, { outline: true, signal });
   if (!outline) return null;
   const { parts, size } = await solid(outline);

@@ -32,7 +32,8 @@ export const sizeInWords = (size: readonly number[]): string => {
 export function roomViewer(): "iphone" | "android" | null {
   if (typeof navigator === "undefined") return null
   if (/android/i.test(navigator.userAgent)) return "android"
-  return document.createElement("a").relList?.supports?.("ar") ? "iphone" : null
+  // A browser that does not say which links it knows throws.
+  try { return document.createElement("a").relList.supports("ar") ? "iphone" : null } catch { return null }
 }
 
 /** Android opens the model by its address. */

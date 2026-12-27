@@ -266,7 +266,7 @@ async function drawWithActiveModel(ctx, { model, ...job }, draw) {
  * The rule of /generate-image inside the chat: pictures come with a paid plan.
  * A scheduled or spawned run brings none, so it is read from the account.
  */
-async function planRefusal(ctx) {
+async function planRefusal(ctx, feature = 'image_generation') {
   const { hasPaidAccess, upgradeMessageEs } = require('../../middleware/require-paid-plan');
   let paid = ctx.paidMedia;
   if (paid === undefined && ctx.userId && typeof ctx.prisma?.user?.findUnique === 'function') {
@@ -276,7 +276,7 @@ async function planRefusal(ctx) {
     }).catch(() => null);
     if (account) paid = hasPaidAccess(account);
   }
-  return paid === false ? { ok: false, code: 'UPGRADE_REQUIRED', error: upgradeMessageEs('image_generation') } : null;
+  return paid === false ? { ok: false, code: 'UPGRADE_REQUIRED', error: upgradeMessageEs(feature) } : null;
 }
 
 /** A delivered picture costs the same from the chat, or a scheduled run, as from /generate-image. */
@@ -8987,4 +8987,4 @@ const __test_helpers = {
 // once, inside media/image-engine).
 require('../observability/generation-outcome').instrumentGenerationTools(VISUAL_MEDIA_TOOLS, { only: ['generate_video'] });
 
-module.exports = { VISUAL_MEDIA_TOOLS, __test_helpers };
+module.exports = { VISUAL_MEDIA_TOOLS, planRefusal, __test_helpers };

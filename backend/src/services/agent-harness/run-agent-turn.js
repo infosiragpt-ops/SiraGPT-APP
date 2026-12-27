@@ -58,6 +58,9 @@ function buildHarnessTools(existingNames, opts = {}) {
     }
   }
 
+  // Only where what is made can be shown with the answer.
+  if (opts.models3d) defs.push(require('./tools/model-3d-tool').buildModel3dTool());
+
   // Transcript tools (contract C7): read a moment of a recording of this chat,
   // re-transcribe a stretch that was heard wrong, rename a speaker. Each one
   // resolves the file owner-scoped at execution time.
@@ -129,6 +132,8 @@ function buildHarnessTools(existingNames, opts = {}) {
  * @param {string} [opts.composerPermission] — composer level for the turn
  *   (`default` when unset). `protected` routes write-side tools through the
  *   interactive reviewer inside the event stream.
+ * @param {boolean} [opts.models3d=false] — the caller can show a 3D model
+ *   with the answer: `create_3d_model` is offered.
  * @returns {Promise<object|null>} harness context or null when disabled.
  */
 async function attachHarness(opts = {}) {
@@ -153,6 +158,7 @@ async function attachHarness(opts = {}) {
     coworkRunId = null,
     composerPermission = null,
     userQuery = null,
+    models3d = false,
   } = opts;
 
   const registry = createToolRegistry();
@@ -177,6 +183,7 @@ async function attachHarness(opts = {}) {
     sandboxSessionId,
     hasAttachments: Array.isArray(fileIds) && fileIds.filter(Boolean).length > 0,
     workspaceId,
+    models3d,
   });
   if (!restrictToSuppliedTools && workspaceId) {
     const mountedNames = new Set([

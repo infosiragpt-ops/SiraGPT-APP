@@ -16,7 +16,7 @@ const SPEAKS_RE = new RegExp(`\\b(?:${THREE_D}|${A_FILE}|(?:archivo|formato|en|f
 const ASKS_RE = /^(?:(?:y|pero|and|but) )?(?:que|cual(?:es)?|como|cuant[oa]s?|donde|por que|para que|quien|se puede|es posible|sirve|hay|what|how|which|why|where|is|are|does|do|can you tell)\b/;
 const REFUSED_RE = /\b(?:no (?:lo |la |los |las )?(?:quiero|pongas|hagas|conviertas|pases|necesito)|sin (?:el )?(?:efecto )?3 ?d|don t|do not)\b/;
 // The chat has better tools for these: a chart, a plan, a molecule, a part with its exact measures, code, a document.
-const OTHER_TOOLS_RE = /\b(?:grafic[oa]s?|barras|histogramas?|charts?|plots?|planos?|diagramas?|mapas?|moleculas?|proteinas?|funcion(?:es)?|ecuacion(?:es)?|superficies?|autocad|dxf|\d+(?:[.,]\d+)?(?: ?(?:x|por) ?\d+(?:[.,]\d+)?)+|\d+ ?mm|milimetros?|tornillos?|engranajes?|codigo|script|three ?js|blender|unity|unreal|openscad|react|html|web|word|excel|ppt|power ?point|presentacion(?:es)?|diapositivas?|documentos?|pdf)\b/;
+const OTHER_TOOLS_RE = /\b(?:grafi[cq]\w*|barras|histogramas?|charts?|plots?|planos?|diagramas?|mapas?|moleculas?|proteinas?|funcion(?:es)?|ecuacion(?:es)?|superficies?|autocad|dxf|\d+(?:[.,]\d+)?(?: ?(?:x|por) ?\d+(?:[.,]\d+)?)+|\d+ ?mm|milimetros?|tornillos?|engranajes?|codigo|script|three ?js|blender|unity|unreal|openscad|react|html|web|word|excel|ppt|power ?point|presentacion(?:es)?|diapositivas?|documentos?|pdf)\b/;
 // Words about it: ideas, advice, a price, a course.
 const WORDS_RE = /\b(?:ideas?|consejos?|tips|recom\w+|precios?|cuesta|comprar|impresoras?|filamentos?|cursos?|tutorial(?:es)?|expli\w+|busca\w*|investig\w+|escrib\w+|ensayos?|resum\w+|listas?|advice|printers?|price|tutorials?|explain|write)\b/;
 // Only the look of a picture, still or moving.
@@ -42,4 +42,8 @@ function orders3d(text) {
   return A_MODEL_RE.test(said) || TURNED_RE.test(said) || FILE_RE.test(said) || PRINTED_RE.test(said);
 }
 
-module.exports = { speaksOf3d, orders3d };
+/** «escribe su descripción y hazla en 3D»: beside something written, a part of the message orders it. */
+const alsoOrders3d = (text) => String(text || '').slice(0, 4000)
+  .split(/[,;:.!?\n]+(?:\s|$)|\s(?:y|e|and|then|luego|despu[eé]s|tambi[eé]n|adem[aá]s)\s/i).some(orders3d);
+
+module.exports = { speaksOf3d, orders3d, alsoOrders3d };

@@ -3975,7 +3975,11 @@ router.post(
           if (__askPicture && !verifiedCodingWorkspace && !__publicWebReadonly) {
             const said = await judgePictureForTurn(req, { prompt, chatId, provider, model, attachedIds: sentFiles, signal });
             // A chart, a plan, an app or a video is made with the tools of the chat.
-            pictureIntent = { change: 'words', another: 'words', move: 'words', join: 'edit', again: 'about' }[said?.kind] || said?.kind || null;
+            // A 3D model, or a change of the one in view, has its own.
+            const { orders3d } = require('../services/media/model-request');
+            const inThreeD = said ? said.kind === 'model3d' || (said.kind === 'change' && said.piece === 'model3d') : orders3d(prompt);
+            pictureIntent = inThreeD ? 'model3d'
+              : { change: 'words', another: 'words', move: 'words', join: 'edit', again: 'about' }[said?.kind] || said?.kind || null;
             if (said?.kind === 'again' && said.pictureId) {
               const again = await require('../services/media/picture-card').picturesAgain(said.pictureIds || [said.pictureId], {
                 access: { prisma, userId, chatId, signal, requireChatOwnership: true, anyChat: true }, prompt,
@@ -8386,6 +8390,15 @@ router.post(
                     chargePictures: ({ model: imageModel, count }) => recordApiUsage({ prisma, userId, model: imageModel, tokens: 1000 * count }),
                     // Whoever sees the pictures of a change made inside an answer.
                     pictureReader: () => pictureReader(req, { provider, model, signal }),
+                    // Who reads what a 3D model has to be, and how it is shown with the answer.
+                    models3d: {
+                      reads: askPickedModel(req, { provider, model, signal }),
+                      everywhere: () => readAutomaticMemory(prisma, userId, req.body),
+                      show: (made) => {
+                        __shownPictures = [...__shownPictures, ...made];
+                        res.write(`data: ${JSON.stringify({ type: 'answer_pictures', files: __shownPictures })}\n\n`);
+                      },
+                    },
                     permission: chatPermission,
                     // IANA zone from the client (automations tool: «mañana a las 9» is
                     // the user's 09:00); UTC when absent or invalid. Inline on purpose:
@@ -13009,7 +13022,10 @@ router.post(
   }
 );
 
+// Add this route after the existing generate-image route (around line 580)
+
 // ── Real 3D models ────────────────────────────────────────────────────────
+
 /**
  * What a message asks for in 3D: a model that is turned round, downloaded and
  * printed, made as a task of its chat (services/media/model-task.js).
@@ -13081,7 +13097,6 @@ router.get('/generate-3d/:fileId/:type', authenticateToken, async (req, res) => 
     return res.status(422).json({ error: 'No pude preparar ese archivo. Descárgalo en GLB.', code: 'E_CONVERT' });
   }
 });
-// Add this route after the existing generate-image route (around line 580)
 
 // ✅ Generate AI video response (New Video Generation Route)
 // Replace the existing video generation route with this corrected version:

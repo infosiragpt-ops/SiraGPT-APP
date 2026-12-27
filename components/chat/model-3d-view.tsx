@@ -106,6 +106,7 @@ function ModelStage({ model, large = false, paused = false, onSize, stageRef, cl
       leaving.abort()
       if (!stage) return
       setAsItWas(stage.picture())
+      setState("loading")
       stage.close()
       ownRef.current = null
       if (stageRef) stageRef.current = null

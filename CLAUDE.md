@@ -4572,3 +4572,29 @@ decían «Creando» o «Render en progreso» con una barra que no medía nada. A
   las que ya salieron. La hora es la del servidor (`lib/server-clock.ts`), porque el reloj del teléfono puede estar mal.
 - Tests: `backend/tests/wait-times.test.js`, `tests/lib/time-left.test.ts`, casos en `direct-task-http`,
   `video-ends-in-chat`, `agent-task-recent-artifact-edit`, las dos tarjetas y `e2e/chat-media-cloud-reload.spec.ts`.
+
+## Modelos 3D de verdad (added 2026-12-27)
+
+Pedido de Luis: «si yo le pido, quiero que generes esta imagen en 3D, que sea factible». Antes devolvía otra foto con aspecto
+3D. Ahora la respuesta trae un modelo que se gira en el chat, se amplía, se ve en el cuarto desde el teléfono y se descarga
+en GLB, STL (imprimir) u OBJ (editar); y se cambia con palabras («más grueso», «de metal», «que mida 30 cm»).
+- **Qué se pide** (`media/model-request.js`, pura; la página lee el mismo archivo): `speaksOf3d` hace que se pregunte al modelo
+  del turno (`picture-judge`, palabra `MODEL`; `CHANGE` si hay un modelo a la vista) y `orders3d` decide si nadie responde.
+  Un dibujo «estilo 3D», un render o un ícono siguen siendo imágenes; un gráfico, un plano o una pieza con medidas exactas, de
+  sus herramientas.
+- **Cómo se hace** (`media/model-3d.js` `planModels` → `makeModels`): el modelo del turno mira las imágenes y dice en líneas
+  (`TITLE`, `MAKE`, `PICTURE`, `COLOUR`, `FINISH`, `DEPTH`, `SIZE`, `FORMAT`, `REPLY`, `ASK`) uno de dos caminos:
+  - `FLAT` (logo, letras, dibujo plano): `flat-picture.js` separa sus colores y traza sus bordes, `raised-shapes.js` les da
+    grosor y `glb.js` lo escribe. Se hace en el servidor, en ~1,5 s, sin proveedor ni costo, con los colores exactos.
+  - `SOLID` (lo que tiene cuerpo): si la foto no lo muestra solo y entero, antes se dibuja y se revisa; luego
+    `solid-from-picture.js` lo construye con el proveedor de los videos. Si no está disponible se dice antes de dibujar.
+  - `SAME` conserva el modelo del chat y cambia solo color, acabado, grosor, tamaño o tipo de archivo.
+- **Dónde** (`media/model-task.js`): `POST /api/ai/generate-3d` es una tarea del chat (`direct-task`, tipo `model3d`) y sigue
+  con la página cerrada; con palabras al lado o en la cola lo hace la herramienta `create_3d_model`. La imagen de origen queda
+  con el modelo (`pictureId`): el cambio siguiente parte de ella. `GET /api/ai/generate-3d/:fileId/:tipo` convierte.
+- **Página**: `components/chat/model-3d-view.tsx` + `lib/chat/model-3d-stage.ts` (three, cargado solo cuando hay un modelo cerca).
+  Un modelo lejos de lo que se ve devuelve la memoria de la pantalla y deja su última vista.
+- `media/picture-file.js` usa los mismos trazos para «dámelo en SVG».
+- Tests: `backend/tests/{model-3d,model-request,raised-models,solid-from-picture}.test.js`, casos en `direct-task-http` y
+  `chat-picture-in-answer-http`, `tests/components/model-3d-view.test.tsx`, `tests/lib/picture-intent.test.ts`,
+  `e2e/chat-model-3d.spec.ts`.

@@ -31,7 +31,7 @@ const says = (message) => ({ choices: [{ message: { role: 'assistant', content: 
 before(async () => {
   h = await generateHttpApp(() => {}, {
     completion: async (request) => {
-      if (!request.tools) return says({ content: read });
+      if (!request.tools) return says({ content: typeof read === 'function' ? read(request.messages[0].content) : read });
       asked.push(request);
       const step = script.length > 1 ? script.shift() : script[0];
       if (step instanceof Error) throw step;
@@ -154,4 +154,26 @@ test('a model without eyes receives what the photo shows', async () => {
   assert.match(given, /Un tren recorre 240 km en 3 horas/);
   assert.doesNotMatch(given, /image_url/);
   assert.deepEqual(drawn, [['new', 1]], 'the exercise is not painted over');
+});
+
+test('a 3D model asked for with the page closed is made and goes with the answer', async () => {
+  const solid = require('../src/services/media/solid-from-picture');
+  const glb = require('../src/services/media/glb').writeGlb([{ colour: '#C2410C', position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array(6), index: new Uint32Array([0, 1, 2]) }]);
+  Object.assign(solid, { solidMaker: async () => ({}), buildSolid: async () => glb });
+  const plans = [];
+  read = (system) => {
+    if (!/how a real 3D model is made/.test(system)) return /MODEL/.test(system) ? 'MODEL' : 'YES';
+    plans.push(system);
+    return 'TITLE: Zorro\nMAKE: SOLID\nPICTURE: NONE | a red fox\nREPLY: Tu zorro en 3D.';
+  };
+  script = [['create_3d_model', { request: 'un zorro en 3D' }], ['finalize', { answer: 'Listo: tu zorro, para girarlo y descargarlo.' }]];
+  const { content } = await answer('un zorro en 3D', { pictureIntent: 'ask' });
+  assert.ok(asked[0].tools.some(({ function: { name } }) => name === 'create_3d_model'));
+  assert.equal(plans.length, 1);
+  assert.match(content, /Listo: tu zorro/);
+  const { files } = h.db.rows.filter(({ role }) => role === 'ASSISTANT').at(-1);
+  const [model] = typeof files === 'string' ? JSON.parse(files) : files;
+  assert.deepEqual([model.type, model.title, model.made.make], ['model3d', 'Zorro', 'solid']);
+  assert.deepEqual(charged.filter(([name]) => name === 'model-3d'), [['model-3d', 2000]]);
+  assert.deepEqual(drawn, [['new', 1]]);
 });

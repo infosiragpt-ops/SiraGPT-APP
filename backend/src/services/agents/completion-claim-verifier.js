@@ -46,7 +46,7 @@ const CLAIM_KINDS = Object.freeze([
     tools: [
       'create_document', 'verify_artifact', 'host_file', 'project_write', 'project_edit', 'generate_image',
       'create_chart', 'create_mermaid_diagram', 'create_infographic_svg',
-      'create_dashboard_html', 'generate_video',
+      'create_dashboard_html', 'generate_video', 'create_3d_model',
     ],
   },
   {

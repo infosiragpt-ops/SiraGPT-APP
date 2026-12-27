@@ -49,6 +49,9 @@ const MEANINGS = {
   TEXT: 'everything else: a question, an explanation, how to do or draw something, ideas, a joke, a story, the wording of a post or a poster, a prompt, code, a page or an app, a recipe, a craft, a table, a file, a video or an animated GIF of something that is not a picture of this chat, music, a search, thanks.',
 };
 
+/** Where a 3D model is offered too, it may be what goes with the words. */
+const BOTH_WITH_MODEL = ' A 3D model beside something in words is this too: «escribe su descripción y hazla en 3D».';
+
 /** What a change is, when a 3D model is what the chat shows. */
 const CHANGE_OF_MODEL = 'the 3D model in view has to change, be made again in another way or be given in another type of file: its colours, how thick or large it is, what it is made of, its parts, its pose. «más grueso», «ahora en rojo», «de metal», «ponle un sombrero», «que mida 10 cm», «dámelo en STL», «está de cabeza». Another one is MODEL.';
 
@@ -94,7 +97,7 @@ function instructions(offered, { fromBefore = false, numbered = false, tool = nu
     'You read one message of a chat and say what it asks for. The app answers in words, and it can also draw a new picture or change an existing one.',
     '',
     `Reply with one of these words${numbered ? ', the numbers of the pictures' : ''} and nothing else:`,
-    ...offered.map((word) => `${word}: ${word === 'CHANGE' && piece === 'model3d' ? CHANGE_OF_MODEL : MEANINGS[word]}`),
+    ...offered.map((word) => `${word}: ${word === 'CHANGE' && piece === 'model3d' ? CHANGE_OF_MODEL : MEANINGS[word]}${word === 'BOTH' && offered.includes('MODEL') ? BOTH_WITH_MODEL : ''}`),
     ...(numbered ? ['', WHICH] : []),
     ...(offered.includes('DRAW') ? ['', `${COSTLY} ${OTHER_DRAWINGS} ${offered.includes('ANOTHER') ? 'CHANGE or ANOTHER' : 'TEXT'}. If two words fit, choose the one that does not draw.`] : []),
     ...(fromBefore ? ['', FROM_BEFORE] : []),
