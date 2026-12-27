@@ -21,4 +21,4 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
       - run: npx playwright install --with-deps webkit chromium
-      - run: npm rebuild esbuild; node qa/capturas/webkit.mjs
+      - run: node qa/capturas/webkit.mjs

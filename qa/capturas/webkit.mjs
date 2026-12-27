@@ -2,8 +2,9 @@
 import { webkit, chromium } from "@playwright/test"
 import { createServer } from "node:http"
 import { readFileSync } from "node:fs"
-const { build } = await import("esbuild").catch(() => import("vite").then(v => ({ build: null, v })))
-await build({ entryPoints: ["qa/capturas/entry.ts"], bundle: true, outfile: "/tmp/entry.js", format: "iife", alias: { "@": process.cwd() } })
+import { rolldown } from "rolldown"
+const bundle = await rolldown({ input: "qa/capturas/entry.ts", resolve: { alias: { "@": process.cwd() } } })
+await bundle.write({ file: "/tmp/entry.js", format: "iife" })
 const html = `<!doctype html><button id=go>go</button><script src=/entry.js></script>`
 const server = createServer((req, res) => {
   if (req.url === "/entry.js") { res.setHeader("content-type", "text/javascript"); return res.end(readFileSync("/tmp/entry.js")) }
