@@ -160,6 +160,14 @@ function opensWithNamed(words) {
     && !tells(words) && !LOOKED_UP_RE.test(opening) && !asksItsFacts(words) && !OF_THE_PROGRAM_RE.test(opening);
 }
 
+// «no puedo hacer mi informe en Word, házmelo tú sobre el dengue»: the one just told. Not «tengo el informe en Word, hazlo más corto».
+const DO_IT_RE = /\b(?:haz|hace)(?:me|nos)?l[oa]s?\b(?! (?:mas|menos|bien|rapido|otra vez|de nuevo)\b)( (?:tu|vos|usted|por mi)\b)?/;
+const THEY_HAVE_IT_RE = /\b(?:teng[oa]|tenia|adjunt\w*|ya (?:l[oa]s? )?(?:hice|escribi|termine)|te l[oa]s? (?:pas|mand|envi)\w*)\b/;
+function leavesItToYou(words) {
+  const left = DO_IT_RE.exec(words);
+  return Boolean(left) && !THEY_HAVE_IT_RE.test(words) && (IN_A_FORMAT_RE.test(words) || (Boolean(left[1]) && (FORMAT_RE.test(words) || KIND_OF_FILE_RE.test(words))));
+}
+
 /** «la novena a san Judas en PDF con letra bien grande…»: a thing in a format, said without any order. */
 function describesAFile(words) {
   const opening = words.split(/[,.;:\n]/)[0].split(' ').slice(0, LONGEST_NAME).join(' ');
@@ -201,7 +209,7 @@ function asksForAFile(message) {
   const given = orders.filter(({ no }) => !no)
     .map((order) => ({ ...order, own: (ON_A_TEXT_RE.test(order.verb) && order.after.length ? order.said.slice(0, -order.after.join(', ').length) : order.said).split(ITS_WORDS_RE)[0].trim() }))
     .map((order) => ({ ...order, own: withoutRefused(withoutSource(order.own)).replace(/ {2,}/g, ' ').trim() }))
-    .map((order) => ({ ...order, thing: order.own.replace(/^\S+\s*(?:(?:con|como|juntos?|together|list[oa]s?|el favor de) )*/, '') }))
+    .map((order) => ({ ...order, thing: order.own.replace(/^\S+\s*(?:(?:con|como|juntos?|together|list[oa]s?|el favor de|(?:tu|vos|usted)(?= (?:el|la|los|las|un|una|unos|unas|mis?) )) )*/, '') }))
     .map((order) => ({ ...order, all: order.own, own: withoutWhatItDoes(order.own, order.thing, order.verb), thing: withoutWhatItDoes(order.thing, order.thing, order.verb) }))
     .map((order) => ({ ...order, makes: (order.wants || MAKES_RE.test(order.verb) || MADE_READY_RE.test(order.own)) && !THERE_IS_ONE_RE.test(order.own) && !THE_GIVEN_ONE_RE.test(order.thing) }))
     .filter(({ verb, own, thing }) => (!TELLS_RE.test(verb) || (!TOLD_RE.test(own) && IN_A_FORMAT_RE.test(own))) && !ABOUT_THE_PROGRAM_RE.test(thing) && !TO_PASTE_RE.test(thing) && !isCodeOfAPage(own, thing)
@@ -211,13 +219,13 @@ function asksForAFile(message) {
   const named = orders.length ? words : withoutWhatItDoes(words, words);
   if (named !== words && !IN_A_FORMAT_RE.test(named)) return false;
   if (!orders.length && questions.length) {
-    if (questions.some((said) => HAS_ONE_RE.test(said)) || IS_MISSING_RE.test(words) || AS_ANOTHER_RE.test(words)) return true;
+    if (questions.some((said) => HAS_ONE_RE.test(unopened(said))) || IS_MISSING_RE.test(words) || AS_ANOTHER_RE.test(words)) return true;
     // «ppt sobre qué es la fotosíntesis»: the file is named, and the question is in it.
     return !/[?¿]/.test(String(read)) && (opensWithAFile(words) || IN_A_FORMAT_RE.test(words.slice(0, Math.max(0, words.search(SUBJECT_RE))))) && !LOOKED_UP_RE.test(words) && !asksItsFacts(words);
   }
-  // «ppt de la célula, ponle imágenes», «excel con macro? no, simple»: named first, and told more after. «Hazla tú»: the one just told.
+  // «ppt de la célula, ponle imágenes», «excel con macro? no, simple»: named first, and told more after.
   if (orders.length && opensWithNamed(words)) return true;
-  if (/\bhazl[oa]s? (?:tu|vos|usted|por mi)\b/.test(words) && (FORMAT_RE.test(words) || KIND_OF_FILE_RE.test(words))) return true;
+  if (leavesItToYou(words)) return true;
   // «crea un SVG de una casa, directo en el chat»: a format is a file wherever it is shown.
   if (given.some(({ makes, own, thing, object }) => IN_A_FORMAT_RE.test(own) || AS_A_FILE_RE.test(own) || PUT_IN_A_FILE_RE.test(own) || (makes && (FORMAT_RE.test(object.join(' ')) || STARTS_WITH_A_FORMAT_RE.test(thing) || CODE_FILE_RE.test(plain(object.join(' '))))))) return true;
   if (IN_THE_CHAT_RE.test(text) || NO_FILE_RE.test(text)) return false;

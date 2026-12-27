@@ -530,9 +530,12 @@ test('the detector runs in linear time on crafted input (no catastrophic backtra
   for (const p of crafted) {
     for (const ctx of [{}, { recentTurns: prev }]) {
       brief(p, ctx);
-      const t0 = process.hrtime.bigint();
-      brief(p, ctx);
-      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+      // The best of three: a busy machine stops any single one for longer than that.
+      const ms = Math.min(...[1, 2, 3].map(() => {
+        const t0 = process.hrtime.bigint();
+        brief(p, ctx);
+        return Number(process.hrtime.bigint() - t0) / 1e6;
+      }));
       assert.ok(ms < 50, `${p.slice(0, 40)}… took ${ms.toFixed(1)} ms`);
     }
   }

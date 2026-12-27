@@ -52,7 +52,11 @@
     "Traduce este contrato al inglés y entrégalo en Word: el arrendador cede el local",
     "Devuélveme un Word con el resumen de lo que hablamos",
     "quiero que me devuelvas un Excel con los totales",
-    "Devuélvelo en PDF"
+    "Devuélvelo en PDF",
+    "no puedo hacer mi informe en word, hazmelo tu sobre el dengue",
+    "mi informe es en word, hazmelo sobre el dengue",
+    "¿Tienes una plantilla de factura?",
+    "no sé usar excel, hazme tú la planilla de sueldos"
   ],
   "words": [
     "¿Cuántas hojas tiene un Excel?",
@@ -92,7 +96,9 @@
     "Actualiza mi carta de presentación para un puesto de analista",
     "Me devolvieron el PDF del contrato sin firmar, ¿sigue siendo válido?",
     "¿Cómo pido que me devuelvan la plata de un presupuesto que ya pagué?",
-    "Devuélveme la frase sin errores, sin archivo"
+    "Devuélveme la frase sin errores, sin archivo",
+    "tengo el informe en word, hazlo más corto",
+    "¿tienes hambre?"
   ],
   "repository": [
     "clona mi repositorio y corre las pruebas",
