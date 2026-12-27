@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 /**
  * ensureStaticCatalogModels({ maxAgeMs }) — the hot read paths (admin models
  * page, IMAGE/VIDEO pickers, every video generation) reuse a recent finished

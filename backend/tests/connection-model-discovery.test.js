@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 // utils/encryption.js hace process.exit(1) al cargarse sin ENCRYPTION_KEY
 // (node --test no carga dotenv). Fijarla ANTES de cualquier require que
 // pueda alcanzarla — mismo patrón que admin-connections-bridge.test.js.
