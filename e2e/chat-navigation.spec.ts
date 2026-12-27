@@ -55,8 +55,12 @@ test("the index of the conversation takes the reader to a question", async ({ pa
   await index.hover()
   await index.getByRole("button", { name: questions[1], exact: true }).click()
   await expect(index.locator("ol")).toHaveCount(0)
-  await expect.poll(async () => (await page.locator('[data-message-id="nav-u1"]').boundingBox())!.y).toBeLessThan(120)
-  expect((await page.locator('[data-message-id="nav-u1"]').boundingBox())!.y).toBeGreaterThan(40)
+  // The way there is animated: it ends with the question under the header, and stays.
+  const place = async () => (await page.locator('[data-message-id="nav-u1"]').boundingBox())!.y
+  await expect.poll(async () => { const y = await place(); return y > 40 && y < 120 }).toBe(true)
+  await page.waitForTimeout(600)
+  expect(await place()).toBeGreaterThan(40)
+  expect(await place()).toBeLessThan(120)
   await expect(index.locator(".conversation-index-marks span").nth(1)).toHaveAttribute("data-current", "true")
 
   // A phone has no margin for it.
