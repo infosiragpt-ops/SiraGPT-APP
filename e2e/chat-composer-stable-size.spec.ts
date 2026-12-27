@@ -449,7 +449,8 @@ test("context popover and model menu with effort submenu use real data", async (
   // Fast mode is a switch of the same menu, which stays open; its button says it is on.
   await page.keyboard.press("Escape")
   const modelButton = page.locator(".composer-model-inline .chat-model-trigger")
-  if (await modelMenu.isHidden()) await modelButton.click()
+  await expect(modelMenu).toBeHidden()
+  await modelButton.click()
   const fastToggle = modelMenu.getByRole("menuitemcheckbox", { name: /Modo rápido/ })
   await expect(fastToggle).toHaveAttribute("aria-checked", "false")
   await fastToggle.click()
