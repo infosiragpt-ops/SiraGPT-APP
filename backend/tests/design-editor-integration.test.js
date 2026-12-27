@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 // Regression guard: the design layer (charts + native tables) must stay wired
 // into the source-preserving editor through the insert_visual / insert_table
 // operations. Runs deterministically (no model) via the inline parsers, so it
