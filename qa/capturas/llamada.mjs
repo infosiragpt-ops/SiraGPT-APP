@@ -129,8 +129,7 @@ await run(safari, "safari", { view: phone, theme: "light" }, { ...whole, before:
     return to.stream
   }
   console.log("DEVICES", String(navigator.mediaDevices), typeof AudioWorkletNode, isSecureContext)
-  if (navigator.mediaDevices) Object.defineProperty(navigator.mediaDevices, "getUserMedia", { value: getUserMedia, configurable: true })
-  else Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia } })
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } })
 }, file) })
 await safari.close()
 
