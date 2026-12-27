@@ -58,8 +58,22 @@ const TELLS_ME_RE = /^(?:d(?:i|ime|inos|ices|igame|igas|a|ame|anos|as|eme)|cuent
 /** Whether nobody knows it without looking today. */
 const isOfToday = (said) => TO_LOOK_AT_RE.test(said) || (WHEN_RE.test(said) && CHANGES_RE.test(said));
 function asksForToday(raw, { orders, questions, askings }) {
-  if (askings.some(isOfToday) || orders.some(({ no, verb, said }) => !no && TELLS_ME_RE.test(verb) && isOfToday(said))) return true;
+  if (askings.some(isOfToday)) return true;
+  if (orders.some(({ no, verb, said, wants }) => !no && ((TELLS_ME_RE.test(verb) && isOfToday(said)) || (wants && A_STAY_RE.test(said))))) return true;
   return !orders.length && !questions.length && isOfToday(askedIn(raw)); // «dólar hoy sunat»
+}
+
+const GOES_ON_RE = /^(?:y|and|what about|how about)\b/;
+const ADDS_RE = /^(?:agreg|anad|inclu|add|include)/;
+/**
+ * «¿y mañana?», «¿y el dólar?», «agrega la temperatura de hoy»: whether that is
+ * looked up depends on what the chat was about.
+ */
+function goesOnToToday(raw) {
+  const { orders, questions } = readOrders(raw);
+  if (orders.some(({ no, verb, said }) => !no && ADDS_RE.test(verb) && isOfToday(said) && !/^\S+ (?:que|that)\b/.test(said))) return true;
+  const said = plain(raw).replace(/^\W+|\W+$/g, '');
+  return !orders.length && GOES_ON_RE.test(said) && wordCount(said) <= (questions.length ? 8 : 3) && (WHEN_RE.test(said) || CHANGES_RE.test(said));
 }
 
 /**
@@ -78,7 +92,7 @@ function askedToKnow(raw) {
 function needsSearch(raw, read) {
   const { orders, questions } = read;
   if (declinesWebSearch(raw)) return false;
-  if (asksForToday(raw, read) || orders.some(({ no, said, wants }) => !no && wants && A_STAY_RE.test(said))) return true;
+  if (asksForToday(raw, read)) return true;
   const text = plain(raw);
   const short = wordCount(text) < 45; // a longer one brings its material, and «cita la fuente» is about it
   if (wordCount(text) < 120 && LOOKS_THERE_RE.test(text)) return true; // «fíjate en internet, porque mi prima dice que lo cambiaron»
@@ -223,8 +237,9 @@ function ordersToRun(raw, { orders }) {
 
 /**
  * @param {string} goal the person's message
- * @returns {{ search: boolean, file: boolean, calculation: boolean, code: boolean, tests: boolean, run: null|'tests'|'code'|'calculation', works: boolean, own: string }}
- *   `run`: what it orders to run; `calculation` and `tests`, what is worth
+ * @returns {{ search: boolean, today: boolean, file: boolean, calculation: boolean, code: boolean, tests: boolean, run: null|'tests'|'code'|'calculation', works: boolean, own: string }}
+ *   `today`: it asks for what nobody knows without looking today. `run`: what
+ *   it orders to run; `calculation` and `tests`, what is worth
  *   checking even when nobody said it. `works`: it orders something to be made
  *   or changed, or only names it («1000 agentes para el backend»): not a
  *   question, nor «explícame». `own`: the person's words, without what they
@@ -236,6 +251,7 @@ function readNeeds(goal, { hasFiles = false, fileMetadata = [] } = {}) {
   const { orders, questions } = read;
   return {
     search: needsSearch(raw, read),
+    today: asksForToday(raw, read),
     file: asksForAFile(raw),
     calculation: needsCalculation(raw, read, { fileMetadata: Array.isArray(fileMetadata) ? fileMetadata : [] }),
     ...worksOnCode(raw, read, { hasFiles }),
@@ -260,4 +276,4 @@ function toolsToRun(goal, { hasFiles = false, fileMetadata = [] } = {}) {
   ];
 }
 
-module.exports = { readNeeds, askedToKnow, ordersARun, toolsToRun };
+module.exports = { readNeeds, askedToKnow, goesOnToToday, ordersARun, toolsToRun };

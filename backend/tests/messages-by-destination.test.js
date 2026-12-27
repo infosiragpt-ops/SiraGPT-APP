@@ -68,7 +68,9 @@ test('what nobody knows without looking today is looked up, and nothing else', (
 });
 
 test('the web is read before answering for what changes with time, and nothing else waits for it', () => {
-  assert.deepEqual(wrong((message) => (needsFreshWebContext(message.text) ? is(message, 'search', 'errand') : !only('search')(message))), []);
+  // «fíjate en internet»: the agent of the turn does that search, and its answer does not go out without it.
+  const forTheAgent = (message) => /\ben internet\b/i.test(message.text) && demanded(message).has('web');
+  assert.deepEqual(wrong((message) => (needsFreshWebContext(message.text) ? is(message, 'search', 'errand') : !only('search')(message) || forTheAgent(message))), []);
 });
 
 test('an answer is not held back for a tool that nobody asked for', () => {

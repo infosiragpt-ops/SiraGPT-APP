@@ -25,12 +25,14 @@ const EVENT_RESULTS_RE = /\b(?:resultados?|results?) (?:\w+ ){0,3}?(?:elecci(?:o
 /**
  * Whether the web is read before answering: what the message asks to be told
  * changes with time. «Redacta el acta del comité de hoy» and «traduce: el precio
- * subió» have those words and ask for none of it.
+ * subió» have those words and ask for none of it. «Busca en la web cómo…» is
+ * for the agent of the turn, which chooses what to look for, and when.
  */
 function needsFreshWebContext(prompt = '') {
   const text = String(prompt || '');
-  if (readNeeds(text).search) return true;
-  if (looksLikeCalculation(text) || declinesWebSearch(text)) return false;
+  if (declinesWebSearch(text)) return false;
+  if (readNeeds(text).today) return true;
+  if (looksLikeCalculation(text)) return false;
   return askedToKnow(text).some((asked) => CHANGED_RE.test(asked) || FOR_SALE_RE.test(asked) || EVENT_RESULTS_RE.test(asked));
 }
 
