@@ -178,14 +178,15 @@ function officeEngineOn(env = process.env) {
 }
 
 function buildAgentRunnerPrompt({
-  fileNames = [], priorArtifactNames = [], memoryBlock = '', officeEngine = officeEngineOn(),
+  // colours: the ones measured in each picture, by the name of its file.
+  fileNames = [], colours = {}, priorArtifactNames = [], memoryBlock = '', officeEngine = officeEngineOn(),
   creatingNewFile = false, designUpgrade = false, designTheme = null,
   // { file, format, summary }: the attached format to build on (template fill).
   templateFill = null,
   packageInstaller = null,
 } = {}) {
   const files = fileNames.length
-    ? fileNames.map((n) => `- ${n}`).join('\n')
+    ? fileNames.map((n) => (colours[n] ? `- ${n}  <- its colours, measured: ${colours[n]}. What has to match it uses exactly these codes` : `- ${n}`)).join('\n')
     : '(none in this turn)';
   const prior = priorArtifactNames.length
     ? priorArtifactNames.map((n) => `- ${n}  <- LAST EDITED VERSION; edit THIS, not the original upload`).join('\n')

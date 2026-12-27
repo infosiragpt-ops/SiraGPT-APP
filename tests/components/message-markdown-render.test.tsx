@@ -44,6 +44,16 @@ describe("MessageComponent markdown rendering", () => {
     expect(container.querySelector("pre .chat-code-block")).toBeNull()
   })
 
+  it("shows the colour of each colour code, and copies as before", () => {
+    const content = "| Color | Código |\n|---|---|\n| Azul marino | `#14234B` |\n\nY `npm run dev`, `#123`.\n"
+    for (const streaming of [false, true]) {
+      const { container, unmount } = render(renderMessage({ content }, streaming))
+      const samples = Array.from(container.querySelectorAll<HTMLElement>(".colour-sample"))
+      expect(samples.map((sample) => [sample.style.backgroundColor, sample.parentElement?.textContent])).toEqual([["rgb(20, 35, 75)", "#14234B"]])
+      unmount()
+    }
+  })
+
   it("keeps GFM column alignment on table cells", () => {
     const content = "| Producto | Precio |\n|:--|--:|\n| A | 10 |\n"
     const { container } = render(renderMessage({ content }))

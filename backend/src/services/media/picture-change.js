@@ -12,6 +12,7 @@ const { gather, usesOf } = require('./picture-material');
 const { editExactly } = require('./exact-edit');
 const { paintSides } = require('./image-edit-canvas');
 const { reviewPicture } = require('./picture-review');
+const { withExactColours } = require('./picture-colors');
 const { asSent, drawnHere } = require('./image-source');
 
 /** «la segunda» is the second one that the person sees: the ones of the chat, and then what they sent. */
@@ -29,7 +30,7 @@ const nameOf = (source) => (drawnHere(source) ? source.metadata?.title : source.
  * What somebody who sees the pictures says of the change.
  * @param {{ ask: Function, request: string, sources: object[], sentIds?: string[] }} edit  the first one of `sources` is the one
  *   that seems to change; the rest is as in writePictureInstruction
- * @returns {Promise<{ instruction: string, part: object|null, source: object|null, canvas: object|null, given: { base: number|'new', uses: object[] }|null }|null>}
+ * @returns {Promise<{ instruction: string, part: object|null, colours: object|null, source: object|null, canvas: object|null, given: { base: number|'new', uses: object[] }|null }|null>}
  *   `source`: the one that changes, null for a new one made with them, on the `canvas` that suits it. `given`: what each of the
  *   others gives, when it was said. Null when nobody could say.
  */
@@ -37,9 +38,9 @@ async function readChange({ ask, sources, sentIds = [], ...asked }) {
   const seen = inOrderSeen(sources, sentIds);
   const change = await writePictureInstruction({ ...asked, ask, pictures: seen.map(({ buffer }) => buffer), names: seen.map(nameOf), base: seen.indexOf(sources[0]) + 1 });
   if (!change?.instruction) return null;
-  const { instruction, part, canvas, given } = change;
+  const { instruction, part, colours, canvas, given } = change;
   return {
-    instruction, part, canvas,
+    instruction, part, colours, canvas,
     source: !given ? sources[0] : given.base === 'new' ? null : await asSent(seen[given.base - 1]),
     given: given && { base: given.base, uses: usesOf(given, instruction, seen.length).map((use) => ({ ...use, source: seen[use.picture - 1] })) },
   };
@@ -77,19 +78,17 @@ async function paintChange({
   const changes = canvas?.maskBuffer ? { only: [canvas.maskBounds] } : keepsShape && !cutOut && change?.part;
   const startedAt = Date.now();
   const mayRepeat = () => timeLeft() > Date.now() - startedAt;
-  const attempt = (words, again = false) => {
+  const attempt = async (words, again = false) => {
     const view = one(words);
-    if (!canvas) return view({});
-    if (canvas.operation === 'reframe') return paintSides({ canvas, shapeFor, paint: view, mayRepeat, signal });
-    return changes
-      ? editExactly({ picture: canvas.imageBuffer, part: changes, mask: canvas.maskBuffer, trust: again, mayRepeat: !again && timeLeft() > ENOUGH_FOR_TWO, shapeFor, paint: view, signal })
-      : view(canvas);
+    if (canvas?.operation === 'reframe') return paintSides({ canvas, shapeFor, paint: view, mayRepeat, signal });
+    if (changes) return editExactly({ picture: canvas.imageBuffer, part: changes, mask: canvas.maskBuffer, trust: again, mayRepeat: !again && timeLeft() > ENOUGH_FOR_TWO, shapeFor, paint: view, signal });
+    return withExactColours(await view(canvas || {}), prompt, { not: change?.colours?.not, signal });
   };
   try {
     const result = await attempt(prompt);
     const took = Date.now() - startedAt;
     if (!ask || !change || cutOut || canvas?.maskBuffer) return result;
-    const { wrong } = await reviewPicture({ ask, request, original: canvas?.imageBuffer || null, given: material.given, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
+    const { wrong } = await reviewPicture({ ask, request, original: canvas?.imageBuffer || null, given: material.given, colours: change.colours, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
     if (!wrong || timeLeft() <= took * 1.2) return result;
     console.log('[images] the change is not what was asked for; painting it once more');
     return await attempt(`${prompt}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, true).catch((error) => {

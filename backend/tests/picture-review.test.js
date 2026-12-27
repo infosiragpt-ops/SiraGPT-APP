@@ -6,9 +6,9 @@ const sharp = require('sharp');
 const { reviewPicture, usuallyNext } = require('../src/services/media/picture-review');
 
 const picture = (width = 1600, height = 800, background = '#335577') => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
-const review = async (reply, { request = 'una tarjeta de Navidad de una niña en bicicleta', original } = {}) => {
+const review = async (reply, { request = 'una tarjeta de Navidad de una niña en bicicleta', ...more } = {}) => {
   let question;
-  const said = await reviewPicture({ ask: async (asked) => { question = asked; return reply; }, request, result: await picture(500, 500), original });
+  const said = await reviewPicture({ ask: async (asked) => { question = asked; return reply; }, request, result: await picture(500, 500), ...more });
   return { ...said, question };
 };
 const sizes = ({ user }) => Promise.all(user.filter(({ type }) => type === 'image_url')
@@ -27,6 +27,22 @@ test('a change is compared with the picture that it changes', async () => {
   assert.equal(wrong, 'the sneakers still look like the same photograph.');
   assert.match(question.system, /^The first image is a picture and the second/);
   assert.deepEqual(await sizes(question), [[1024, 512], [500, 500]]);
+});
+
+test('its colours are measured: who sees it has the last word, and with nobody only what cannot be anything else', async () => {
+  const half = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="400" height="400" fill="#1F62D6"/><rect width="60" height="400" fill="#DC1F26"/><rect x="60" width="60" height="400" fill="#E3B48F"/></svg>')).png().toBuffer();
+  const { takeColours } = require('../src/services/media/picture-colors');
+  const { colours } = takeColours('COLOURS ONLY blue, white\nCOLOURS NOT red');
+  const seen = await review('NO: the band is red and it has to be blue.', { result: half, colours });
+  assert.equal(seen.wrong, 'the band is red and it has to be blue.');
+  assert.match(seen.question.user[0].text, /They said which colours it may have: COLOURS ONLY blue, white; COLOURS NOT red\. These were measured in the result: blue \(70 %\), .*It has .*red \(15 %\).*, which should not be there/);
+  assert.equal((await review('YES', { result: half, colours })).wrong, null, 'a red apple may be there');
+  assert.doesNotMatch((await review('YES', { colours })).question.user[0].text, /should not be there/);
+
+  const alone = (its) => reviewPicture({ ask: null, request: 'x', result: half, colours: its });
+  assert.deepEqual(await alone(colours), { wrong: 'It has red (15 %), which must not be in it.', next: [] });
+  assert.equal((await alone(takeColours('COLOURS NOT brown, orange').colours)).wrong, null, 'it may be skin');
+  assert.equal((await alone(null)).wrong, null);
 });
 
 test('only a plain «no, this is wrong» asks for another picture', async () => {

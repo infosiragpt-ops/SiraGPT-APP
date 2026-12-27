@@ -538,13 +538,15 @@ const generateImage = {
       }));
 
       if (!result.ok || !result.images?.length) return pictureFailure(ctx, 'generate_image', result, ctx.imageModel || model);
+      const { withExactColours } = require('../media/picture-colors');
+      const painted = await withExactColours(result, `${rawPrompt} ${ctx.userQuery || ''}`, { signal: ctx.callSignal || ctx.signal });
 
       // Every image becomes its own downloadable artifact (back-compat: the
       // first artifact is also exposed at the top level).
       const artifacts = [];
       const documents = []; // «en PDF»: beside the picture that the chat shows
-      for (let index = 0; index < result.images.length; index += 1) {
-        const buffer = Buffer.from(result.images[index].b64, 'base64');
+      for (let index = 0; index < painted.images.length; index += 1) {
+        const buffer = Buffer.from(painted.images[index].b64, 'base64');
         // A flat-colour picture is a failed generation for the user →
         // «Fallos de respuesta» (only while a chat turn is tracked; bounded).
         // eslint-disable-next-line no-await-in-loop

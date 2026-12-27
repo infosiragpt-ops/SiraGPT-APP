@@ -1025,6 +1025,12 @@ const GeneratedImageCard = ({
 
 // Plain text of a hast node (table titles / cells for the expand + export
 // controls).
+/** The colour itself, beside its code («#1F62D6»). */
+const ColourSample = ({ code }: { code: React.ReactNode }) => {
+    const colour = String(code ?? '').trim();
+    return /^#[0-9a-f]{6}$/i.test(colour) ? <span aria-hidden="true" className="colour-sample" style={{ backgroundColor: colour }} /> : null;
+};
+
 const getNodeText = (node: any): string => {
     if (node.type === 'text') {
         return node.value;
@@ -1151,7 +1157,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
         }
         return (
             <code className="text-sm font-mono bg-muted px-[0.4rem] py-[0.2rem] rounded-sm" {...props} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                {children}
+                <ColourSample code={children} />{children}
             </code>
         );
     }, [role, chatId, messageId, hasAgentTrace, onDocumentPreview, canPreview, onPreview]);
@@ -1279,7 +1285,7 @@ const MessageMarkdown = React.memo(function MessageMarkdown({
                 );
             }
             return (
-                <code className="text-sm font-mono bg-muted px-[0.4rem] py-[0.2rem] rounded-sm" {...props}>{children}</code>
+                <code className="text-sm font-mono bg-muted px-[0.4rem] py-[0.2rem] rounded-sm" {...props}><ColourSample code={children} />{children}</code>
             );
         },
     // onDocumentPreview is typically stable (callback from parent);

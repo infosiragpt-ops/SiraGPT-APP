@@ -4830,7 +4830,8 @@ router.post(
         __requestBriefHints = { editsPreviousAnswer: false, editsGeneratedOfficeFile: false, officeTargetFormat: null };
         try { __understandingHandle.done(); } catch (_) { /* row may already be settled */ }
       }
-      if (__beforeNote) __requestBriefBlock += `\n\n${__beforeNote}`;
+      const __coloursNote = await require('../services/media/picture-colors').coloursNote(processedFiles, prompt);
+      for (const note of [__beforeNote, __coloursNote]) if (note) __requestBriefBlock += `\n\n${note}`;
       const browserPolicy = require('../services/computer/browser-policy');
       const mayUseTheWeb = () =>
         !pageFind && req.body.disableWebSearch !== true
@@ -12162,6 +12163,7 @@ router.post(
       const { inOrderSeen, nameOf } = require('../services/media/picture-change');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
       const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
+      const { withExactColours } = require('../services/media/picture-colors');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
       // Read before a task saves its question, which is not part of what came before it.
       const earlier = rewords
@@ -12171,6 +12173,8 @@ router.post(
       let written = null;
       // What changes, or who stays: the rest of the picture keeps every pixel (exact-edit.js).
       let part = null;
+      // «solo azul y blanco», «no uses los colores de esta foto»: measured in what is painted (picture-colors.js).
+      let colours = null;
       // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
       let pieces = [];
       let alike = false;
@@ -12202,6 +12206,7 @@ router.post(
             });
             written = change?.instruction || null;
             part = change?.part || null;
+            colours = change?.colours || null;
             pieces = change?.pieces || [];
             sheet = change?.place;
             split = change?.split;
@@ -12225,7 +12230,7 @@ router.post(
             before: earlier.filter((message) => message.text || message.pictures.length).slice(0, 6).reverse(),
             documents: await documentsForPicture().catch(() => []),
           });
-          ({ pieces, alike } = directed);
+          ({ pieces, alike, colours } = directed);
           if (directed.canvas) target.canvases = [canvasFor(directed.canvas)];
         } catch { /* the rules word it */ }
       };
@@ -12301,13 +12306,16 @@ router.post(
       // What is wrong in a picture is drawn once more, when the ones that are
       // still waiting have time too. Whoever looks at it also foresees what
       // they will ask of it next.
-      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks }) => {
+      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks, whole = true }) => {
         const startedAt = Date.now();
-        const attempt = (words, again) => inTurn(() => draw(words, drawingTime(), again));
+        const attempt = async (words, again) => {
+          const result = await inTurn(() => draw(words, drawingTime(), again));
+          return whole ? withExactColours(result, instruction, { not: colours?.not, signal: requestAbortController.signal }) : result;
+        };
         const result = await attempt(instruction);
-        if (!looks) return result;
+        if (!looks && !colours) return result;
         const took = Date.now() - startedAt;
-        const { wrong, next } = await reviewPicture({ ask, request, original, given, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
+        const { wrong, next } = await reviewPicture({ ask: looks ? ask : null, request, original, given, colours, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
         const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
         if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
         console.log('[images] the picture is not what was asked for; drawing it once more');
@@ -12463,6 +12471,7 @@ router.post(
             }) : paintOn({ imageBuffer, maskBuffer }, instruction, timeoutMs);
           },
           looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
+          whole: !changes && operation !== 'reframe',
           request: piece ? `${piece.name}: ${piece.text}` : asks,
           original: source.buffer,
           given: its.given ? gathered.given : [],
@@ -14165,8 +14174,9 @@ Every element should feel intentionally designed, polished, and premium. The use
           console.log(`📸 Processing ${imageFiles.length} image(s) for web dev`);
 
           // Build content array with text and images
+          const colours = await require('../services/media/picture-colors').coloursOf(imageFiles);
           const contentArray = [
-            { type: 'text', text: displayPrompt }
+            { type: 'text', text: colours ? `${displayPrompt}\n\nThe colours of the pictures, measured in them: ${colours}. What has to match them uses exactly these codes.` : displayPrompt }
           ];
 
           // Add all images to the content

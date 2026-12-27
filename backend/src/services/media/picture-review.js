@@ -12,6 +12,7 @@
 const { quoted, said, smallCopy, withoutThoughts } = require('./picture-instruction');
 const { detectImageType } = require('../agents/image-directive');
 const { readFormat, readFileTypes } = require('./picture-format');
+const { check } = require('./picture-colors');
 
 const MOST = 3;
 const LONGEST = 60;
@@ -28,6 +29,8 @@ Answer YES if anyone would see in the second image that the request was fulfille
 If it was not fulfilled, wholly or in part, answer NO: followed by one sentence in English that says what still has to be seen in the picture. Two images that look the same mean that it was not, unless the request barely shows by itself, like more sharpness.`;
 
 const GIVEN = 'The images after that show what had to go into it, each one under its name. Each has to be there and be recognisably the same: the same face, the same garment, the same product, the same logo, not another of its kind. One that is missing, or that is somebody or something else, is a NO.';
+
+const COLOURS = ({ said }, { measured, extra }) => `They said which colours it may have: ${said}. These were measured in the result: ${measured}.${extra.length ? ` It has ${extra.join(' and ')}, which should not be there: answer NO, say what is that colour and which one it takes instead, unless it is skin, hair, food, a plant, wood or another thing that is so by nature, or a trace that nobody would see.` : ''}`;
 
 const FORESEE = `After that, foresee what they will ask of this picture once they see it: three requests, each on its own line after a hyphen.
 - In the language of the request and as that person would type them: an order of two to seven words, such as «quita el texto» or «que salude con la mano».
@@ -62,16 +65,19 @@ function readReview(reply) {
 
 /**
  * @param {{ ask: (question: { system: string, user: object[], timeoutMs: number }) => Promise<string|null>,
- *   request: string, result: Buffer, original?: Buffer|null, given?: Array<{ buffer: Buffer, what: string }> }} picture
- *   `original`: the one that was changed. `given`: what had to go into it (picture-material.js).
+ *   request: string, result: Buffer, original?: Buffer|null, given?: Array<{ buffer: Buffer, what: string }>, colours?: object|null }} picture
+ *   `ask`: null when nobody sees it; its colours are measured all the same. `original`: the one that was changed.
+ *   `given`: what had to go into it (picture-material.js). `colours`: the ones it may have or must not have (picture-colors.js).
  * @returns {Promise<{ wrong: string|null, next: string[] }>}
  */
-async function reviewPicture({ ask, request, result, original = null, given = [] }) {
+async function reviewPicture({ ask, request, result, original = null, given = [], colours = null }) {
+  const facts = colours && await check(result, colours).catch(() => null);
+  if (!ask) return { wrong: facts?.plain.length ? `It has ${facts.plain.join(' and ')}, which must not be in it.` : null, next: [] };
   const shown = await Promise.all([original, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
   for (const { buffer, what } of given.slice(0, MOST_GIVEN)) shown.push({ type: 'text', text: `${what || 'Material for it'}:` }, await smallCopy(buffer, 512));
   return readReview(await ask({
     system: [original ? CHANGED : MADE, given.length > 0 && GIVEN, FORESEE, GUARD].filter(Boolean).join('\n\n'),
-    user: [{ type: 'text', text: quoted(request) }, ...shown],
+    user: [{ type: 'text', text: [quoted(request), facts && COLOURS(colours, facts)].filter(Boolean).join('\n\n') }, ...shown],
     timeoutMs: given.length ? 25_000 : 15_000,
   }));
 }

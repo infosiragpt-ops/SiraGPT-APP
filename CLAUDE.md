@@ -3344,6 +3344,25 @@ línea en el borde y, a menudo, un poco más grande o corrido.
 - OpenCV: dilatar con una elipse grande tarda 45 s; con radios grandes se usa `MORPH_RECT`.
 - Tests: casos en `image-edit-canvas`, `image-generation-workflow`, `chat-picture-tools` y `short-answer`.
 
+## Colores: medidos, obedecidos y exactos (added 2026-12-26)
+
+Pedido de Luis: «un lector rápido de cuáles son sus colores» y «si el usuario le pide, no tomes en cuenta estos colores,
+hay que hacerle caso». Todo está en `backend/src/services/media/picture-colors.js`.
+- **Medidos**: `paletteOf` cuenta en los píxeles qué colores tiene una imagen, con su código y cuánto cubre cada uno
+  (7-30 ms; también un logo pequeño sobre una hoja blanca). El nombre sale del tono en OKLCH (`familiesAt`), no de la
+  muestra más cercana: así un azul marino no se llama «morado».
+- **Quién los recibe**: el modelo que escribe lo que se pinta (de cada imagen que ve), la respuesta a «¿qué colores tiene
+  mi logo?» o «haz una web con los tonos de mi marca» (`coloursNote`), y el agente de documentos junto al nombre de cada
+  imagen. El chat muestra el color al lado de su código (`ColourSample` en `message-component.tsx`).
+- **Obedecidos**: con «solo azul y blanco», «sin rojo» o «no tomes en cuenta los colores de esta foto», ese modelo escribe una línea
+  `COLOURS ONLY …` / `COLOURS NOT …`. El resultado se mide y quien lo revisa sabe qué color sobra: se pinta una vez
+  más. La piel, la comida o una planta conservan los suyos. Sin nadie que lo vea solo cuenta un color prohibido y evidente.
+- **Exactos**: un color dado por su código («#E4002B») sale con ese código. `inExactColours` mueve el que quedó parecido
+  (`workers/exact-colours.worker.js`, en su propio hilo) solo en un diseño plano; una fotografía conserva su luz. Un código
+  descartado («sin #E4002B», «evita…», «en vez de…») nunca es la meta, y dos códigos parecidos siguen siendo dos colores.
+- Tests: `backend/tests/picture-colors.test.js`, casos en `image-generation-workflow`, `chat-picture-tools`,
+  `picture-{instruction,prompt,review}`, `chat-earlier-picture-http` y `tests/components/message-markdown-render.test.tsx`.
+
 ## Pantalla de /agentes minimalista y uniforme (added 2026-12-24)
 
 Pedidos de Luis: «Chat agéntico | Coding» arriba a la izquierda, en la fila de «Contraer barra lateral»; nada en el centro
