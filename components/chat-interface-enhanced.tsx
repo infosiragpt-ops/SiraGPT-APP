@@ -13301,7 +13301,8 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       },
       onSelect: id => {
         voiceCallMoved(id)
-        bindChat(id)
+        // The draft that waits in the box goes along with the conversation.
+        bindCreatedChat(id)
       },
     }).then(status => status === "sent")
   }
