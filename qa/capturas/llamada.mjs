@@ -76,6 +76,7 @@ async function run(engine, name, { view, theme }, act) {
   const context = await engine.newContext({ viewport: view, locale: "es-PE", colorScheme: theme, timezoneId: "America/Lima", isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 2 : 1 })
   const page = await context.newPage()
   page.on("pageerror", error => console.log(`!! ${name} page: ${String(error).slice(0, 300)}`))
+  if (name === "safari") page.on("console", message => console.log(`-- ${message.type()} ${message.text().slice(0, 300)}`))
   const shot = tag => page.screenshot({ path: `${out}/${name}-${tag}.jpg`, type: "jpeg", quality: 82 })
   const state = await mock(page, { theme })
   try {
@@ -92,7 +93,8 @@ const phase = (page, wanted) => page.locator(`[data-testid="voice-call"][data-ph
 const whole = { run: async (page, shot) => {
   await shot("button")
   await page.getByTestId("voice-call-start").click()
-  await phase(page, "listening"); await page.waitForTimeout(700); await shot("listening")
+  await page.waitForTimeout(900); console.log("TOAST", await page.locator("[data-sonner-toast]").allInnerTexts())
+  await phase(page, "listening"); await shot("listening")
   await phase(page, "hearing")
   await phase(page, "thinking"); await page.waitForTimeout(900); await shot("thinking")
   await phase(page, "speaking"); await page.waitForTimeout(1200); await shot("speaking")
@@ -102,7 +104,7 @@ const whole = { run: async (page, shot) => {
 } }
 
 const chrome = await chromium.launch({ args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", `--use-file-for-fake-audio-capture=${mic}%noloop`] })
-await run(chrome, "desktop-light", { view: desktop, theme: "light" }, whole)
+if (!process.env.ONLY) await run(chrome, "desktop-light", { view: desktop, theme: "light" }, whole)
 await run(chrome, "desktop-dark", { view: desktop, theme: "dark" }, whole)
 await run(chrome, "phone-light", { view: phone, theme: "light" }, whole)
 await run(chrome, "menu", { view: desktop, theme: "light" }, { run: async (page, shot) => {
@@ -123,10 +125,11 @@ await run(safari, "safari", { view: phone, theme: "light" }, { ...whole, before:
   const getUserMedia = async () => {
     const context = new AudioContext(), to = context.createMediaStreamDestination(), source = context.createBufferSource()
     source.buffer = await context.decodeAudioData(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer)
-    source.connect(to); await context.resume(); source.start()
+    source.connect(to); void context.resume(); source.start(); console.log("MIC", context.state, to.stream.getAudioTracks().length)
     return to.stream
   }
-  if (navigator.mediaDevices) navigator.mediaDevices.getUserMedia = getUserMedia
+  console.log("DEVICES", String(navigator.mediaDevices), typeof AudioWorkletNode, isSecureContext)
+  if (navigator.mediaDevices) Object.defineProperty(navigator.mediaDevices, "getUserMedia", { value: getUserMedia, configurable: true })
   else Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia } })
 }, file) })
 await safari.close()
