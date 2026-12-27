@@ -5,7 +5,7 @@ import { resolveCatalogModel } from '@/lib/chat/catalog-model'
 import { imageAssetsFromMessages, pictureEdit } from '@/lib/image-workspace'
 import { classifyIntentFastPath } from '@/lib/ai-service'
 import { academicSearchSize } from '@/lib/chat/academic-search'
-import { answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
+import { answeredPiece, askedWith, asksForModel, besidePiece, pieceFor, PIECE_LABELS } from '@/lib/chat/cloud-pieces'
 import { isDrawn, pictureCard, pictureFor, pictureInProgress, savedPicture } from '@/lib/chat/cloud-picture'
 import { adoptCloudTask, cloudTaskReceipt, localTaskCard } from '@/lib/chat/cloud-task'
 import { collectImageUploadFileIds } from '@/lib/chat/image-references'
@@ -50,13 +50,13 @@ function fixture() {
     devLog: vi.fn(), describeGenerateFailure,
     apiClient: {
       generateImage: vi.fn(async (): Promise<any> => receipt), generateWebPage: vi.fn(async (): Promise<any> => receipt),
-      makePiece: vi.fn(async (): Promise<any> => receipt), generateSpeechMessage: vi.fn(async (): Promise<any> => receipt),
+      makePiece: vi.fn(async (): Promise<any> => receipt), makeModel3d: vi.fn(async (): Promise<any> => receipt), generateSpeechMessage: vi.fn(async (): Promise<any> => receipt),
       generateMusicMessage: vi.fn(async (): Promise<any> => receipt), searchAcademicSources: vi.fn(async (): Promise<any> => receipt), editUserMessage: vi.fn(async () => ({})), pictureIntent: vi.fn(async (): Promise<any> => null),
       articlesIntent: vi.fn(async (): Promise<any> => null),
     },
     console: { error: vi.fn(), warn: vi.fn() },
     isCurrentChatStreaming: false, isCurrentChatLocalJobBusy: false, sendInFlightChatsRef: { current: new Set() },
-    editAndRegenerate: vi.fn(), classifyIntentFastPath, readPictureTurn, answeredPiece, askedWith, besidePiece, pieceFor, PIECE_LABELS,
+    editAndRegenerate: vi.fn(), classifyIntentFastPath, readPictureTurn, answeredPiece, askedWith, asksForModel, besidePiece, pieceFor, PIECE_LABELS,
     // A voice, a song, a web page or a chart made by the server.
     adoptCloudTask, cloudTaskReceipt, localTaskCard, snapshotComposerFilesForMessage: (items: unknown[]) => items.length ? items : undefined,
     deriveSmartChatTitle: (text: string) => text, agentTaskService: { cancelTask: vi.fn(async () => ({ ok: true })) },
@@ -67,7 +67,7 @@ function fixture() {
     academicSearchSize, shouldUseDedicatedAcademicSearch, namesItsTopic, readArticlesTurn, researchQueryIssue, SEARCH_NOT_ALLOWED: 'not allowed',
     readComposerPermission: () => 'auto', composerDisablesAgentic: (permission: string) => permission === 'read',
   }
-  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'drawHere', 'drawEdit', 'resendPieceQuestion', 'answerInProgress', 'searchIssue']) {
+  for (const name of ['followCloudTask', 'makeInCloud', 'launchPiece', 'pieceCard', 'makePiece', 'goBackTo', 'askAgain', 'makePieceAgain', 'launchPicture', 'paintedAs', 'drawPicture', 'drawAgain', 'drawHere', 'drawEdit', 'resendPieceQuestion', 'answerInProgress', 'searchIssue', 'onPicture']) {
     host[name] = (...args: unknown[]) => handler(name, host)(...args)
   }
   return { host, files: () => files }
@@ -509,6 +509,29 @@ describe('a picture, a voice, a song or a web page is made in its chat, not in t
     const words = await edit('¿de qué marca son?', { kind: 'about', pictureId: 'shoes' })
     expect(words.apiClient.generateImage).not.toHaveBeenCalled()
     expect(words.editAndRegenerate).toHaveBeenCalledWith('saved-question', '¿de qué marca son?')
+  })
+
+  it('something asked for in 3D is a model of that picture, also when it is made again or edited', async () => {
+    const model = { type: 'model3d', fileId: 'glb', title: 'Zapatillas', url: '/uploads/images/zapatillas.glb' }
+    const answered = (metadata: any, files: any[] = []) => ({ id: 'saved-answer', role: 'ASSISTANT', content: 'Listo', files, metadata })
+    const question = { id: 'saved-question', role: 'USER', content: 'conviértelas en 3D' }
+    const from = async (answer: any, act: (host: Record<string, any>) => Promise<unknown>) => {
+      const { host } = open([...shown, question, answer])
+      host.apiClient.pictureIntent = vi.fn(async () => ({ kind: 'model3d', pictureId: 'shoes' }))
+      await act(host)
+      return host
+    }
+    // An edited question about the picture that was replied to.
+    const edited = await from({ id: 'drawn', role: 'ASSISTANT', content: shoes.url, files: [shoes], metadata: { kind: 'image', picture } }, (host) => handler('resendPieceQuestion', host)(host.currentChat.messages[2], 'conviértelas en 3D'))
+    expect(edited.apiClient.makeModel3d).toHaveBeenCalledWith({ prompt: 'conviértelas en 3D', repliedId: 'shoes', chatId: 'chat-a', regenerate: true, userMessageId: 'saved-question', chatProvider: 'provider-a', chatModel: 'text-a', fileIds: [] })
+    expect(edited.apiClient.generateImage).not.toHaveBeenCalled()
+    // «Regenerar» and a second edit still are of that picture.
+    const saved = answered({ kind: 'model3d', request: { repliedId: 'shoes' } }, [model])
+    const again = await from(saved, (host) => handler('makePieceAgain', host)('model3d', question, question.content, askedWith(saved)))
+    expect(again.apiClient.makeModel3d).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'conviértelas en 3D', repliedId: 'shoes', userMessageId: 'saved-question' }))
+    const larger = await from(saved, (host) => handler('resendPieceQuestion', host)(question, 'conviértelas en 3D, de 30 cm'))
+    expect(larger.apiClient.pictureIntent).toHaveBeenCalledWith(expect.objectContaining({ repliedId: 'shoes' }), expect.any(AbortSignal))
+    expect(larger.apiClient.makeModel3d).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'conviértelas en 3D, de 30 cm', repliedId: 'shoes' }))
   })
 
   it('makes a voice or a song with an active model; without one it says why and the send gives the text back', async () => {

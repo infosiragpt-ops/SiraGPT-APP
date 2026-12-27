@@ -268,7 +268,7 @@ async function picturesForAnswer({ prompt, intent = null, inChat, sent, everywhe
   const recalled = recalledPictures(prompt, onTheirClock(person.now ?? Date.now(), person.timeZone));
   if (!recalled) return null;
   // «Muéstrame el logo que te pasé y resume su historia» shows it too; what draws is done by the tools of the turn.
-  const show = recalled.finds && !['draw', 'edit', 'both'].includes(intent);
+  const show = recalled.finds && !['draw', 'edit', 'both', 'model3d'].includes(intent);
   // «dame el afiche» may be the one they are still talking about making: only one of this chat can be it, unless the
   // model that read the conversation said that it is one from before.
   const known = recalled.known || intent === 'about';

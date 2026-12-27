@@ -177,6 +177,10 @@ test('a picture that is not found is said, and only stops what needs it', async 
   assert.equal((await place('usa el logo que te pasé en una tarjeta', {}, [])).missing, true);
   const card = await place('crea una tarjeta con mi logo', { isNew: true }, []);
   assert.deepEqual([card.missing, card.caption], [false, 'no encontré tu logo: adjúntalo y lo pongo tal cual']);
+  // It is what the 3D model is made from.
+  for (const [said, id] of [['haz en 3D las zapatillas que hicimos', 'shoes'], ['dame el logo que te pasé en 3D', 'logo'], ['mi logo en 3D', 'logo']]) {
+    assert.deepEqual((await place(said, { isNew: true })).pictures.map((one) => one.id), [id], said); // eslint-disable-line no-await-in-loop
+  }
   // Without it there is nothing to put.
   assert.equal((await place('ponle mi logo', { fileId: 'poster' }, [])).missing, true);
   assert.equal((await place('ponle el logo de Zapatelia', { fileId: 'poster' }, [])).missing, false, 'a brand can be drawn from its name');
@@ -198,6 +202,8 @@ test('an answer shows them, and a question only reads them', async () => {
   for (const intent of [null, 'about', 'words']) assert.deepEqual((await answer('muéstrame el logo que te pasé y haz un resumen de su historia', { intent })).shown.map(({ id }) => id), ['logo'], intent);
   const change = await answer('muéstrame el logo que te pasé y ponlo en azul', { intent: 'edit' });
   assert.deepEqual([change.ids, change.shown, change.intent], [['logo'], [], null]);
+  const solid = await answer('dame el logo que te pasé en 3D', { intent: 'model3d' });
+  assert.deepEqual([solid.ids, solid.shown, solid.intent], [['logo'], [], null]);
 
   const read = await answer('¿qué decía la pizarra que te mandé el lunes?');
   assert.deepEqual([read.ids, read.shown, read.intent], [['board'], [], null]);

@@ -9,6 +9,7 @@
 
 const { meantWords } = require('../meant-words');
 const { readNewFormat, readFileTypes } = require('./picture-format');
+const { orders3d } = require('./model-request');
 
 const DAY = 86_400_000;
 const LONGEST = 2000;
@@ -188,6 +189,8 @@ function recalledPictures(text, now = new Date()) {
   const said = askedToSee(asked);
   const creates = CREATES_IT_RE.test(said);
   const changes = CHANGES_RE.test(said);
+  // «haz en 3D el gato que hicimos ayer»
+  const inThreeD = orders3d(text);
   const elsewhere = said.match(ELSEWHERE_RE);
   const formatted = said === asked && (readFileTypes(text).length > 0 || Boolean(readNewFormat(text)));
   const shows = !creates && said.match(SHOW_RE);
@@ -211,7 +214,7 @@ function recalledPictures(text, now = new Date()) {
   add(GIVEN_ONE_RE, { from: 'USER', one: true }, ({ index }) => nounBefore(index));
   add(MADE_ONE_RE, { from: 'ASSISTANT', one: true }, ({ index }) => nounBefore(index));
   // «explica el algoritmo que hicimos» asks nothing of a picture.
-  const isShown = (match) => !OTHER_THING_RE.test(match[0]) && Boolean(verb || changes || ONTO_RE.test(said) || roleAt(match.index)
+  const isShown = (match) => !OTHER_THING_RE.test(match[0]) && Boolean(verb || changes || inThreeD || ONTO_RE.test(said) || roleAt(match.index)
     || (JOINED_RE.test(upTo(match.index)) && (found.length || said.search(MINE_RE) >= 0)));
   add(GIVEN_THING_RE, { from: 'USER', loose: true }, isShown);
   add(MADE_THING_RE, { from: 'ASSISTANT', loose: true }, isShown);

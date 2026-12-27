@@ -24,6 +24,7 @@ const director = require('../src/services/media/image-rag-director');
 director.directImagePrompt = async ({ prompt }) => ({ prompt });
 director.directImageEditPrompt = async ({ editPrompt }) => ({ prompt: editPrompt });
 const engine = require('../src/services/media/image-engine');
+const reactAgent = require('../src/services/react-agent');
 const { generateHttpApp, turn } = require('./helpers/generate-http-app');
 
 let h; let script; let asked; let drawn; let refusal; let read; let count = 0;
@@ -156,7 +157,7 @@ test('a model without eyes receives what the photo shows', async () => {
   assert.deepEqual(drawn, [['new', 1]], 'the exercise is not painted over');
 });
 
-test('a 3D model asked for with the page closed is made and goes with the answer', async () => {
+test('a 3D model asked for with the page closed is made and goes with the answer', async (t) => {
   const solid = require('../src/services/media/solid-from-picture');
   const glb = require('../src/services/media/glb').writeGlb([{ colour: '#C2410C', position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array(6), index: new Uint32Array([0, 1, 2]) }]);
   Object.assign(solid, { solidMaker: async () => ({}), buildSolid: async () => glb });
@@ -166,9 +167,14 @@ test('a 3D model asked for with the page closed is made and goes with the answer
     plans.push(system);
     return 'TITLE: Zorro\nMAKE: SOLID\nPICTURE: NONE | a red fox\nREPLY: Tu zorro en 3D.';
   };
+  // It takes minutes: the turn waits for it.
+  const { run } = reactAgent;
+  let longest;
+  t.mock.method(reactAgent, 'run', (client, options) => { longest = options.maxRuntimeMs; return run(client, options); });
   script = [['create_3d_model', { request: 'un zorro en 3D' }], ['finalize', { answer: 'Listo: tu zorro, para girarlo y descargarlo.' }]];
   const { content } = await answer('un zorro en 3D', { pictureIntent: 'ask' });
   assert.ok(asked[0].tools.some(({ function: { name } }) => name === 'create_3d_model'));
+  assert.ok(longest >= 15 * 60_000, longest);
   assert.equal(plans.length, 1);
   assert.match(content, /Listo: tu zorro/);
   const { files } = h.db.rows.filter(({ role }) => role === 'ASSISTANT').at(-1);

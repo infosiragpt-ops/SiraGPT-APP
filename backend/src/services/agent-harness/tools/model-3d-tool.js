@@ -62,4 +62,4 @@ function buildModel3dTool() {
   };
 }
 
-module.exports = { buildModel3dTool };
+module.exports = { buildModel3dTool, TIMEOUT_MS };

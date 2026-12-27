@@ -60,6 +60,8 @@ test('with a picture in view the model of the turn can say that it is a 3D model
   assert.match(asked.system, /MODEL: the person wants a real 3D model/);
   assert.match(asked.system, /BOTH: .*A 3D model beside something in words is this too/);
   // Without words of 3D it is not even offered.
+  // One from another chat, in 3D, is not only shown.
+  assert.match((await judge('dame en 3D el logo que hicimos ayer', DRAWN, 'MODEL')).asked.system, /from before[^]*In 3D it is MODEL/);
   const plain = await judge('ponle un sombrero', DRAWN, 'EDIT');
   assert.doesNotMatch(plain.asked.system, /MODEL:/);
   assert.equal(plain.verdict.kind, 'edit');

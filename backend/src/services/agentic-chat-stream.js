@@ -2686,6 +2686,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       const transcribeBudget = require('./agent-harness/tools/transcribe-url-tool').toolTimeoutMs(process.env);
       maxRuntimeOverride = Math.max(maxRuntimeOverride, transcribeBudget + 5 * 60 * 1000);
     }
+    // A 3D model is drawn and built for minutes: the turn has its time, and room to answer.
+    if (mediaIntents.some(({ kind }) => kind === 'model-3d')) {
+      maxRuntimeOverride = Math.max(maxRuntimeOverride, require('./agent-harness/tools/model-3d-tool').TIMEOUT_MS + 3 * 60 * 1000);
+    }
     // Prompted mode: budgets enforced in code, not prompts. Weak models drift
     // on long horizons; a tighter step budget converges to finalize sooner
     // (the loop already force-narrows to finalize on the last step).
