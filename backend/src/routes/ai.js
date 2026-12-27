@@ -6710,12 +6710,14 @@ router.post(
       // Agent Skills the user activated in the composer («+ → Skills»): their
       // bodies ride this turn as a load-bearing block (never pruned).
       let selectedSkillsBlock = '';
+      let selectedSkillNames = [];
       try {
         const __skillNames = require('../services/chat-skills').normalizeSelectedSkillNames(req.body && req.body.skills);
         if (__skillNames.length) {
           const __chatSkills = require('../services/chat-skills');
           const __resolved = __chatSkills.resolveSelectedSkills({ userId: req.user && req.user.id, names: __skillNames });
           selectedSkillsBlock = __chatSkills.buildSelectedSkillsBlock(__resolved.skills);
+          selectedSkillNames = __resolved.skills.map((skill) => skill.name);
           generateLog.info('skills.selected', {
             sourceCount: __resolved.skills.length,
             unsupportedCount: __resolved.missing.length,
@@ -7280,7 +7282,7 @@ router.post(
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
         webSearchBlock, webSearchSources, webSearchMeta, activeMemoryBlock, memoryItems, memoryMeta,
-        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        selectedSkillsBlock, selectedSkillNames, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
         __mediaTranscriptTurn,
       };
       }
@@ -7298,7 +7300,7 @@ router.post(
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
         webSearchBlock, activeMemoryBlock, memoryItems, memoryMeta,
-        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        selectedSkillsBlock, selectedSkillNames, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
         __mediaTranscriptTurn,
       } = preparedPrompt;
       let { messages, webSearchSources, webSearchMeta } = preparedPrompt;
@@ -8317,6 +8319,7 @@ router.post(
                   // under the header that outranks the generic rules.
                   supportContextBlock: agenticUserContext.support,
                   selectedSkillsBlock,
+                  selectedSkillNames,
                   customGptCapabilities: customGpt ? (customGpt.capabilities || null) : null,
                   customGptSkillPlan: {
                     selectedSkillIds: Array.isArray(semanticIntentAnalysis?.skill_plan?.selected_skills)
