@@ -31,6 +31,9 @@ const UPLOAD_CONTENT_TYPES = {
   '.htm': 'text/html; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
   '.json': 'application/json',
+  '.glb': 'model/gltf-binary',
+  '.stl': 'model/stl',
+  '.obj': 'model/obj',
 };
 
 /**

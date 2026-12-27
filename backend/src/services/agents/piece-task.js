@@ -125,4 +125,4 @@ const pieceRequestRules = [
   body('userMessageId').optional().isString(),
 ];
 
-module.exports = { launchPiece, pieceRequestRules };
+module.exports = { launchPiece, pieceRequestRules, documentsOf };

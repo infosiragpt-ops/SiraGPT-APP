@@ -259,18 +259,7 @@ async function unsupportedEditMessage(ctx = {}, model) {
 async function drawWithActiveModel(ctx, { model, ...job }, draw) {
   const named = ctx.imageModel || model;
   if (named || typeof ctx.prisma?.aiModel?.findMany !== 'function') return draw(named || undefined, Boolean(named));
-  const { imageModelForTurn, nextImageModel, NO_MODEL } = require('../media/active-image-model');
-  const options = { prisma: ctx.prisma, plan: ctx.userPlan, ...job };
-  let choice = await imageModelForTurn(options);
-  if (!choice) return { ok: false, ...NO_MODEL };
-  for (;;) {
-    // eslint-disable-next-line no-await-in-loop
-    const result = await draw(choice.model);
-    // eslint-disable-next-line no-await-in-loop
-    const next = result.ok ? null : await nextImageModel(choice, result, options);
-    if (!next) return result;
-    choice = next;
-  }
+  return require('../media/active-image-model').withActiveModel({ prisma: ctx.prisma, plan: ctx.userPlan, ...job }, draw);
 }
 
 /**
