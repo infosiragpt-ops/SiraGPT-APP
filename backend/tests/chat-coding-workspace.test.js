@@ -12,6 +12,7 @@ const { authorizeChatCoding, codingTools } = require('../src/services/codex/chat
 const { authorizeComposerTool } = require('../src/services/composer-permission');
 const { projectListTool } = require('../src/services/agents/project-workspace-tools');
 const { RunnerError } = require('../src/services/codex/runner-client');
+const { PROGRAMMER } = require('./helpers/programming-account');
 const input = { user: { id: 'u1' }, chatId: 'chat1', db: { chat: { findFirst: async ({ where }) => where.userId === 'u1' && where.id === 'chat1' ? { id: 'chat1' } : null } } };
 const deps = { enabled: () => true, canUse: () => true, binding: { findProjectForChat: async () => ({ id: 'p1' }) } };
 
@@ -59,7 +60,7 @@ test('coding research reuses only audited read-only public web tools', async () 
 });
 
 test('project_list filters secrets and reports runner failure honestly', async () => {
-  const context = { userId: 'u1', chatId: 'chat1', projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
+  const context = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, projectTools: { binding: deps.binding, runner: { exec: async () => ({ ok: true, stdout: 'src/app.js\0.env\0x/.env.local\0../escape\0id_ed25519\0' }) } } };
   assert.deepEqual((await projectListTool.execute({}, context)).files, ['src/app.js']);
   context.projectTools.runner.exec = async () => ({ ok: false });
   assert.equal((await projectListTool.execute({}, context)).ok, false);
@@ -124,7 +125,7 @@ test('chat ReAct recovers a preflight rejection and tests the SAME project after
     const result = await require('../src/services/agentic-chat-stream').runAgenticChat({
       openai, model: 'grok-4.6', provider: 'xAI', userQuery: 'Cambia el valor a 2 y comprueba la prueba.',
       res, history, toolsOverride: [], maxSteps: 8,
-      toolContext: { userId: 'u1', chatId: 'chat1', permission: 'workspace', codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: deps.binding } },
+      toolContext: { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, permission: 'workspace', codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: deps.binding } },
     });
     assert.equal(await fs.readFile(path.join(root, 'app.js'), 'utf8'), 'module.exports = 2;\n');
     assert.deepEqual(new Set(runnerCalls), new Set(['p1']));

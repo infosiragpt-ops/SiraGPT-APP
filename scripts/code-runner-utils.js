@@ -188,6 +188,22 @@ function buildRunnerEnv(source = {}, overrides = {}) {
   return result;
 }
 
+const GIT_AUTH_RE = /^AUTHORIZATION: basic [A-Za-z0-9+/]{1,4096}={0,2}$/;
+
+/**
+ * The credential of one `git` command against GitHub, as its environment: on
+ * Linux only a process's own user reads that, and anyone reads its arguments.
+ * Null when that command may not have it.
+ */
+function gitAuthEnv(cmd, auth) {
+  if (!Array.isArray(cmd) || cmd[0] !== 'git' || typeof auth !== 'string' || !GIT_AUTH_RE.test(auth)) return null;
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: auth,
+  };
+}
+
 /** Constant-work comparison for the short bearer tokens used by the API. */
 function constantTimeEqual(left, right) {
   const a = String(left || '');
@@ -751,6 +767,7 @@ module.exports = {
   RUNNER_ENV_ALLOWLIST,
   isSensitiveEnvKey,
   buildRunnerEnv,
+  gitAuthEnv,
   constantTimeEqual,
   isControlRequestAuthorized,
   controlTokenForEnv,

@@ -97,8 +97,8 @@ function fakeRunner({ changed = '', deleted = '', files = {} } = {}) {
       calls.push(['initWorkspace', projectId]);
       return { ok: true };
     },
-    async exec(projectId, cmd) {
-      calls.push(['exec', projectId, cmd.join(' ')]);
+    async exec(projectId, cmd, opts = {}) {
+      calls.push(['exec', projectId, cmd.join(' '), opts.gitAuth]);
       const joined = cmd.join(' ');
       if (joined.includes('remote get-url')) return { exitCode: 1, stdout: '', stderr: 'no remote' };
       if (joined.includes('diff --name-only')) {
@@ -177,7 +177,7 @@ test('buildPublishPlan blocks sensitive paths and reports no_changes', async () 
 
 // ── Clone autenticado (OAuth del usuario, en memoria) ──────────────────────
 
-test('clonePublicRepo con accessToken: fetch autenticado vía -c http.<github>.extraheader, remote limpio', async () => {
+test('clonePublicRepo con accessToken: la credencial va aparte del comando, solo en el fetch, y el remote queda limpio', async () => {
   const runner = fakeRunner();
   const token = 'gho_userOAuthToken_1234567890abcdef';
   const out = await harness.clonePublicRepo({
@@ -190,26 +190,23 @@ test('clonePublicRepo con accessToken: fetch autenticado vía -c http.<github>.e
   assert.equal(out.ok, true);
   assert.equal(out.authenticated, true);
   assert.equal(out.sourceBranch, 'develop');
-  const execs = runner.calls.filter((c) => c[0] === 'exec').map((c) => c[2]);
-  const fetchCmd = execs.find((c) => c.includes('fetch --depth=1'));
-  assert.ok(fetchCmd, 'debe hacer el shallow fetch');
-  const expectedBasic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
-  assert.ok(fetchCmd.includes(`-c http.https://github.com/.extraheader=AUTHORIZATION: basic ${expectedBasic}`), fetchCmd);
-  assert.ok(!fetchCmd.includes(token), 'el token crudo nunca viaja en los argumentos');
+  const calls = runner.calls.filter((c) => c[0] === 'exec');
+  const execs = calls.map((c) => c[2]);
+  const basic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
+  assert.deepEqual(calls.filter((c) => c[3]).map((c) => c.slice(2)), [
+    ['git fetch --depth=1 origin refs/heads/develop', `AUTHORIZATION: basic ${basic}`],
+  ]);
+  assert.ok(!execs.join('\n').includes(token) && !execs.join('\n').includes(basic), 'nada de ella en los argumentos');
   // El remote queda con la URL limpia: ni token ni credenciales en .git/config.
   const remoteCmd = execs.find((c) => c.includes('remote add origin') || c.includes('remote set-url origin'));
   assert.ok(remoteCmd.endsWith('https://github.com/acme/private-app.git'), remoteCmd);
-  assert.ok(!remoteCmd.includes(token) && !remoteCmd.includes('x-access-token'));
-  // El checkout/rev-parse posteriores no llevan la credencial.
-  for (const c of execs.filter((c) => !c.includes('fetch'))) assert.ok(!c.includes('extraheader'), c);
 });
 
-test('clonePublicRepo sin accessToken: sin -c extraheader y authenticated=false', async () => {
+test('clonePublicRepo sin accessToken: sin credencial y authenticated=false', async () => {
   const runner = fakeRunner();
   const out = await harness.clonePublicRepo({ runner, projectId: 'proj-1', repoUrl: 'https://github.com/sst/opencode' });
   assert.equal(out.authenticated, false);
-  const execs = runner.calls.filter((c) => c[0] === 'exec').map((c) => c[2]);
-  assert.ok(execs.every((c) => !c.includes('extraheader')));
+  assert.ok(runner.calls.filter((c) => c[0] === 'exec').every((c) => c[3] === undefined));
 });
 
 test('clonePublicRepo: un fallo de git nunca filtra el token ni su base64 en el error', async () => {
@@ -231,7 +228,7 @@ test('clonePublicRepo: un fallo de git nunca filtra el token ni su base64 en el 
     () => harness.clonePublicRepo({ runner, projectId: 'proj-1', repoUrl: 'https://github.com/acme/private-app', accessToken: token }),
     (err) => {
       assert.equal(err.code, 'git_operation_failed');
-      assert.equal(err.details.operation, 'fetch', 'la operación es fetch, no el flag -c');
+      assert.equal(err.details.operation, 'fetch');
       const blob = JSON.stringify(err.details) + err.message;
       assert.ok(!blob.includes(token), 'token crudo filtrado');
       assert.ok(!blob.includes(basic), 'base64 del token filtrado');
@@ -241,12 +238,9 @@ test('clonePublicRepo: un fallo de git nunca filtra el token ni su base64 en el 
   );
 });
 
-test('githubAuthConfigArgs / scrubCredential: vacío sin token; redacta gho_/ghu_/ghs_ y cabeceras basic', () => {
-  assert.deepEqual(harness.githubAuthConfigArgs(''), []);
-  assert.deepEqual(harness.githubAuthConfigArgs(null), []);
-  const args = harness.githubAuthConfigArgs('ghu_abc');
-  assert.equal(args[0], '-c');
-  assert.match(args[1], /^http\.https:\/\/github\.com\/\.extraheader=AUTHORIZATION: basic /);
+test('githubAuth / scrubCredential: vacío sin token; redacta gho_/ghu_/ghs_ y cabeceras basic', () => {
+  assert.deepEqual([harness.githubAuth(''), harness.githubAuth(null)], [undefined, undefined]);
+  assert.equal(harness.githubAuth(' ghu_abc '), 'AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2h1X2FiYw==');
   const scrubbed = harness.scrubCredential('remote: gho_aaaaBBBB1111 ghu_x1 ghs_y2 ghr_z3 AUTHORIZATION: basic QUJD= Authorization: Bearer tok_1', null);
   assert.ok(!/gho_aaaaBBBB1111|ghu_x1|ghs_y2|ghr_z3|QUJD=|tok_1/.test(scrubbed), scrubbed);
 });

@@ -19,7 +19,7 @@
  *
  * Contract: never throw for expected tool failures — return
  * `{ ok: false, code, message }` so the loop can self-correct.
- * Codes: no_chat_context | no_project | bad_path | blocked_secret |
+ * Codes: no_chat_context | codex_forbidden | no_project | bad_path | blocked_secret |
  * content_too_large | invalid_command | command_rejected | runner_unreachable | internal.
  */
 
@@ -86,6 +86,13 @@ async function resolveBoundProject(ctx) {
   }
   const { binding } = depsFromCtx(ctx);
   const db = (ctx && ctx.prisma) || null;
+  // Owning a project is not the permission to program in it, so the account
+  // is checked before every use. Neither the project of the turn nor an
+  // approval stands in for it: the permission can be taken away while the turn
+  // works or while the person decides.
+  const access = await require('../codex/chat-preview.service')
+    .assertCodexAccess({ userId, db, env: ctx.env || process.env });
+  if (!access.ok) return { error: access };
   let project = null;
   try {
     project = await binding.findProjectForChat({ userId, chatId, db });

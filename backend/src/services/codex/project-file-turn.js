@@ -231,6 +231,7 @@ function interruption({ toolName, result }) {
   if (result?.ok !== false) return null;
   const messages = {
     project_changed: 'El proyecto de este chat cambió o ya no está disponible. Detuve el trabajo. Revisa el proyecto antes de continuar.',
+    codex_forbidden: 'Tu cuenta ya no tiene permiso para programar y detuve el trabajo. Pide el acceso a un administrador.',
     file_conflict: 'El archivo cambió o ya existe en la ruta elegida. Detuve la edición para conservar la versión actual. Revisa los cambios antes de continuar.',
     file_busy: 'El archivo está ocupado. Detuve la edición para no sobrescribir otros cambios. Vuelve a abrirlo antes de continuar.',
     incomplete_write: 'No pude confirmar el guardado. Detuve el trabajo. Comprueba la versión del proyecto antes de reintentar.',

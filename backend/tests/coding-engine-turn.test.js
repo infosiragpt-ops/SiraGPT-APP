@@ -14,6 +14,7 @@ const { PassThrough } = require('node:stream');
 const engineTurn = require('../src/services/codex/engine/turn');
 const { conversationOnly } = require('../src/services/agents/conversation-history');
 const { runAgenticChat } = require('../src/services/agentic-chat-stream');
+const { accountOf, PROGRAMMER } = require('./helpers/programming-account');
 
 const { runCodingTurn } = engineTurn;
 test.after(() => { engineTurn.runCodingTurn = runCodingTurn; });
@@ -27,7 +28,7 @@ const chat = (...said) => said.map((content, i) => ({ role: i % 2 ? 'assistant' 
  * `engine(e)` plays the engine: `e.model()` asks the model, `e.use(name, input, end)`
  * asks for permission and tells how the tool ended, `e.say(text)` writes the answer.
  */
-async function turn(engine, { query = 'Revisa el proyecto', files = {}, answers = [], memory = null, permission = 'workspace', history = [], signal, toolCallMode = 'native', workMs, projectTools, ...more } = {}) {
+async function turn(engine, { query = 'Revisa el proyecto', files = {}, answers = [], memory = null, permission = 'workspace', history = [], signal, toolCallMode = 'native', workMs, projectTools, prisma = PROGRAMMER, ...more } = {}) {
   const asked = [];
   const told = [];
   const saved = [];
@@ -86,7 +87,7 @@ async function turn(engine, { query = 'Revisa el proyecto', files = {}, answers 
   res.resume();
   const result = await runAgenticChat({
     openai: { chat: { completions: { create } } }, model: 'grok-4.7', provider: 'xAI', userQuery: query, res, history, toolsOverride: [], toolCallMode, signal, ...more,
-    toolContext: { userId: 'u1', chatId: 'c1', permission, codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: { findProjectForChat: async () => PROJECT }, ...projectTools } },
+    toolContext: { userId: 'u1', chatId: 'c1', prisma, permission, codingWorkspace: { projectId: 'p1' }, projectTools: { runner, binding: { findProjectForChat: async () => PROJECT }, ...projectTools } },
   });
   return { ...result, asked, told, saved, requests, removed: () => removed };
 }
@@ -201,6 +202,22 @@ test('once it began, the turn tells what happened instead of starting again', as
   const busy = await turn(async () => { throw Object.assign(new Error('x'), { code: 'engine_busy' }); });
   assert.match(busy.finalAnswer, /todavía está con otro pedido/);
   assert.equal(busy.requests.length, 0);
+});
+
+test('the permission taken away while it works stops the project, and says why', async () => {
+  const account = { isAdmin: true };
+  const prisma = { user: { findUnique: (query) => accountOf(account).user.findUnique(query) } };
+  const refused = [];
+  const { stoppedReason, finalAnswer } = await turn(async (e) => {
+    await e.model();
+    await e.handlers.project.authorize();
+    account.isAdmin = false;
+    await e.handlers.project.authorize().catch((error) => { refused.push(error.code); throw error; });
+  }, { prisma });
+  assert.deepEqual(refused, ['codex_forbidden']);
+  assert.equal(stoppedReason, 'coding_interrupted');
+  assert.match(finalAnswer, /ya no tiene permiso para programar/);
+  assert.doesNotMatch(finalAnswer, /cambió/, 'the project did not change');
 });
 
 test('the failure of the model is the one the user reads, with its own name', async () => {

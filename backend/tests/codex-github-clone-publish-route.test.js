@@ -53,8 +53,8 @@ function fakeRunner({ changed = '', deleted = '', files = {} } = {}) {
       calls.push(['initWorkspace', projectId]);
       return { ok: true };
     },
-    async exec(_projectId, cmd) {
-      calls.push(['exec', cmd.join(' ')]);
+    async exec(_projectId, cmd, opts = {}) {
+      calls.push(['exec', cmd.join(' '), opts.gitAuth]);
       const joined = cmd.join(' ');
       if (joined.includes('remote get-url')) return { exitCode: 1, stdout: '', stderr: 'no remote' };
       if (joined.includes('diff --name-only')) {
@@ -276,12 +276,13 @@ test('POST /projects/clone con GitHub conectado clona un repo PRIVADO con el tok
   assert.equal(res.body.sourceControl.fullName, 'acme/secret-app');
   assert.equal(res.body.sourceControl.defaultBranch, 'production-main');
   assert.equal(res.body.sourceControl.sourceBranch, 'production-main', 'sin branch en el body se usa la rama por defecto del repo');
-  // La credencial viaja solo en el fetch, como cabecera basic, nunca cruda.
-  const execs = activeRunner.calls.filter((c) => c[0] === 'exec').map((c) => c[1]);
-  const fetchCmd = execs.find((c) => c.includes('fetch --depth=1'));
-  assert.ok(fetchCmd.includes('-c http.https://github.com/.extraheader=AUTHORIZATION: basic '), fetchCmd);
-  assert.ok(fetchCmd.includes('refs/heads/production-main'));
-  assert.ok(!fetchCmd.includes(STORED_TOKEN));
+  // La credencial viaja solo con el fetch, como cabecera basic, fuera de sus argumentos.
+  const basic = Buffer.from(`x-access-token:${STORED_TOKEN}`, 'utf8').toString('base64');
+  const execs = activeRunner.calls.filter((c) => c[0] === 'exec');
+  assert.deepEqual(execs.filter((c) => c[2]), [
+    ['exec', 'git fetch --depth=1 origin refs/heads/production-main', `AUTHORIZATION: basic ${basic}`],
+  ]);
+  assert.ok(execs.every((c) => !c[1].includes(STORED_TOKEN) && !c[1].includes(basic)));
   // Brief persistido: kind privado + metadatos, sin token.
   const created = dbCalls.find((c) => c[0] === 'create')[1];
   assert.equal(created.brief.kind, 'repo-private');
@@ -322,7 +323,7 @@ test('POST /projects/clone: repo inexistente o sin acceso → 404 repository_not
   assert.equal(activeRunner.calls.length, 0, 'no se toca el runner');
 });
 
-test('POST /projects/clone sin GitHub conectado sigue siendo público: sin extraheader, rama main', async () => {
+test('POST /projects/clone sin GitHub conectado sigue siendo público: sin credencial, rama main', async () => {
   installDb();
   const res = await request(buildApp())
     .post('/api/codex/projects/clone')
@@ -331,8 +332,7 @@ test('POST /projects/clone sin GitHub conectado sigue siendo público: sin extra
   assert.equal(res.body.sourceControl.authenticated, false);
   assert.equal(res.body.sourceControl.private, false);
   assert.equal(res.body.sourceControl.sourceBranch, 'main');
-  const execs = activeRunner.calls.filter((c) => c[0] === 'exec').map((c) => c[1]);
-  assert.ok(execs.every((c) => !c.includes('extraheader')));
+  assert.ok(activeRunner.calls.filter((c) => c[0] === 'exec').every((c) => c[2] === undefined));
   assert.ok(!githubState.calls.some((c) => c[0] === 'getRepository'));
 });
 

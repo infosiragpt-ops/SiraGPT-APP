@@ -11,6 +11,8 @@ const tools = require('../src/services/agents/project-workspace-tools');
 const { createHash } = require('node:crypto');
 const identity = (path, content) => ({ path, revision: createHash('sha256').update(content).digest('hex'), sizeBytes: Buffer.byteLength(content) });
 const { RunnerError, createRunnerClient } = require('../src/services/codex/runner-client');
+const { codingTools } = require('../src/services/codex/chat-coding-workspace');
+const { accountOf, PROGRAMMER } = require('./helpers/programming-account');
 
 const { sanitizeRelPath, isBlockedSecretPath, normalizeExecCmd, resolveBoundProject } = tools._internal;
 
@@ -50,7 +52,7 @@ function ctxWith(projectByChat, runnerImpl) {
   return {
     userId: 'u1',
     chatId: 'chat1',
-    prisma: {},
+    prisma: PROGRAMMER,
     projectTools: { binding: makeBinding(projectByChat), runner: makeRunner(runnerImpl) },
   };
 }
@@ -111,6 +113,80 @@ test('resolveBoundProject: ownership por userId', async () => {
   assert.equal(other.error.code, 'no_project');
 });
 
+/** Everything the chat can do with a project, with arguments each tool accepts. */
+const EVERY_USE = {
+  project_list: {}, project_read: { path: 'src/App.tsx' }, project_write: { path: 'src/App.tsx', content: 'x' },
+  project_edit: { path: 'src/App.tsx', edits: [{ oldText: 'line1', newText: 'x' }] }, project_exec: { cmd: ['ls'] },
+  project_preview_start: {}, project_preview_status: {}, project_preview_stop: {},
+  project_changes: {}, project_open_pull_request: { title: 'fix: x', approved: true }, project_pull_request_checks: { pr: 1 },
+};
+
+/** Whatever is asked of the project, the runner or GitHub is written down, and nothing answers. */
+function watched(ctx) {
+  const reached = [];
+  const spy = (what) => new Proxy({}, { get: (_t, name) => (name === 'then' ? undefined : async () => { reached.push(`${what}.${String(name)}`); throw new Error('no'); }) });
+  return { reached, ctx: { userId: 'u1', chatId: 'chat1', env: {}, ...ctx,
+    projectTools: { runner: spy('runner'), binding: spy('binding'), projectService: spy('projects'), githubApi: spy('github'), db: ctx.prisma, env: ctx.env || {} } } };
+}
+
+test('without the permission of programming, no tool reaches a project: not its files, its preview nor its pull requests', async () => {
+  assert.deepEqual(codingTools().map((tool) => tool.name), Object.keys(EVERY_USE), 'a new tool has to be tried here');
+  const accounts = { ordinary: accountOf({}), unknown: accountOf(null), deleted: accountOf({ isAdmin: true, deletedAt: new Date() }) };
+  // What a turn of Coding carries, and what an approval adds, say which project it is; never who may use it.
+  const contexts = {
+    chat: {}, coding: { codingWorkspace: { projectId: 'p1' } },
+    approved: { codingWorkspace: { projectId: 'p1' }, approved: true, approvalGranted: true, reviewedProjectEdit: { projectId: 'p1', path: 'src/App.tsx' } },
+  };
+  for (const [who, prisma] of Object.entries(accounts)) {
+    for (const [where, more] of Object.entries(contexts)) {
+      const { reached, ctx } = watched({ prisma, ...more });
+      for (const tool of codingTools()) {
+        const r = await tool.execute(EVERY_USE[tool.name], ctx);
+        assert.deepEqual([r.ok, r.code], [false, 'codex_forbidden'], `${who} · ${where} · ${tool.name}`);
+      }
+      assert.deepEqual(reached, [], `${who} · ${where}`);
+    }
+  }
+});
+
+test('the permission taken away between two uses stops the second one', async () => {
+  const account = { isAdmin: true };
+  const runner = makeRunner();
+  const ctx = { userId: 'u1', chatId: 'chat1', env: {}, codingWorkspace: { projectId: 'p1' },
+    prisma: { user: { findUnique: (query) => accountOf(account).user.findUnique(query) } }, projectTools: { binding: makeBinding(BOUND), runner } };
+  assert.equal((await tools.projectReadTool.execute({ path: 'src/App.tsx' }, ctx)).ok, true);
+  account.isAdmin = false;
+  for (const [tool, args] of [[tools.projectReadTool, { path: 'src/App.tsx' }], [tools.projectWriteTool, { path: 'src/App.tsx', content: 'x' }], [tools.projectExecTool, { cmd: ['ls'] }]]) {
+    assert.equal((await tool.execute(args, ctx)).code, 'codex_forbidden', tool.name);
+  }
+  assert.deepEqual(runner.calls.map(([name]) => name), ['readEditorFile']);
+  // The list of allowed accounts gives it back.
+  assert.equal((await tools.projectReadTool.execute({ path: 'src/App.tsx' }, { ...ctx, env: { CODEX_AGENT_ALLOWED_USER_IDS: 'u1' } })).ok, true);
+});
+
+test('a project named in the context is not opened for another person, another chat or in place of its own', async () => {
+  for (const [what, more] of Object.entries({
+    person: { userId: 'u2' }, chat: { chatId: 'chat2' }, project: { codingWorkspace: { projectId: 'p-of-another' } },
+  })) {
+    const runner = makeRunner();
+    const ctx = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, codingWorkspace: { projectId: 'p1' }, projectTools: { binding: makeBinding(BOUND), runner }, ...more };
+    for (const [tool, args] of [[tools.projectListTool, {}], [tools.projectReadTool, { path: 'src/App.tsx' }], [tools.projectWriteTool, { path: 'src/App.tsx', content: 'x' }], [tools.projectExecTool, { cmd: ['ls'] }]]) {
+      assert.equal((await tool.execute(args, ctx)).code, 'project_changed', `${what} · ${tool.name}`);
+    }
+    assert.deepEqual(runner.calls, [], what);
+  }
+});
+
+test('an account that cannot be checked runs nothing, and the error of the database stays inside', async () => {
+  for (const prisma of [{ user: { findUnique: async () => { throw new Error('password authentication failed for user "sira"'); } } }, {}, null]) {
+    const runner = makeRunner();
+    const r = await tools.projectExecTool.execute({ cmd: ['ls'] }, { userId: 'u1', chatId: 'chat1', prisma, codingWorkspace: { projectId: 'p1' }, projectTools: { binding: makeBinding(BOUND), runner } });
+    assert.deepEqual([r.ok, r.code], [false, 'runner_unreachable']);
+    assert.doesNotMatch(r.message, /password|sira|undefined|findUnique/i);
+    assert.deepEqual(runner.calls, []);
+  }
+});
+
 test('project_read: pagina líneas y marca truncated', async () => {
   const ctx = ctxWith(BOUND, { readEditorFile: async () => ({ ok: true, content: 'a\nb\nc\nd\ne\n' }) });
   const r = await tools.projectReadTool.execute({ path: 'f.txt', offset: 1, limit: 2 }, ctx);
@@ -122,7 +198,7 @@ test('project_read: pagina líneas y marca truncated', async () => {
 
 test('project_read: bloquea secretos y bad_path sin tocar runner', async () => {
   const runner = makeRunner();
-  const ctx = { userId: 'u1', chatId: 'chat1', prisma: {}, projectTools: { binding: makeBinding(BOUND), runner } };
+  const ctx = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, projectTools: { binding: makeBinding(BOUND), runner } };
   const s = await tools.projectReadTool.execute({ path: '.env' }, ctx);
   assert.equal(s.code, 'blocked_secret');
   const b = await tools.projectReadTool.execute({ path: '../x' }, ctx);
@@ -139,7 +215,7 @@ test('project_read: runner caído → runner_unreachable', async () => {
 
 test('project_write: escribe un archivo con bytes', async () => {
   const runner = makeRunner();
-  const ctx = { userId: 'u1', chatId: 'chat1', prisma: {}, projectTools: { binding: makeBinding(BOUND), runner } };
+  const ctx = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, projectTools: { binding: makeBinding(BOUND), runner } };
   const r = await tools.projectWriteTool.execute({ path: 'src/A.tsx', content: 'export {};\n' }, ctx);
   assert.equal(r.ok, true);
   assert.equal(r.path, 'src/A.tsx');
@@ -175,7 +251,7 @@ test('project_exec: ejecuta argv y recorta salida', async () => {
 
 test('project_exec: comando inválido no llega al runner', async () => {
   const runner = makeRunner();
-  const ctx = { userId: 'u1', chatId: 'chat1', prisma: {}, projectTools: { binding: makeBinding(BOUND), runner } };
+  const ctx = { userId: 'u1', chatId: 'chat1', prisma: PROGRAMMER, projectTools: { binding: makeBinding(BOUND), runner } };
   const r = await tools.projectExecTool.execute({ cmd: 'rm -rf /' }, ctx);
   assert.equal(r.code, 'invalid_command');
   assert.equal(runner.calls.length, 0);
@@ -185,7 +261,7 @@ test('execute nunca lanza: binding roto → internal/no_project', async () => {
   const ctx = {
     userId: 'u1',
     chatId: 'chat1',
-    prisma: {},
+    prisma: PROGRAMMER,
     projectTools: {
       binding: { findProjectForChat: async () => { throw new Error('db caída'); } },
       runner: makeRunner(),

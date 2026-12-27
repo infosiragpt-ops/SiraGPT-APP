@@ -103,7 +103,7 @@ test('HTTP generator opens the bound Coding workspace and proves its changes on 
   assert.equal(h.generations.length, 0);
 });
 
-for (const change of ['file', 'binding']) {
+for (const change of ['file', 'binding', 'access']) {
   test('Coding stops before another model request on a concurrent ' + change + ' change', async () => {
     const concurrent = 'module.exports = 77;\n';
     const start = { calls: h.calls.length, effects: h.effects.length, trace: h.trace.length };
@@ -113,6 +113,7 @@ for (const change of ['file', 'binding']) {
     h.script.beforeCall = name => {
       if (name !== 'project_write') return;
       if (change === 'binding') h.binding.current = { ...h.project, id: 'other-project' };
+      else if (change === 'access') process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'someone-else';
       else fs.writeFileSync(h.file, concurrent);
     };
     try {
@@ -122,7 +123,7 @@ for (const change of ['file', 'binding']) {
       const result = parse(await response.text());
       const visible = result.text.split('\n').at(-1);
       assert.equal(fs.readFileSync(h.file, 'utf8'), change === 'file' ? concurrent : 'module.exports = 1;\n');
-      assert.match(visible, change === 'file' ? /archivo (?:ya )?cambió/i : /proyecto.*cambió/i);
+      assert.match(visible, { file: /archivo (?:ya )?cambió/i, binding: /proyecto.*cambió/i, access: /ya no tiene permiso para programar/ }[change]);
       assert.doesNotMatch(visible, /pasó la prueba|actualicé/i);
       assert.deepEqual(h.calls.slice(start.calls).map(c => c.name), ['project_list', 'project_read', 'project_write']);
       const effects = h.effects.slice(start.effects);
@@ -135,6 +136,7 @@ for (const change of ['file', 'binding']) {
     } finally {
       h.script.beforeCall = null;
       h.binding.current = h.project;
+      process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'owner';
     }
   });
 }
@@ -247,6 +249,48 @@ for (const mode of ['allow', 'deny', 'conflict', 'deny-command', 'allow-edit']) 
       assert.doesNotMatch(JSON.stringify([h.db.rows.at(-1), h.trace.slice(start.trace)]), /module\.exports|exports two/);
       assert.equal(h.generations.length, 0);
     } finally { await reader.cancel().catch(() => {}); }
+  });
+}
+
+// An approval says yes to one change; it is not the permission to program.
+for (const [when, { shown, opened }] of Object.entries({
+  'before it is asked for': { shown: false }, 'before the change is opened': { shown: true, opened: 404 }, 'after it is read': { shown: true, opened: 200 },
+})) {
+  test('a permission taken away ' + when + ' leaves the file as it was', { timeout: 20000 }, async () => {
+    const revoke = () => { process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'someone-else'; };
+    const start = { effects: h.effects.length };
+    fs.writeFileSync(h.file, initial);
+    Object.assign(h.script, { steps, index: 0, beforeCall: (name) => { if (!shown && name === 'project_write') revoke(); } });
+    const reader = (await h.generate(codingBody('revoked-' + when.replaceAll(' ', '-'), { permission: 'protected' }))).body.getReader();
+    const decoder = new TextDecoder();
+    let raw = '', request = null;
+    try {
+      for (let part = await reader.read(); !part.done; part = await reader.read()) {
+        raw += decoder.decode(part.value, { stream: true });
+        const line = request ? null : raw.split('\n').slice(0, -1).find((row) => row.startsWith('data: {') && row.includes('"permission_request"'));
+        if (!line) continue;
+        request = JSON.parse(line.slice(6));
+        const { permissionId } = request;
+        const open = () => h.api('/api/agent/permission/' + permissionId + '/project-review?chatId=chat-1');
+        const decide = (decision) => h.post('/api/agent/permission', { permissionId, decision });
+        if (opened === 404) revoke();
+        assert.equal((await open()).status, opened);
+        revoke();
+        assert.equal((await decide('allow')).status, opened === 200 ? 200 : 409, 'nobody approves what was not seen');
+        await decide('deny');
+      }
+      const visible = parse(raw).text.split('\n').at(-1);
+      assert.equal(Boolean(request), shown, visible);
+      assert.equal(fs.readFileSync(h.file, 'utf8'), initial);
+      assert.deepEqual(h.effects.slice(start.effects).filter(({ action }) => !['list', 'inspect'].includes(action)), []);
+      if (opened === 404) assert.match(visible, /no se autorizó/);
+      else assert.match(visible, /ya no tiene permiso para programar/);
+      assert.equal(h.db.rows.at(-1).content, visible);
+    } finally {
+      await reader.cancel().catch(() => {});
+      h.script.beforeCall = null;
+      process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'owner';
+    }
   });
 }
 

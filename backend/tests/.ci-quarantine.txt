@@ -71,8 +71,6 @@ tests/orchestration-input-sanitizer.test.js
 tests/orchestration-langgraph.test.js
 # 2/9 failing — TypeError: res.on is not a function
 tests/orchestration-sse-stream.test.js
-# 2/35 failing — Expected values to be strictly equal:
-tests/orchestrator-stack.test.js
 # 1/1 failing — assertion/runtime failure
 tests/orgs-sso-domains.test.js
 # 1/1 failing — assertion/runtime failure
