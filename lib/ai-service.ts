@@ -4,12 +4,15 @@
 import { authenticatedFetch } from "./authenticated-fetch"
 import { devLog } from "./dev-log"
 import { isLiveComputerUsePrompt } from "./computer-login-handoff"
-import { declinesWebSearch, permittedWebInstruction } from "../backend/src/services/computer/web-search-directive"
+import { readComputerRequest } from "../backend/src/services/computer/computer-request"
+import { declinesWebSearch } from "../backend/src/services/computer/web-search-directive"
 import { meantWords } from "../backend/src/services/meant-words"
 import { readDocumentRequest } from "../backend/src/services/document-request"
+import { asksForAFile, formatAsked, onlyNamesAFile } from "../backend/src/services/file-request"
+import { askedIn, orderedIn } from "../backend/src/services/orders-in-text"
 import { pictureRequest, videoRequest } from "../backend/src/services/media/media-request"
 import { oneByOne } from "../backend/src/services/media/picture-which"
-import { isSoftwareBuildRequest } from "./software-build-intent"
+import { isCodeOnlyRequest, isSoftwareBuildRequest, ordersRepositoryWork } from "./software-build-intent"
 import { isGeneratedArtifactReadRequest, isSavXlsxPairEditRequest } from "./generated-artifact-read-intent"
 import { isReadOnlyDocumentReview, isReadingConfirmation, isReviewOnlyRequest, wordReviewScope } from "../backend/src/services/document-editing/review-intent"
 import { fileConversionTarget } from "./file-conversion-intent"
@@ -236,7 +239,7 @@ const normalizePrompt = (prompt: string) =>
 const GOAL_COMMAND_RE = /(?:^|\s)\/goal\b|\b(?:modo\s+goal|goal\s+mode)\b/i
 
 const EXISTING_DOCUMENT_REFERENCE_RE =
-  /\b(?:del|de la|de el|en el|sobre el|este|esta|ese|esa|mi|el|la)\s+(?:word|documento|archivo|adjunto|docx?|pdf|excel|xlsx|power\s*point|powerpoint|pptx?)\b|\b(?:word|documento|archivo|adjunto|docx?|pdf|excel|xlsx|pptx?)\s+(?:adjunto|subido|cargado|anterior)\b/i
+  /\b(?:del|de la|de el|en el|sobre el|este|esta|ese|esa|mi|el|la)\s+(?:word|documento(?!\s+(?:nacional\s+)?de\s+identidad)|archivo|adjunto|docx?|pdf|excel|xlsx|power\s*point|powerpoint|pptx?)\b|\b(?:word|documento|archivo|adjunto|docx?|pdf|excel|xlsx|pptx?)\s+(?:adjunto|subido|cargado|anterior)\b/i
 
 const DOCUMENT_UNDERSTANDING_RE =
   /\b(?:cual|cu[aá]l|que|qu[eé]|quien|qui[eé]n|cuando|cu[aá]ndo|donde|d[oó]nde|primera\s+palabra|primer\s+parrafo|primer\s+p[aá]rrafo|resume|resumen|resumir|analiza|analisis|an[aá]lisis|lee|leer|extrae|extraer|identifica|identificar|dime|segun|seg[uú]n|explica|explicar|contenido|menciona|dice)\b/i
@@ -545,14 +548,12 @@ export const ROUTING_PATTERNS = {
   googleServices: /\b(google (calendar|calendario|drive)|calendar|calendario|evento|event|meeting|reunion|agenda|drive|carpeta|folder)\b/i,
   urlReference: /\bhttps?:\/\/\S+|\bwww\.\S+/i,
   realtimeLookup: /\b(clima|tiempo actual|pron[oó]stico|temperatura|weather|forecast)\b|\b(resultados?|marcador|score|partidos?|fixture|estad[ií]sticas?)\b.*\b(nba|nfl|mlb|nhl|f[uú]tbol|soccer|epl|champions|liga|deporte|sports?)\b|\b(ofertas?|descuentos?|rebajas?|promociones?|precios?|cu[aá]nto cuesta|d[oó]nde comprar)\b|\b(restaurantes?|hoteles?|lugares?|atracciones?|direcci[oó]n|mapa|ruta|itinerario|cerca de mi|google places)\b/i,
-  computerRequest: /\b(abre|abrir|usa|usar|enciende|prende|entra a|abre me)\b[\s\S]{0,40}\b(tu\s+)?(computadora|ordenador|pc|navegador|browser|escritorio virtual)\b|\btu computadora\b/i,
   externalResearch: /\b(investiga(r|cion)?|investigate|research|busca(r|me|nos)?|b[uú]sca(me|nos)|find|recopila(r)?|fuentes|citas|referencias|articulos?|papers?|literatura|academicos?|cientificos?|mercado|benchmark|competidores|estado del arte|revision sistematica|metaanalisis|meta analisis|scielo|redalyc|dialnet|openalex|crossref|pubmed|doi|semantic scholar|doaj|scopus|web of science|wos)\b/i,
   deliverableFile: /\b(docx|xlsx|pptx|word|excel|power\s*point|powerpoint|pdf\b|svg|informe|reporte|presentacion|diapositivas|slides|hoja de calculo|spreadsheet|archivo|documento|matriz narrativa|matriz de consistencia|base de datos)\b/i,
   dataWork: /\b(calcula(r)?|analiza(r)?|procesa(r)?|limpia(r)?|extrae(r)?|clasifica(r)?|regresion|estadistica|csv|datos|dataset|cronbach|spearman|anova|correlacion|likert)\b/i,
   codeWork: /\b(codigo|code|programa|script|web|website|landing|sitio|frontend|backend|software|app|aplicacion|aplicaci[oó]n|runtime|debug|bug|corrige(r)?|arregla(r)?|fix|prueba(s)?|test(s)?|autocorrige(r)?|auto corrige(r)?|revisando y corrigiendo)\b/i,
   implementationWork: /\b(implementa(r|me)?|mejora(r|s)?|optimiza(r)?|integra(r)?|aplica(r)?|añade|agrega(r)?|refactoriza(r)?|revisa(r)?|audita(r)?|haz(?:lo)?|build|ship|patch)\b/i,
-  repoOperation: /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,
-  longRunningAgent: /\b(2 horas|dos horas|30 minutos|60 minutos|una hora|sin detenerse|sin parar|persistente|background|mientras salgo|aunque cierre|auto.?corrige|autonom(o|a)|verifica(r)?|self.?check|self.?supervision|modo\s+goal|goal\s+mode)\b|(?:^|\s)\/goal\b/i,
+  longRunningAgent: /\b(2 horas|dos horas|30 minutos|60 minutos|una hora|sin detenerse|sin parar|persistente|background|mientras salgo|aunque cierre|auto.?corrige|(?:forma|manera|modo) autonom[oa]|autonomamente|verifica(r)?|self.?check|self.?supervision|modo\s+goal|goal\s+mode)\b|(?:^|\s)\/goal\b/i,
   architecturePlan: /(?:^|(?:^|[^a-z0-9])(?!primer |segundo |medio )[a-z0-9]+ )planos?\b(?! (?:general|medio|americano|cerrado|detalle|entero)\b)|\b(blueprint|floor[- ]?plan|planta (arquitect|baj|alt)|plano arquitectonico|dxf)\b|\b(casa|vivienda|departamento|oficina)\b.*\b(plano|planta|arquitectonico|distribucion|habitaciones|dormitorios|banos)\b/i,
   artifact: /\b(calculadora (interactiva|de|para|con)|simulador|quiz|cuestionario|widget|componente interactivo|artifact|artefacto|editor (apa|en tiempo real|de citas?)|dashboard (interactivo|con inputs|que (calcul|actualiz|responda))|herramienta (interactiva|para calcular)|interfaz interactiva|visualizador (interactivo|que recalcul)|mapa interactivo|animacion(?:es)?(?: en)? 3d|three\.?js|threejs|modelo 3d|visor 3d|evaluador de ensayos|grader|rubrica interactiva)\b/i,
   math: /\b(integral|integrar|derivada|derivar|d\/dx|ecuacion|cronbach|alpha de cronbach|autovalor|eigenval|matriz (inversa|transpuesta|determinante)|regresion|chi[- ]?cuadrado|anova|t[- ]?test|p[- ]?valor|probabilidad (de|binomial|normal|poisson)|varianza|desviacion estandar|media aritmetica|desviacion tipica|limite cuando|serie de fourier|transformada de laplace|sistema de ecuaciones|factorizar|simplifica (la )?expresion|despejar|funcion (derivada|continua|inversa)|examen de (matematicas|fisica|quimica|estadistica)|problemas de (matematicas|fisica|quimica|estadistica))\b/i,
@@ -564,14 +565,41 @@ export const ROUTING_PATTERNS = {
   // a request to generate a new document. Without this guard, every
   // mention of "word"/"excel" routed to the document pipeline.
   doc: /\b(?:(?:descargar?|genera(?:r|me)?|crea(?:me|r)?|exporta(?:r|me)?|haz(?:me)?|hazme|envia(?:me)?|elabora(?:me|r)?|redacta(?:me|r)?|prepara(?:me|r)?|arma(?:me)?|construye(?:me)?|necesito|quiero|dame)\s+(?:un[oa]?\s+|el\s+|la\s+|los\s+|las\s+)?(?:nuev[oa]\s+)?(?:documento|archivo|informe|reporte|tesis|monograf[ií]a|ensayo|memoria|presentaci[oó]n|hoja\s+de\s+c[aá]lculo|spreadsheet|ppt|pptx?|docx?|word|excel|powerpoint|power\s*point|pdf|xlsx|svg)|exporta(?:r|me)?\s+(?:a|en|como)\s+(?:pdf|word|excel|docx|xlsx|pptx|powerpoint|svg)|informe\s+(?:apa|word|pdf)|tesis\s+(?:formato|apa|word)|apa\s*7|apa\s+septima|plantilla\s+upn|instrumento\s+(?:bai|phq|gad|whoqol)|whoqol|phq-?9|gad-?7|escala\s+de\s+bai)\b/i,
-  viz: /\b(graficos?|graficas?|plot|plotear|histogram(a|as)?|pareto|ishikawa|fishbone|espina de pescado|box[- ]?plot|diagrama de caja|scatter|dispersion|s[- ]?curve|curva s|earned value|gantt|sankey|treemap|mapa de arbol|heatmap|mapa de calor|flujo de (datos|procesos?)|diagrama (de )?(flujo|er|entidad[- ]relacion|clases?|secuencia|estados?|uml|jerarquia|jornada|journey)|dashboard (de|para|con)|visuali(c|z)a(r|cion)?|torta|pastel|barras apiladas?|mermaid|d3|plotly|recharts|chart\.?js)\b/i,
+  viz: /\b(graficos?|graficas?|plot|plotear|histogram(a|as)?|pareto|ishikawa|fishbone|espina de pescado|box[- ]?plot|diagrama de caja|scatter|dispersion|s[- ]?curve|curva s|earned value|gantt|sankey|treemap|mapa de arbol|heatmap|mapa de calor|flujo de (datos|procesos?)|diagrama (de )?(flujo|er|entidad[- ]relacion|clases?|secuencia|estados?|uml|jerarquia|jornada|journey)|dashboard (de|para|con)|visuali(c|z)a(r|cion)?|(?:torta|pastel) (?:con|de) (?:l[ao]s |est[ao]s |es[ao]s |mis )?(?:datos|porcentajes|cifras|gastos|ventas)|barras apiladas?|mermaid|d3|plotly|recharts|chart\.?js)\b/i,
   image: /\b(imagen|image|photo|foto|picture|drawing|dibujo|logo|ilustracion|render)\b/i,
   video: createMediaGenerationPattern(VIDEO_OBJECT_RE_FRAGMENT),
   musicGeneration: createMediaGenerationPattern(MUSIC_OBJECT_RE_FRAGMENT),
   voiceGeneration: createMediaGenerationPattern(VOICE_OBJECT_RE_FRAGMENT),
-  webdev: /\b(website|webpage|pagina web|sitio web|landing page|landing|portfolio|html|css|javascript|react|next\.?js|frontend|web app|tienda online|ecommerce|e-commerce|software|app|(?:una|un|mi)\s+web|web\s+(?:de|para|app))\b/i,
+  webdev: /\b(website|webpage|pagina web|sitio web|landing page|landing|portfolio|html|css|javascript|react|next\.?js|frontend|web app|tienda online|ecommerce|e-commerce|software|(?:mini)?app|(?:una|un|mi)\s+web|web\s+(?:de|para|app))\b/i,
   webdevBuildAction: /\b(crea(r|me)?|build|make|design|disena(r|me)?|diseña(r|me)?|desarrolla(r)?|programa(r)?|genera(r)?|haz|construye|implementa(r)?|maqueta(r)?|quiero|necesito|arma(r|me)?)\b/i,
   figma: /\b(figma|wireframe|user flow|design system|diagrama de producto|prototipo navegable)\b/i,
+}
+
+// The words of a file are also in what a person asks about, forbids or quotes: «¿qué es un PDF?», «no quiero un
+// Word». They count when a file is what is ordered.
+const wantsFile = (prompt: string, normalized: string): boolean =>
+  ROUTING_PATTERNS.deliverableFile.test(normalized) && asksForAFile(prompt)
+const wantsDocument = (prompt: string, normalized: string): boolean =>
+  (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) && asksForAFile(prompt)
+
+// «un Gantt en Excel», «carta poder simple», «a printable chore chart, pdf is fine»: a Word, an Excel, a presentation or a PDF.
+// «un Excel» alone does not say of what: the chat asks, or takes the answer that is there.
+const wantsOfficeFile = (prompt: string): boolean =>
+  /^(?:docx|xlsx|pptx|pdf)$/.test(formatAsked(prompt) || '') && asksForAFile(prompt) && !onlyNamesAFile(prompt)
+
+/**
+ * What the server makes as a piece of the chat, read only from what is asked:
+ * «ya hice el gráfico en Excel, ¿escala logarítmica o dos paneles?» asks for no chart, and
+ * «¿cómo se lee un diagrama de Ishikawa?» neither.
+ */
+const pieceAsked = (prompt: string): ChatIntent | null => {
+  const ordered = orderedIn(prompt)
+  if (ROUTING_PATTERNS.architecturePlan.test(ordered)) return 'plan'
+  if (ROUTING_PATTERNS.artifact.test(ordered)) return 'artifact'
+  if (ROUTING_PATTERNS.math.test(askedIn(prompt))) return 'math'
+  if (ROUTING_PATTERNS.viz.test(ordered)) return 'viz'
+  if (isCodeOnlyRequest(prompt)) return 'text' // «un script en Python», «una API»: the chat writes it, no page can be it
+  return isSoftwareBuildRequest(prompt) || (ROUTING_PATTERNS.webdev.test(ordered) && ROUTING_PATTERNS.webdevBuildAction.test(ordered)) ? 'webdev' : null
 }
 
 /** A new video or GIF. «haz un gif con estas fotos» only puts them one after another. */
@@ -674,11 +702,11 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
   const asksForUrlReference = ROUTING_PATTERNS.urlReference.test(normalized)
   const asksForExternalResearch = ROUTING_PATTERNS.externalResearch.test(normalized)
   const asksForRealtimeLookup = ROUTING_PATTERNS.realtimeLookup.test(normalized)
-  const asksForDeliverableFile = ROUTING_PATTERNS.deliverableFile.test(normalized)
+  const asksForDeliverableFile = wantsFile(text, normalized)
   const asksForDataWork = ROUTING_PATTERNS.dataWork.test(normalized)
   const asksForCodeWork = ROUTING_PATTERNS.codeWork.test(normalized)
   const asksForImplementationWork = ROUTING_PATTERNS.implementationWork.test(normalized)
-  const asksForRepoOperation = ROUTING_PATTERNS.repoOperation.test(normalized)
+  const asksForRepoOperation = ordersRepositoryWork(text)
   const asksForLongRunningAgent = ROUTING_PATTERNS.longRunningAgent.test(normalized)
 
   if (ROUTING_PATTERNS.gmail.test(normalized)) return 'gmail'
@@ -694,16 +722,13 @@ const signalIntentFromText = (text: string): ChatIntent | null => {
     return 'agent_task'
   }
 
-  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(text)) return 'web_search'
-  if (ROUTING_PATTERNS.architecturePlan.test(normalized)) return 'plan'
-  if (ROUTING_PATTERNS.artifact.test(normalized)) return 'artifact'
-  if (ROUTING_PATTERNS.math.test(normalized)) return 'math'
-  if (ROUTING_PATTERNS.viz.test(normalized)) return 'viz'
-  if (isSoftwareBuildRequest(normalized)
-    || (ROUTING_PATTERNS.webdev.test(normalized) && ROUTING_PATTERNS.webdevBuildAction.test(normalized))) {
-    return 'webdev'
-  }
-  if (ROUTING_PATTERNS.doc.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) return 'doc'
+  // «un PDF con mi lista de precios»: the prices are theirs. Who makes the file also searches when it is ordered.
+  if (wantsOfficeFile(text) && !asksForExternalResearch && !asksForUrlReference) return 'doc'
+  if ((asksForExternalResearch || asksForUrlReference || (asksForRealtimeLookup && !isSoftwareBuildRequest(text))) && !declinesWebSearch(text)) return 'web_search'
+  if (wantsOfficeFile(text)) return 'doc'
+  const piece = pieceAsked(text)
+  if (piece) return piece
+  if (wantsDocument(text, normalized)) return 'doc'
   if (shouldAutoActivateVideoGeneration(text)) return 'video'
   if (ROUTING_PATTERNS.musicGeneration.test(normalized) || ROUTING_PATTERNS.voiceGeneration.test(normalized)) return 'agent_task'
   return pictureIntent(text) || (ROUTING_PATTERNS.figma.test(normalized) ? 'figma' : null)
@@ -751,7 +776,7 @@ export function buildIntentAttributionGraph(
   const rationale: string[] = []
   const words = normalized.split(/\s+/).filter(Boolean)
 
-  const currentIntent = signalIntentFromText(normalized)
+  const currentIntent = signalIntentFromText(prompt)
   const historyIntent = latestUserContextIntent(conversationHistory)
   const allFiles = [
     ...(Array.isArray(files) ? files : []),
@@ -813,7 +838,7 @@ export function buildIntentAttributionGraph(
     addIntentNode(nodes, 'attachment:spreadsheet', 'spreadsheet attachment context', 'attachments', 0.74, 'spreadsheet-like file')
     supernodes.context_source.push('attachment:spreadsheet')
   }
-  if (ROUTING_PATTERNS.deliverableFile.test(normalized) || OUTPUT_FORMAT_REQUEST_RE.test(normalized)) {
+  if (wantsFile(prompt, normalized) || wantsDocument(prompt, normalized)) {
     addIntentNode(nodes, 'current:deliverable', 'explicit output format', 'current_prompt', 0.85, prompt)
     supernodes.requested_output.push('current:deliverable')
   }
@@ -925,7 +950,6 @@ export function isLightweightConversationalPrompt(prompt: string): boolean {
       ROUTING_PATTERNS.dataWork,
       ROUTING_PATTERNS.codeWork,
       ROUTING_PATTERNS.implementationWork,
-      ROUTING_PATTERNS.repoOperation,
       ROUTING_PATTERNS.doc,
       ROUTING_PATTERNS.viz,
       ROUTING_PATTERNS.math,
@@ -935,7 +959,7 @@ export function isLightweightConversationalPrompt(prompt: string): boolean {
       ROUTING_PATTERNS.video,
       ROUTING_PATTERNS.musicGeneration,
       ROUTING_PATTERNS.voiceGeneration,
-    ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
+    ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks || ordersRepositoryWork(prompt)
     return !hasWorkIntent
   }
 
@@ -1031,9 +1055,7 @@ export function shouldRouteTextPromptThroughAgenticRuntime(prompt: string, files
 
   // Word / PPT / Excel creation must use the durable agent-task (BullMQ)
   // so the job survives leaving the page.
-  if (OUTPUT_FORMAT_REQUEST_RE.test(normalized) || ROUTING_PATTERNS.doc.test(normalized)) {
-    return true
-  }
+  if (wantsDocument(prompt, normalized)) return true
 
   // No-file interactive prompts (research, deliverables, code, data work,
   // long questions, etc.) run through the RELIABLE inline /generate agentic
@@ -1071,7 +1093,6 @@ export function shouldUseFastTextRoute(prompt: string): boolean {
     ROUTING_PATTERNS.dataWork,
     ROUTING_PATTERNS.codeWork,
     ROUTING_PATTERNS.implementationWork,
-    ROUTING_PATTERNS.repoOperation,
     ROUTING_PATTERNS.longRunningAgent,
     ROUTING_PATTERNS.architecturePlan,
     ROUTING_PATTERNS.artifact,
@@ -1083,7 +1104,7 @@ export function shouldUseFastTextRoute(prompt: string): boolean {
     ROUTING_PATTERNS.voiceGeneration,
     ROUTING_PATTERNS.webdev,
     ROUTING_PATTERNS.figma,
-  ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks
+  ].some((pattern) => pattern.test(normalized)) || pictureRequest(prompt).asks || ordersRepositoryWork(prompt)
 
   if (hasExplicitWorkIntent) return false
 
@@ -1174,7 +1195,7 @@ export function isAmbiguousPrompt(prompt: string, options: { hasContext?: boolea
 
 /** True when the user explicitly asks the agent to use its computer/browser. */
 export function isComputerRequestPrompt(prompt: string): boolean {
-  return ROUTING_PATTERNS.computerRequest.test(permittedWebInstruction(prompt))
+  return readComputerRequest(prompt).opens
 }
 
 export function classifyIntentFastPath(prompt: string, options: { hasContext?: boolean } = {}): ChatIntent | null {
@@ -1218,11 +1239,11 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
   const asksForExternalResearch = ROUTING_PATTERNS.externalResearch.test(lc)
   const asksForUrlReference = ROUTING_PATTERNS.urlReference.test(lc)
   const asksForRealtimeLookup = ROUTING_PATTERNS.realtimeLookup.test(lc)
-  const asksForDeliverableFile = ROUTING_PATTERNS.deliverableFile.test(lc)
+  const asksForDeliverableFile = wantsFile(prompt, lc)
   const asksForDataWork = ROUTING_PATTERNS.dataWork.test(lc)
   const asksForCodeWork = ROUTING_PATTERNS.codeWork.test(lc)
   const asksForImplementationWork = ROUTING_PATTERNS.implementationWork.test(lc)
-  const asksForRepoOperation = ROUTING_PATTERNS.repoOperation.test(lc)
+  const asksForRepoOperation = ordersRepositoryWork(prompt)
   const asksForLongRunningAgent = ROUTING_PATTERNS.longRunningAgent.test(lc)
 
   if (
@@ -1234,16 +1255,14 @@ export function classifyIntentFastPath(prompt: string, options: { hasContext?: b
     return 'agent_task'
   }
 
-  if ((asksForExternalResearch || asksForRealtimeLookup || asksForUrlReference) && !declinesWebSearch(prompt)) return 'web_search'
-  if (ROUTING_PATTERNS.architecturePlan.test(lc)) return 'plan'
-  if (ROUTING_PATTERNS.artifact.test(lc)) return 'artifact'
-  if (ROUTING_PATTERNS.math.test(lc)) return 'math'
-  if (ROUTING_PATTERNS.viz.test(lc)) return 'viz'
-  if (isSoftwareBuildRequest(lc)
-    || (ROUTING_PATTERNS.webdev.test(lc) && ROUTING_PATTERNS.webdevBuildAction.test(lc))) {
-    return 'webdev'
-  }
-  if (ROUTING_PATTERNS.doc.test(lc) || OUTPUT_FORMAT_REQUEST_RE.test(lc)) return 'doc'
+  // «un PDF con mi lista de precios»: the prices are theirs. Who makes the file also searches when it is ordered.
+  if (wantsOfficeFile(prompt) && !asksForExternalResearch && !asksForUrlReference) return 'doc'
+  // «hazme una web para mi restaurante», «una app del clima»: what a program is about is not looked up.
+  if ((asksForExternalResearch || asksForUrlReference || (asksForRealtimeLookup && !isSoftwareBuildRequest(prompt))) && !declinesWebSearch(prompt)) return 'web_search'
+  if (wantsOfficeFile(prompt)) return 'doc'
+  const piece = pieceAsked(prompt)
+  if (piece) return piece
+  if (wantsDocument(prompt, lc)) return 'doc'
   if (shouldAutoActivateVideoGeneration(prompt)) return 'video'
   return pictureIntent(prompt) || (ROUTING_PATTERNS.figma.test(lc) ? 'figma' : null)
 }
@@ -1337,8 +1356,9 @@ export class AIService {
     signal?: AbortSignal
   ): Promise<ChatIntent> {
     const intent = await this.readIntent(prompt, conversationHistory, signal)
-    const makesDocument = intent === 'doc' || intent === 'ppt'
-    return makesDocument && hasEarlierAnswer(conversationHistory) && readDocumentRequest(prompt).want !== 'new' ? 'text' : intent
+    if (intent !== 'doc' && intent !== 'ppt') return intent
+    const isAnother = !hasEarlierAnswer(conversationHistory) || readDocumentRequest(prompt).want === 'new'
+    return asksForAFile(prompt) && isAnother ? intent : 'text'
   }
 
   private async readIntent(

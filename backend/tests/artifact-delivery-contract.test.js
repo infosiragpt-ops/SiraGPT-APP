@@ -232,6 +232,30 @@ describe('multi-artifact delivery contract', () => {
     assert.equal(contract.active, false);
   });
 
+  test('files named one by one are asked for each, and one that is missing does not keep the others', () => {
+    const policy = { multipleArtifacts: false, maxArtifactsPerTurn: 6 };
+    const contract = contractService.buildArtifactDeliveryContract('Hazlo en Word y en PDF', policy, ['docx', 'pdf']);
+    assert.deepEqual([contract.active, contract.apart, contract.requested.map(({ format }) => format)], [true, true, ['docx', 'pdf']]);
+    const word = { id: 'a1', filename: 'Acta.docx', format: 'docx', downloadUrl: '/a1' };
+    const only = { artifacts: [word], steps: [verifiedStep('a1')] };
+    assert.equal(contractService.validateArtifactDelivery(contract, only).ok, false);
+    assert.deepEqual(contractService.partOfDelivery(contract, only), { made: [word], missing: ['PDF'] });
+    // One that nobody opened to check is not done.
+    assert.deepEqual(contractService.partOfDelivery(contract, { artifacts: [word], steps: [] }), { made: [], missing: ['Word', 'PDF'] });
+    assert.match(contractService.missingNote(['PDF']), /^Falta el PDF: no pude terminarlo esta vez\./);
+    assert.match(contractService.missingNote(['Word', 'PDF']), /^Faltan el Word y el PDF: no pude terminarlos/);
+  });
+
+  test('one document besides a program is a contract too, and a request without a list is as before', () => {
+    const policy = { multipleArtifacts: false, maxArtifactsPerTurn: 6 };
+    const beside = contractService.buildArtifactDeliveryContract('crea una app de notas y un manual en word', policy, ['docx']);
+    assert.deepEqual([beside.active, beside.expectedCount], [true, 1]);
+    assert.match(contractService.buildArtifactDeliveryPrompt(beside), /Además del programa[^]*1 Word/);
+    const plain = contractService.buildArtifactDeliveryContract('crea un Word', policy, []);
+    assert.equal(plain.active, false);
+    assert.equal(contractService.partOfDelivery(plain, {}), null);
+  });
+
   test('accepts serialized ReAct arguments when verifier output omits the artifact id', () => {
     const contract = contractService.buildArtifactDeliveryContract(
       'Crea un Word y un PDF',

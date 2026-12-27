@@ -56,7 +56,7 @@ const SLIDE_NOUN_RE = /\b(slides?|diapositiv\w*|laminas?|ppt(?:x|s)?|powerpoint|
 const SECTION_NOUN_RE = /\b(secciones?|apartados?|capitulos?|secciones?)\b/;
 const ROW_NOUN_RE = /\b(filas?|rows?)\b/;
 const BIBLIOGRAPHY_RE = /\b(referencias?(?:\s+bibliografic\w*)?|bibliograf\w*|citas?\s+bibliografic\w*|fuentes?\s+bibliografic\w*)\b/;
-const SAME_FILE_RE = /\b(esta|este|la|el|estas|estos)\s+(mism[oa]s?|mim[oa]s?)\s+(ppt|pptx|ppts?|presentacion|diapositiv\w*|laminas?|archivo|deck|documento|word|docx|excel|xlsx|pdf)\b|\ben est[ea]s?\s+(mism[oa]s?\s+)?(ppt|pptx|presentacion|diapositiv\w*|documento|archivo|word|excel)\b|\bsin\s+(crear|generar|hacer)\s+(otra|otro|un\s+nuevo|una\s+nueva)\b|##\s*\S+\.(?:pptx?|docx?|xlsx?|pdf)\b/;
+const SAME_FILE_RE = /\b(esta|este|la|el|estas|estos)\s+(mism[oa]s?|mim[oa]s?)\s+(ppt|pptx|ppts?|presentacion|diapositiv\w*|laminas?|archivo|deck|documento|word|docx|excel|xlsx|pdf)\b|\ben est[ea]s?\s+(mism[oa]s?\s+)?(ppt|pptx|presentacion|diapositiv\w*|documento|archivo|word|excel)\b|\bsin\s+(crear|generar|hacer)\s+(otra|otro|un\s+nuevo|una\s+nueva)\b|##\s*\S{1,200}\.(?:pptx?|docx?|xlsx?|pdf)\b/;
 const PROMPT_DUMP_RE = /\bcontenido agregado segun solicitud\b|\bdocumento base:\b|^\s*anexos\s*$/im;
 const WEAK_LINE_RE = /^(titulo|portada|agenda|indice|briefing ejecutivo|contenido base|slide \d+|diapositiva \d+|untitled|nueva diapositiva)(?:\s+\d+)?$/;
 

@@ -11,7 +11,7 @@ const { parseHighlightRequest } = require('../../modules/doc-sandbox/shared/pdf-
 let pdfJsPromise;
 
 function quotedReplacementPairs(instruction) {
-  const value = String.raw`(?:«([^»]+)»|“([^”]+)”|"([^"]+)"|'([^']+)')`;
+  const value = String.raw`(?:«([^«»]+)»|“([^“”]+)”|"([^"]+)"|'([^']+)')`;
   const pair = new RegExp(String.raw`${value}\s*(?:por|con|a|to|with|→|->|para\s+que\s+(?:diga|sea|quede\s+como))\s*${value}`, 'giu');
   return [...String(instruction || '').matchAll(pair)].map((match) => ({
     before: match.slice(1, 5).find(Boolean),

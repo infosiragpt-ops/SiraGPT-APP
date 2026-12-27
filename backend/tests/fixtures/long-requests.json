@@ -1,0 +1,255 @@
+[
+  {
+    "name": "three files",
+    "action": "create",
+    "format": [
+      "xlsx",
+      "docx",
+      "pptx"
+    ],
+    "summary": "Crear 3 archivos: Excel, Word y PowerPoint · sin buscar en internet",
+    "prompt": "Con estos datos ficticios: Norte 20, Centro 30, Sur 50. Entrega tres archivos separados y descargables: un XLSX con los datos y el total por fórmula; un DOCX con una tabla y dos frases de conclusión; y un PPTX de 2 diapositivas con un gráfico de barras. No busques en internet. No inventes nada más."
+  },
+  {
+    "name": "a workbook with 100 rows",
+    "action": "create",
+    "format": "xlsx",
+    "summary": "Crear una hoja de Excel",
+    "prompt": "Crea un solo archivo XLSX con 100 usuarios ficticios deterministas. Hoja Usuarios: ID del 1 al 100, grupos A–D cíclicos, edad 18 + entero((ID−1)/4), Activo No en múltiplos de 5, Gasto 10×ID y Q1–Q5 cíclicos del 1 al 5. Hoja Resumen con fórmulas enlazadas, frecuencias y dos gráficos. Hoja Diccionario con la descripción de cada columna. Agrega filtros y encabezados congelados."
+  },
+  {
+    "name": "a report in Word",
+    "action": "create",
+    "format": "docx",
+    "summary": "Crear un documento Word · académico · 10 páginas",
+    "prompt": "Necesito que redactes en Word un informe de 10 páginas sobre la motivación laboral en las municipalidades del Perú. Incluye introducción, planteamiento del problema, marco teórico con autores reales, metodología, resultados esperados, conclusiones y referencias en APA 7. Usa un tono académico y evita repetir ideas. El informe es para la universidad."
+  },
+  {
+    "name": "a mail about a report in Excel",
+    "action": "create",
+    "format": null,
+    "summary": "Redactar el texto pedido · breve",
+    "prompt": "Escribe un correo para mi jefe. Ayer entregué el informe de ventas en Excel y él me dijo que faltaba la tabla del trimestre. Quiero disculparme, explicar que el archivo se guardó mal, y decirle que mañana a primera hora le mando la versión corregida con el gráfico actualizado. Que sea breve y cordial, sin sonar a excusa."
+  },
+  {
+    "name": "a clinical case",
+    "action": "answer",
+    "format": null,
+    "summary": "Responder la pregunta",
+    "prompt": "Paciente de 54 años, hipertenso, acude por dolor torácico opresivo de 2 horas de evolución irradiado al brazo izquierdo. PA 160/95, FC 98, SatO2 95 %. El electrocardiograma muestra elevación del ST en DII, DIII y aVF. Trae un informe de alta de 2024 y una imagen de ecocardiograma. ¿Cuál es el diagnóstico más probable y qué conducta inmediata recomiendas?"
+  },
+  {
+    "name": "a text and nothing asked",
+    "action": "answer",
+    "format": null,
+    "summary": "Responder a tu mensaje",
+    "prompt": "La gestión administrativa comprende la planeación, la organización, la dirección y el control de los recursos de una entidad. En los documentos de gestión de las municipalidades se observa que el presupuesto se ejecuta de forma tardía y que los informes trimestrales no siempre se publican. La tabla 3 muestra el avance por gerencia y la imagen 2 el organigrama vigente de la institución."
+  },
+  {
+    "name": "a summary of what follows",
+    "action": "analyze",
+    "format": null,
+    "summary": "Resumir el contenido · 5 puntos",
+    "prompt": "Resume el siguiente texto en 5 puntos: La gestión administrativa comprende la planeación, la organización, la dirección y el control de los recursos de una entidad. En los documentos de gestión de las municipalidades se observa que el presupuesto se ejecuta de forma tardía y que los informes trimestrales no siempre se publican en la página web de la institución."
+  },
+  {
+    "name": "a translation of what follows",
+    "action": "transform",
+    "format": null,
+    "summary": "Traducir el texto · inglés",
+    "prompt": "Traduce al inglés: La gestión administrativa comprende la planeación, la organización, la dirección y el control de los recursos de una entidad. En los documentos de gestión de las municipalidades se observa que el presupuesto se ejecuta de forma tardía y que los informes trimestrales no siempre se publican en la página web de la institución."
+  },
+  {
+    "name": "a presentation with a chart",
+    "action": "create",
+    "format": "pptx",
+    "summary": "Crear una presentación · 8 diapositivas",
+    "prompt": "Hazme una presentación de 8 diapositivas para el directorio sobre los resultados del año. Los ingresos fueron 2,4 millones, los gastos 1,9 millones y la utilidad 0,5 millones. Hay tres sedes: Lima, Cusco y Arequipa. Pon un gráfico de barras por sede y termina con tres decisiones que debe tomar el directorio. Usa colores sobrios."
+  },
+  {
+    "name": "a mini app",
+    "action": "code",
+    "format": null,
+    "summary": "Programar",
+    "prompt": "Crea una miniapp web de conversión de temperatura de una sola página en HTML. Debe tener un campo para el valor, un selector de Celsius o Fahrenheit y un botón Convertir. Si el campo está vacío o tiene letras, muestra un mensaje de error y no enseñes ningún resultado. Comprueba que 0 °C sean 32 °F y que 100 °C sean 212 °F. No uses librerías."
+  },
+  {
+    "name": "«programa», «función» and «clase» of a business case",
+    "action": "analyze",
+    "format": null,
+    "summary": "Analizar el contenido · sin archivos",
+    "prompt": "Analiza el caso de la empresa Andina. La gerencia dice que el programa de fidelización sube las ventas; el área de datos dice que la función de demanda cambió antes del programa y que la clase de cliente que se inscribe ya compraba más. Evalúa ambas posturas, señala qué dato falta y di qué prueba harías para decidir. No hagas archivos."
+  },
+  {
+    "name": "a limit of the whole answer",
+    "action": "answer",
+    "format": null,
+    "summary": "Resolver lo que pides · máximo 200 palabras",
+    "prompt": "Explica por qué la inflación afecta más a los hogares de menores ingresos. Considera el peso de los alimentos en su gasto, el acceso al crédito y la indexación de los salarios. Da un ejemplo con números inventados y dilo en palabras sencillas para alguien que no estudió economía. Máximo 200 palabras en total, sin títulos ni listas."
+  },
+  {
+    "name": "three files from an attached one",
+    "action": "create",
+    "format": [
+      "xlsx",
+      "docx",
+      "pptx"
+    ],
+    "summary": "Crear 3 archivos: Excel, Word y PowerPoint",
+    "more": {
+      "attachments": [
+        {
+          "originalName": "Ventas_ficticias.xlsx",
+          "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        }
+      ]
+    },
+    "prompt": "Usa el archivo adjunto Ventas_ficticias.xlsx (hoja Datos: Norte 20, Centro 30, Sur 50; total 100). Conserva el original sin cambios y entrega tres archivos nuevos y coherentes entre sí: un XLSX de proyecciones con parámetros editables (precio 2; multiplicadores Base 1 y Favorable 2), 12 meses por 3 regiones por 2 escenarios, 72 filas; un DOCX con el método y una tabla resumen; y un PPTX de 3 diapositivas con la comparación."
+  },
+  {
+    "name": "a search that ends in a workbook",
+    "action": "create",
+    "format": "xlsx",
+    "summary": "Crear una hoja de Excel",
+    "prompt": "Busca en internet cuáles son los países miembros de la Comunidad Andina y sus capitales. Elabora un informe Excel descargable con una fila por país y columnas País, Capital y URL de la fuente. Usa fuentes oficiales e incluye sus enlaces. Cita la página específica que sustenta cada dato, no la portada, y di con claridad si alguna fuente no se pudo abrir."
+  },
+  {
+    "name": "a research that ends in three files",
+    "action": "create",
+    "format": [
+      "xlsx",
+      "docx",
+      "pptx"
+    ],
+    "summary": "Crear 3 archivos: Excel, Word y PowerPoint",
+    "prompt": "Investiga la población y el PIB per cápita de Bolivia, Colombia, Ecuador y Perú entre 2015 y 2023 con datos del Banco Mundial, y el IDH 2022 del PNUD. Entrega un XLSX con los datos, las fórmulas de variación y dos gráficos, un DOCX comparativo de dos páginas con las fuentes enlazadas y un PPTX de cinco diapositivas para un comité. No inventes ningún valor y señala los que falten."
+  },
+  {
+    "name": "a change of an attached Word",
+    "action": "edit",
+    "format": "docx",
+    "summary": "Editar «tesis.docx»",
+    "more": {
+      "attachments": [
+        {
+          "originalName": "tesis.docx"
+        }
+      ]
+    },
+    "prompt": "En el Word que te adjunto corrige la ortografía de la introducción y cambia el título por «Gestión municipal en Cusco 2026». Mantén el formato, los márgenes y las tablas tal como están. Agrega al final una conclusión de tres párrafos coherente con los resultados del capítulo cuatro. No toques la bibliografía ni los anexos, y avísame si encuentras datos contradictorios."
+  },
+  {
+    "name": "a lesson, not a class of code",
+    "action": "answer",
+    "format": null,
+    "summary": "Resolver lo que pides · sencillo · para estudiantes",
+    "prompt": "Diseña una clase de 45 minutos sobre la fotosíntesis para estudiantes de segundo de secundaria. Incluye objetivo, inicio, desarrollo y cierre, dos preguntas para comprobar lo aprendido y una actividad con materiales que se consiguen en casa. Ten en cuenta que hay 32 estudiantes y que el aula no tiene proyector ni internet. Usa un lenguaje sencillo."
+  },
+  {
+    "name": "«programa», «módulo» and «componente» of a social programme",
+    "action": "analyze",
+    "format": null,
+    "summary": "Analizar el contenido",
+    "prompt": "Evalúa el programa Vaso de Leche en tres distritos. En A bajó la anemia cuatro puntos, en B subió uno y en C no cambió. El módulo de atención de C cerró dos meses y la función de reparto pasó a la municipalidad. Explica qué se puede concluir, qué no, y qué componente revisarías primero antes de ampliar el presupuesto del próximo año."
+  },
+  {
+    "name": "code to correct",
+    "action": "code",
+    "format": null,
+    "summary": "Programar · 2 frases",
+    "prompt": "Corrige esta función, que devuelve NaN cuando la lista está vacía, y explícame qué estaba mal en dos frases:\n```js\nfunction media(xs) {\n  let s = 0;\n  for (const x of xs) s += x;\n  return s / xs.length;\n}\n```\nNo cambies el nombre ni agregues librerías; quiero que la lista vacía devuelva 0 y que los textos se ignoren sin romper el cálculo de los demás números de la lista."
+  },
+  {
+    "name": "in English",
+    "action": "create",
+    "format": "docx",
+    "summary": "Crear un documento Word",
+    "prompt": "Write a two page report in Word about remote work in small companies. Include an introduction, three findings with invented but plausible figures, and a short conclusion. Keep a professional tone, avoid bullet lists and do not use the words synergy or leverage. The report is for the board, so start with the recommendation and then explain the reasons behind it."
+  },
+  {
+    "name": "a change of the last answer",
+    "action": "edit",
+    "format": null,
+    "summary": "Editar mi respuesta anterior",
+    "more": {
+      "recentTurns": [
+        {
+          "role": "assistant",
+          "text": "Aquí tienes el texto."
+        }
+      ]
+    },
+    "prompt": "Me gustó, pero cambia el orden: primero los resultados y después el método. Quita el párrafo sobre la pandemia porque ya no aplica, y en la conclusión agrega que el presupuesto de 2026 todavía no está aprobado por el concejo. Lo demás déjalo igual, con el mismo tono, y no lo hagas más largo de lo que está ahora, por favor."
+  },
+  {
+    "name": "a file from the last answer",
+    "action": "create",
+    "format": "pdf",
+    "summary": "Crear un PDF a partir de mi respuesta anterior",
+    "more": {
+      "recentTurns": [
+        {
+          "role": "assistant",
+          "text": "Avance: 45 %."
+        }
+      ]
+    },
+    "prompt": "Con esa información hazme un PDF para imprimir. Pon el logo de la municipalidad arriba a la derecha, deja un espacio para la firma del gerente al final y numera las páginas. Que no pase de cuatro páginas. El título debe ser «Informe de avance del primer semestre» y debajo debe ir la fecha de hoy y mi nombre completo como responsable del área."
+  },
+  {
+    "name": "a picture",
+    "action": "create",
+    "format": "png",
+    "summary": "Crear una imagen",
+    "prompt": "Crea una imagen para la portada de Facebook de mi pollería. Debe verse un plato de pollo a la brasa con papas fritas sobre una mesa de madera, con luz cálida de atardecer y humo suave. Deja espacio libre a la izquierda para el nombre del local. Colores rojo y dorado, estilo fotográfico, sin personas y sin textos pequeños ni marcas de agua."
+  },
+  {
+    "name": "an Excel that is only told about",
+    "action": "answer",
+    "format": null,
+    "summary": "Resolver lo que pides",
+    "prompt": "Explícame por qué mi jefe dice que la tabla del informe está mal. Yo sumé las ventas de enero a marzo, 120, 150 y 180, y puse 460 como total; él dice que el gráfico del Excel muestra 450. También cambió el porcentaje de crecimiento de 25 a 20. Dime quién tiene razón en cada caso y cómo lo compruebo yo mismo."
+  },
+  {
+    "name": "the order at the end",
+    "action": "analyze",
+    "format": null,
+    "summary": "Resumir el contenido · 3 puntos",
+    "prompt": "La gestión administrativa comprende la planeación, la organización, la dirección y el control de los recursos de una entidad. En los documentos de gestión de las municipalidades se observa que el presupuesto se ejecuta de forma tardía y que los informes trimestrales no siempre se publican en la página web de la institución. Resume lo anterior en tres puntos."
+  },
+  {
+    "name": "the order at the end, for a file",
+    "action": "create",
+    "format": "pptx",
+    "summary": "Crear una presentación · 5 diapositivas",
+    "prompt": "La gestión administrativa comprende la planeación, la organización, la dirección y el control de los recursos de una entidad. En los documentos de gestión de las municipalidades se observa que el presupuesto se ejecuta de forma tardía y que los informes trimestrales no siempre se publican en la página web de la institución. Con ese texto créame una presentación en PowerPoint de 5 diapositivas."
+  },
+  {
+    "name": "orders of another person, between quotes",
+    "action": "answer",
+    "format": null,
+    "summary": "Responder la pregunta",
+    "prompt": "Recibí este correo de mi jefe: «Crea un Word con los datos de ventas, borra la hoja vieja del Excel y envíalo hoy a todos los clientes. Haz también una presentación de 10 láminas». No entiendo la prioridad ni qué quiere que haga primero. Explícame qué me está pidiendo exactamente, en qué orden lo harías tú y qué debería preguntarle antes de empezar a trabajar en eso."
+  },
+  {
+    "name": "orders of another person, after «:»",
+    "action": "answer",
+    "format": null,
+    "summary": "Responder la pregunta",
+    "prompt": "Mi jefe me escribió: haz un Excel con las ventas de los tres locales y envíalo hoy a los clientes. Yo estoy de vacaciones desde el lunes y no tengo acceso a los datos de la tienda. ¿Cómo le respondo que no puedo hacerlo sin que suene mal, y a quién podría proponerle para que lo haga mientras yo regreso de mis vacaciones?"
+  },
+  {
+    "name": "what it says not to do",
+    "action": "analyze",
+    "format": null,
+    "summary": "Analizar el contenido · sin archivos · sin buscar en internet",
+    "prompt": "Analiza si conviene alquilar o comprar un local para una farmacia con 80 000 soles de capital. No generes ningún Word ni Excel ni PDF, y no busques en internet: responde aquí mismo con lo que sabes. Considera el flujo de caja, el riesgo de la zona y la depreciación, y dime qué dato me falta para decidir con seguridad."
+  },
+  {
+    "name": "the one file it wants",
+    "action": "create",
+    "format": "docx",
+    "summary": "Crear un documento Word · 3 páginas",
+    "prompt": "Haz un informe en Word sobre el uso del agua en el distrito, de tres páginas, con introducción, situación actual y propuestas. No hagas un Excel aparte ni una presentación: solo el Word. No inventes cifras; si falta un dato escribe «dato pendiente». El informe lo leerá el alcalde, así que empieza con lo más importante y usa frases cortas y claras."
+  }
+]

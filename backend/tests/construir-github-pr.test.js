@@ -137,6 +137,29 @@ describe('github-pr-intent', () => {
     assert.equal(isGithubPrRequest('explica este código'), false);
   });
 
+  // Each of these opened, or tried to clone, a repository that nobody named.
+  test('«PR» of public relations, «y/o», «24/7» and «costo/beneficio» are not repositories nor pull requests', () => {
+    for (const text of [
+      'Crea un plan de PR para mi marca de café', 'haz una estrategia de PR y prensa para el lanzamiento', '¿qué es un pull request y cómo se abre?',
+      'explícame cómo crear un pull request', 'Haz un cuadro con los intervalos PR del electrocardiograma', 'Crea la descripción de un pull request que arregla el login',
+      '¿Qué es mejor: correr y/o nadar?', 'Hazme un plan para correr a 10 km/h', 'El río se abre 24/7 al público, escribe el aviso', 'ejecutar el pago el 12/05 y avisar',
+      'Abre la explicación de costo/beneficio con un ejemplo', 'The store is open 9/5, write a sign', 'Resuelve: abre el paréntesis y calcula a/b',
+      'Explica el coeficiente éxito/total: leve A 81/90 y B 19/20, y qué pasa al ejecutar la estandarización', 'abre y/o cierra la válvula: explica cuándo',
+    ]) {
+      assert.equal(isGithubPrRequest(text), false, text);
+      assert.equal(isGithubLocalRunRequest(text), false, text);
+      assert.equal(extractOwnerRepo(text), null, text);
+    }
+    for (const text of ['crea un pull request en https://github.com/acme/tienda con el arreglo del carrito', 'abre el repo acme/tienda y cambia el título', 'crea un PR con estos cambios']) {
+      assert.equal(isGithubPrRequest(text), true, text);
+    }
+    for (const text of ['clona acme/tienda', 'clone acme/shop and run it', 'Dame en local https://github.com/acme/tienda', 'levanta en local el repositorio acme/tienda', 'abre https://github.com/acme/tienda']) {
+      assert.equal(isGithubLocalRunRequest(text), true, text);
+      assert.equal(isGithubPrRequest(text), false, text);
+    }
+    assert.deepEqual(extractOwnerRepo('trabajemos en el repo acme/mi-tienda.web, por favor'), { owner: 'acme', repo: 'mi-tienda.web' });
+  });
+
   test('detects clone + local-run of a public GitHub URL (Valeria repro)', () => {
     const valeria = 'puedes ayudarme a delegar en local la app https://github.com/infosiragpt-ops/runelectric dame la web en local';
     assert.equal(isGithubLocalRunRequest(valeria), true);

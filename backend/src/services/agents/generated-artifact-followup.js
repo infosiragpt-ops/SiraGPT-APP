@@ -236,6 +236,7 @@ function requireGeneratedArtifactRead(profile, refs = []) {
     ...(profile || {}),
     requiredTools: Array.from(new Set([...(profile?.requiredTools || []), 'python_exec'])),
     minimumToolCalls: { ...(profile?.minimumToolCalls || {}), python_exec: 1 },
+    onlyWorthIt: [], // to compare the files is to open them
   };
 }
 

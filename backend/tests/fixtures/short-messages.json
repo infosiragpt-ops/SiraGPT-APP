@@ -1,0 +1,55 @@
+{
+  "about": "What a short message means after the last answer. Everyday sentences, labelled by hand: the format taken from what was offered, a change of the document, one more like it, or nothing to make.",
+  "offers": [
+    {
+      "asked": "ayudame a redactar mi carta de renuncia",
+      "answer": "Aquí va una propuesta:\n\nEstimada Sra. Flores: por la presente comunico mi renuncia al cargo de asistente, efectiva el 30 de este mes. Agradezco la oportunidad.\n\n¿Quieres que te la prepare en un documento de Word?",
+      "takes": {
+        "docx": ["si", "sí", "si por favor", "claro", "dale", "ok", "ya", "si, gracias", "bueno", "porfa", "hazlo", "si hazlo", "de una", "listo, hazla", "si quiero", "sii porfis", "si, pero cambia la fecha al 15"],
+        "pdf": ["no, mejor en PDF", "en pdf mejor"]
+      },
+      "leaves": ["no", "no, así está bien", "ok, explícame la mitosis", "todavía no", "¿cuánto cuesta un abogado?"]
+    },
+    {
+      "asked": "necesito un acta de reunion de mi junta de vecinos",
+      "answer": "Puedo prepararla con fecha, asistentes, acuerdos y firmas. ¿La quieres en Word o en PDF?",
+      "takes": {
+        "docx": ["word", "en word", "el primero", "la primera opcion", "word mejor", "prefiero word", "1", "cualquiera", "el que sea mas facil"],
+        "pdf": ["pdf", "en pdf porfa", "la segunda"],
+        "docx,pdf": ["los dos", "las dos", "ambos", "en los dos"]
+      },
+      "leaves": ["no gracias", "ninguno", "¿cuál es la diferencia?", "mejor dime qué va en un acta"]
+    },
+    {
+      "asked": "organiza mis gastos de enero: luz 120, agua 40, internet 90",
+      "answer": "Tus gastos de enero suman 250:\n\n- Luz: 120\n- Agua: 40\n- Internet: 90\n\nSi quieres, te lo paso a una hoja de Excel.",
+      "takes": { "xlsx": ["si", "ya pasamelo", "si pásalo", "dale pasalo", "ok hazlo", "me parece bien", "perfecto, hazlo", "sí, agrégale el total", "bacan, pasalo"] },
+      "leaves": ["no", "ya, ¿y cuánto cuesta?", "gracias, no hace falta"]
+    },
+    {
+      "asked": "explain the water cycle for my 4th graders",
+      "answer": "Evaporation, condensation, precipitation and collection. Water moves from the ground to the sky and back.\n\nWould you like me to turn this into a PowerPoint?",
+      "takes": { "pptx": ["yes", "yes please", "sure", "yeah go ahead", "ok do it", "that would be great", "yes, with pictures", "please do"] },
+      "leaves": ["no", "no thanks", "explain the clouds first"]
+    }
+  ],
+  "offersNoFile": [
+    ["sí", "¿Quieres que te dé más ejemplos?"],
+    ["sí", "Listo, aquí tienes tu Excel. ¿Quieres que le cambie algo?"],
+    ["sí", "¿Prefieres un tono formal o cercano?"],
+    ["1", "1. Marketing\n2. Ventas\n¿Cuál te interesa?"],
+    ["los dos", "Hay dos tipos de células: procariotas y eucariotas."]
+  ],
+  "asAFile": {
+    "docx": ["quiero descargarlo", "¿y el archivo?", "me lo mandas en un archivito", "pásamelo en un archivo de Word", "¿dónde lo descargo?", "dame el archivo por favor"],
+    "pdf": ["pásamelo en un pdf descargable", "quiero imprimirlo"],
+    "none": ["¿qué es un archivo?", "gracias", "más corto", "cómo descargo Python", "quiero descargar una película"]
+  },
+  "afterADocument": {
+    "change": ["cámbialo a color rosado", "hazlo rosado", "agrégale una lámina de costos", "tradúcelo al inglés", "cambia el título a Ventas 2026"],
+    "another": ["hazme otro igual", "hazme otro igual pero para un bautizo", "otro igual, para mi hermana", "necesito uno parecido para mi negocio", "ahora uno igual para 4 personas", "lo mismo pero para una empresa", "another one like this for next month", "one more", "me puedes hacer otro igual para mi prima?"],
+    "notAnother": ["uno de mis amigos dice que está mal", "una de las hojas está vacía", "lo mismo pasa con mi hermana"],
+    "neither": ["otra pregunta", "una más: ¿qué es el IGV?", "lo mismo digo", "otro chiste", "dame otra idea", "no quiero otro igual", "gracias, igual que siempre", "same here", "cuéntame otro chiste", "gracias", "perfecto"]
+  },
+  "aboutThePrograms": ["el word no me deja guardar", "me sale #DIV/0! en excel", "excel shortcuts", "power point se cierra solo", "no sé usar excel", "¿cómo hago una suma en Excel?"]
+}

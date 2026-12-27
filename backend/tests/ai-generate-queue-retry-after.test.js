@@ -120,7 +120,7 @@ test('an honest close after a streamed degraded apology clears the buffer first 
   const closeAt = block.indexOf('closeGenerateSseWithError(res, {');
   assert.ok(replaceAt > 0 && closeAt > replaceAt, 'the replace frame is written before the honest close');
   // Only the pictures that were already drawn stay; '' when there are none.
-  assert.match(block.slice(replaceAt, closeAt), /replace: true, content: __drawnPictures/);
+  assert.match(block.slice(replaceAt, closeAt), /replace: true, content: __beforeAnswer/);
 });
 
 test('onProviderFailure records the transparent cause (reason, provider, wait)', () => {

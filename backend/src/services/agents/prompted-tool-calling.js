@@ -212,6 +212,7 @@ function parsePromptedToolCalls(content, knownNames = null) {
   const text = String(content == null ? '' : content);
   const known = knownNames instanceof Set ? knownNames : (Array.isArray(knownNames) ? new Set(knownNames) : null);
   const toolCalls = [];
+  const unknown = []; // called in a tool_call fence, and in no list
   let cleaned = text;
 
   // `requireKnown=false`: any syntactically-valid tool_call is consumed (its
@@ -226,12 +227,13 @@ function parsePromptedToolCalls(content, knownNames = null) {
     const list = Array.isArray(obj) && (protocol || obj.every((item) => item && typeof item.tool === 'string')) ? obj
       : (protocol && Array.isArray(obj?.tool_calls) ? obj.tool_calls : null);
     if (!list && (Array.isArray(obj) || Array.isArray(obj?.tool_calls))) return false;
-    if (list) return list.length > 0 && list.map((item) => accept(item, requireKnown)).some(Boolean);
+    if (list) return list.length > 0 && list.map((item) => accept(item, requireKnown, protocol)).some(Boolean);
     const call = toToolCall(obj?.type === 'function' && obj.function ? { ...obj.function } : obj, toolCalls.length);
     if (!call) return false;
     const isKnown = !known || known.has(call.function.name);
     if (requireKnown && !isKnown) return false;
     if (isKnown) toolCalls.push(call);
+    else if (protocol) unknown.push(call);
     return true;
   };
   const handle = (rawJson, requireKnown, protocol = false) => {
@@ -256,7 +258,7 @@ function parsePromptedToolCalls(content, knownNames = null) {
   }
 
   cleaned = cleaned.replace(/```\s*```/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  return { toolCalls, cleanedContent: cleaned };
+  return { toolCalls, unknown, cleanedContent: cleaned };
 }
 
 /**

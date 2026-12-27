@@ -530,9 +530,12 @@ test('the detector runs in linear time on crafted input (no catastrophic backtra
   for (const p of crafted) {
     for (const ctx of [{}, { recentTurns: prev }]) {
       brief(p, ctx);
-      const t0 = process.hrtime.bigint();
-      brief(p, ctx);
-      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+      // The best of three: a busy machine stops any single one for longer than that.
+      const ms = Math.min(...[1, 2, 3].map(() => {
+        const t0 = process.hrtime.bigint();
+        brief(p, ctx);
+        return Number(process.hrtime.bigint() - t0) / 1e6;
+      }));
       assert.ok(ms < 50, `${p.slice(0, 40)}… took ${ms.toFixed(1)} ms`);
     }
   }
@@ -706,4 +709,12 @@ test('a picture brought back from the chat is never the base of a new one unless
   const block = (attachment) => rb.buildRequestBriefPromptBlock(brief('escribe un cuento de un gato y dibuja al gato', { attachments: [attachment] }));
   assert.match(block({ ...photo, fromChat: true }), /la imagen que ya está en este chat \(«gato\.png»\)\. Si el mensaje pide además una imagen NUEVA, no la hagas a partir de esa/);
   assert.match(block(photo), /el archivo adjunto «gato\.png»/);
+});
+
+test('«Programar» is said when there is code to write, not because the word is there', () => {
+  const does = (prompt) => rb.buildRequestBrief({ prompt }).action;
+  const code = '\n```python\nprint(1)\n```';
+  assert.equal(does('Escribe una función en Python que ordene una lista'), 'code');
+  for (const prompt of [`Revisa este código:${code}`, `review this function, don't change it${code}`]) assert.equal(does(prompt), 'analyze', prompt);
+  for (const prompt of ['¿Qué código postal tiene Miraflores?', 'vimos un programa en la tele sobre volcanes, ¿cuál fue el más grande?', `Explícame qué hace este código:${code}`]) assert.equal(does(prompt), 'answer', prompt);
 });

@@ -54,6 +54,14 @@ test('what the person sent is told by name, and no speaker talks twice in a row'
   assert.deepEqual(oneMessagePerTurn([{ role: 'user', content: 'a' }, { role: 'user', content: [{ type: 'image_url' }] }]), [{ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image_url' }] }]);
 });
 
+test('whether the person ever sent a file in the chat', async () => {
+  const { sentFiles } = require('../src/services/chat-thread');
+  const chat = (files) => ({ message: { findMany: async ({ where }) => (where.chat.userId === 'owner' && where.role === 'USER' ? files.map((list) => ({ files: list && JSON.stringify(list) })) : []) } });
+  assert.equal(await sentFiles(chat([[], [{ id: 'f1', name: 'tesis.docx' }]]), ME), true);
+  assert.equal(await sentFiles(chat([[], []]), ME), false);
+  assert.equal(await sentFiles(chat([[{ id: 'f1', name: 'tesis.docx' }]]), { userId: 'someone', chatId: 'c1' }), false);
+});
+
 test('an answer that asks or offers leaves something open, and one that only tells does not', () => {
   for (const said of ['¿La hago en rosado?', 'Si quieres, te la paso a PDF.', 'También puedo agregar notas del orador.', 'Dime qué color prefieres.', 'Confírmame el título.', 'Let me know if you want another one.']) {
     assert.equal(leavesSomethingOpen(said), true, said);

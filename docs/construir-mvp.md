@@ -24,6 +24,7 @@ Enable it later only if you want the experimental IDE.
 4. You should get:
    - previewable HTML in the message (not a `.docx`)
    - download links for the page and a `.zip` project
+   - with Coding open too, a «mini app» is this page: a project only when it names its own stack («con backend y login»)
 5. Unzip and run locally (no prod DB):
 
    ```bash

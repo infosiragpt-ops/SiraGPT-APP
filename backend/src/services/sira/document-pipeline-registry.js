@@ -559,7 +559,7 @@ function contentQualityScore(content, format, options = {}) {
   const paragraphs = text.split(/\n\s*\n/).filter((p) => p.trim().length > 10).length;
   const listItems = (text.match(/^\s*(?:[-*+]|\d+\.)\s+\S/gm) || []).length;
   const codeBlocks = (text.match(/```[\s\S]*?```/g) || []).length;
-  const links = (text.match(/\[[^\]]+\]\([^)]+\)/g) || []).length;
+  const links = (text.match(/\[[^[\]]+\]\([^)]+\)/g) || []).length;
   const tableRows = (text.match(/^\s*\|.+\|\s*$/gm) || []).length;
 
   if (bodyLen < QUALITY_INDICATORS.min_body_length.min) {

@@ -577,7 +577,7 @@ function htmlEscape(value) {
 function stripMarkdown(value) {
     return String(value ?? '')
         .replace(/\[CREATE_DOCUMENT:[^\]]+\]|\[\/CREATE_DOCUMENT\]/g, '')
-        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+        .replace(/\[([^[\]]+)\]\(([^)]+)\)/g, '$1')
         .replace(/[`*_>#]/g, '')
         .replace(/\s+/g, ' ')
         .trim();

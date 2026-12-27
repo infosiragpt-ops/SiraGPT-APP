@@ -113,7 +113,9 @@ const WORDS_NOUN = set(`resumen resumenes sintesis pregunta preguntas respuesta 
 const QUESTION_RE = /^[¿\s]*(?:y\s+|pero\s+|oye\s+|hola\s+)*(?:(?:esta|estan|es|son|hay|tienen?|crees|debo|deberia)\b(?=[^?]*\?)|que(?!\s+(?:(?!que\b|crees\b|piensas\b|opinas\b)\w+\s+){0,4}(?:sea|sean|tenga|tengan|quede|queden|vea|vean|este|esten|vaya|vayan|salga|salgan|lleve|lleven|diga|digan|incluya|haya|pueda|parezca|use|muestre|entiendan?|guste|dure|combine|resalte|impacte|contenga|abarque|cambies?|hagas?|pongas?|agregues?|quites?)\b)|cual(?:es)?|cuant[oa]s?|como|cuando|donde|quien(?:es)?|por\s*que|de\s+que|en\s+que|para\s+que|sirven?|what|which|how|why|who|when|where|is|are|does)\b/;
 const REQUEST_RE = /\b(?:puedes|podrias|pudieras|podras|(?:es|seria)\s+posible|se\s+(?:puede|podria)|hay\s+(?:forma|manera)|me\s+(?:l[oae]s?\s+)?(?:ayud|d|pas|mand|envi|hac|gener|cre|arm|prepar|pon|cambi|traduc|arregl|corrig|mejor|agreg|quit|conviert|regal)[ae]?s|quisiera|quiero|can\s+you|could\s+you|would\s+you|please)\b/;
 // «hoja de vida», «hoja de cálculo», «página web»: no page of a document.
-const COMPOUNDS = [[/\bhojas? de vida\b/g, 'curriculum'], [/\bhojas? de calculo\b/g, 'excel'], [/\bpaginas? (?:web|de internet|html)\b|\b(?:landing|web) ?pages?\b|\bsitios? web\b/g, 'web']];
+const COMPOUNDS = [[/\bhojas? de vida\b/g, 'curriculum'], [/\bcartas? de presentacion\b/g, 'carta'], [/\bhojas? de calculo\b/g, 'excel'], [/\bpaginas? (?:web|de internet|html)\b|\b(?:landing|web) ?pages?\b|\bsitios? web\b/g, 'web'],
+  // «una de las hojas está vacía»: of the ones that are there. «Hazme una de los incas» is one more.
+  [/\b(?:un[oa]|otr[oa]|one|another) (?:de|of) (?=(?:l[oa]s|es[oa]s|est[oa]s|the|those|these) (?:hojas|laminas|diapositivas|paginas|secciones|tablas|filas|columnas|celdas|slides|sheets|pages)\b)/g, '']];
 // «cambia de tema», «cambia el modelo»: the chat, not the document.
 const OF_THE_CHAT_RE = /\b(?:(?:cambi|us)\w*\s+(?:de|el|a\s+otro)\s+modelo\b(?!\s+de\b)|cambi\w+\s+de\s+(?:tema|idioma|conversacion|asunto|chat)|(?:nuevo|otro)\s+chat|mi\s+(?:cuenta|contrasena|suscripcion|plan|memoria|historial))\b/;
 // «ya te mando el pdf», «voy a subir el archivo»: one of theirs is on its way.
@@ -138,7 +140,7 @@ const ENDS = set('con para que en pero por como si cuando sin with for in that b
 const REFERS = set(`tema temas informacion info datos texto textos contenido contenidos imagen imagenes foto fotos ejemplos logo grafico graficos grafica graficas tabla tablas cuadro respuesta respuestas resumen explicacion analisis
   lista listado pregunta preguntas ideas archivo documento trabajo`);
 // «ahora en word», «pásala a pdf»: what it becomes. «la ppt», «al word» are the ones that are there.
-const INTO_RE = /\b(?:en|a|como|in|to|as|into)\s+(?:(?:un[oa]?|formato|archivo|documento|version|an?)\s+)*(pptx?|power\s*point|presentacion|diapositivas|word|docx?|excel|xlsx?|pdf|csv|presentation|spreadsheet|slides)\b/g;
+const INTO_RE = /\b(?:en|a|como|in|to|as|into)\s+(?:(?:un[oa]?|formato|archivo|documento|version|an?)\s+){0,6}(pptx?|power\s*point|presentacion|diapositivas|word|docx?|excel|xlsx?|pdf|csv|presentation|spreadsheet|slides)\b/g;
 const OF_A_DECK_RE = /\b(?:diapositivas?|diapos?|laminas?|slides?)\b/;
 // «5 preguntas en word»: the words are asked for as a file.
 const IN_A_FILE_RE = /\b(?:en|a|como|in|to|as)\s+(?:(?:un[oa]?|formato|archivo|documento|an?|\d+|dos|tres|cuatro|cinco|seis|ocho|diez)\s+){0,3}(?:pptx?|power\s*point|presentacion|diapositivas|laminas|paginas?|word|docx|excel|xlsx|pdf|csv|presentation|spreadsheet|slides|pages?)\b/;
@@ -171,6 +173,9 @@ const NEGATION = set('no ni nunca tampoco sin not dont never without');
 const UNDER_NEGATION_RE = /^(?:me|te|se|nos|l[oae]s?|que|quiero|quise|pedi|dije|necesito|hagas|des|me|give|want|you|to|do)$/;
 const TRANSLATE_RE = /^(?:traduc|traduzc|translat)/;
 const GREETING_RE = /^(?:hola|buen[oa]s|gracias|adios|perdon)$/;
+
+// «add a chart to it», «can you put a cover on it?»: in English what it points at is a word apart.
+const IT_RE = /\b(?:add|put|include|insert|give|make|turn|change|translate|convert|shorten|extend|fix|improve|update|remove|delete|replace|move|rewrite|redo|edit|modify)\b[^.,;:!?\n]{0,60} (?:(?:it|them)\b|(?:to|in|into|on) (?:this|that)(?=$|[\s]*[.,;:!?]))/;
 
 const isNumber = (word) => /^\d+$/.test(word) || NUMBERS.has(word);
 const isLook = (word) => LOOK.has(word) || COLOUR_RE.test(word);
@@ -205,11 +210,11 @@ const isOrder = (kind) => kind === 'change' || kind === 'make' || kind === 'tell
 /** The words of a message, without what it quotes: a title in quotes is content. */
 function wordsIn(prompt) {
   const text = COMPOUNDS.reduce((said, [pattern, word]) => said.replace(pattern, word), fold(meantWords(String(prompt || '').slice(0, LONGEST_READ))));
-  const quoted = /["“«]([^"”»]{2,})["”»]/.test(text);
+  const quoted = /["“«]([^“«"”»]{2,})["”»]/.test(text);
   const words = [];
   const paused = []; // whether a sign comes before each one
   let sign = false;
-  for (const [part] of text.replace(/["“«][^"”»]*["”»]/g, ' " ').replace(/#[\da-f]{6}\b/g, ' azul ').replace(/\bcalidad total\b/g, 'calidadtotal').matchAll(/[a-z]+|\d+|[^a-z\d\s]/g)) {
+  for (const [part] of text.replace(/["“«][^“«"”»]*["”»]/g, ' " ').replace(/#[\da-f]{6}\b/g, ' azul ').replace(/\bcalidad total\b/g, 'calidadtotal').matchAll(/[a-z]+|\d+|[^a-z\d\s]/g)) {
     if (!/[a-z\d]/.test(part)) { sign = true; continue; }
     words.push(part);
     paused.push(sign);
@@ -465,7 +470,7 @@ function readDocumentRequest(prompt, { latest = true, files = [] } = {}) {
   // «cámbialo», «ponle»: the first word that points at something.
   const points = kinds.findIndex((kind, at) => isOrder(kind) && kind !== 'told' && ((words[at].length > 4 && CLITIC_RE.test(words[at]))
     || (/^l[oa]s?$/.test(words[at - 1]) && !INFINITIVE_RE.test(words[at])))); // «que la pongas»
-  has.it = points >= 0;
+  has.it = points >= 0 || IT_RE.test(text);
   has.to = kinds.some((kind, at) => (kind === 'change' || kind === 'make') && words[at].length > 4 && /les?$/.test(words[at]) && CLITIC_RE.test(words[at]));
   const formats = [...new Set(words.filter((_, at) => kinds[at] === 'file').map((word) => FORMATS[word]).filter(Boolean))];
   let own = words.filter((_, at) => kinds[at] === 'own');

@@ -163,8 +163,8 @@ const ATTACHMENT_READING_TOOLS = Object.freeze(['docintel_analyze', 'docintel_re
  */
 function createFinalizeGuard({ validate = validateAgentTaskFinalize, attachmentsInPrompt = false, ...gates }) {
   let sentBackToRead = false;
-  return ({ steps, unavailableTools = [] }) => {
-    const guard = validate({ ...gates, steps, unavailableTools });
+  return ({ steps, unavailableTools = [], answer = '' }) => {
+    const guard = validate({ ...gates, steps, unavailableTools, answer });
     if (guard?.ok === true) return guard;
     const missing = Array.isArray(guard?.missingTools) ? guard.missingTools : [];
     if (!missing.length || !missing.every((tool) => ATTACHMENT_READING_TOOLS.includes(tool))) return guard;
@@ -175,7 +175,7 @@ function createFinalizeGuard({ validate = validateAgentTaskFinalize, attachments
     const looked = steps.some((step) => (step?.actions || []).some((action) => ATTACHMENT_READING_TOOLS.includes(action?.tool)
       && action.observation && !action.observation.error && action.observation.ok !== false));
     if (attachmentsInPrompt !== true && !looked) return guard;
-    return validate({ ...gates, steps, unavailableTools: [...unavailableTools, ...ATTACHMENT_READING_TOOLS] });
+    return validate({ ...gates, steps, answer, unavailableTools: [...unavailableTools, ...ATTACHMENT_READING_TOOLS] });
   };
 }
 
@@ -5230,6 +5230,10 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       loadTaskConversationHistory(prisma, { userId: user.id, chatId, taskId, before: task.createdAt, model: runtimeModelProfile.runtimeModel }));
     const beforeLoop = await confirmActive();
     if (beforeLoop) return await stopPreparing(beforeLoop);
+    const aboutTheRuns = { goal: displayGoal || goal, offered: new Set(tools.map(({ name }) => name)) };
+    // «ejecútalo» is said of the code in the answer it follows.
+    const lastAnswer = thread.conversation?.findLast?.(({ role }) => role === 'assistant')?.content;
+    if (typeof lastAnswer === 'string') finalizeProfile.ordersToRun ||= require('./request-needs').ordersARun(aboutTheRuns.goal, lastAnswer);
     const reactRunArgs = {
       query: goal,
       conversation: thread.conversation,
@@ -5271,6 +5275,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         }),
       ctx: toolCtx,
       finalizeGuard: createFinalizeGuard({
+        offered: aboutTheRuns.offered,
         finalizeProfile,
         openclawRuntimeProfile,
         taskPlan,
@@ -5683,6 +5688,10 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       }
     }
 
+    // Told in the chat, not in the files made from the answer.
+    if (/^(?:finalized|plain_text_finalize|verification_failed)/.test(result.stoppedReason || '') && !pickedModelFailed) {
+      finalMarkdown = require('./execution-record').tellWhatRan(finalMarkdown, finalizeProfile, { ...aboutTheRuns, steps: result.steps });
+    }
     const delivery = await deliver({
       prisma, userId: user.id, chatId, artifacts, finalMarkdown, stoppedReason,
       signal: controller.signal, emit,

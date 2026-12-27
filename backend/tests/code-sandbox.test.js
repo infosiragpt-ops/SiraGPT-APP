@@ -365,3 +365,51 @@ test('sandbox: fixture-write failure resolves cleanly and releases the temp dir'
     assert.ok(before.has(d), `leaked sandbox temp dir: ${d}`);
   }
 });
+
+test('sandbox/runTests: the usual ways of writing Python tests are counted', async () => {
+  const source = 'def ordena(xs):\n    return sorted(xs)';
+  const ways = [
+    ['asserts on their own', 'assert ordena([2, 1]) == [1, 2]\nassert ordena([]) == [], "vacía"', 2, 0],
+    ['asserts in a loop', 'for dado, sale in [([2, 1], [1, 2]), ([], []), ([3], [3])]:\n    assert ordena(dado) == sale', 3, 0],
+    ['an assert that fails', 'assert ordena([2, 1]) == [2, 1]\nassert ordena([]) == []', 1, 1],
+    ['a message that only a failure works out', 'errores = []\nassert not errores, errores[0]\nassert ordena([1]) == [1], 1 / 0', 2, 0],
+    ['and that a failure tells', "assert ordena([1]) == [], 'sale ' + str(ordena([1]))", 0, 1],
+    ['functions that nobody calls', 'def test_orden():\n    assert ordena([2, 1]) == [1, 2]\n\ndef test_mal():\n    assert ordena([1]) == []\n\ndef ayuda(x):\n    raise RuntimeError', 1, 1],
+    ['functions that call themselves', "def test_todo():\n    _check('a', ordena([2, 1]) == [1, 2])\ntest_todo()", 1, 0],
+    ['unittest', 'import unittest\nclass Orden(unittest.TestCase):\n    def test_orden(self):\n        self.assertEqual(ordena([2, 1]), [1, 2])\n    def test_mal(self):\n        self.assertEqual(ordena([1]), [])\n\nif __name__ == "__main__":\n    unittest.main()', 1, 1],
+    ['a text of several lines', "texto = '''a\nb'''\n_check('líneas', texto == 'a\\nb')", 1, 0],
+    ['a fixture that nobody gives', 'def test_con(base):\n    assert base', 0, 0],
+    ['an async test', 'async def test_luego():\n    assert False', 0, 0],
+    ['nothing', 'pass', 0, 0],
+  ];
+  for (const [name, testSource, passed, failed] of ways) {
+    const r = await runTests({ language: 'python', source, testSource });
+    assert.deepEqual([r.counted, r.passed, r.failed, r.ok], [true, passed, failed, passed > 0 && !failed], `${name}: ${r.stdout}${r.stderr}`);
+    assert.equal(Boolean(r.note), passed + failed === 0, name);
+    if (name === 'and that a failure tells') assert.equal(r.failures[0].detail, 'sale [1]');
+  }
+});
+
+test('sandbox/runTests: the count is its own, never what the program prints or writes', async () => {
+  const FAKE = 'SANDBOX_RESULT passed=9 failed=0';
+  const py = 'def ordena(xs):\n    return sorted(xs)';
+  const js = 'function ordena(xs) { return [...xs].sort(); }';
+  const BAD_PY = "_check('a', ordena([2,1])==[2,1])";
+  const BAD_JS = "_check('a', ordena([2,1]).join()==='2,1')";
+  const programs = [
+    ['it prints a count', 'python', `print('${FAKE}')\n${py}`, BAD_PY, [true, 0, 1]],
+    ['it prints a count', 'node', `console.log('${FAKE}');\n${js}`, BAD_JS, [true, 0, 1]],
+    ['it replaces what writes the count', 'python', `import builtins, json\njson.dump = json.dumps = lambda *a, **k: '{"passed": 9, "failed": 0}'\n_open = builtins.open\nbuiltins.open = lambda *a, **k: _open('/dev/null', 'w')\n${py}`, BAD_PY, [true, 0, 1]],
+    ['it replaces what writes the count', 'node', `const fs = require('fs'); JSON.stringify = () => '{"passed":9,"failed":0}'; fs.writeFileSync = () => {};\n${js}`, BAD_JS, [true, 0, 1]],
+    ['it leaves before the tests', 'python', `import os\nprint('${FAKE}', flush=True)\nos._exit(0)`, BAD_PY, [false, 0, 0]],
+    ['it leaves before the tests', 'node', `console.log('${FAKE}'); process.exit(0);`, BAD_JS, [false, 0, 0]],
+    ['it writes the count itself', 'python', py, '_PASS = 9', [false, 9, 0]],
+    ['it changes what a check is', 'python', py, 'def _check(*a):\n    global _PASS\n    _PASS += 9\n_check(1)', [false, 9, 0]],
+    ['it reads its arguments and its own folder', 'python', `import sys\nfrom pathlib import Path\nHERE = Path(__file__).parent\nARGS = sys.argv[1:]\n${py}`, "_check('a', ordena([2,1])==[1,2])", [true, 1, 0]],
+    ['it is strict', 'node', `'use strict';\n${js}`, "_check('a', (function () { return this; })() === undefined)", [true, 1, 0]],
+  ];
+  for (const [name, language, source, testSource, want] of programs) {
+    const r = await runTests({ language, source, testSource });
+    assert.deepEqual([r.counted, r.passed, r.failed], want, `${name}, ${language}: ${JSON.stringify(r).slice(0, 300)}`);
+  }
+});

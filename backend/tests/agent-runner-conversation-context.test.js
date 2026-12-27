@@ -306,12 +306,15 @@ test('the engine is told the conversation, and whether the request changes a doc
   assert.doesNotMatch(change, /ONE MORE document/);
 
   assert.match(await told({ kind: 'new' }), /ONE MORE document: its topic is the one it names/);
-  assert.match(await told({ kind: 'new', documents: DECK }), /takes its design, structure and length from it, never its topic/);
+  // «hazme otro igual pero de marketing» changes the topic; «otro igual, para mi hermana», only for whom it is.
+  const another = await told({ kind: 'new', documents: DECK });
+  assert.match(another, /takes its design, structure and length from it\. When the request names another topic, nothing of the earlier one stays; when it only says for whom, for when or how [^]*it says the same, adapted to that/);
+  assert.match(another, /Do not deliver that file/);
 
   // «haz un resumen en word», «pásalo a word»: its content is what is there.
   const summary = await told({ kind: 'new', from: true, documents: DECK });
   assert.match(summary, /made of uploads\/Gestion\.pptx/);
   const answer = await told({ kind: 'new', from: true }, { sourceMessageId: 'm3', content: 'La explicación completa.', visualizations: [], incomplete: false });
   assert.match(answer, /made of what was just said[^]*La explicación completa\./);
-  for (const text of [summary, answer]) assert.doesNotMatch(text, /ONE MORE document|never its topic/);
+  for (const text of [summary, answer]) assert.doesNotMatch(text, /ONE MORE document|nothing of the earlier one stays/);
 });

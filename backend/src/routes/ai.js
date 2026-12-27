@@ -110,7 +110,7 @@ const documentService = require('../services/document-service');
 const langPolicy = require('../services/language-policy');
 const masterPrompt = require('../services/master-prompt');
 const streamCache = require('../services/stream-cache');
-const { enqueueCodexRun, detectCodeTaskIntent } = require('../services/codex/codex-run-orchestrator');
+const { readCodingRequest } = require('../services/agents/coding-request');
 const autonomousGoalEscalation = require('../services/autonomous-goal-escalation');
 const { runParaphrasePipeline } = require('../services/paraphrase-engine');
 const {
@@ -2186,7 +2186,9 @@ function capUnderstandingHistoryContent(content, recent) {
   const text = String(content || '');
   const max = recent ? UNDERSTANDING_RECENT_MAX_CHARS : UNDERSTANDING_OLD_MAX_CHARS;
   if (!max || text.length <= max) return text;
-  return `${text.slice(0, max)}…`;
+  // What an answer asks or offers is at its end: «¿La quieres en Word o en PDF?».
+  const end = recent ? Math.min(600, Math.floor(max / 4)) : 0;
+  return end ? `${text.slice(0, max - end)}…${text.slice(-end)}` : `${text.slice(0, max)}…`;
 }
 
 // History replay caps (the prompt sent to the model). Every historical image
@@ -3088,17 +3090,15 @@ router.post(
           || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
         // «Solo lectura» and the fast mode answer without tools: only a clear order for the project says so.
         coding: workspaceMode === 'coding' && req.body.disableAgentic !== true,
+        codingOpen: workspaceMode === 'coding',
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };
       // Text is authoritative; a client flag cannot grant access or create a
       // project. Authorization has no side effects until preflight passes.
-      let codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
+      const codingAccess = __publicWebReadonly || webSearchMode === 'dedicated' || workspaceMode === 'chat'
         ? { ok: true, active: false }
         : await codingWorkspaceService.prepareChatCodingWorkspace({ ...codingWorkspaceInput, provision: false });
-      if (await codingWorkspaceService.isAboutPicture(codingAccess, {
-        ...codingWorkspaceInput, pictureIntent: req.body.pictureIntent, sent: (Array.isArray(files) ? files : []).map(resolveFileId).filter(Boolean),
-      })) codingAccess = { ok: true, active: false };
       if (!codingAccess.ok) return res.status(codingAccess.status).json({ error: codingAccess.error, message: codingAccess.message });
       let verifiedCodingWorkspace = codingAccess.active ? { projectId: codingAccess.projectId } : null;
       if (verifiedCodingWorkspace && !__hasResumeRequest && !require('../services/agent-harness/run-agent-turn').harnessEnabled()) {
@@ -4620,11 +4620,9 @@ router.post(
       let __conversationHistoryForUnderstanding = [];
       const __promptCount = turnProgressLib.countWordsBounded(prompt);
       const __promptWords = __promptCount.words;
-      const __promptWordsText = `${__promptCount.approx ? '~' : ''}${turnProgressLib.fmtInt(__promptWords)} ${__promptWords === 1 ? 'palabra' : 'palabras'}`;
       const __understandingHandle = turnProgress.begin('understanding', 'Analizando tu mensaje', {
         tool: 'plan',
         kind: 'thinking',
-        detail: __promptWordsText,
         meta: { words: __promptWords },
       });
       try {
@@ -4661,7 +4659,7 @@ router.post(
           if (__priorCount > 0) {
             __understandingHandle.update({
               label: 'Revisando la conversación',
-              detail: `${turnProgressLib.fmtInt(__priorCount)} ${__priorCount === 1 ? 'mensaje previo' : 'mensajes previos'} · tu mensaje: ${__promptWordsText}`,
+              detail: `${turnProgressLib.fmtInt(__priorCount)} ${__priorCount === 1 ? 'mensaje previo' : 'mensajes previos'}`,
             });
           }
         }
@@ -4832,7 +4830,7 @@ router.post(
         try { __understandingHandle.done(); } catch (_) { /* row may already be settled */ }
       }
       const __coloursNote = await require('../services/media/picture-colors').coloursNote(processedFiles, prompt);
-      for (const note of [__beforeNote, __coloursNote]) if (note) __requestBriefBlock += `\n\n${note}`;
+      for (const note of [__beforeNote, __coloursNote, codingAccess.note]) if (note) __requestBriefBlock += `\n\n${note}`;
       const browserPolicy = require('../services/computer/browser-policy');
       const mayUseTheWeb = () =>
         !pageFind && req.body.disableWebSearch !== true
@@ -5553,7 +5551,10 @@ router.post(
         try {
           // Classify the user's request, not terms inside the selected URLs.
           // Retrieval, the literal user message and consent retain their own input.
-          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt) : prompt;
+          // «los dos» after «¿Word o PDF?» is planned as the order it is.
+          const planningPrompt = readerOnly ? readerIntentText(requestedReaderPrompt)
+            : documentTurn?.kind === 'new' ? documentTurn.request
+              : __requestBrief?.offer ? `${__requestBrief.offer.order}. ${prompt}` : prompt;
           universalTaskContract = buildUniversalTaskContract({
             rawUserRequest: planningPrompt,
             fileIds: processedFiles.map(f => f.id || f.fileId || f.openaiFileId || f.name || 'attachment'),
@@ -5584,7 +5585,7 @@ router.post(
           // PR-4: short-query expander. Solo alimenta al router/triage; el
           // LLM grande sigue viendo el `prompt` literal. Si el prompt ya
           // tiene >= 10 tokens, no se expande (no_expansion).
-          let __routerPrompt = conversationUnderstanding.buildThreadAwarePrompt({
+          let __routerPrompt = planningPrompt !== prompt && !readerOnly ? planningPrompt : conversationUnderstanding.buildThreadAwarePrompt({
             history: __conversationHistoryForUnderstanding,
             currentPrompt: planningPrompt,
           });
@@ -6685,12 +6686,14 @@ router.post(
       // Agent Skills the user activated in the composer («+ → Skills»): their
       // bodies ride this turn as a load-bearing block (never pruned).
       let selectedSkillsBlock = '';
+      let selectedSkillNames = [];
       try {
         const __skillNames = require('../services/chat-skills').normalizeSelectedSkillNames(req.body && req.body.skills);
         if (__skillNames.length) {
           const __chatSkills = require('../services/chat-skills');
           const __resolved = __chatSkills.resolveSelectedSkills({ userId: req.user && req.user.id, names: __skillNames });
           selectedSkillsBlock = __chatSkills.buildSelectedSkillsBlock(__resolved.skills);
+          selectedSkillNames = __resolved.skills.map((skill) => skill.name);
           generateLog.info('skills.selected', {
             sourceCount: __resolved.skills.length,
             unsupportedCount: __resolved.missing.length,
@@ -7254,7 +7257,7 @@ router.post(
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
         webSearchBlock, webSearchSources, webSearchMeta, activeMemoryBlock, memoryItems, memoryMeta,
-        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        selectedSkillsBlock, selectedSkillNames, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
         __mediaTranscriptTurn,
       };
       }
@@ -7272,7 +7275,7 @@ router.post(
         crossChatBlock, feedbackBlock, operationalRagContext, evidenceBlock, documentEnrichment,
         documentEnrichmentBlock, universalTaskContract, semanticIntentAnalysis, intentTriageDecision,
         webSearchBlock, activeMemoryBlock, memoryItems, memoryMeta,
-        selectedSkillsBlock, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
+        selectedSkillsBlock, selectedSkillNames, systemBlocks, historyMessages, nativeVisionForTurn, keepImagesForVision,
         __mediaTranscriptTurn,
       } = preparedPrompt;
       let { messages, webSearchSources, webSearchMeta } = preparedPrompt;
@@ -7446,9 +7449,8 @@ router.post(
         ? await streamCache.start(userId, chatId, { title: typeof prompt === 'string' ? prompt.slice(0, 80) : '' })
         : null;
 
-      const codeIntent = typeof prompt === 'string'
-        ? detectCodeTaskIntent(prompt)
-        : { isCodeTask: false, confidence: 0 };
+      const isCodeTask = readCodingRequest(prompt).active;
+      const codeIntent = { isCodeTask, confidence: isCodeTask ? 0.9 : 0 };
 
       let autonomousGoalRunId = null;
       if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
@@ -7490,29 +7492,6 @@ router.post(
       }
       req._autonomousGoalRunId = autonomousGoalRunId;
 
-      let codexRunId = null;
-      if (!excerptReview && !verifiedCodingWorkspace && isAuth && chatId && typeof prompt === 'string') {
-        if (codeIntent.isCodeTask && codeIntent.confidence >= 0.75) {
-          try {
-            const codexRun = enqueueCodexRun({
-              userId,
-              chatId,
-              goal: prompt,
-            });
-            codexRunId = codexRun.runId;
-            turnProgress.note('handoff', 'Tarea de código: iniciando el agente de programación', { tool: 'pipeline' });
-            if (cacheHandle && typeof cacheHandle.setAgentProgress === 'function') {
-              cacheHandle.setAgentProgress({ taskId: codexRunId, phase: 'plan', percent: 5 });
-            }
-            try {
-              res.write(`data: ${JSON.stringify({ type: 'codex_run_started', runId: codexRunId, chatId })}\n\n`);
-            } catch { /* headers may not be flushed yet in edge cases */ }
-          } catch (codexErr) {
-            generateLog.warnError('autonomy.codex_delegation_failed', codexErr);
-          }
-        }
-      }
-      req._codexRunId = codexRunId;
       if (cacheHandle) {
         const origWrite = res.write.bind(res);
         res.write = (payload, ...rest) => {
@@ -7947,7 +7926,10 @@ router.post(
             // Warm it now: resolved (usually without a DB read) by the time a
             // failure needs it, so the lookup never delays the first byte.
             void __turnModelLabel();
-            let __drawnPictures = '';
+            // What stands before the answer, whoever ends up writing it.
+            let __beforeAnswer = '';
+            let __stepsTaken = [];
+            let __notRun = '';
             // Set true once the agentic loop has streamed a sentinel to the
             // client; if we then fall back to the plain stream we must wipe
             // that sentinel first (aiService.generateStream only appends).
@@ -8311,6 +8293,7 @@ router.post(
                   // under the header that outranks the generic rules.
                   supportContextBlock: agenticUserContext.support,
                   selectedSkillsBlock,
+                  selectedSkillNames,
                   customGptCapabilities: customGpt ? (customGpt.capabilities || null) : null,
                   customGptSkillPlan: {
                     selectedSkillIds: Array.isArray(semanticIntentAnalysis?.skill_plan?.selected_skills)
@@ -8490,8 +8473,9 @@ router.post(
                 const __agenticOk = agenticStream.isHandledAgenticChatResult(agenticResult);
                 // Pictures already drawn, and charged, stay with the answer
                 // whoever ends up writing it.
-                __drawnPictures = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
-                req._agentDrawnPictures = __drawnPictures;
+                __beforeAnswer = __agenticOk ? '' : agenticStream.drawnPicturesCard?.(agenticResult) || '';
+                __stepsTaken = agenticResult?.steps || [];
+                req._beforeAnswer = __beforeAnswer;
                 let __degrade = null;
                 if (!__agenticOk && agenticResult && agenticResult.stoppedReason) {
                   // One decision for every degraded run (agentic-degrade-policy):
@@ -8545,7 +8529,7 @@ router.post(
                       // honest close appends its own copy, so the user read
                       // both glued together. Clear the buffer first.
                       if (__agenticDidStream) {
-                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
+                        try { res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`); } catch (_) { /* socket gone */ }
                       }
                       closeGenerateSseWithError(res, {
                         message: __degrade.message,
@@ -8629,7 +8613,21 @@ router.post(
             // does NOT emit a leading replace, so without this the plain answer
             // would render glued onto the discarded agent-task-state sentinel.
             if (__agenticDidStream && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: __drawnPictures })}\n\n`); } catch (_) { /* socket gone */ }
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`); } catch (_) { /* socket gone */ }
+            }
+
+            // Nothing runs in the plain stream: what was ordered to run is told
+            // first, whatever the model writes after it.
+            const executionRecord = require('../services/agents/execution-record');
+            const __lastAnswer = messages.findLast(({ role }) => role === 'assistant')?.content;
+            __notRun = executionRecord.plainAnswerNote(prompt, __stepsTaken, {
+              readOnly: chatPermission === 'read', before: typeof __lastAnswer === 'string' ? __lastAnswer : '',
+            });
+            if (__notRun) {
+              __beforeAnswer += __notRun;
+              req._beforeAnswer = __beforeAnswer;
+              if (messages[0]?.role === 'system') messages[0].content += executionRecord.NOTHING_RUNS_HERE;
+              systemBlocks.push({ kind: 'constraints', text: executionRecord.NOTHING_RUNS_HERE, cacheable: false });
             }
 
             } // End conversational tool routing.
@@ -8645,7 +8643,7 @@ router.post(
               if (__imageCount > 0) turnProgress.begin('vision', __imageCount === 1 ? 'Preparando la imagen para el modelo' : `Preparando ${__imageCount} imágenes para el modelo`, { tool: 'vision', kind: 'image', meta: { files: __imageCount } });
             }
             if (preparedPrompt.allowPreparedMemory && !await allowHandoff()) return '';
-            const out = await aiService.generateStream({
+            let out = await aiService.generateStream({
               mayReusePrompt: preparedPrompt.allowPreparedMemory ? () => allowHandoff(false) : null,
               provider: actualProvider,
               model: actualModel,
@@ -8671,6 +8669,10 @@ router.post(
               modelLabel: __turnModelLabel,
               onProgress: turnProgress.modelSink({
                 contextTokens: req._turnContextTokens || null,
+                // What was not run is told with the first word of the model: alone it would pass for an answer.
+                onFirstByte: () => {
+                  if (__notRun && !res.writableEnded) res.write(`data: ${JSON.stringify({ replace: true, content: __beforeAnswer })}\n\n`);
+                },
                 // The model that answers, by the name the picker shows for it
                 // (FlashGPT, a user's own connection…). The reasoning level
                 // comes from ai-service: only what the provider really gets.
@@ -8748,9 +8750,19 @@ router.post(
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
             closeAgentRun(Boolean(String(out || '').trim()));
+            // Nothing could run there: an answer that gives something as run or passed opens with that.
+            if (!__notRun && !res._siraGenerateSseError) {
+              __notRun = require('../services/agents/execution-record').noteOfClaims(out, { steps: __stepsTaken, goal: prompt });
+              __beforeAnswer += __notRun;
+              if (__notRun) req._beforeAnswer = __beforeAnswer;
+            }
+            if (__notRun && (res._siraGenerateSseError || !String(out || '').trim())) {
+              __beforeAnswer = __beforeAnswer.slice(0, -__notRun.length);
+              req._beforeAnswer = __beforeAnswer;
+            }
             // A retry or a correction of this answer clears the screen.
-            if (__drawnPictures && !res.writableEnded) {
-              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__drawnPictures}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
+            if (__beforeAnswer && !res.writableEnded) {
+              try { res.write(`data: ${JSON.stringify({ replace: true, content: `${__beforeAnswer}${out || ''}` })}\n\n`); } catch (_) { /* socket gone */ }
             }
             // Annotate the span with tokensIn / tokensOut now that we
             // have a final completion. Best-effort: failures don't
@@ -9627,8 +9639,8 @@ router.post(
         // cannot downgrade real deliverables to plain filenames.
         if (typeof req._agentPersistedContent === 'string' && req._agentPersistedContent.trim()) {
           finalContent = req._agentPersistedContent;
-        } else if (req._agentDrawnPictures) {
-          finalContent = `${req._agentDrawnPictures}${finalContent}`;
+        } else if (req._beforeAnswer) {
+          finalContent = `${req._beforeAnswer}${finalContent}`;
         }
 
         // RLCD: score confidence, optionally defer, attach metadata.
@@ -9682,11 +9694,7 @@ router.post(
         } catch (_rlcdFinErr) { /* fail-open: leave the answer unchanged */ }
 
         generationUsage = buildGenerationUsage(finalContent);
-        const codexMeta = req._codexRunId
-          ? { codexRunId: req._codexRunId, taskId: req._codexRunId, type: 'codex_delegated' }
-          : null;
         const assistantMeta = {
-          ...(codexMeta || {}),
           ...(excerptReview ? { source: reviewSource } : {}),
           ...(req._mediaDeliveryMetadata || {}),
           ...(req._clarificationMetadata || {}),
@@ -14073,7 +14081,7 @@ router.post(
 
     // A complete page that has passed its checks. When the picked model could
     // not answer, throws its own words (`modelReply`): a page is never made without it.
-    const makePage = async (signal) => {
+    const makePage = async (signal, questionId) => {
       // Prepare web development system message
       const getWebDevSystemMessage = (provider) => {
         const baseContent = `You are an elite UI/UX designer and front-end architect, specializing in creating award-winning, visually stunning websites. Your work rivals the best designs on Dribbble, Behance, and Awwwards. Create websites that are both beautiful and highly functional.
@@ -14170,50 +14178,23 @@ Every element should feel intentionally designed, polished, and premium. The use
 
       const webDevSystemMessage = {
         role: 'system',
-        content: [getWebDevSystemMessage(provider), require('../services/style-notes').styleNote(userId, 'web')].filter(Boolean).join('\n\n')
+        content: getWebDevSystemMessage(provider)
       };
 
-      // Prepare messages array
-      const messages = [webDevSystemMessage];
-
-      // Handle images if provided
-      if (processedFiles && processedFiles.length > 0) {
-        const imageFiles = processedFiles.filter(f => f.mimeType && f.mimeType.startsWith('image/'));
-
-        if (imageFiles.length > 0) {
-          console.log(`📸 Processing ${imageFiles.length} image(s) for web dev`);
-
-          // Build content array with text and images
-          const colours = await require('../services/media/picture-colors').coloursOf(imageFiles);
-          const contentArray = [
-            { type: 'text', text: colours ? `${displayPrompt}\n\nThe colours of the pictures, measured in them: ${colours}. What has to match them uses exactly these codes.` : displayPrompt }
-          ];
-
-          // Add all images to the content
-          for (const imageFile of imageFiles) {
-            const imageContent = await aiService.prepareImageForVision(imageFile.path, imageFile.mimeType);
-            if (imageContent) {
-              contentArray.push(imageContent);
-              console.log(`✅ Added image to web dev request: ${imageFile.name}`);
-            }
-          }
-
-          messages.push({
-            role: 'user',
-            content: contentArray
-          });
-        } else {
-          messages.push({
-            role: 'user',
-            content: displayPrompt
-          });
-        }
-      } else {
-        messages.push({
-          role: 'user',
-          content: displayPrompt
-        });
-      }
+      // «Con los datos de este Excel», «con eso»: made of what is in view, as the other pieces of the chat.
+      // A file that is still being read is waited for.
+      const pictures = processedFiles.filter(({ attachmentKind }) => attachmentKind === 'image');
+      const documents = processedFiles.filter((file) => !pictures.includes(file));
+      await chatAttachmentRecovery.refreshProcessedFileExtracts(prisma, documents);
+      const colours = await require('../services/media/picture-colors').coloursOf(pictures);
+      const { request } = await require('../services/agents/piece-task').withConversation('webdev', {
+        prompt: colours ? `${displayPrompt}\n\nThe colours of the pictures, measured in them: ${colours}. What has to match them uses exactly these codes.` : displayPrompt,
+        userId, chatId, questionId, model, fileIds: documents.map(({ id }) => String(id)),
+      });
+      const seen = await Promise.all(pictures.map((picture) => aiService.prepareImageForVision(picture.path, picture.mimeType)));
+      const messages = [webDevSystemMessage, {
+        role: 'user', content: pictures.length ? [{ type: 'text', text: request }, ...seen.filter(Boolean)] : request,
+      }];
 
       // The model's own terminal error frame (ai-service's honest «<modelo>
       // no pudo responder: <causa>…» copy), caught from the buffer.
@@ -14232,10 +14213,10 @@ Every element should feel intentionally designed, polished, and premium. The use
         }
       };
 
-      const ask = (request) => aiService.generateStream({
+      const ask = (messages) => aiService.generateStream({
         provider,
         model,
-        messages: request,
+        messages,
         res: bufferedRes,
         signal,
         files: processedFiles,
@@ -14261,7 +14242,7 @@ Every element should feel intentionally designed, polished, and premium. The use
         // The model that wrote the page corrects it. Without a better
         // version, the first one stays.
         const corrected = extractDesignHtml(await ask([webDevSystemMessage, { role: 'user', content: designRepairPrompt({
-          ...design, instruction: displayPrompt, currentHtml: candidateHtml || firstPass, report: quality,
+          ...design, instruction: request, currentHtml: candidateHtml || firstPass, report: quality,
         }) }]));
         signal.throwIfAborted();
         const report = qualityReportForDesignHtml(corrected, design);
@@ -14320,7 +14301,7 @@ Every element should feel intentionally designed, polished, and premium. The use
         model,
         maxRuntimeMs: DIRECT_TASK_MAX_MS,
         prepare: preparePage,
-        work: async (signal) => ({ reply: await makePage(signal) }),
+        work: async (signal, _report, questionId) => ({ reply: await makePage(signal, questionId) }),
         explain: (error) => (error?.modelReply ? { code: 'E_PROVIDER', reply: error.modelReply } : { code: 'E_WEB_PAGE' }),
         settle: (_made, content) => recordGeneratedTurn({ userId, chatId, prompt: displayPrompt, content, model, files: userAttachedOnly(processedFiles) }),
       });

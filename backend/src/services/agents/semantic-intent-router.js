@@ -30,6 +30,8 @@ const {
   isSoftwareBuildRequest,
   isExplicitDocumentRequest,
 } = require('./software-build-intent');
+const { ordersRepositoryWork } = require('./coding-request');
+const { askedIn, orderedIn } = require('../orders-in-text');
 const productModelRouter = require('../ai-product-os/model-router');
 const productSkillSystem = require('../ai-product-os/skill-system');
 const productPlanner = require('../ai-product-os/planner-agent');
@@ -171,9 +173,21 @@ function applyNegationGuards(signals, normalizedText) {
   return signals;
 }
 
+// How the work has to be done: «trabaja dos horas sin parar», «de forma autónoma».
+// Not «un trabajador autónomo», «qué visitar en 2 horas» nor «the goal of this essay».
+const GOAL_RE = /(?:^|\s)\/goal\b|\b(?:modo\s+goal|goal\s+mode)\b/;
+const LONG_RUN_RE = /\b(?:trabaj(?:a|ar|es|e)|investig(?:a|ar|ues|ue)|continu(?:a|ar|es|e)|sig(?:ue|as|a)|ejecut(?:a|ar|es|e)|corre|work|run|keep)\b[^.?!]{0,60}\b(?:30 minutos|60 minutos|1 hora|una hora|2 horas|dos horas)\b|\bsin (?:parar|detener(?:se|te))\b|\b(?:forma|manera|modo) autonom[oa]\b|\b(?:autonomamente|auto ?corrige(?:te|lo|la)?|verifica y corrige|ejecuta pruebas)\b/;
+
 function buildDomainSignals(rawUserRequest, tokenAnalysis = null) {
   const n = normalizeText(rawUserRequest);
-  const goalCommand = Boolean(tokenAnalysis?.context?.has_goal_command) || /(?:^|\s)\/goal\b|\b(?:modo\s+goal|goal\s+mode)\b/i.test(n);
+  // What is made has to be ordered: «ya hice el gráfico en Excel, ¿dos paneles?» and
+  // «¿cómo se lee un diagrama de Ishikawa?» order none.
+  const asked = askedIn(rawUserRequest);
+  const ordered = orderedIn(rawUserRequest);
+  const tokensOf = (words) => (words && tokenAnalysis ? analyzeRequestTokens({ rawUserRequest: words })?.context : null);
+  const askedTokens = tokensOf(asked);
+  const orderedTokens = ordered === asked ? askedTokens : tokensOf(ordered);
+  const goalCommand = GOAL_RE.test(n);
   const signals = {
     goalCommand,
     gmail: matchAny(n, [
@@ -189,43 +203,39 @@ function buildDomainSignals(rawUserRequest, tokenAnalysis = null) {
       /\b(?:qu[eé]|cu[aá]l|qui[eé]n|cu[aá]ndo|d[oó]nde|precio|resultado|marcador|noticias?)\b.*\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current|202[0-9])\b/i,
       /\b(?:hoy|ahora|actual(?:es)?|actualidad|reciente(?:s)?|[uú]ltim[oa]s?|latest|today|current)\b.*\b(?:noticias?|pas[oó]|ocurri[oó]|precio|estado|resultado|marcador|avance)\b/i,
     ]),
-    math: Boolean(tokenAnalysis?.context?.has_math_work) || matchAny(n, [
+    math: Boolean(askedTokens?.has_math_work) || matchAny(asked, [
       /\b(integral|derivada|ecuacion|cronbach|spearman|anova|regresion|chi cuadrado|p valor|probabilidad|matriz|autovalor|estadistica|likert|varianza|desviacion|sistema de ecuaciones|fisica|quimica)\b/i,
     ]),
-    viz: Boolean(tokenAnalysis?.context?.has_visual_work) || matchAny(n, [
+    viz: Boolean(orderedTokens?.has_visual_work) || matchAny(ordered, [
       /\b(grafica|grafico|chart|plot|histograma|pareto|ishikawa|boxplot|scatter|dispersion|curva s|gantt|sankey|treemap|heatmap|diagrama er|mermaid|uml|dashboard|visualizacion)\b/i,
     ]),
-    artifact: matchAny(n, [
+    artifact: matchAny(ordered, [
       /\b(calculadora interactiva|simulador|quiz|widget|artefacto|artifact|editor en tiempo real|visualizador interactivo|mapa interactivo|three\.?js|modelo 3d|dashboard con inputs)\b/i,
     ]),
-    plan: matchAny(n, [
+    plan: matchAny(ordered, [
       /\b(plano|blueprint|floor plan|planta arquitectonica|planta baja|dxf)\b/i,
       /\b(casa|vivienda|departamento|oficina)\b.*\b(plano|planta|distribucion|habitaciones|dormitorios)\b/i,
     ]),
-    figma: matchAny(n, [
+    figma: matchAny(ordered, [
       /\b(figma|wireframe|user flow|design system|prototipo navegable|diagrama de producto)\b/i,
     ]),
-    webdev: Boolean(tokenAnalysis?.context?.has_web_build)
+    webdev: Boolean(orderedTokens?.has_web_build)
       || isSoftwareBuildRequest(rawUserRequest)
-      || matchAny(n, [
+      || matchAny(ordered, [
       /\b(crea|crear|creame|haz|hazme|genera|desarrolla|programa|construye|implementa|disena|diseña)\b.*\b(web|website|pagina web|sitio web|landing|frontend|react|next\.?js|web app|tienda online|ecommerce|dashboard web|saas|app|software)\b/i,
       /\b(web|website|pagina web|sitio web|landing|frontend|react|next\.?js|web app|tienda online|ecommerce|dashboard web|saas|app|software)\b.*\b(crea|crear|haz|genera|desarrolla|programa|construye|implementa|disena|diseña)\b/i,
     ]),
-    video: matchAny(n, [
+    video: matchAny(ordered, [
       /\b(video|clip|animacion|veo3|veo 3|sora)\b/i,
     ]),
-    longRunning: goalCommand || Boolean(tokenAnalysis?.context?.has_long_running_signal) || matchAny(n, [
-      /\b(30 minutos|60 minutos|2 horas|dos horas|una hora|sin detenerse|sin parar|autonomo|autonoma|auto corrige|autocorrige|verifica y corrige|ejecuta pruebas|modo\s+goal|goal\s+mode)\b|(?:^|\s)\/goal\b/i,
-    ]),
+    longRunning: goalCommand || LONG_RUN_RE.test(n),
     dataWork: Boolean(tokenAnalysis?.context?.has_data_work) || matchAny(n, [
       /\b(analiza datos|procesa datos|limpia datos|dataset|base de datos|tabla|formula|formulas|csv|registros|filas|dashboard|cronbach|spearman)\b/i,
     ]),
     codeWork: Boolean(tokenAnalysis?.context?.has_code_work) || matchAny(n, [
       /\b(codigo|código|script|api|backend|frontend|debug|bug|test|tests|lint|build|repositorio|github|despliegue|deploy)\b/i,
     ]),
-    repoOperation: matchAny(n, [
-      /\b(?:github\.com\/[\w.-]+\/[\w.-]+|git\s+clone|clona(?:r|me)?|clone(?:ar)?|fork|pull\s+request|pr\b|commit|push|sube(?:r)?\s+(?:a\s+)?(?:github|main)|repositorio|repo|checkout|branch|rama|main|ci\s+(?:verde|green)|actions?)\b/i,
-    ]),
+    repoOperation: ordersRepositoryWork(rawUserRequest),
   };
   // Apply explicit-negation guards last so we never produce a signal
   // the user just told us not to. Only mutates already-true signals;

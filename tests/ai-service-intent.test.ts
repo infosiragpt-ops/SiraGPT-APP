@@ -578,6 +578,32 @@ describe("ai-service · deterministic intent routing", () => {
     assert.equal(classifyIntentFastPath("desarrolla una app"), "webdev")
     assert.equal(classifyIntentFastPath("necesito un software de ventas"), "webdev")
     assert.equal(classifyIntentFastPath("crea un ecommerce"), "webdev")
+    // What it is about («restaurante», «clima», «precio») is not looked up; a question about it is.
+    for (const page of ["hazme una web para mi restaurante", "haz una app del clima", "crea una app para ver el precio del dólar", "make a weather app"]) {
+      assert.equal(classifyIntentFastPath(page), "webdev", page)
+      assert.equal(await aiService.classifyIntent(page), "webdev", page)
+    }
+    for (const lookup of ["restaurantes cerca de miraflores", "qué temperatura hace en Lima", "precio del dólar hoy"]) assert.equal(classifyIntentFastPath(lookup), "web_search", lookup)
+    // What the chat opens with its own connection does not go to the cloud computer.
+    for (const [message, intent] of [["abre GitHub para iniciar sesión", "text"], ["conecta mi github", "text"], ["conéctate a mi GitHub", "text"], ["abre gmail", "gmail"], ["abre google calendar", "google_services"], ["abre figma", "figma"], ["abre youtube", "agent_task"], ["entra a github y crea un repo", "agent_task"]] as const) {
+      assert.equal(await aiService.classifyIntent(message), intent, message)
+    }
+  })
+
+  it("leaves a script, an API or an app in another language to the chat, that writes it as code", async () => {
+    for (const prompt of [
+      "haz un script en Python que renombre mis archivos", "crea un programa en Java que sume dos números", "hazme una API REST en Node con Express para productos",
+      "necesito un script de SQL para crear la tabla de clientes", "hazme un componente en React para un botón", "crea un script foo.py",
+      "hazme un juego de la serpiente en Python", "haz una app móvil en Flutter para tomar notas",
+    ]) {
+      assert.equal(await aiService.classifyIntent(prompt), "text", prompt)
+      // What follows it is about that code too, not about the page asked for before.
+      const history = ["crea una web de ventas", prompt].map((content) => ({ role: "user", content }))
+      assert.equal(await aiService.classifyIntent("ahora hazlo más corto", history), "text", prompt)
+    }
+    for (const prompt of ["crea una web para mi curso de Python", "crea una app en React para una lista de tareas", "crea una app web de notas con servidor en Node", "hazme una miniapp de notas", "crea una miniapp con los datos de este Excel"]) {
+      assert.equal(await aiService.classifyIntent(prompt), "webdev", prompt)
+    }
   })
 
   it("does not force coding for sales data or brochure copy", async () => {

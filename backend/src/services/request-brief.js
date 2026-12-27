@@ -32,6 +32,11 @@
 
 const { pictureRequest, asksForWords } = require('./media/media-request');
 const { meantWords } = require('./meant-words');
+const { readOrders } = require('./orders-in-text');
+const { formatAsked, codeFileAsked } = require('./file-request');
+const { fileTaken } = require('./open-answer');
+const { readNeeds } = require('./agents/request-needs');
+const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./agents/coding-request');
 const { readDocumentRequest, convertedFormat } = require('./document-request');
 const { resolveMediaLinkContext, mediaLinkContextBlock } = require('./media-link-context');
 const { readerIntentText, readerSelection } = require('../orchestration/web-address');
@@ -77,12 +82,13 @@ const DELIVERABLE_RES = [
   ['spreadsheet', /\b(?:excel|xlsx|hoja de calculo|hojas de calculo|planilla|spreadsheet|libro de excel)\b/],
   ['pdf', /\bpdf\b/],
   ['document', /\b(?:word|docx|documento|informe|reporte|ensayo|carta|oficio|memorando|memo|tesis|monografia|articulo|acta|contrato|curriculum|cv|manual|guia|propuesta|minuta|redaccion|escrito|texto formal)\b/],
-  ['chart', /\b(?:grafic[ao]s?|chart|plot|histograma|barras|torta|pastel|dashboard|kpi)\b/],
+  // A cake is also «una torta»: it is a chart «en torta» or of some figures.
+  ['chart', /\b(?:grafic[ao]s?|charts?|plot|histogramas?|dashboards?|en (?:barras|torta|pastel|lineas)|(?:barras|torta|pastel) (?:de|con|para) (?:(?:el|la|los|las|mis?|sus?|estos|estas) )?(?:ventas|gastos|ingresos|porcentajes?|datos|resultados|encuestas?|distribucion|participacion|presupuesto))\b/],
   ['diagram', /\b(?:diagramas?|organigrama|mapa (?:mental|conceptual)|flujo(?:grama)?|mermaid|infografia|linea de tiempo|timeline|kanban|foda|swot|dafo|canvas|matriz (?:raci|eisenhower|bcg|ansoff|de riesgos?)|embudo|funnel|pestel|porter)\b/],
   ['table', /\b(?:tabla|cuadro comparativo|comparativa|listado)\b/],
   ['image', /\b(?:imagen(?:es)?|fotos?|fotografias?|ilustracion(?:es)?|logo(?:tipos?)?|poster|cartel|banner|dibujo|avatar|icono|picture|image|render)\b/],
   ['media', /\b(?:videos?|audios?|cancion(?:es)?|musica|voz|locucion|podcast|animacion)\b/],
-  ['code', /\b(?:codigo|script|funcion|programa|api|endpoint|componente|aplicacion|app|pagina web|landing|sitio web|web app|html|css|javascript|typescript|python|sql|regex|consulta sql|algoritmo|clase|modulo|test unitario|tests?)\b/],
+  ['code', /\b(?:codigo|script|funcion|programa|api|endpoint|componente|aplicacion|(?:mini ?)?app|pagina web|landing|sitio web|web app|html|css|javascript|typescript|python|sql|regex|consulta sql|algoritmo|clase|modulo|test unitario|tests?)\b/],
   ['translation', /\b(?:traduc\w*|translat\w*)\b/],
   // Typo-tolerant: «transcirbir», «trascribir», «trasncribir», «transcipcion», «trnadscririrbi».
   ['transcription', /\b(?:transcri\w*|trancr\w*|trnadscr\w*|trnasc\w*|transcirb\w*|trascri\w*|trasncri\w*|transcip\w*|trancip\w*|transcrb\w*|transcrip\w*|subtitul\w*|subtitle\w*|pasa(?:lo|la)? a texto|audio a texto|voz a texto)\b/],
@@ -105,12 +111,22 @@ const FORMAT_LABEL = Object.freeze({
   png: 'imagen PNG', svg: 'SVG', md: 'Markdown', html: 'página HTML', txt: 'texto',
 });
 
+const FORMAT_NAME = Object.freeze({ pptx: 'PowerPoint', docx: 'Word', xlsx: 'Excel', pdf: 'PDF', csv: 'CSV' });
+const listed = (names) => `${names.slice(0, -1).join(', ')} y ${names.at(-1)}`;
+
 const DELIVERABLE_LABEL = Object.freeze({
   presentation: 'una presentación', document: 'un documento Word', spreadsheet: 'una hoja de Excel', pdf: 'un PDF',
   image: 'una imagen', chart: 'una gráfica', diagram: 'un diagrama', table: 'una tabla', code: 'código',
   media: 'un archivo multimedia', translation: 'una traducción', summary: 'un resumen', text: 'una respuesta en texto',
   transcription: 'una transcripción',
 });
+
+// A file that is not one of Office: its format is its name.
+const FILE_LABEL = Object.freeze({
+  csv: 'un archivo CSV', json: 'un archivo JSON', txt: 'un archivo de texto', md: 'un archivo Markdown', svg: 'un archivo SVG', html: 'una página HTML', xml: 'un archivo XML', epub: 'un EPUB',
+});
+const labelOf = ({ kind, format }) => FILE_LABEL[format] || DELIVERABLE_LABEL[kind] || (format ? `un archivo ${format.toUpperCase()}` : null);
+const RUNS_LABEL = Object.freeze({ tests: 'Ejecutar las pruebas', code: 'Ejecutar el código', calculation: 'Hacer el cálculo' });
 
 const DEFAULT_FORMAT = Object.freeze({
   presentation: 'pptx', document: 'docx', spreadsheet: 'xlsx', pdf: 'pdf', diagram: 'svg', image: 'png',
@@ -286,7 +302,7 @@ function pickAction(text, { deliverables, hasAttachments, hasPrevAssistant, isQu
   // «¿qué significa APA? explícamelo»: the pronoun is the concept just asked.
   const explainsConcept = CONCEPT_QUESTION_RE.test(text) && !CLITIC_RE.test(text.replace(/\bexplica\w*/g, ' '));
   if (!hasAttachments && (!clitic || explainsConcept) && !orderAfterQuestion(text)
-    && ((CONCEPT_QUESTION_RE.test(text) || (nothingToActOn && !orderNeedsNoMaterial && isQuestionAbout(text, isQuestion)))
+    && ((CONCEPT_QUESTION_RE.test(text) || DEFINES_RE.test(text) || (nothingToActOn && !orderNeedsNoMaterial && isQuestionAbout(text, isQuestion)))
       || (!hasCreate && !hasCode && !hasSearch && !namesGeneratedFile && !actsOnLink && isHowTo(text, { onExisting: !nothingToActOn })))) return 'answer';
   // «dibuja un gato»: a drawing, not a chart of data (nor an Office file, nor
   // «dibújalo» over a spreadsheet or an answer full of numbers).
@@ -319,6 +335,119 @@ function pickAction(text, { deliverables, hasAttachments, hasPrevAssistant, isQu
 
 function artifactNounExcludingCode(deliverables) {
   return deliverables.some((k) => !['code', 'translation', 'summary', 'text'].includes(k));
+}
+
+// ─── Long messages ────────────────────────────────────────────────────────
+
+// From here on a message also brings its material: a dossier, data, a text to
+// work on. «acta firmada» in a source asks for no Word, nor «la función de
+// demanda» for code. What it orders is the request; the rest is what it is about.
+// A shorter one is read with its words and its chat, and its orders have the last
+// word on what it makes (`makesOtherwise`).
+const LONG_MESSAGE_WORDS = 45;
+const FILE_WORDS = [['spreadsheet', 'xlsx', 'excel|xlsx'], ['document', 'docx', 'word|docx'], ['presentation', 'pptx', 'pptx?|powerpoint'], ['pdf', 'pdf', 'pdf'], ['spreadsheet', 'csv', 'csv']];
+// Verbs by their stem: an order says «redacta», «redactar» or «que redactes».
+const MAKES_VERB_RE = /^(?:cre(?:a|ar|es?|en)(?:me|nos|lo|la|los|las)*$|gener|elabor|redact|escrib|compon|disen|arm|prepar|produ[cz]|constru|desarroll|mont|ha(?:z|ga|cer)|dam|dan(?:os|me)|make|create|build|write|draft|generate|design|give)/;
+const DELIVERS_RE = /^(?:entreg|export|devuel|devolv|mand|envi|adjunt|deliver|provide)/;
+const ADDS_RE = /^(?:agreg|anad|incluy|insert|incorpor|pon|coloc|add|include|insert)/;
+const CLOSES_RE = /^(?:termin|cierr|cerr|conclu|finaliz|acab|end|finish)/;
+const DOES = [
+  // How to work, not what to do: «usa solo el dossier», «considera el gasto».
+  [null, /^(?:us[ae]|utili|consider|ten(?:er|ga|gan)?$|recuerd|record|asum|supon|imagin|actu|lee|lea|siga?|sigue|respet|manten|conserv|evit|tom[ae]|assume|suppose|remember|imagine|read|follow|keep)/],
+  ['transform', /^(?:tradu[cz]|convi?er|transform|export|translate|convert)/],
+  ['analyze', /^(?:anali|revis|evalu|resum|sinteti|extra[ei]|identifi|compar|interpret|clasifi|verifi|compr(?:ob|ueb)|audit|criti|valor|detect|contrast|diagnosti|examin|analy|review|summar|evaluat|extract|assess)/],
+  ['search', /^(?:bus[cq]|investig|averig|encuentr|encontr|consult|search|find|look)/],
+  ['visualize', /^(?:grafi|visuali|plot|dibuj|diagram|esquemati|graph|draw)/],
+  ['code', /^(?:program|codifi|implement|refactor|depur|debug|compil|despl(?:ieg|eg)|teste|code)/],
+  ['create', /^(?:escrib|redact|compon|write|draft|compose)/],
+  ['answer', MAKES_VERB_RE],
+  ['edit', /^(?:edit|modifi|cambi|reempla|sustitu|corr[ei][gj]|arregl|ajust|actuali|agreg|anad|insert|incorpor|incluy|quit|elimin|borr|muev|mover|reorden|renombr|acort|alarg|ampli|exti?en[dt]|expand|mejor|pul[ei]|reescrib|reformul|parafras|pon|coloc|desta[cq]|resalt|subray|numer|formate|complet|rellen|limpi|change|replace|fix|update|add|remove|delete|rewrite|improve|shorten)/],
+];
+// A sentence that only says how the answer has to be: «Máximo 200 palabras en total».
+const CONDITION_RE = /^(?:(?:el |la )?(?:extension|longitud|formato|tono|idioma|estilo|limite)\b|(?:en |con )?(?:un )?maximo\b|no mas de\b|menos de\b|que (?:sea|suene|tenga|quede)\b|en (?:espanol|ingles|portugues|frances)\b)/;
+const CODE_ITSELF_RE = /\b(?:codigo|scripts?|endpoint|algoritmo|html|css|javascript|typescript|python|sql|regex|(?:mini ?)?apps?|pagina web|sitio web|landing)\b/;
+
+/** What one order does; nothing for the ones that only say how. */
+function actionOfOrder({ verb, said, object }) {
+  if (/^pas/.test(verb) && TRANSFORM_RE.test(said)) return 'transform';
+  if (MAKES_VERB_RE.test(verb) && /\b(?:resumen|sintesis|analisis|evaluacion|comparacion|summary|analysis)\b/.test(object.join(' '))) return 'analyze';
+  const does = DOES.find(([, verbs]) => verbs.test(verb));
+  return does ? does[0] : 'answer';
+}
+
+function readByOrders(raw, { hasMaterial }) {
+  const { orders, questions } = readOrders(raw);
+  const asked = orders.filter(({ no }) => !no);
+  const conditions = raw.split(/[.!?;\n]+/).map(fold).filter((sentence) => CONDITION_RE.test(sentence));
+  const makes = asked.filter(({ verb, wants }) => wants || MAKES_VERB_RE.test(verb) || DELIVERS_RE.test(verb));
+  const kinds = new Set();
+  const formats = [];
+  for (const { verb, said, object } of [...makes, ...asked.filter(({ verb: other }) => ADDS_RE.test(other))]) {
+    for (const kind of detectDeliverables([verb, ...object].join(' '))) if (kind !== 'code' || CODE_ITSELF_RE.test(object.join(' '))) kinds.add(kind);
+    // «en Word», «un XLSX con…; un DOCX con…»; not «escribe que entregué el Excel».
+    for (const [kind, format, names] of FILE_WORDS) {
+      if (!new RegExp(DELIVERS_RE.test(verb) ? `\\b(?:${names})\\b` : `\\b(?:en|a|como|una?|formato|archivos?|documento|hoja de|in|as|an?)\\s+(?:${names})\\b`).test(said)) continue;
+      kinds.add(kind);
+      if (!formats.includes(format)) formats.push(format);
+    }
+  }
+  const files = ['presentation', 'spreadsheet', 'pdf', 'document'].filter((kind) => kinds.has(kind));
+  if (/```/.test(raw) && asked.some(({ object }) => /\b(?:codigo|funcion|clase|script|componente|consulta|code|function|query)\b/.test(object.join(' ')))) kinds.add('code');
+  // «¿Qué dicen los estudios? Incluye enlaces»: what is added is to the answer.
+  const added = questions.length > 0 && asked.every((order) => ADDS_RE.test(order.verb) || !actionOfOrder(order));
+  const [first] = added ? [] : asked.map(actionOfOrder).filter(Boolean);
+  let action = first || (questions.length || !hasMaterial ? 'answer' : 'analyze');
+  if (files.length) action = hasMaterial && ['edit', 'transform'].includes(first) ? first : 'create';
+  else if (kinds.has('code')) action = 'code';
+  else if (first !== 'analyze' && first !== 'transform' && makes.length && kinds.size) action = kinds.has('chart') ? 'visualize' : 'create';
+  // How long the answer is; how long a part of it is, is said of the part.
+  const made = new Set(makes);
+  const whole = [...new Set([...asked.filter(({ verb }) => !CLOSES_RE.test(verb) && !ADDS_RE.test(verb)).flatMap((one) => [one.said, ...(made.has(one) ? one.after : [])]), ...conditions])].join('. ');
+  const sizes = detectConstraints(whole).filter(({ kind }) => ['count', 'length'].includes(kind) && formats.length < 2);
+  const constraints = [...detectConstraints([...new Set([...asked.map(({ sentence }) => sentence), ...conditions])].join('. ')).filter(({ kind }) => !['count', 'length'].includes(kind)), ...sizes];
+  for (const { verb, said } of asked) {
+    const length = CLOSES_RE.test(verb) && LENGTH_RE.exec(said);
+    if (length) constraints.push({ kind: 'length', value: `${prettify(length[1])} al final` });
+  }
+  for (const { verb, said } of orders.filter(({ no }) => no)) {
+    if (/^(?:naveg|bus[cq]|investig|search|browse)/.test(verb)) constraints.push({ kind: 'other', value: 'sin buscar en internet' });
+    else if (!files.length && (MAKES_VERB_RE.test(verb) || DELIVERS_RE.test(verb)) && /\b(?:archivos?|documentos?|word|docx|excel|xlsx|pdf|pptx?|powerpoint|files?)\b/.test(said)) constraints.push({ kind: 'other', value: 'sin archivos' });
+  }
+  return {
+    action, constraints, formats, deliverables: [...kinds],
+    asks: questions.length ? 'question' : asked.length ? 'orders' : 'nothing',
+    added: added && asked.length > 0,
+    named: asked.map(({ verb, object }) => [verb, ...object].join(' ')).join('. '),
+    text: [...new Set([...asked.map(({ sentence }) => sentence), ...questions, ...conditions])].join('. '),
+  };
+}
+
+const DEICTIC_ONLY_RE = /^(?:(?:me|nos|l[oa]s?|esto|eso|esta|este|ese|esa|it|this|that|todo|all) ?)*$/;
+/** Whether the message says what has to be made: «necesito un PowerPoint sobre…», and not «pásalo a Word». */
+function saysWhatToMake(raw) {
+  const { orders } = readOrders(raw);
+  return !orders.length || orders.some(({ no, wants, verb, object }) => !no && (wants || MAKES_VERB_RE.test(verb)) && !DEICTIC_ONLY_RE.test(object.join(' ')) && !/^(?:est[aeo]s?|es[aeo]s?|mis?|my|this|that|these)\b/.test(object.join(' ')));
+}
+
+const MADE_AS_FILES = ['presentation', 'spreadsheet', 'pdf', 'document'];
+const ALSO_NOT_CODE_RE = /\b(?:clase|funcion|programa|modulo|componente|aplicacion|tests?)\b/g;
+
+/**
+ * What the orders of a short message make, when its words say otherwise:
+ * «redacta un correo para mi asesora de tesis» is no Word, «prepara una clase
+ * de historia» no code and «no quiero un Word, dime la idea» an answer.
+ */
+function makesOtherwise(raw, text, { action, deliverable, hasMaterial }) {
+  const file = ['create', 'edit'].includes(action) && MADE_AS_FILES.includes(deliverable.kind) && !deliverable.ofTarget;
+  const code = action === 'code' && !detectDeliverables(text.replace(ALSO_NOT_CODE_RE, ' ')).includes('code') && !CODE_RE.test(text) && !/```/.test(raw);
+  if (!file && !code && action !== 'search' && action !== 'edit') return null;
+  const said = readByOrders(raw, { hasMaterial });
+  if (said.asks === 'nothing' && !/[«"“].*[»"”]/.test(raw)) return null;
+  if (file && (said.formats.length || said.deliverables.some((kind) => MADE_AS_FILES.includes(kind)))) return null;
+  if (code && said.deliverables.includes('code')) return null;
+  if (action === 'search' && (said.asks !== 'orders' || said.action === 'search' || SEARCH_RE.test(said.named))) return null;
+  if (action === 'edit' && !file && !said.added) return null;
+  return said;
 }
 
 function pickDeliverable(text, action, deliverables, formats, target) {
@@ -501,6 +630,8 @@ function detectConstraints(text) {
     if (Number.isFinite(n) && n > 1) out.push({ kind: 'count', value: prettify(`${n} ${count[2]}`) });
   }
   const length = LENGTH_RE.exec(text);
+  // «máximo 120 palabras» is one limit, not also a count of 120 words.
+  if (length && count && length[1].endsWith(count[0]) && out.at(-1)?.kind === 'count') out.pop();
   if (length) out.push({ kind: 'length', value: prettify(length[1]) });
   const tone = TONE_RE.exec(text);
   if (tone && /\b(?:tono|estilo|manera|forma|lenguaje|registro|redaccion|version)\b/.test(text)) out.push({ kind: 'tone', value: prettify(tone[1]) });
@@ -616,6 +747,8 @@ const HOWTO_FRAMING_RE = /^(?:y\s+)?como\s+[^,?¿.;:]{1,40},/;
 const HOWTO_STOP_RE = /^(?:[¿]\s*)?(?:y\s+)?como\s+(?:primer|primero|primera|tercer|lider|mujer|hombre|ayer|lugar|titular|familiar|auxiliar|militar|popular|particular|similar|experto|experta|profesor|profesora|estudiante|alumno|alumna|abogado|abogada|medico|medica|doctor|doctora|ingeniero|ingeniera|gerente|jefe|jefa|padre|madre|ejemplo|dato|siempre|antes|dije|te dije|de costumbre|resultado|consecuencia|parte|base|referencia|tal|tu|su|mi|un|una|el|la)\b/;
 // «¿cuál es la diferencia entre resumir y sintetizar?», «¿puedes hacer
 // gráficos?»: a question ABOUT the verb, never an order on missing material.
+// «¿Qué es un histograma?», «explícame qué es un dashboard»: what it is, and not one to be drawn.
+const DEFINES_RE = /^(?:[¿]\s*)?(?:(?:explica\w*|dime|cuentame|describe\w*|(?:me )?puedes (?:decir|explicar)(?:me)?|explain|tell me)\s+(?:(?!y\b)\S+\s+){0,5}?)?(?:que\s+(?:es|son|significan?)|en\s+que\s+consisten?|para\s+que\s+sirven?|what\s+(?:is|are)|define\w*)\s+(?!lo\b|esto\b|eso\b|this\b|that\b)/;
 const CONCEPT_QUESTION_RE = /^(?:[¿]\s*)?(?:cual(?:es)?\s+(?:es|son)\s+(?:la|las)\s+diferencias?\s+entre|que\s+diferencias?\s+hay\s+entre|en\s+que\s+se\s+diferencian|que\s+es\s+mejor|para\s+que\s+sirven?|por\s+que\s+es\s+importante|que\s+significa|que\s+quiere\s+decir|cual\s+es\s+la\s+importancia\s+de|what\s+is\s+the\s+difference\s+between|why\s+is\s+it\s+important\s+to)\b/;
 const CAPABILITY_RE = /^(?:[¿]\s*)?(?:tu\s+)?(?:puedes|podrias|sabes|se\s+puede|es\s+posible|eres\s+capaz\s+de|can\s+you|could\s+you|are\s+you\s+able\s+to|do\s+you)\s+(?:\p{L}+(?:ar|er|ir)|translate|summari[sz]e|convert|edit|make|create|draw|analy[sz]e|review|fix|read)\b/u;
 const CHART_NOUN_RE = /\b(?:grafic[ao]s?|charts?|histogramas?|histograms?|dashboards?|plots?|infografias?|infographics?)\b/;
@@ -1061,11 +1194,23 @@ function inlineReplacesAnswer(text, raw, { priorArtifact, officeNoun }) {
   return r.includes('\n') && accepts(inlinePaste(text, r.replace(/\s*\n\s*/g, ' ')));
 }
 
+/** 25 characters or more between quotes. Each closing mark is looked at once, with what comes since the one before. */
+function hasLongQuote(s) {
+  let from = 0;
+  for (const { index } of s.matchAll(/[»"”']/g)) {
+    const span = s.slice(from, index);
+    const opens = span.search(/[«"“']/);
+    if (opens >= 0 && span.length - opens > 25) return true;
+    from = index;
+  }
+  return false;
+}
+
 /** Inline material the user pasted (quotes, colons + long text, code fences). */
 function hasInlineSource(raw, words) {
   const s = String(raw || '');
   if (/```[\s\S]{20,}```/.test(s)) return true;
-  if (/[«"“'][^»"”']{25,}[»"”']/.test(s)) return true;
+  if (hasLongQuote(s)) return true;
   if (/:\s*\n/.test(s) && words >= 20) return true;
   return words >= 45;
 }
@@ -1092,7 +1237,7 @@ const VAGUE_CREATE_RE = /^(?:por favor\s+)?(?:crea(?:me)?|genera(?:me)?|haz(?:me
 const CONCRETE_DELIVERABLE_RE = /\b(?:word|docx?|excel|xlsx?|ppt|pptx?|powerpoint|presentacion|pdf|csv|imagen|foto|logo|dibujo|video|audio|voz|cancion|musica|codigo|html|app|aplicacion|pagina web|sitio web|grafico|diagrama)\b/i;
 
 function detectAmbiguity(text, raw, ctx) {
-  const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact } = ctx;
+  const { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact, needs, isQuestion } = ctx;
   const reasons = [];
   let score = 0;
   let question = null;
@@ -1111,7 +1256,7 @@ function detectAmbiguity(text, raw, ctx) {
   }
 
   const conflict = FORMAT_CONFLICT_RE.exec(text);
-  if (conflict && conflict[1] !== conflict[2]) {
+  if (conflict && conflict[1] !== conflict[2] && (needs.file || !isQuestion)) { // not «¿mando mi CV en Word o en PDF?»
     const fmts = Array.from(new Set([normalizeFormatWord(conflict[1]), normalizeFormatWord(conflict[2])].filter(Boolean)));
     if (fmts.length >= 2) {
       reasons.push('format_conflict');
@@ -1120,7 +1265,7 @@ function detectAmbiguity(text, raw, ctx) {
       options = fmts.map((f) => ({ label: FORMAT_LABEL[f] || f, value: f }));
     }
   }
-  const needsSource = ['transform', 'analyze', 'edit'].includes(action) || (action === 'visualize' && !/\b(?:datos?|cifras?|valores?|\d)/.test(text));
+  const needsSource = ['transform', 'analyze', 'edit'].includes(action) || (action === 'visualize' && !/\b(?:datos?|cifras?|valores?|\d)/.test(text) && (!deliverables.includes('diagram') || deliverables.includes('chart') || /\best[aeo]s?\b/.test(text))); // «un diagrama de Gantt de mi tesis» needs no figures
   if (needsSource && target.kind === 'none' && !attachments.length && !hasPrevAssistant && !hasInlineSource(raw, words) && !URL_RE.test(raw) && !carriesOwnMaterial(text, raw)) {
     reasons.push('missing_source');
     score = Math.max(score, 0.85);
@@ -1219,12 +1364,15 @@ function buildSummary(brief) {
   const template = constraints.find((c) => c.kind === 'template' && c.file);
   if (template) {
     const extras = constraints.filter((c) => c !== template).map((c) => c.value).filter(Boolean);
-    const what = DELIVERABLE_LABEL[deliverable.kind] || 'el entregable';
+    const what = labelOf(deliverable) || 'el entregable';
     return clip([`Crear ${what} con el formato de «${clip(template.file, 32)}»`, ...extras].join(' · '), MAX_SUMMARY_CHARS);
   }
   let head;
   const tl = targetLabel(target);
-  switch (action) {
+  switch (brief.runs ? 'run' : action) {
+    case 'run': // it is ordered, and only running it answers
+      head = `${RUNS_LABEL[brief.runs]}${tl ? ` de ${tl}`.replace(' de el ', ' del ') : ''}`;
+      break;
     case 'edit':
       head = tl ? `Editar ${tl}` : 'Editar';
       break;
@@ -1239,9 +1387,11 @@ function buildSummary(brief) {
       head = deliverable.kind === 'summary' ? `Resumir ${tl || 'el contenido'}` : `Analizar ${tl || 'el contenido'}`;
       break;
     case 'create':
-      head = deliverable.kind === 'text'
+      head = deliverable.formats
+        ? `Crear ${deliverable.formats.length} archivos: ${listed(deliverable.formats.map((format) => FORMAT_NAME[format]))}`
+        : deliverable.kind === 'text'
         ? `Redactar el texto pedido${tl ? ` a partir de ${tl}` : ''}`
-        : `Crear ${DELIVERABLE_LABEL[deliverable.kind] || 'un entregable'}${tl ? ` a partir de ${tl}`.replace(' de el ', ' del ') : ''}`;
+        : `Crear ${labelOf(deliverable) || 'un entregable'}${tl ? ` a partir de ${tl}`.replace(' de el ', ' del ') : ''}`;
       break;
     case 'visualize':
       head = `Graficar ${tl ? `los datos de ${tl}` : 'los datos'}`;
@@ -1262,7 +1412,7 @@ function buildSummary(brief) {
       head = `Entregar ${tl}`;
       break;
     default:
-      head = tl ? `Responder sobre ${tl}` : 'Responder la pregunta';
+      head = tl ? `Responder sobre ${tl}` : { orders: 'Resolver lo que pides', nothing: 'Responder a tu mensaje' }[brief.asks] || 'Responder la pregunta';
   }
   if (action === 'edit' && deliverable.kind && !deliverable.ofTarget && target.kind === 'previous_answer') {
     head += ` (${DELIVERABLE_LABEL[deliverable.kind] || deliverable.kind})`;
@@ -1313,19 +1463,18 @@ function buildRequestBrief(input = {}) {
   const reader = !attachments.length && typeof input.readerPrompt === 'string' && input.readerPrompt
     ? readerSelection(input.readerPrompt) : null;
   const raw = reader ? readerIntentText(input.readerPrompt) : meantWords(input.prompt);
-  // The verbs, objects and constraints live in the first lines; a pasted
-  // 20k-char text is material, not instructions — cap the classified span.
-  const text = fold(raw.slice(0, 4000));
+  const words = wordCount(raw);
   const recentTurns = Array.isArray(input.recentTurns) ? input.recentTurns : [];
   const hasPrevAssistant = recentTurns.some((t) => t && /^(?:assistant|ai)$/i.test(String(t.role || '')) && String(t.text || t.content || '').trim());
   const priorArtifact = input.priorArtifact && typeof input.priorArtifact === 'object' ? input.priorArtifact : null;
-  const words = wordCount(raw);
-  const isQuestion = QUESTION_RE.test(text) || /\?\s*$/.test(raw.trim());
-  const deliverables = detectDeliverables(text);
-  const formats = detectFormats(text);
+  const long = words >= LONG_MESSAGE_WORDS ? readByOrders(raw, { hasMaterial: Boolean(attachments.length || priorArtifact) }) : null;
+  const text = long ? long.text : fold(raw.slice(0, 4000));
+  const isQuestion = long ? long.asks === 'question' : QUESTION_RE.test(text) || /\?\s*$/.test(raw.trim());
+  const deliverables = long ? long.deliverables : detectDeliverables(text);
+  const formats = long ? long.formats : detectFormats(text);
   const signals = { hasAttachments: attachments.length > 0, hasPrevAssistant, question: isQuestion, words };
 
-  const constraints = detectConstraints(text);
+  const constraints = long ? long.constraints : detectConstraints(text);
   const templateIntent = detectTemplateIntentSafe(raw, attachments, priorArtifact);
   if (templateIntent) constraints.unshift({ kind: 'template', value: `siguiendo el formato de «${clip(templateIntent.templateFile, 40)}»`, file: templateIntent.templateFile, format: templateIntent.outputFormat });
   // A draw over a spreadsheet is a chart; «dibújalo» over a document or an
@@ -1335,14 +1484,52 @@ function buildRequestBrief(input = {}) {
   const docAttachment = attachments.some((a) => !isImageAttachment(a));
   const lastAssistant = [...recentTurns].reverse().find((t) => t && /^(?:assistant|ai)$/i.test(String(t.role || '')));
   const prevAnswerHasData = Boolean(lastAssistant) && /\d|\|\s*-{3}/.test(String(lastAssistant.text || lastAssistant.content || '').slice(0, 20000));
-  let action = text ? pickAction(text, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
+  // «climate change», «un Word editable»: nothing is changed there.
+  const acts = text.replace(/\b(?:climate|global|social|cultural|political|organi[sz]ational|behaviou?r) change\b/g, 'climate').replace(/\beditables?\b/g, ' ');
+  let action = long ? long.action : text ? pickAction(acts, { deliverables, hasAttachments: attachments.length > 0, hasPrevAssistant, isQuestion, words, constraints, priorArtifact, dataAttachment, deicticDrawIsData: prevAnswerHasData || docAttachment }) : 'converse';
   if (templateIntent && ['edit', 'transform', 'answer', 'analyze'].includes(action)) action = 'create';
   const mediaLink = reader ? null : resolveMediaLinkContext({ prompt: raw, history: recentTurns, files: attachments });
   if (mediaLink) action = 'transform';
-  const target = mediaLink
+  let target = mediaLink
     ? { kind: 'url', name: new URL(mediaLink.url).hostname.replace(/^www\./, ''), format: null, source: mediaLink.source }
     : resolveTarget(text, { attachments, priorArtifact, hasPrevAssistant, action, coreference: input.coreference || null, deliverables, raw, reader });
-  const deliverable = pickDeliverable(text, action, deliverables, formats, target);
+  let deliverable = pickDeliverable(long ? long.named : text, action, deliverables, formats, target);
+  const otherwise = !long && !templateIntent && !mediaLink && !reader && !hasPrevAssistant && !priorArtifact
+    ? makesOtherwise(raw, text, { action, deliverable, hasMaterial: attachments.length > 0 }) : null;
+  if (otherwise) {
+    action = otherwise.action;
+    deliverable = pickDeliverable(otherwise.named, action, otherwise.deliverables, otherwise.formats, target);
+  }
+  if (long && action === 'create' && formats.length > 1) deliverable.formats = formats;
+  const needs = readNeeds(raw, { hasFiles: attachments.length > 0 });
+  if (!templateIntent && !mediaLink && !reader) {
+    const asFile = ['create', 'transform', 'edit'].includes(action) && MADE_AS_FILES.includes(deliverable.kind);
+    const alone = !attachments.length && !priorArtifact && !hasPrevAssistant;
+    // «me faltan unas diapositivas de costos, hazlas con gráficos», «escribe un poema y pásalo a PDF»: it says what to make.
+    if (alone && needs.file && ['edit', 'transform'].includes(action) && saysWhatToMake(raw)) {
+      const format = formatAsked(raw) || 'docx';
+      action = 'create';
+      deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false };
+    }
+    // What the page and the server make as a file is one here too: «carta poder simple», «gantt tesis excel»,
+    // «¿me haces un checklist? es para imprimirlo».
+    if (needs.file && !asFile && (alone || !['edit', 'deliver', 'continue'].includes(action))) {
+      const format = formatAsked(raw) || 'docx';
+      action = action === 'transform' && ['attachment', 'previous_answer', 'generated_artifact'].includes(target.kind) ? 'transform' : 'create';
+      deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false };
+    } else if (alone && !needs.file && codeFileAsked(raw)) { // «un script en Python que imprima la tabla del 7»
+      action = 'code';
+      deliverable = { kind: 'code', format: null, ofTarget: false };
+    } else if (!attachments.length && !priorArtifact && asFile && !needs.file) {
+      // «redáctame un mail que diga que les adjunto el PDF», «el PDF sale en blanco». With an answer before, «mejora la carta» changes it.
+      if (alone || !readOrders(raw).orders.some((order) => !order.no && ['edit', 'transform'].includes(actionOfOrder(order)))) action = WRITE_RE.test(text) && readOrders(raw).orders.length ? 'create' : 'answer';
+      deliverable = { kind: 'text', format: null, ofTarget: false };
+    } else if (alone && action === 'code' && (needs.reviews || !(needs.code || isSoftwareBuildRequest(raw) || ordersRepositoryWork(raw)))) { // «vimos un programa en la tele», «calcula con Python la flecha», «review this function, don't rewrite it»
+      action = needs.reviews || needs.run === 'calculation' ? 'analyze' : 'answer';
+      deliverable = { kind: 'text', format: null, ofTarget: false };
+    }
+  }
+  if (long && action === 'edit' && !deliverable.kind && OFFICE_FORMATS.has(target.format)) Object.assign(deliverable, { kind: formatToKind(target.format), format: target.format, ofTarget: true });
   if (templateIntent) {
     const kindByFormat = { pptx: 'presentation', docx: 'document', xlsx: 'spreadsheet' };
     if (!deliverable.kind || deliverable.kind === 'text' || !deliverable.format) {
@@ -1351,7 +1538,16 @@ function buildRequestBrief(input = {}) {
       deliverable.ofTarget = false;
     }
   }
-  const ambiguity = detectAmbiguity(text, raw, { action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact });
+  // «¿La quieres en Word o en PDF?» · «los dos»: the file that was offered, with what was answered.
+  const offer = lastAssistant && !attachments.length && !templateIntent && !mediaLink && !reader && !long
+    ? fileTaken(raw, { answer: lastAssistant.text || lastAssistant.content, made: true }) : null;
+  if (offer) {
+    const [format] = offer.formats;
+    action = 'create';
+    deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false, ...(offer.formats.length > 1 ? { formats: offer.formats } : {}) };
+    target = { kind: 'previous_answer', source: 'offer' };
+  }
+  const ambiguity = detectAmbiguity(text, raw, { needs, isQuestion, action, target, attachments, hasPrevAssistant, deliverables, words, priorArtifact });
   const references = Array.isArray(input.coreference && input.coreference.references)
     ? input.coreference.references
       .filter((r) => r && r.span && r.resolvesTo)
@@ -1367,7 +1563,7 @@ function buildRequestBrief(input = {}) {
     version: 1,
     source: 'heuristic',
     action,
-    deliverable: { kind: deliverable.kind, format: deliverable.format, ofTarget: Boolean(deliverable.ofTarget) },
+    deliverable: { kind: deliverable.kind, format: deliverable.format, ofTarget: Boolean(deliverable.ofTarget), ...(deliverable.formats ? { formats: deliverable.formats } : {}) },
     target: {
       kind: target.kind,
       name: target.name || null,
@@ -1386,6 +1582,9 @@ function buildRequestBrief(input = {}) {
     // Internal (not in the public payload): no earlier answer to act on, and
     // a pasted link (the material may be behind it).
     firstTurn: !hasPrevAssistant,
+    ...(long ? { asks: long.asks } : {}),
+    ...(offer ? { offer } : {}),
+    ...(needs.run && !long && ['answer', 'analyze', 'code'].includes(action) ? { runs: needs.run } : {}),
     hasLink: Boolean(reader || mediaLink) || URL_RE.test(raw) || /\bwww\.\S/i.test(raw),
     mediaLink,
   };
@@ -1436,9 +1635,11 @@ function buildRequestBriefPromptBlock(brief) {
     ? 'Transcribir'
     : brief.action === 'transform' && brief.deliverable.kind === 'translation' ? 'Traducir' : (ACTION_LABEL[brief.action] || brief.action);
   lines.push(`- Acción: ${actionLabel}`);
-  if (brief.deliverable.kind && brief.deliverable.kind !== 'text') {
-    const fmt = brief.deliverable.format ? ` (${FORMAT_LABEL[brief.deliverable.format] || brief.deliverable.format})` : '';
-    lines.push(`- Entregable: ${DELIVERABLE_LABEL[brief.deliverable.kind] || brief.deliverable.kind}${fmt}${brief.deliverable.ofTarget ? ' — es el archivo a editar, no uno nuevo' : ''}`);
+  if (brief.deliverable.formats) {
+    lines.push(`- Entregables: ${brief.deliverable.formats.length} archivos separados, ${listed(brief.deliverable.formats.map((format) => FORMAT_LABEL[format]))}. Entrégalos todos en este turno.`);
+  } else if (brief.deliverable.kind && brief.deliverable.kind !== 'text') {
+    const fmt = brief.deliverable.format && !FILE_LABEL[brief.deliverable.format] ? ` (${FORMAT_LABEL[brief.deliverable.format] || brief.deliverable.format})` : '';
+    lines.push(`- Entregable: ${labelOf(brief.deliverable) || brief.deliverable.kind}${fmt}${brief.deliverable.ofTarget ? ' — es el archivo a editar, no uno nuevo' : ''}`);
   } else if (brief.action === 'answer' || brief.action === 'analyze') {
     lines.push('- Entregable: respuesta en texto en el chat (no generes archivos salvo que lo pida)');
   }

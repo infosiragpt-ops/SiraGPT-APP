@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 /**
  * F2 — complete routing: the AgentRunner is the PRIMARY path on ALL
  * document entry points (chat, /api/doc/generate, /api/ai/generate gate,

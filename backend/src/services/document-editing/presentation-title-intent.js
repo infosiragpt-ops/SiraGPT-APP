@@ -13,7 +13,7 @@ const normalize = (value) => String(value || '').normalize('NFD').replace(/[\u03
 const EDIT = /\b(?:cambi\w*|actualiz\w*|reempla[zc]\w*|edita\w*|escrib\w*|modific\w*|pon(?:er|ga|le)?|agreg\w*|anad\w*|inclu\w*|set|change\w*|rename\w*)\b/;
 function unquoteDocumentReferences(value) {
   // A quoted filename after a source cue is not the requested title value.
-  return String(value || '').replace(/\b(en|archivo|presentaci[oó]n|documento)\s+["“']([^"”']+\.(?:pptx|docx|xlsx|pdf))["”']/gi, '$1 $2');
+  return String(value || '').replace(/\b(en|archivo|presentaci[oó]n|documento)\s+["“']([^“"”']+\.(?:pptx|docx|xlsx|pdf))["”']/gi, '$1 $2');
 }
 function documentReferenceText(value) {
   const raw = unquoteDocumentReferences(value);
@@ -26,7 +26,7 @@ function documentReferenceText(value) {
     // A source may follow the replacement: title a "Nuevo" en B.pptx.
     references = raw.slice(0, valueStart) + (quotedValue ? tail.slice(quotedValue[0].length) : '');
   }
-  return references.replace(/["“'][^"”']*["”']/g, ' ');
+  return references.replace(/["“'][^“"”']*["”']/g, ' ');
 }
 function slideNumberFromRequest(value) {
   const text = normalize(value);
@@ -41,10 +41,10 @@ function maskDocumentFilenames(value) {
   // Mask quoted filenames BEFORE unquoting them (spaces matter).
   const qualifiedLocation = new RegExp(`\\b(?:${NUMERIC_SLIDE}|(?:${Object.keys(ORDINALS).join('|')})\\s+${UNIT}|portada|caratula)\\s+(?:de|del|en)\\b`);
   return String(value || '')
-    .replace(/["“'][^"”']+\.(?:pptx|docx|xlsx|pdf)["”']/gi, ' ')
+    .replace(/["“'][^“"”']+\.(?:pptx|docx|xlsx|pdf)["”']/gi, ' ')
     // "En la diapositiva 2 de historia.pptx" contains a real location,
     // not one long filename. Leave it for the token-only filename mask.
-    .replace(/\ben\s+[^,"“”';!?]+?\.(?:pptx|docx|xlsx|pdf)\b/gi, (match) => EDIT.test(normalize(match)) || qualifiedLocation.test(normalize(match)) ? match : ' ')
+    .replace(/\ben\s+[^,"“”';!?]{1,200}?\.(?:pptx|docx|xlsx|pdf)\b/gi, (match) => EDIT.test(normalize(match)) || qualifiedLocation.test(normalize(match)) ? match : ' ')
     .replace(/[^\s"“”',;!?]{1,255}\.(?:pptx|docx|xlsx|pdf)\b/gi, ' ');
 }
 function resolveSlideScope(value) {
@@ -54,7 +54,7 @@ function resolveSlideScope(value) {
   // "a" belongs to its range, not to the new title. Check lists/ranges before
   // assignment suffix removal can hide part of the requested scope.
   const fullScope = normalize(maskDocumentFilenames(value)
-    .replace(/"[^"\r\n]*"|“[^”\r\n]*”|«[^»\r\n]*»|'[^'\r\n]*'|‘[^’\r\n]*’|`[^`\r\n]*`/gu, ' '));
+    .replace(/"[^"\r\n]*"|“[^“”\r\n]*”|«[^«»\r\n]*»|'[^'\r\n]*'|‘[^‘’\r\n]*’|`[^`\r\n]*`/gu, ' '));
   const ordinals = Object.keys(ORDINALS).join('|');
   const numbers = [
     ...Array.from(text.matchAll(new RegExp(`\\b${NUMERIC_SLIDE}`, 'g')), match => Number(match[1])),
@@ -117,7 +117,7 @@ function parsePresentationTitleEdit(requestText = '', { slides = [] } = {}) {
   // File names such as cambios.pptx are not commands. Keep quoted source
   // names masked too, including names containing spaces, before unquoting.
   const commandText = normalize(maskDocumentFilenames(requestText)
-    .replace(/["“'][^"”']*["”']/g, ' '));
+    .replace(/["“'][^“"”']*["”']/g, ' '));
   const mutation = `${EDIT.source}|\\b(?:quit\\w*|elimin\\w*|borr\\w*|pint\\w*|colore\\w*)\\b`;
   const firstEditIndex = commandText.search(new RegExp(mutation));
   if (firstEditIndex < 0) return null;

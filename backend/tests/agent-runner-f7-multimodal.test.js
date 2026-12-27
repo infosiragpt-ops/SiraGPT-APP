@@ -1,5 +1,7 @@
 'use strict';
 
+require('./helpers/no-network'); // what has no double here never reaches a real service
+
 /**
  * F7 — Multimodal: vision in the loop, voice (STT/TTS), bounded computer-use.
  *
