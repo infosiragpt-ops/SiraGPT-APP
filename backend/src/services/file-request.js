@@ -63,7 +63,7 @@ const HAS_ONE_RE = new RegExp(`^(?:(?:y|oye|hola|disculpa|perdon) )*(?:tienes|te
 const LONGEST_NAME = 14; // words of a message that only names what it wants
 const LONGEST_DICTATED = 80; // and with its data after it
 // «un plan de entrenamiento», «una guía paso a paso», «una carta para mi novia»: advice and words, that are read in the chat.
-const READ_IN_THE_CHAT_RE = /^(?:(?:me|nos|un|una|el|la|mi|a|an|the|my) )*(?:plan(?:es)?(?=$| (?:para|to|for) )|(?:plan(?:es)?|rutinas?|programas?) (?:de (?:entrenamiento|ejercicios?|desarrollo personal|alimentacion|comidas?|dieta|vida)|para (?:bajar|adelgazar|correr|dormir|dejar))\b|guias? paso a paso\b|hojas? de ruta para (?:bajar|aprender|dejar|lograr|ser)\b|cartas? (?:a|para) (?:papa noel|santa|los reyes|mi (?:novi|mam|pap|espos|amig|herman|hij|abuel|ex\b))|letters? to (?:santa|my (?:mom|dad|girlfriend|boyfriend|wife|husband|friend|son|daughter|grand)))/;
+const READ_IN_THE_CHAT_RE = /^(?:(?:me|nos|un|una|el|la|mi|a|an|the|my) )*(?:plan(?:es)?(?=$| (?:para|to|for) )|(?:plan(?:es)?|rutinas?|programas?) (?:de (?:entrenamiento|ejercicios?|desarrollo personal|alimentacion|comidas?|dieta|vida|ahorro|repaso|estudios? para)|para (?:bajar|adelgazar|correr|dormir|dejar))\b|guias? paso a paso\b|hojas? de ruta para (?:bajar|aprender|dejar|lograr|ser)\b|cartas? de (?:amor|disculpas?|perdon|cumpleanos)\b|love letters?\b|cartas? (?:a|para) (?:papa noel|santa|los reyes|mi (?:novi|mam|pap|espos|amig|herman|hij|abuel|ex\b))|letters? to (?:santa|my (?:mom|dad|girlfriend|boyfriend|wife|husband|friend|son|daughter|grand)))/;
 // «hazme una tabla con mis gastos», «escribe un artículo de opinión»: the answer is the table and the text. A script and an app are not documents.
 const NOT_A_DOCUMENT_RE = /^(?:(?:un|una|el|la|mi|otr[oa]|unos|unas|a|an|the|my|nuev[oa]|simple|pequen[oa]) )*(?:tablas?|cuadros?|tables?|scripts?|programas?|programs?|(?:mini ?)?apps?|aplicaci(?:on|ones)|bots?|webs?|(?:pagina|sitio) web|software|(?:articulos?|ensayos?|cuentos?|poemas?|discursos?|guion(?:es)?|historias?|textos?|parrafos?|articles?|essays?|stor(?:y|ies)|poems?|speech(?:es)?)(?!.*\b(?:paginas?|pages?|apa|vancouver)\b))\b/;
 // «un botón en HTML», «el menú en HTML y CSS»: a piece of a page is code to paste, like «en Python».
@@ -85,19 +85,21 @@ const plain = (text) => String(text || '').toLowerCase().normalize('NFD').replac
 const LOOKED_UP_RE = /\b(?:cotizaci(?:on|ones) (?:(?:del?|de la|de los) )?(?:dolar|euro|real|peso|yen|libra|oro|plata|cobre|petroleo|bitcoin|ethereum|cripto\w*|divisas?|monedas?|acciones|bolsa)|(?:informes?|reportes?) (?:del? |de la )?(?:estado del )?(?:clima|tiempo|trafico|transito)|(?:actas?|partidas?) de (?:nacimiento|matrimonio|defuncion|bautismo)|certificados? de (?:antecedentes|nacimiento|vacunacion|defuncion)|constancia de situacion fiscal|documentos? (?:para|de) (?:viajar|sacar|tramitar|renovar|entrar|salir|identidad)|documento nacional|(?:recibos?|facturas?) de (?:la )?(?:luz|agua|gas|telefono|internet)|hojas? de (?:coca|reclamaciones|laurel|eucalipto|parra)|cartas? (?:astral|natal)|plantillas? (?:ortopedicas?|ideal)|plan(?:illa|tilla)s? de la seleccion|presupuesto (?:participativo|publico)|(?:birth|death|marriage) certificates?|tax forms?|(?:weather|traffic) reports?|decks? for (?:my |the |a )?(?:pool|house|yard|backyard)|(?:card|pool|fire|water|wood|magic|pokemon) decks?)\b/;
 // «ppt sobre qué es la fotosíntesis», «excel para saber cuánto gasto»: the question is its subject. «…cuánto cuesta», «…requisitos»: it is what is asked.
 const SUBJECT_RE = /(?:\b(?:de|del|sobre|acerca de|expli(?:que|quen|ca|can|cando)|explain(?:s|ing)?|showing|teaching|diga[ns]?|muestren?|saber|ver|about|on)|:) (?:como|que|por que|cual(?:es)?|quien(?:es)?|cuant[oa]s?|cuando|donde|how|what|why|when|who|which)\b/;
-const ASKS_ITS_FACTS_RE = /\b(?:como (?:l[oa]s?|se|puedo|hago|hacer|saco|(?!chofer|lider|auxiliar|taller|mujer|militar|titular|ejemplar)\w+[aei]r)\b|cuant[oa]s? |cual(?:es)? |donde (?!pued|est[eo]n)|que (?:es|son|debe|debo|significa|me recomiendas|\w+s (?:no )?(?:debo|necesito|llevan?))\b|en que se |es (?:obligatori[oa]|lo mismo|legal|necesari[oa])\b|l[oa]s? puedo |puedo viajar|requisitos|beneficios|retencion|diferencias?|diferencian|gratis|en linea|o sin |vs\b|versus\b|what is\b|how (?:do|to)\b|replacement|difference)/;
+const ASKS_ITS_FACTS_RE = /\b(?:como (?:l[oa]s?|se|puedo|hago|hacer|saco|(?!chofer|lider|auxiliar|taller|mujer|militar|titular|ejemplar)\w+[aei]r)\b|cuant[oa]s? |cual(?:es)? |donde (?!pued|est[eo]n|dig[ao]|vay|haya|pong|apare[zc]|conste|expli)|que (?:es|son|debe|debo|significa|me recomiendas|\w+s (?:no )?(?:debo|necesito|llevan?))\b|en que se |es (?:obligatori[oa]|lo mismo|legal|necesari[oa])\b|l[oa]s? puedo |puedo viajar|requisitos|beneficios|retencion|diferencias?|diferencian|gratis|en linea|o sin |vs\b|versus\b|what is\b|how (?:do|to)\b|replacement|difference)/;
 const asksItsFacts = (text) => { const at = text.search(SUBJECT_RE); return ASKS_ITS_FACTS_RE.test(at < 0 ? text : text.slice(0, at)); };
 // «word se cierra solo», «no sé usar excel», «cursos de excel»: what happens with the program, or how it is learnt.
 const OF_THE_PROGRAM_RE = /\b(?:no|nunca|won't|can't|cannot|isn't|doesn't) \w|\b(?:es|son|esta|estan|sale|salio|da|dio|deja|abre|cierra|cuelga|colgo|borro|perdi|puedo|puede|pueden|suma|cambia|reconoce|funciona|pesa|encuentro|acepta|uso|odio|encanta|gusta|tengo|llevo|tomar|aprendi|dice|vencio|is|are|was|keeps|says|i'm|frozen)\b|^(?:(?:los|las|un|una|the|a) )?(?:cursos?|clases?|examen(?:es)?|tutorial(?:es)?|atajos?|formulas?|funcion(?:es)?|macros?|tablas? dinamicas?|buscar[vx]|[vx]lookup|shortcuts?|tips?|trucos?|learning|aprender|licencias?|alternativas?|diferencias?)\b/;
 const STARTS_WITH_A_FORMAT_RE = new RegExp(`^(?:(?:un|una|unos|unas|el|la|mi|a|an|the|my|en|in|porfa|ahora|mejor|solo|nuev[oa]|buen[oa]?|simple|short|quick|archivo|documento|hoja|plantilla|planilla|file|document)[ ,]+)*${FORMAT}\\b`);
 // «word o canva», «excel me da error», «excel shortcuts», «pdf gratis»: after its name comes what happens with it, not what it is about.
-const TALKED_OF_RE = /^ (?:(?:y|e|o|u|or|and|vs|versus|no|not|ni|is|are|was|has|keeps?|says?|said|gives?|shows?|crash\w*|opens?|closes?|won't|can't|cannot|doesn't|isn't|se|me|te|le|lo|ya|nunca|siempre|esta|estan|es|son|era|sale|salen|tiene|pesa|abre|falla|dice|que (?:es|son|debe|debo|tan|me recomiendas)|donde (?:l[oa]s?|se)|gratis|gratuit[oa]s?|free|online|versiones|version|error|errores|problemas?|danad[oa]s?|corrupt[oa]s?|lent[oa]s?|pesad[oa]s?|bloquead[oa]s?|congelad[oa]s?|frozen|protegid[oa]s?|vencid[oa]s?|password|contrasena|viewer|reader|converter|editor|tips?|trucos?|atajos?|shortcuts?|formulas?|funcion(?:es)?|functions?|macros?|training|courses?|cursos?|classes|licencias?|license|download|install|help|ayuda|app|movil|mobile|mac|windows|365|20[0-2]\d|skills?|jobs?|exam|certification|tutorial(?:es)?|avanzado|basico para|desde cero|vs\.?)(?![a-z]))/;
+const TALKED_OF_RE = /^ (?:(?:y|e|o|u|or|and|vs|versus|no|not|ni|is|are|was|has|keeps?|says?|said|gives?|shows?|crash\w*|opens?|closes?|won't|can't|cannot|doesn't|isn't|se|me|te|le|lo|ya|nunca|siempre|esta|estan|es|son|era|sale|salen|tiene|pesa|abre|falla|dice|que (?:es|son|debe|debo|tan|me recomiendas|\w+ (?:es|son|hay|uso|conviene|me recomiendas))|donde (?:l[oa]s?|se)|gratis|gratuit[oa]s?|free|online|versiones|version|error|errores|problemas?|danad[oa]s?|corrupt[oa]s?|lent[oa]s?|pesad[oa]s?|bloquead[oa]s?|congelad[oa]s?|frozen|protegid[oa]s?|vencid[oa]s?|password|contrasena|viewer|reader|converter|editor|tips?|trucos?|atajos?|shortcuts?|formulas?|funcion(?:es)?|functions?|macros?|training|courses?|cursos?|classes|licencias?|license|download|install|help|ayuda|app|movil|mobile|mac|windows|365|20[0-2]\d|skills?|jobs?|exam|certification|tutorial(?:es)?|avanzado(?! de )|basico para|desde cero|vs\.?)(?![a-z]))/;
 // What a name goes on with: its qualities, and then its subject, its data or nothing.
 const GOES_ON_RE = /^(?: [a-z][\w'-]*){0,3}(?:$|[^a-z0-9' ]| (?:de|del|sobre|acerca|con|para|pa|en|que|donde|tipo|por|dirigid[oa]|a|al|y|about|on|for|of|with|to|from|and|like|explaining|showing|listing|comparing|describing|\d+)\b)/;
+// «word o pdf con una carta de renuncia»: either will do. Not «pdf o epub para leer en kindle».
+const OR_ANOTHER_RE = new RegExp(`^(?:,? (?:o|u|y|e|or|and) (?:en |in )?${FORMAT})+(?= (?:de|del|sobre|con|of|about|with|on)\\b)`);
 /** «ppt de la fotosíntesis», «carta poder simple»: it opens with the file, and goes on as a name does. */
 function opensWithAFile(text) {
   const named = STARTS_WITH_A_FORMAT_RE.exec(text) || DELIVERED_RE.exec(text);
-  const rest = named && text.slice(named[0].length);
+  const rest = named && text.slice(named[0].length).replace(OR_ANOTHER_RE, '');
   return Boolean(named) && !TALKED_OF_RE.test(rest) && GOES_ON_RE.test(rest);
 }
 // «un Excel que me mandaron», «con un Word que no abre»: there is one already.
@@ -107,10 +109,11 @@ const THE_GIVEN_ONE_RE = new RegExp(`^(?:(?:el|la|los|las|the|me|un|una) )*(?:${
 
 // «me pidieron un Excel con…», «mi jefa quiere una ppt de…», «tengo que presentar un informe en Word»: who tells who needs it asks for it.
 const NEEDED_RE = /\b(?:(?:me|nos|le) (?:pid(?:e|en|io|ieron)|exig(?:e|en|io|ieron)|solicit(?:a|an|o|aron)|encarg(?:a|o|aron)|dej(?:o|aron)|mand(?:o|aron)(?: a)?)|quieren?|necesitan?|pid(?:e|en|io|ieron)|teng[oa] que|tenemos que|tiene que|hay que|deb(?:o|emos|e)|(?:me|nos) toca|(?:estoy|ando|estamos) buscando|wants?|needs?|asked (?:me |us )?for|(?:is|are) asking for|(?:have|has|got) to|(?:would|'d) (?:love|like)|looking for)(?: (?:hacer|presentar|entregar|preparar|elaborar|armar|llevar|exponer|mandar|enviar|redactar|escribir|tener|turn in|hand in|submit|present|make|write|do|prepare|give|create|deliver|bring))?(?: con)? /;
+const FEELS_RE = /\b(?:nervios[oa]s?|miedo|panico|asustad[oa]|estresad[oa]|ansios[oa]|preocupad[oa]|agobiad[oa]|nervous|scared|worried|stressed)\b/; // «tengo que presentar una ppt mañana y estoy nervioso»
 const HAS_IT_RE = /\bya (?:l[oa]s? )?(?:teng|hic|entreg|mand|envi|sub|termin|esta)/;
 function someoneNeedsAFile(text) {
   const needed = NEEDED_RE.exec(text);
-  if (!needed || HAS_IT_RE.test(text) || /[?¿]/.test(text)) return false;
+  if (!needed || HAS_IT_RE.test(text) || FEELS_RE.test(text) || /[?¿]/.test(text)) return false;
   const thing = text.slice(needed.index + needed[0].length).split(/[.;\n]/)[0];
   return (opensWithAFile(thing) || IN_A_FORMAT_RE.test(thing)) && !LOOKED_UP_RE.test(thing) && !asksItsFacts(thing) && !NOT_FOR_IT_RE.test(thing);
 }
@@ -161,11 +164,18 @@ function opensWithNamed(words) {
 }
 
 // «no puedo hacer mi informe en Word, házmelo tú sobre el dengue»: the one just told. Not «tengo el informe en Word, hazlo más corto».
-const DO_IT_RE = /\b(?:haz|hace)(?:me|nos)?l[oa]s?\b(?! (?:mas|menos|bien|rapido|otra vez|de nuevo)\b)( (?:tu|vos|usted|por mi)\b)?/;
+const DO_IT_RE = /\b(?:haz|hace)(?:me|nos)?l[oa]s?\b(?! (?:mas|menos|bien|rapido|otra vez|de nuevo)\b)( (?:tu|vos|usted|por mi|sobre|acerca de|del?|con|about)\b)?/;
+// «odio Excel pero necesito uno con mis gastos»; not «dame uno de sus párrafos».
+const ONE_OF_THEM_RE = /\b(?:haz|hace|hag|cre|gener|arm|da|necesit|quier|prepar)\w*(?: (?:tu|vos|usted|me))? un[oa] (?:(?:con|sobre|para|que|donde|del)\b|de (?!(?:l[oa]s|sus|mis|es[oa]s|est[oa]s|ell[oa]s)\b))/;
+const THE_FILE_HAS_TO_RE = new RegExp(`^(?:el|la|un|una) ${FORMAT} (?:tiene que|debe|deberia|lleva)\\b`); // «el Excel tiene que sumar los gastos, hazlo»
 const THEY_HAVE_IT_RE = /\b(?:teng[oa]|tenia|adjunt\w*|ya (?:l[oa]s? )?(?:hice|escribi|termine)|te l[oa]s? (?:pas|mand|envi)\w*)\b/;
 function leavesItToYou(words) {
+  if (THEY_HAVE_IT_RE.test(words.replace(/\bno tengo\b/g, ' '))) return false;
+  const named = (text) => FORMAT_RE.test(text) || KIND_OF_FILE_RE.test(text);
   const left = DO_IT_RE.exec(words);
-  return Boolean(left) && !THEY_HAVE_IT_RE.test(words) && (IN_A_FORMAT_RE.test(words) || (Boolean(left[1]) && (FORMAT_RE.test(words) || KIND_OF_FILE_RE.test(words))));
+  if (left) return IN_A_FORMAT_RE.test(words) || THE_FILE_HAS_TO_RE.test(words) || (Boolean(left[1]) && named(words));
+  const one = ONE_OF_THEM_RE.exec(words);
+  return Boolean(one) && named(words.slice(0, one.index));
 }
 
 /** «la novena a san Judas en PDF con letra bien grande…»: a thing in a format, said without any order. */

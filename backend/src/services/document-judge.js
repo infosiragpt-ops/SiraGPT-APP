@@ -17,7 +17,7 @@ const { asksForAFile, formatAsked, onlyTalksOfTheProgram } = require('./file-req
 const { fileList } = require('./chat-pieces');
 const { isImageAttachment } = require('./image-attachment-vision');
 const { readDocumentRequest, yesOrNo, namesSomething } = require('./document-request');
-const { worksOnFile } = require('./agent-runner/file-work');
+const { worksOnFile, goesToWhatIsThere } = require('./agent-runner/file-work');
 const { isTrivialPhrase } = require('./turn-router');
 
 const LOOK_BACK = 24;
@@ -422,7 +422,7 @@ async function readTurn({ prisma, userId, chatId = null, prompt, attachedIds = [
   if (rule.from && rule.sure && isLatest) return verdict('new', { from: true, documents });
   // «cambia el título a Ventas 2026» orders a change of what is there.
   const sure = !rule.before && !rule.from && rule.want && (rule.sure || rule.want === 'same'
-    || (rule.want === 'change' && isLatest && worksOnFile(order, { format: documents[0]?.format })));
+    || (rule.want === 'change' && isLatest && (worksOnFile(order, { format: documents[0]?.format }) || (documents.length === 1 && goesToWhatIsThere(order)))));
   let read = sure ? verdict(rule.want, { documents }) : null;
   if (!read && (accepts || view.named || rule.want || view.answers <= STILL_NEAR)) read = await readWithTheChat(rule.want === 'change' && rule.own.length > 0);
   if (!read && rule.lacks === 'colour' && isLatest) return verdict('ask', { question: '¿De qué color lo quieres?', options: ['Rosado', 'Azul', 'Verde', 'Negro'] });

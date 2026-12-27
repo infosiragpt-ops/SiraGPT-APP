@@ -175,7 +175,7 @@ const TRANSLATE_RE = /^(?:traduc|traduzc|translat)/;
 const GREETING_RE = /^(?:hola|buen[oa]s|gracias|adios|perdon)$/;
 
 // «add a chart to it», «can you put a cover on it?»: in English what it points at is a word apart.
-const IT_RE = /\b(?:add|put|include|insert|give|make|turn|change|translate|convert|shorten|extend|fix|improve|update|remove|delete|replace|move|rewrite|redo|edit|modify)\b[^.,;:!?\n]{0,60} (?:it|them)\b/;
+const IT_RE = /\b(?:add|put|include|insert|give|make|turn|change|translate|convert|shorten|extend|fix|improve|update|remove|delete|replace|move|rewrite|redo|edit|modify)\b[^.,;:!?\n]{0,60} (?:(?:it|them)\b|(?:to|in|into|on) (?:this|that)(?=$|[\s]*[.,;:!?]))/;
 
 const isNumber = (word) => /^\d+$/.test(word) || NUMBERS.has(word);
 const isLook = (word) => LOOK.has(word) || COLOUR_RE.test(word);
