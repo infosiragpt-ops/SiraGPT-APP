@@ -33,7 +33,7 @@
 const { pictureRequest, asksForWords } = require('./media/media-request');
 const { meantWords } = require('./meant-words');
 const { readOrders } = require('./orders-in-text');
-const { formatAsked } = require('./file-request');
+const { formatAsked, codeFileAsked } = require('./file-request');
 const { readNeeds } = require('./agents/request-needs');
 const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./agents/coding-request');
 const { readDocumentRequest, convertedFormat } = require('./document-request');
@@ -1498,6 +1498,9 @@ function buildRequestBrief(input = {}) {
       const format = formatAsked(raw) || 'docx';
       action = action === 'transform' && ['attachment', 'previous_answer', 'generated_artifact'].includes(target.kind) ? 'transform' : 'create';
       deliverable = { kind: formatToKind(format) || 'file', format, ofTarget: false };
+    } else if (alone && !needs.file && codeFileAsked(raw)) { // «un script en Python que imprima la tabla del 7»
+      action = 'code';
+      deliverable = { kind: 'code', format: null, ofTarget: false };
     } else if (alone && asFile && !needs.file) { // «redáctame un mail que diga que les adjunto el PDF»
       action = WRITE_RE.test(text) ? 'create' : 'answer';
       deliverable = { kind: 'text', format: null, ofTarget: false };

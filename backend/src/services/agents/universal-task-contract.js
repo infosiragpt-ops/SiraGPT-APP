@@ -15,7 +15,7 @@ const { analyzeRequestTokens, hasTextOnlyRequest: hasTextOnlyDirective } = requi
 const { hasNoSearchDirective } = require('../computer/web-search-directive');
 const { pictureRequest, asksForWords } = require('../media/media-request');
 const { inOrder } = require('../../utils/calm-text');
-const { asksForAFile, formatAsked } = require('../file-request');
+const { asksForAFile, formatAsked, codeFileAsked } = require('../file-request');
 const { readNeeds } = require('./request-needs');
 const { askedIn } = require('../orders-in-text');
 const { isSoftwareBuildRequest, ordersRepositoryWork } = require('./coding-request');
@@ -618,6 +618,8 @@ function inferExplicitExtension(raw, tokenAnalysis = null) {
   if (hasTextOnlyDirective(raw, tokenAnalysis)) return null;
   // «presupuesto 120», «¿cómo sumo en Excel?», «no quiero un Word»: the words of a file, and no order to make one.
   if (!asksForAFile(raw)) return inferCodeKeyword(normalize(raw));
+  // «main.py que imprima hola», «un script que lea un Excel»: the file is the program.
+  if (codeFileAsked(raw)) return `.${formatAsked(raw)}`;
   if (Array.isArray(tokenAnalysis?.requested_formats) && tokenAnalysis.requested_formats.length > 0) {
     return tokenAnalysis.requested_formats[0].extension;
   }
@@ -733,7 +735,7 @@ const FILE_PIPELINES = new Set(['DocumentPipeline', 'SpreadsheetPipeline', 'Slid
 /** Whether the person orders what the words made think of: the words alone launched a document or a program. */
 function isOrdered(pipeline, raw, needs) {
   if (FILE_PIPELINES.has(pipeline)) return asksForAFile(raw);
-  if (pipeline === 'CodePipeline') return needs.code || needs.run !== null || buildsSoftware(raw) || ordersRepositoryWork(raw);
+  if (pipeline === 'CodePipeline') return needs.code || needs.run !== null || buildsSoftware(raw) || ordersRepositoryWork(raw) || Boolean(codeFileAsked(raw));
   return true;
 }
 
@@ -767,6 +769,7 @@ function routeByWords({ raw, fileIds = [], tokenAnalysis = null }) {
   const privateFile = !textOnly && (hasFiles || matchAny(raw, [/\b(este archivo|este documento|adjunto|cargado|pdf|docx|xlsx|pptx|segun mis archivos|según mis archivos)\b/i]));
   const plainTranscription = isPlainTranscriptionRequest(raw, explicitExt);
 
+  if (explicitExt && codeFileAsked(raw)) return { primary_intent: 'code_generation', pipeline: 'CodePipeline' };
   if (explicitExt === '.svg') {
     const svgAsCode = code && /\bcodigo|código|source|xml\b/i.test(n);
     return { primary_intent: svgAsCode ? 'code_generation' : 'visual_artifact', pipeline: svgAsCode ? 'CodePipeline' : 'VisualArtifactPipeline' };
@@ -918,7 +921,8 @@ function buildRequiredTools({ pipeline, requiredExtension, sourceRequirements, h
   const tools = new Set();
   if (sourceRequirements.required) tools.add('web_search');
   if (hasFiles || pipeline === 'RAGDocumentUnderstandingPipeline') tools.add(primaryIntent === 'document_understanding' ? 'self_rag_answer' : 'rag_retrieve');
-  if (requiredExtension && (FORMAT_SOVEREIGNTY[requiredExtension] || downloadable)) {
+  // A test that the model writes itself does not show that the software of the person changed: the changed file does.
+  if (requiredExtension && (FORMAT_SOVEREIGNTY[requiredExtension] || downloadable || (needs?.tests && needs.elsewhere))) {
     tools.add('create_document');
     tools.add('verify_artifact');
   }
@@ -1066,10 +1070,11 @@ function buildUniversalTaskContract({ rawUserRequest, fileIds = [], now = new Da
   } else if (route.pipeline === 'CodePipeline' && !textOnly) {
     const code = inferCodeExtension(raw);
     requiredExtension = explicitExt || code.ext;
-    mimeType = FORMAT_SOVEREIGNTY[requiredExtension]?.mime_type || code.mime;
+    mimeType = FORMAT_SOVEREIGNTY[requiredExtension]?.mime_type || Object.values(CODE_EXTENSIONS).find(([ext]) => ext === requiredExtension)?.[1] || (requiredExtension === code.ext ? code.mime : 'text/plain');
     artifactType = 'code';
     outputFormat = requiredExtension.replace('.', '').toUpperCase();
-    deliveryMode = /\b(archivo|file|descarga|download)\b/i.test(normalized) ? 'downloadable-file' : 'inline-chat';
+    // «corre el archivo main.py» names one, and asks for none.
+    deliveryMode = asksForAFile(raw) || (/\b(archivo|file|descarga|download)\b/i.test(normalized) && needs.run === null) ? 'downloadable-file' : 'inline-chat';
   } else if (route.pipeline === 'CodePipeline' && textOnly) {
     artifactType = 'text-answer';
     outputFormat = 'text';

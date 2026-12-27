@@ -98,7 +98,7 @@ function asksForAFile(message) {
   if (orders.length && !given.length) return false;
   if (!orders.length && questions.length) return questions.some((said) => HAS_ONE_RE.test(said));
   // «crea un SVG de una casa, directo en el chat»: a format is a file wherever it is shown.
-  if (given.some(({ makes, own, object }) => IN_A_FORMAT_RE.test(own) || AS_A_FILE_RE.test(own) || (makes && FORMAT_RE.test(object.join(' '))))) return true;
+  if (given.some(({ makes, own, object }) => IN_A_FORMAT_RE.test(own) || AS_A_FILE_RE.test(own) || (makes && (FORMAT_RE.test(object.join(' ')) || CODE_FILE_RE.test(plain(object.join(' '))))))) return true;
   if (IN_THE_CHAT_RE.test(text) || NO_FILE_RE.test(text)) return false;
   const all = withoutRefused(plain(read));
   const handedOver = PRINTED_RE.test(all) || DOWNLOADED_RE.test(all) || FORMAT_CHOSEN_RE.test(all);
@@ -128,6 +128,20 @@ const KINDS = [
   ['docx', AS_A_FILE_RE], ['docx', PRINTED_RE], ['docx', /\b(?:imprim\w+|print|laminate|firm\w+)\b/],
 ];
 
+// «main.py», «el archivo .sql», «un script bash backup.sh»: what is made is that file. Not «un Word que explique main.py».
+const CODE_FILE_RE = /^(?:(?:un|una|el|la|los|las|mi|a|an|the|my|me|nuev[oa]|new|archivos?|ficheros?|files?|scripts?|programas?|programs?|llamad[oa]|named|called|de|bash|python|sql|css|html) )*(?:[\w-]{0,60}(?:\.[\w-]{1,20})?\.(py|ipynb|[cm]?js|jsx|tsx?|sh|bat|ps1|sql|s?css|html?|java|kt|swift|c|cpp|cs|go|rs|rb|php|r|ya?ml|toml|ini|json|xml)\b|(py|ipynb|js|jsx|tsx?|sh|sql|css|ya?ml|xml)$)/;
+const PROGRAM_RE = /^(?:(?:un|una|el|la|mi|otr[oa]|a|an|the|my|me|nuev[oa]|simple|pequen[oa]|breve) )*(?:(?:archivos?|ficheros?|files?) (?:con|with|de|of) (?:(?:un|una|el|la|a|the) )?)?(?:scripts?|programas?|programs?|funcion(?:es)?|functions?|clases?|class(?:es)?|algoritmos?|algorithms?|codigos?|code|snippets?)\b/;
+const LANGUAGES = [['py', /\bpython\b/], ['ts', /\btypescript\b/], ['js', /\b(?:javascript|js|node(?:\.?js)?)\b/], ['sh', /\b(?:bash|shell)\b/], ['sql', /\bsql\b/], ['php', /\bphp\b/], ['java', /\bjava\b/], ['html', /\bhtml\b/], ['css', /\bcss\b/]];
+
+/** «crea main.py», «una función en JS, en un archivo»: the kind of file of a program, whatever the program prints or reads. Null for any other file. */
+function codeFileAsked(message) {
+  const made = readOrders(meantWords(calm(message))).orders.filter(({ no, verb }) => !no && MAKES_RE.test(verb))
+    .map(({ said, object }) => ({ said: plain(said), thing: plain(object.join(' ')) }));
+  const file = made.map(({ thing }) => CODE_FILE_RE.exec(thing)).find(Boolean)?.slice(1).find(Boolean);
+  const program = made.find(({ said }) => PROGRAM_RE.test(said.replace(/^\S+ /, '')));
+  return file || (program && LANGUAGES.find(([, re]) => re.test(program.said))?.[0]) || null;
+}
+
 /** The format of the file that is asked for: the one it names, or the one its kind of document has. Null when it says neither. */
 function formatAsked(message) {
   const read = meantWords(calm(message));
@@ -135,7 +149,7 @@ function formatAsked(message) {
   const words = plain(asked || read);
   const into = words.match(new RegExp(IN_A_FORMAT_RE, 'g'))?.at(-1); // «de Word a PDF»
   const named = (text) => NAMED.map(([format, re]) => [format, text.search(re)]).filter(([, at]) => at >= 0).sort((a, b) => a[1] - b[1])[0]?.[0];
-  return (into && named(into)) || named(words) || named(plain(read)) || KINDS.find(([, re]) => re.test(words))?.[0] || null;
+  return (into && named(into)) || codeFileAsked(message) || named(words) || named(plain(read)) || KINDS.find(([, re]) => re.test(words))?.[0] || null;
 }
 
-module.exports = { asksForAFile, formatAsked };
+module.exports = { asksForAFile, formatAsked, codeFileAsked };

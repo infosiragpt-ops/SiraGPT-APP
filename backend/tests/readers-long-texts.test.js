@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { readOrders, askedIn, tells } = require('../src/services/orders-in-text');
-const { asksForAFile, formatAsked } = require('../src/services/file-request');
+const { asksForAFile, formatAsked, codeFileAsked } = require('../src/services/file-request');
 const { readDocumentRequest } = require('../src/services/document-request');
 const { readComputerRequest } = require('../src/services/computer/computer-request');
 const { readCodingRequest, chatGithubRepository } = require('../src/services/agents/coding-request');
@@ -35,6 +35,13 @@ const { localWordInstruction, isContentGeneratingOfficeRequest } = require('../s
 const { isSectionReplacement } = require('../src/services/docx-engine/section-request');
 const { isSourcePreservingEditRequest } = require('../src/services/source-preserving-document-edit');
 const { parseHighlightRequest } = require('../src/modules/doc-sandbox/shared/pdf-highlight-intent');
+const { claimsARun, tellWhatRan } = require('../src/services/agents/execution-record');
+
+// The turn that ran a program: what it gave, the program and the answer are as long as they come.
+const MEAN = 'Calcula con Python la media de 3, 5, 8 y 13';
+const record = ({ goal = MEAN, source = 'print((3+5+8+13)/4)', stdout = '7.25', answer = 'La media es 7,25.' }) => tellWhatRan(answer, { ordersToRun: 'calculation' }, {
+  goal, steps: [{ actions: [{ tool: 'python_exec', args: JSON.stringify({ source }), observation: { ok: true, exitCode: 0, stdout } }] }],
+});
 
 const WORD = [{ originalName: 'informe.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }];
 
@@ -44,6 +51,7 @@ const READERS = {
   tells,
   asksForAFile,
   formatAsked,
+  codeFileAsked,
   readDocumentRequest,
   readComputerRequest,
   readCodingRequest,
@@ -76,8 +84,13 @@ const READERS = {
   isSectionReplacement,
   isSourcePreservingEditRequest: (said) => isSourcePreservingEditRequest(said, WORD),
   parseHighlightRequest,
+  claimsARun,
+  programThatRan: (source) => record({ source }),
+  programThatIsCut: (source) => record({ source: `x = "${source}` }),
+  whatItGave: (stdout) => record({ stdout }),
+  answerOfARun: (answer) => record({ answer }),
 };
-const REPEATED = ['.', '-', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d ', 'a.', 'a-', 'a\n', 'a/', 'de ', 'no ', 'la imagen ', '#', '[', '![', '<'];
+const REPEATED = ['.', '-', '\\', 'a\\', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d ', 'a.', 'a-', 'a\n', 'a/', 'de ', 'no ', 'la imagen ', '#', '[', '![', '<'];
 const LONG = 12_000;
 const SLOW = 60; // milliseconds: what takes less than this at the double cannot be growing too fast
 

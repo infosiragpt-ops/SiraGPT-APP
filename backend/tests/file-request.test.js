@@ -8,7 +8,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { asksForAFile } = require('../src/services/file-request');
+const { asksForAFile, formatAsked } = require('../src/services/file-request');
+const { buildRequestBrief } = require('../src/services/request-brief');
 const { ordersRepositoryWork } = require('../src/services/agents/coding-request');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
 const { buildSemanticIntentAnalysis } = require('../src/services/agents/semantic-intent-router');
@@ -52,6 +53,43 @@ test('a task that only names a document is asked for what it orders, no more', (
   assert.ok(tools('Escribe una función en Python que ordene una lista y pruébala con tres casos').includes('run_tests'));
   assert.ok(tools('crea un word con esta información').includes('create_document'));
   assert.equal(contract('dame codigo python para ordenar una lista').required_extension, '.py');
+});
+
+test('the file of a program is of its language, whatever the program prints, signs or reads', () => {
+  const made = ({ required_extension: extension, required_tools: tools }) => tools.includes('create_document') && extension;
+  for (const [message, format] of [
+    ['Crea un archivo main.py que imprima hola', 'py'], ['Escribe una función en JS y mándamela en un archivo descargable', 'js'],
+    ['Dame el archivo con el código en JavaScript', 'js'], ['Hazme un script en Python que lea un Excel y pásame el archivo .py', 'py'],
+    ['Escribe un script en Python que ordene una lista y dame el archivo', 'py'], ['Necesito un archivo .sql con la tabla de clientes', 'sql'],
+    ['Create a file app.js that prints hello', 'js'], ['Crea un script bash backup.sh que copie una carpeta y entrégamelo como archivo', 'sh'],
+    ['Programa una calculadora en Python y dame el .py', 'py'], ['Hazme un archivo styles.css con una paleta azul', 'css'],
+    // And a document about a program is a document.
+    ['Crea un documento Word que explique main.py', 'docx'], ['Crea un informe en PDF sobre Python', 'pdf'], ['Escribe un script en Python y pásalo a PDF', 'pdf'],
+  ]) {
+    assert.equal(asksForAFile(message), true, message);
+    assert.equal(formatAsked(message), format, message);
+    assert.equal(made(contract(message)), `.${format}`, message);
+  }
+  assert.equal(buildRequestBrief({ prompt: 'Crea un archivo main.py que imprima hola' }).summary, 'Crear un archivo PY');
+  // Nobody asked for the file: the code goes in the answer.
+  for (const message of ['Escribe un script en Python que imprima la tabla del 7', 'Haz un programa en Python que firme documentos']) {
+    assert.equal(made(contract(message)), false, message);
+    assert.equal(buildRequestBrief({ prompt: message }).summary, 'Programar', message);
+  }
+});
+
+test('a file that is only to be run is not asked for, nor its tests', () => {
+  for (const message of ['Corre el archivo main.py', 'Ejecuta el script ventas.py y dime el total', 'Run the file app.js', 'Ejecuta este código y dime el resultado:\n```python\nprint(2)\n```']) {
+    assert.deepEqual(contract(message).required_tools, ['finalize'], message);
+  }
+});
+
+test('the software of the person changes in its files: a test that the model writes itself does not show it', () => {
+  const tools = (message) => contract(message).required_tools;
+  assert.ok(tools('Implementa 100 mejoras en el backend y aplica pruebas e2e').includes('create_document'));
+  for (const message of ['Escribe una función en Python que ordene una lista y pruébala', 'Mejora este código y pruébalo:\n```python\nprint(1)\n```', 'Corrige el error de login en mi backend']) {
+    assert.ok(!tools(message).includes('create_document'), message);
+  }
 });
 
 test('typed all in capitals, or with spaces typed twice, it asks for the same', () => {
