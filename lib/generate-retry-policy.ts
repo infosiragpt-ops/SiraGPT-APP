@@ -108,6 +108,12 @@ export const GENERATE_ERROR_COPY: Record<GenerateFailureKind, string> = {
 export const SERVER_ERROR_MESSAGE = "El servidor no pudo completar la respuesta. Vuelve a intentarlo en unos segundos."
 /** 401, or a 403 about the session / token. */
 export const SESSION_EXPIRED_MESSAGE = "Tu sesión expiró. Vuelve a iniciar sesión para continuar."
+/** A refusal that SiraGPT did not write: a network, a firewall or a proxy stopped the message. */
+export const STOPPED_ON_THE_WAY_CODE = "answer_unreadable"
+export const STOPPED_ON_THE_WAY_MESSAGE =
+  "Algo detuvo tu mensaje antes de llegar a SiraGPT: puede ser tu red o un filtro de seguridad. El texto sigue aquí; vuelve a intentarlo."
+/** 413: more text than one request carries. */
+export const TOO_LONG_MESSAGE = "El mensaje es demasiado largo para enviarlo de una vez. Acórtalo o adjúntalo como archivo."
 /** Token-budget preflight: the prompt plus history exceed the model's context. */
 export const CONTEXT_OVERFLOW_MESSAGE =
   "La conversación y los adjuntos superan lo que el modelo elegido puede leer de una vez. Empieza un chat nuevo, quita adjuntos o elige un modelo con más contexto en el selector."
@@ -360,6 +366,8 @@ function messageFor(kind: GenerateFailureKind, codes: string[], input: GenerateF
   if (human) return human
   if (codes.includes("stream_resume_pending")) return STREAM_RESUME_PENDING_MESSAGE
   if (codes.includes("context_overflow")) return CONTEXT_OVERFLOW_MESSAGE
+  if (status === 413) return TOO_LONG_MESSAGE
+  if (kind === "invalid" && codes.includes(STOPPED_ON_THE_WAY_CODE)) return STOPPED_ON_THE_WAY_MESSAGE
   if (kind === "transport" && status != null && status >= 500) return SERVER_ERROR_MESSAGE
   if (kind === "provider") {
     if (codes.includes("provider_unavailable") || codes.includes("provider_connection_unavailable")) {

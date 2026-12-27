@@ -415,6 +415,10 @@ function recordClientSignal(body = {}, req = null) {
     if (reason === 'no_activity' && idleMs != null) {
       cause = `Sin actividad en el navegador durante ${Math.round(idleMs / 1000)} s`;
     }
+    // What it was refused with, said by the browser: an answer that never reached this server leaves no other trace.
+    const status = Number(body.status) >= 100 && Number(body.status) <= 599 ? Number(body.status) : null;
+    const code = cleanId(turn.code, 80);
+    if (reason === 'http_error' && status) cause = `El navegador recibió ${status}${code ? ` ${code}` : ''}`;
     const classification = { category, label: meta.label, severity: meta.severity, sound: meta.sound, cause, reasons: [`client_${reason}`] };
     const ctx = {
       route: 'navegador',
@@ -430,7 +434,8 @@ function recordClientSignal(body = {}, req = null) {
       startedAt: observedAt - (totalElapsedMs || 0),
       endedAt: observedAt,
       endReason: `client_${reason}`,
-      errorFrames: message ? [{ code: `client_${reason}`, message }] : [],
+      statusCode: status,
+      errorFrames: message ? [{ code: code || `client_${reason}`, message }] : [],
       visibleText: '',
     };
     if (reason === 'render_crash' && !ctx.idempotencyKey) {
@@ -449,7 +454,8 @@ function recordClientSignal(body = {}, req = null) {
           hasContent: turn.hasContent === true,
           elapsedMs: totalElapsedMs,
           idleMs,
-          status: Number(body.status) || null,
+          status,
+          code,
           endpoint: body.endpoint || null,
           page: body.page || null,
           message,

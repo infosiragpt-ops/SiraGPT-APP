@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { createUploadNavigation } from '@/hooks/use-composer-uploads'
+import { showUnanswered } from '@/lib/chat/unanswered-turns'
 
 const source = readFileSync('lib/chat-context-integrated.tsx', 'utf8')
 const tree = ts.createSourceFile('chat-context.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
@@ -25,7 +26,7 @@ function fixture(currentId = 'chat-a') {
   const session = new AbortController()
   const host: Record<string, any> = {
     authSessionSignal: () => session.signal, currentUserIdRef: { current: "owner" },
-    deliveryNotice: { current: null }, getAllPending: () => [],
+    deliveryNotice: { current: null }, getAllPending: () => [], showUnanswered,
     activeVisitRef: { current: null }, historyReadsRef: { current: new Map() },
     toast: { error: vi.fn() }, console: { error: vi.fn() },
     currentChatRef: { current: { ...target, id: currentId } }, latestSelectedChatIdRef: { current: currentId },

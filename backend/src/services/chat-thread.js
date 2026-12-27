@@ -15,6 +15,7 @@
  */
 
 const { fileList, readablePiece, wordsOf } = require('./chat-pieces');
+const { UNANSWERED_NOTE } = require('./unanswered-message');
 
 const ARTIFACT_LINK_RE = /\/api\/agent\/artifact\/([a-f0-9]{6,64})\b/i;
 const TASK_STATE_RE = /```agent-task-state\s*\n([\s\S]*?)\n```/g;
@@ -196,21 +197,35 @@ const inTime = (promise, ms) => {
 /** «la presentación «Ventas.pptx»», «la imagen, para «un gato»». */
 const describe = ({ kind, format, name, about }) => `${NAMES[kind === 'document' ? format : kind] || 'el archivo'}${name ? ` «${name}»` : ''}${about ? `, para «${about}»` : ''}`;
 
+/** The messages of the person that failed and that nothing answered: only one followed by another, or the last, can be. */
+async function unansweredOf({ prisma, userId, chatId, messages }) {
+  const alone = messages.filter((message, index) => !isAnswer(message) && message.id && !(messages[index + 1] && isAnswer(messages[index + 1])));
+  if (!alone.length || !prisma?.message?.findMany) return new Set();
+  const rows = await prisma.message.findMany({
+    where: { id: { in: alone.map(({ id }) => id) }, chatId, chat: { userId, deletedAt: null } },
+    select: { id: true, metadata: true },
+  }).catch(() => []);
+  const failed = new Set(rows.filter(({ metadata }) => metadata?.turnFailure).map(({ id }) => id));
+  return new Set(alone.filter(({ id }) => failed.has(id)));
+}
+
 /**
- * What the app tells about the files of each answer, in the order of the
- * messages: '' for one that delivered nothing. The newest document carries what
- * it says now; an earlier one, its beginning or only its name.
+ * What the app tells about each message, in their order: the files of an answer,
+ * and that a question was left without one ('' for the rest). The newest document
+ * carries what it says now; an earlier one, its beginning or only its name.
  *
  * @param {{ prisma?: object, userId?: string, chatId?: string, messages: object[] }} chat  `messages` oldest first, of a chat of this person
  * @returns {Promise<string[]>}
  */
 async function deliveryNotes({ prisma, userId, chatId, messages }) {
   const delivered = messages.map((message) => { try { return deliveriesOf(message); } catch { return []; } });
+  const unanswered = await unansweredOf({ prisma, userId, chatId, messages });
   const readable = delivered.flat().filter(({ kind, id, format }) => kind === 'document' && id && READERS[format]).slice(-ROOM.length).reverse();
   const said = new Map(await Promise.all(readable.map(async (file, index) => [
     file, { room: ROOM[index], ...(await inTime(fileText(file, { prisma, userId, chatId }).catch(() => null), READ_MS)) },
   ])));
-  return delivered.map((files) => {
+  return delivered.map((files, index) => {
+    if (unanswered.has(messages[index])) return UNANSWERED_NOTE;
     if (!files.length) return '';
     const told = files.slice(0, 12).map((file) => {
       if (file.kind === 'piece') return `- ${file.name}. Sus datos: ${file.text.length > ROOM[0] ? `${file.text.slice(0, ROOM[0])}…` : file.text}`;
@@ -230,6 +245,30 @@ function answerWords(message) {
 
 const isAnswer = ({ role }) => String(role).toUpperCase() !== 'USER';
 const oneText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const isThis = (prompt) => (row) => Boolean(row) && !isAnswer(row) && oneText(row.content) === oneText(prompt);
+
+/**
+ * The rows of a chat, newest first, without the request itself when it is
+ * already there: its answer is made again, or nothing answered it before. Read
+ * twice, a long question took twice the room. `files`: what travels with the
+ * request; a row stays when only it has the file.
+ */
+function withoutTheRequest(rows, { prompt, again = false, files = null }) {
+  const at = again ? rows.findIndex(isThis(prompt)) : isThis(prompt)(rows[0]) ? 0 : -1;
+  if (at < 0 || (files && !files.length && fileList(rows[at]).length)) return rows;
+  return rows.slice(at + 1);
+}
+
+/** Whether an answer made again belongs to a question that its chat never saved. */
+async function lacksTheRequest(prisma, { userId, chatId, prompt }) {
+  const asked = await prisma.message.findMany({
+    where: { chatId, role: 'USER', deletedAt: null, chat: { userId, deletedAt: null } },
+    orderBy: { timestamp: 'desc' },
+    take: 6,
+    select: { role: true, content: true },
+  });
+  return !asked.some(isThis(prompt));
+}
 
 /**
  * The messages of the person's own chat before a request, newest first. A task,
@@ -245,10 +284,9 @@ async function messagesBefore(prisma, { userId, chatId, prompt, questionId = nul
     take,
     select: { id: true, role: true, content: true, files: true, metadata: true, timestamp: true },
   });
-  const isTheRequest = (row) => Boolean(row) && !isAnswer(row) && oneText(row.content) === oneText(prompt);
-  if (again) return rows.slice(rows.findIndex(isTheRequest) + 1);
+  if (again) return withoutTheRequest(rows, { prompt, again });
   const working = rows[0] && isAnswer(rows[0]) && ['running', 'queued', 'pending'].includes(String(rows[0].metadata?.status)) && !deliveriesOf(rows[0]).length ? 1 : 0;
-  const itself = isTheRequest(rows[working]) ? 1 : 0;
+  const itself = isThis(prompt)(rows[working]) ? 1 : 0;
   return working && !itself ? rows : rows.slice(working + itself);
 }
 
@@ -279,7 +317,7 @@ async function threadMessages({ prisma, userId, chatId, messages }) {
       return [{ role: 'assistant', content: answerWords(message) }, { role: 'user', content: notes[index] }];
     }
     const sent = fileList(message).map((file) => oneLine(file?.name || file?.originalName || file?.filename)).filter(Boolean);
-    return [{ role: 'user', content: [String(message.content || '').trim(), sent.length ? `[Envió: ${sent.slice(0, 20).map((name) => `«${name}»`).join(', ')}]` : ''].filter(Boolean).join('\n\n') }];
+    return [{ role: 'user', content: [String(message.content || '').trim(), sent.length ? `[Envió: ${sent.slice(0, 20).map((name) => `«${name}»`).join(', ')}]` : '', notes[index]].filter(Boolean).join('\n\n') }];
   }).filter(({ content }) => content));
 }
 
@@ -305,5 +343,5 @@ function oneMessagePerTurn(messages) {
 }
 
 module.exports = {
-  deliveriesOf, describe, deliveryNotes, answerWords, messagesBefore, threadMessages, oneMessagePerTurn, leavesSomethingOpen, answersTheChat, PICTURE_TASK_NOTE,
+  deliveriesOf, describe, deliveryNotes, answerWords, messagesBefore, withoutTheRequest, lacksTheRequest, threadMessages, oneMessagePerTurn, leavesSomethingOpen, answersTheChat, PICTURE_TASK_NOTE,
 };

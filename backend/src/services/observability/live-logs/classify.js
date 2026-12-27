@@ -160,6 +160,7 @@ function summarizeJson(obj) {
   if (status) parts.push(`→ ${status}`);
   if (Number.isFinite(dur) && dur >= 0 && (method || status)) parts.push(`(${Math.round(dur)} ms)`);
   if (obj.aborted === true && (method || status)) parts.push('· cliente cerró');
+  if (typeof obj.refusal === 'string' && status) parts.push(`· ${obj.refusal}`);
   if (text && !(text === 'request completed' && parts.length)) parts.push(text);
   const alert = obj.alert && typeof obj.alert === 'object' ? obj.alert : null;
   if (alert && (alert.title || alert.message)) {

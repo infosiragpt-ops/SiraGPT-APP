@@ -118,6 +118,8 @@ function buildRequestLogger(opts = {}) {
       // response. An SSE turn cut at 40 s otherwise logs exactly like a
       // completed one (`→ 200 (40000 ms)`).
       if (res.writableFinished === false) payload.aborted = true;
+      // Why a message was not taken (services/turn-refusals): its code, never its words.
+      if (res.statusCode >= 400 && res.locals?.refusal?.code) payload.refusal = res.locals.refusal.code;
       if (logBody && req.body) {
         try {
           const raw = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);

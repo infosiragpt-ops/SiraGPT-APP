@@ -1476,6 +1476,48 @@ describe('ChatProvider: one retry path per failed turn', () => {
     },
   )
 
+  const WHY = 'GPT 6 Luna no pudo responder: su proveedor no está respondiendo ahora.'
+  const unanswered = (key: string, failure = {}) => ({ id: 'q', chatId: CHAT.id, role: 'USER', content: 'Hola',
+    metadata: { idempotencyKey: key, turnFailure: { code: 'provider_unavailable', message: WHY, ...failure } } })
+
+  it('opening a chat whose question failed shows why, and «Reintentar» asks it again', async () => {
+    await mount()
+    const key = 'failed-in-history'
+    pending.save('Hola', CHAT.id, undefined, 'text', key, undefined, CHAT.userId)
+    pending.markTurnTerminal(CHAT.id, key, CHAT.userId, 'turn_accepted')
+    apiClientMock.getChat = vi.fn(async () => ({ chat: { ...CHAT, messages: [unanswered(key)] } }))
+    vi.mocked(toast.info).mockClear()
+    await act(async () => { await probe.ctx.selectChat(CHAT.id) })
+    await flush(10_000)
+    const [question, reply] = probe.ctx.currentChat.messages
+    expect(probe.ctx.currentChat.messages).toHaveLength(2)
+    expect(question.id).toBe('q')
+    expect(reply).toMatchObject({ role: 'ASSISTANT', error: WHY })
+    expect(pending.getTurn(CHAT.id, key, CHAT.userId)).toBeUndefined()
+    expect(toast.info).not.toHaveBeenCalled()
+    expect(apiClientMock.getChat).toHaveBeenCalledOnce()
+    await act(async () => { await probe.ctx.regenerateMessage(reply.id) })
+    expect(apiClientMock.generateAIStream).toHaveBeenCalledOnce()
+    expect(apiClientMock.generateAIStream.mock.calls[0][0]).toMatchObject({ chatId: CHAT.id, prompt: 'Hola', regenerate: true })
+    expect(apiClientMock.clearMessageById).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('a question that the server knows as failed is sent again by itself only if it had done nothing (acted: %s)', async acted => {
+    await mount()
+    const key = 'replay-failed-' + acted
+    const envelope = { provider: 'DeepSeek', model: 'deepseek-v4-flash' }
+    pending.save('Hola', CHAT.id, undefined, 'text', key, envelope, CHAT.userId)
+    pending.enableAutomaticRetry(CHAT.id, key, 'text', envelope, CHAT.userId)
+    const sent = { ...unanswered(key), id: 'msg-user-1', metadata: { idempotencyKey: key } }
+    await act(async () => { probe.ctx.setCurrentChat({ ...CHAT, messages: [sent, { ...sent, id: 'msg-ai-1', role: 'ASSISTANT', content: '', error: WHY }] }) })
+    apiClientMock.getChat = vi.fn(async () => ({ chat: { ...CHAT, messages: [unanswered(key, { acted })] } }))
+    window.dispatchEvent(new Event('online'))
+    await flush(10_000)
+    expect(postsFor(key)).toHaveLength(acted ? 0 : 1)
+    if (acted) expect(pending.getTurn(CHAT.id, key, CHAT.userId)).toMatchObject({ terminalKind: 'turn_accepted', retryPolicy: 'manual' })
+    expect(probe.ctx.currentChat.messages.map((row: any) => row.role)).toEqual(['USER', 'ASSISTANT'])
+  })
+
   it.each(['verified', 'different-key', 'replacement', 'navigated'] as const)(
     'opening an accepted question checks only the original receipt and keeps later drafts (%s)', async mode => {
       await mount()

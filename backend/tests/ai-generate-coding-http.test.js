@@ -44,7 +44,10 @@ test('A disabled control plane blocks a new Coding run before queue and quota', 
     assert.deepEqual(h.calls, []);
     assert.deepEqual(h.effects, []);
     assert.equal(h.counts.quota, 0);
-    assert.equal(h.db.rows.length, 0);
+    // The two refused messages stay in their chat, each with its reason.
+    assert.deepEqual(h.db.rows.map(({ role, metadata }) => [role, metadata.turnFailure.code]),
+      [['USER', 'coding_forbidden'], ['USER', 'coding_harness_unavailable']]);
+    h.db.rows.length = 0;
   } finally {
     if (prior == null) delete process.env.SIRAGPT_AGENT_HARNESS;
     else process.env.SIRAGPT_AGENT_HARNESS = prior;

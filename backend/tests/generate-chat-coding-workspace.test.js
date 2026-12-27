@@ -58,6 +58,7 @@ async function fixture(testContext, options = {}) {
     } } },
   }) : null;
   const persistedTurns = [];
+  const kept = [];
   const warnings = [];
   const streamControllers = new Map();
   const quotaEntered = deferred();
@@ -162,6 +163,8 @@ async function fixture(testContext, options = {}) {
     loadConversationContext: require('../src/services/ai/conversation-context').loadConversationContext,
     ...streamControl,
     ...require('../src/middleware/turn-identity'),
+    ...require('../src/services/turn-refusals'),
+    keepFailedMessage: async (turn) => { kept.push(turn); },
     ...require('../src/utils/turn-identifier'),
     claimStreamController: turnIdentity.claimStreamController,
     markActiveGenerateTurnClientDetached: turnIdentity.markActiveGenerateTurnClientDetached,
@@ -352,7 +355,7 @@ async function fixture(testContext, options = {}) {
     const text = await response.text();
     return { status: response.status, text, type: response.headers.get('content-type') };
   };
-  return { request, calls, events, projects, workspaceResolutions, agenticRuns, artifactRuns, plainRuns, nativeVisionRequests, persistedTurns, warnings, streamControllers, quotaEntered, quotaReleased };
+  return { request, calls, events, projects, workspaceResolutions, agenticRuns, artifactRuns, plainRuns, nativeVisionRequests, persistedTurns, kept, warnings, streamControllers, quotaEntered, quotaReleased };
 }
 
 test('a deferred link transcript keeps its delivery identity and empty-artifact state through route persistence', async (testContext) => {
@@ -465,6 +468,9 @@ test('provider and quota rejection never create a project or announce a workspac
     const response = await harness.request();
     assert.equal(response.status, options.providerReady === false ? 503 : 429);
     assert.equal(JSON.parse(response.text).error, options.providerReady === false ? 'provider_unavailable' : 'quota_exceeded');
+    // The message stays in its chat with what it was told.
+    assert.deepEqual(harness.kept.map(({ chatId, userId, sent, failure }) => [chatId, userId, sent.streamId, failure.status, failure.code]),
+      [['chat-first', 'owner', 'stream-first', response.status, JSON.parse(response.text).error]]);
     assert.equal(harness.projects.length, 0);
     assert.equal(harness.calls.includes('prepare-workspace'), false);
     assert.equal(harness.events.length, 0);
@@ -489,7 +495,7 @@ test('disabled access, disabled tools and foreign chats reject before provisioni
     { options: { enabled: false }, payload: { workspaceMode: 'coding' }, status: 403, error: 'coding_forbidden' },
     { options: { allowed: false }, payload: { workspaceMode: 'coding' }, status: 403, error: 'coding_forbidden' },
     { payload: { disableAgentic: true }, status: 409, error: 'coding_tools_disabled' },
-    { options: { foreignChat: true }, status: 404, error: 'Chat not found' },
+    { options: { foreignChat: true }, status: 404, error: 'Chat not found', kept: 0 },
   ];
   for (const entry of cases) {
     const harness = await fixture(testContext, entry.options);
@@ -499,6 +505,8 @@ test('disabled access, disabled tools and foreign chats reject before provisioni
     assert.equal(harness.projects.length, 0);
     assert.equal(harness.calls.includes('quota-preflight'), false);
     assert.equal(harness.calls.includes('prepare-workspace'), false);
+    // Never a word in the chat of somebody else.
+    assert.equal(harness.kept.length, entry.kept ?? 1);
   }
 });
 
@@ -524,6 +532,7 @@ test('Stop during quota preflight cancels the first coding turn without provisio
   assert.equal(harness.calls.includes('prepare-workspace'), false);
   assert.equal(harness.events.some((event) => event.type === 'coding_workspace'), false);
   assert.equal(harness.streamControllers.size, 0);
+  assert.deepEqual(harness.kept, []); // Stop is not a failure
 });
 
 test('workspace provisioning failure emits a terminal SSE error without ready metadata', async (testContext) => {
@@ -546,6 +555,7 @@ test('final provider and token-budget rejection leave no project behind', async 
     assert.equal(harness.events.some((event) => event.type === 'coding_workspace'), false);
     const error = harness.events.find((event) => event.type === 'error');
     assert.equal(error?.code, options.finalProviderReady === false ? 'provider_unavailable' : 'token_budget_exceeded', response.text);
+    assert.deepEqual(harness.kept.map(({ failure }) => failure.code), [error.code]);
   }
 });
 

@@ -1,5 +1,6 @@
 import { agentOutcome } from "./agent-outcome"
 import type { GenerateFailureKind } from "../generate-retry-policy"
+import { showUnanswered, UNANSWERED_ID } from "./unanswered-turns"
 
 export type TurnReview = { readonly mode: "history" | "blocked" }
 type Receipt = { owner: string; chatId: string; key: string; prompt: string }
@@ -116,6 +117,13 @@ export function confirmedTurnPair(history: History, receipt: Receipt) {
   return found
 }
 
+// The server knows that nothing answered this question: why, and whether it
+// can be sent again.
+function failedTurnPair(history: History, receipt: Receipt) {
+  const found = history?.userId === receipt.owner ? pair(showUnanswered(history), receipt) : undefined
+  return found?.answer.id.startsWith(UNANSWERED_ID) ? found : undefined
+}
+
 export function currentReview(ticket: TurnReview, owner: string, chat?: History | null) {
   const receipt = receipts.get(ticket)
   if (!chat || !receipt || ticket.mode !== "history" || owner !== receipt.owner ||
@@ -131,7 +139,7 @@ export function recoverReviewedTurn<T extends History>(ticket: TurnReview, owner
   const current = currentReview(ticket, owner, chat)
   if (!current || loaded?.userId !== owner) return
   const { receipt, local } = current
-  const confirmed = confirmedTurnPair(loaded, receipt)
+  const confirmed = confirmedTurnPair(loaded, receipt) ?? failedTurnPair(loaded, receipt)
   if (!confirmed) return
   const ids = new Set([confirmed.question.id, confirmed.answer.id])
   if (chat.messages.some((row, i) => i !== local.q && i !== local.a && ids.has(row.id))) return

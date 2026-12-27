@@ -2,6 +2,7 @@ const express = require('express');
 const { SSE_HEADERS, setSseHeaders } = require('../utils/sse-headers');
 const { body, validationResult } = require('express-validator');
 const { turnIdentifier, rejectInvalidTurn } = require('../middleware/turn-identity');
+const { sayWhy, withReason } = require('../services/turn-refusals');
 const { normalizeTurnIdentifier, normalizeDocumentKey } = require('../utils/turn-identifier');
 const { authenticateToken } = require('../middleware/auth');
 const { requireScope } = require('../middleware/require-scope');
@@ -1840,6 +1841,27 @@ async function findExistingGenerateTurn({
   return { ...pair, idempotencyConflict };
 }
 
+/** The message of a turn that failed, in its chat with the reason. */
+async function keepFailedMessage({ chatId, userId, regenerate, sent, failure, steps }) {
+  const { didWork, keepUnanswered, reasonOf } = require('../services/unanswered-message');
+  const reason = reasonOf(failure, { acted: didWork(steps) });
+  if (!reason) return null;
+  const identity = { idempotencyKey: sent.idempotencyKey, streamId: sent.streamId };
+  return withGenerateTurnSaveLock(`ai-generate:${userId}:${chatId}:${sent.idempotencyKey || sent.streamId || ''}`, () => keepUnanswered({
+    prisma, chatId, userId, prompt: sent.prompt, regenerate, reason, parseMetadata: parseMessageMetadata,
+    findSaved: () => findExistingGenerateTurn({ chatId, ...identity }),
+    save: async (metadata) => {
+      const files = (await Promise.all((Array.isArray(sent.files) ? sent.files : []).map((file) => loadUserFile(file, userId).catch(() => null)))).filter(Boolean);
+      const message = await persistUserMessageOnce(chatId, sent.prompt, files.length ? JSON.stringify(files) : null, {
+        ...metadata, idempotencyKey: sent.idempotencyKey || sent.streamId || null, streamId: sent.streamId || null,
+      }, identity);
+      const chat = await prisma.chat.findFirst({ where: { id: chatId, userId, deletedAt: null }, select: { title: true } });
+      await prisma.chat.updateMany({ where: { id: chatId, userId, deletedAt: null }, data: { updatedAt: new Date(), title: chatTitleAfter(chat?.title, sent.prompt, files) } });
+      return message;
+    },
+  }));
+}
+
 const DIRECT_TASK_MAX_MS = 20 * 60 * 1000;
 
 async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent, tokens, model, processedFiles, assistantFiles = [], regenerate = false, extraMetadata = null, userPlan = null, reasoningPayload = null, agentRun = null, _attempt = 0, { observabilityLog = generatePersistenceLog, skipUsageMetering = false, documentTurn = null, rlhfFeedback = null, activityTrace = null } = {}) {
@@ -1942,7 +1964,9 @@ async function saveChatAndTrackUsage(userId, chatId, prompt, fullResponseContent
         };
 
         userMessageId = existingTurn?.userMessage?.id || null;
-        if (!documentTurn && !regenerate && !existingTurn?.userMessage) {
+        // «Reintentar» on a message that was never saved: its answer does not stay alone in the chat.
+        if (!documentTurn && !existingTurn?.userMessage
+          && (!regenerate || await chatThread.lacksTheRequest(prisma, { userId, chatId, prompt }))) {
           const userAttachedFiles = userAttachedOnly(processedFiles);
           const savedUser = await persistUserMessageOnce(
             chatId,
@@ -2586,6 +2610,7 @@ function attachResumeFollower(res, resumeSession, resumeReplayPosition, {
 // No cookie fallback, prompt, request body or cursor in the query string.
 router.get(
   '/generate/replay',
+  sayWhy,
   (req, res, next) => {
     res.setHeader('Cache-Control', SSE_HEADERS['Cache-Control']);
     if (req.method !== 'GET') return res.set('Allow', 'GET').status(405).end();
@@ -2638,6 +2663,7 @@ router.get(
 
 router.post(
   '/generate',
+  sayWhy,
   [
     body('model').trim().notEmpty().withMessage('Model is required'),
     body('prompt').trim().notEmpty().withMessage('Prompt is required'),
@@ -2762,6 +2788,8 @@ router.post(
     let streamCompleted = false;
     let streamFailureMessage = null;
     let streamResumeFollower = false;
+    // The message, once its chat is known to be theirs: without an answer, it stays there with the reason.
+    let unanswered = null;
     let __memoryLease = null;
     let __streamControllerKey = null;
     let __ownsStreamController = false;
@@ -3045,6 +3073,8 @@ router.post(
             controller.abort();
             return res.status(404).json({ error: 'Chat not found' });
           }
+          // A quoted passage or a reviewed Word is only asked with its source: its draft keeps both.
+          if (__chatOwner && !excerptReview) unanswered = { chatId, regenerate: regenerate === true };
         } catch (ownerErr) {
           generateLog.warnError('ownership.precheck_failed', ownerErr);
           controller.abort();
@@ -3512,7 +3542,7 @@ router.post(
               select: { role: true, content: true },
             });
             // The words of each: the state of a task is not something that was said.
-            req._earlyHistory80 = recent80.map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m)); // newest-first; reused by PR-3
+            req._earlyHistory80 = chatThread.withoutTheRequest(recent80, { prompt, again: regenerate === true }).map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m)); // newest-first; reused by PR-3
             _filterHistory = req._earlyHistory80.slice(0, 20).reverse().map(m => ({
               role: (m.role || '').toLowerCase(),
               content: m.content || '',
@@ -4631,12 +4661,12 @@ router.post(
           // ran before this turn's rows existed), re-query directly so an
           // in-thread turn still gets its history instead of threadTurns=0.
           if (__historyMsgs.length === 0) {
-            __historyMsgs = (await prisma.message.findMany({
+            __historyMsgs = chatThread.withoutTheRequest(await prisma.message.findMany({
               where: { chatId, deletedAt: null, chat: { userId, deletedAt: null } },
               orderBy: { timestamp: 'desc' },
               take: 40,
               select: { role: true, content: true },
-            })).map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m));
+            }), { prompt, again: regenerate === true }).map(m => (m.role === 'ASSISTANT' ? { ...m, content: chatThread.answerWords(m) } : m));
           }
           // Map oldest → newest, normalized shape for the resolver. Each row
           // is capped: the understanding stack (attribution, saliency, RLCD,
@@ -6837,6 +6867,7 @@ router.post(
           // history-mapping loop below.
           select: { id: true, role: true, content: true, files: true, reasoningDetails: true, timestamp: true }
         });
+        historyMessages = chatThread.withoutTheRequest(historyMessages.reverse(), { prompt, again: regenerate === true, files: processedFiles }).reverse();
       }
 
       // ─── Rolling context compaction ─────────────────────────────────
@@ -6963,7 +6994,7 @@ router.post(
         const made = await chatThread.deliveryNotes({ prisma, userId, chatId, messages: historyMessages });
         for (const [historyIndex, m] of historyMessages.entries()) {
           const messageRole = m.role === 'USER' ? 'user' : 'assistant';
-          const said = m.role === 'USER' ? [__madeBefore, m.content].filter(Boolean).join('\n\n') : chatThread.answerWords(m);
+          const said = m.role === 'USER' ? [__madeBefore, m.content, made[historyIndex]].filter(Boolean).join('\n\n') : chatThread.answerWords(m);
           if (m.role === 'USER') __madeBefore = '';
 
           // Parse files if present
@@ -7374,6 +7405,7 @@ router.post(
             remainingQuota: verdict.remainingQuota ?? null,
             breakdown: verdict.breakdown || null,
           };
+          res._siraGenerateSseError = withReason({ code: payload.code });
           try { res.write(`data: ${JSON.stringify(payload)}\n\n`); } catch { /* socket gone */ }
           try { res.write('event: close\ndata: end\n\n'); } catch { /* socket gone */ }
           try { res.write('data: [DONE]\n\n'); } catch { /* socket gone */ }
@@ -9741,6 +9773,7 @@ router.post(
           0,
           { observabilityLog: generateLog, skipUsageMetering: req._githubConnectionTurn === true, rlhfFeedback, activityTrace: req._agentActivityTrace || req._turnProgress?.toMetadata({ durationMs: __firstByteAt ? __firstByteAt - __generateStartedAt : null }) || null },
         );
+        if (unanswered && savedChat?.skippedEmptyAssistant) unanswered.empty = true;
         if (req._activeGenerateTurn && !req._activeGenerateTurn.settled) {
           req._activeGenerateTurn.resolve(savedChat);
         }
@@ -9977,6 +10010,11 @@ router.post(
       if (terminalError) {
         streamCompleted = false;
         streamFailureMessage = terminalError.message;
+      }
+      const failure = terminalError || res.locals?.refusal || (unanswered?.empty && { code: 'empty_answer', message: require('../services/turn-outcome').TURN_OUTCOME_MESSAGES.sin_respuesta });
+      if (unanswered && failure) {
+        await keepFailedMessage({ ...unanswered, userId: req.user.id, sent: sentRequest, failure, steps: req._agentRun?.steps })
+          .catch((keepErr) => generateLog.warnError('persistence.unanswered_failed', keepErr));
       }
       if (__turnTap) {
         // Classify what the user actually got. Records nothing for a normal
