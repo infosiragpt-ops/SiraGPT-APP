@@ -12186,7 +12186,8 @@ router.post(
       const { gather, usesOf } = require('../services/media/picture-material');
       const { inOrderSeen, nameOf } = require('../services/media/picture-change');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
-      const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
+      const { reviewPicture, betterPicture, wordsIn, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
+      const { paintUntilRight, paintedAgain, correction, bufferOf } = require('../services/media/picture-rounds');
       const { withExactColours } = require('../services/media/picture-colors');
       const { styleNote } = require('../services/style-notes');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
@@ -12242,9 +12243,14 @@ router.post(
           }
           const writer = await pickedModelRuntime(req, chosen);
           const looks = material.length > 0 && Boolean(ask);
-          if (!writer && !looks) return;
+          if (!writer && !ask) return;
+          // When their model does not answer, the one that sees writes it: the
+          // rules know nothing of what is asked. Theirs may be that same one.
+          const theirsSees = writer && require('../services/ai/vision-runtime').modelSupportsVision(writer.provider, writer.model);
+          const write = async (question) => (writer && await require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }))
+            || (ask && !theirsSees && !requestAbortController.signal.aborted ? ask(question) : null);
           const directed = await writePicturePrompts({
-            ask: looks ? ask : (question) => require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }),
+            ask: looks ? ask : write,
             material: looks ? material.map(({ buffer }) => buffer) : [],
             request: prompt,
             count,
@@ -12330,24 +12336,26 @@ router.post(
       const drawingTime = () => Math.min(imageProviderAttemptTimeoutMs(quality), timeLeft());
       const inTurn = pictureSet.inTurns({ until: Date.now() + timeLeft(), signal: requestAbortController.signal });
 
-      // What is wrong in a picture is drawn once more, when the ones that are
-      // still waiting have time too. Whoever looks at it also foresees what
-      // they will ask of it next.
-      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks, whole = true }) => {
-        const startedAt = Date.now();
-        const attempt = async (words, again) => {
-          const result = await inTurn(() => draw(words, drawingTime(), again));
-          return whole ? withExactColours(result, instruction, { not: colours?.not, signal: requestAbortController.signal }) : result;
+      // What is wrong in a picture is put right or drawn once more, when the
+      // ones that are still waiting have time too (picture-rounds.js). Whoever
+      // looks at it also foresees what they will ask of it next.
+      const TO_LOOK_MS = 45_000;
+      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks, whole = true, words = [], correct = null }) => {
+        const signal = requestAbortController.signal;
+        const attempt = async (wording, work) => {
+          const result = await inTurn(() => work(wording, drawingTime()));
+          return whole ? withExactColours(result, instruction, { not: colours?.not, signal }) : result;
         };
-        const result = await attempt(instruction);
-        if (!looks && !colours) return result;
-        const took = Date.now() - startedAt;
-        const { wrong, next } = await reviewPicture({ ask: looks ? ask : null, request, original, given, colours, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
-        const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
-        if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
-        console.log('[images] the picture is not what was asked for; drawing it once more');
-        const again = await attempt(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, true).catch(() => null);
-        return { ...(again || result), next };
+        const paint = (wrong) => attempt(wrong ? paintedAgain(instruction, wrong) : instruction, (wording, ms) => draw(wording, ms, Boolean(wrong)));
+        if (!looks && !colours) return paint(null);
+        return paintUntilRight({
+          paint,
+          look: (result) => reviewPicture({ ask: looks ? ask : null, request, original, given, colours, words, result: bufferOf(result) }),
+          correct: correct && ((first, wrong) => attempt(correction(wrong, { request, words }), (wording, ms) => correct(bufferOf(first), wording, ms))),
+          better: looks ? (first, second) => betterPicture({ ask, request, original, pictures: [bufferOf(first), bufferOf(second)] }) : null,
+          mayRepeat: (took) => timeLeft() > took * (1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES)),
+          mayLook: () => !signal.aborted && timeLeft() > TO_LOOK_MS,
+        });
       };
       const failed = (result, fallback) => {
         const err = new Error(result.error || fallback.message);
@@ -12362,6 +12370,17 @@ router.post(
         if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
+      /** Puts one thing right on a picture that was just painted, and leaves the rest of it as it is. */
+      const correctOn = (canvas) => (!imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed }) ? null
+        : (picture, wording, timeoutMs) => require('../services/media/exact-edit').editExactly({
+          picture, part: { only: [] }, mayRepeat: false, signal: requestAbortController.signal,
+          shapeFor: (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed }),
+          paint: (view) => changePicture({
+            prompt: [view.note, wording].filter(Boolean).join('\n\n'), imageBuffer: view.imageBuffer, mimeType: 'image/png', touchesLittle: true,
+            aspectRatio: canvas.aspectRatio, canvas: view.canvas || canvas.size, timeoutMs,
+          }),
+          // It is still a new picture, and it is given its format like any other.
+        }).then(({ exact, ...result }) => result));
       const ofSeveral = () => `It is one of ${jobs.length} results of the same request («${prompt}»): only this one is made here.`;
       // «ponle a la segunda el sombrero de la primera»: what is sent goes in the order of its material.
       const inTheirWords = ({ given }) => `In the person's own words${given ? ', which may count the pictures in another order' : ''}: «${asks}».`;
@@ -12396,6 +12415,8 @@ router.post(
           request: piece ? `${piece.name}: ${piece.text}` : prompt,
           given,
           looks: !background,
+          words: wordsIn(piece?.prompt || written),
+          correct: background ? null : correctOn(canvas),
         });
       };
       const drawChange = async (job) => {
@@ -12479,6 +12500,7 @@ router.post(
           referenceImages: gathered.images,
           maskBuffer: view.maskBuffer,
           aspectRatio: view.canvas ? pictureFormats.nearestRatio(view.canvas) : canvas.aspectRatio, background, canvas: view.canvas || canvas.size, timeoutMs,
+          touchesLittle: Boolean(changes && changes.only),
         });
         const { imageBuffer, maskBuffer, maskBounds } = its.editCanvas;
         // What the person marked is what changes; without a mark, what was said that changes when the rest has to stay.
@@ -12578,6 +12600,11 @@ router.post(
             draw: (instruction, timeoutMs) => changePicture({
               prompt: instruction, imageBuffer: seen.buffer, mimeType: seen.mimeType, aspectRatio: canvas.aspectRatio, canvas: canvas.size, timeoutMs,
             }),
+            // In another format a design loses a word or somebody at its edge.
+            looks: Boolean(ask),
+            request: piece && pieces.length > 1 ? `${piece.name}: ${piece.text}` : prompt,
+            words: wordsIn(piece?.prompt),
+            correct: correctOn(canvas),
           }).catch((error) => { if (imageModels.cannotDraw(error)) throw error; });
           if (adapted) return adapted;
         }
@@ -12597,11 +12624,14 @@ router.post(
             looks: Boolean(ask),
             request: several ? `${piece.name}: ${piece.text}` : prompt,
             given: material.map(({ buffer }) => ({ buffer, what: 'Material for it' })),
+            words: wordsIn(piece.prompt),
+            correct: correctOn(canvas),
           });
         }
         canvas.instruction ??= wordedByRules(canvas);
         const instruction = await canvas.instruction;
-        return drawChecked({ instruction, draw: (words, timeoutMs) => paint(canvas, words, timeoutMs) });
+        // Worded by the rules, it needs somebody to look at it more than ever.
+        return drawChecked({ instruction, draw: (wording, timeoutMs) => paint(canvas, wording, timeoutMs), looks: Boolean(ask), request: prompt, correct: correctOn(canvas) });
       };
 
       const drawJob = async (job) => {

@@ -2,7 +2,7 @@
 
 const { test, beforeEach, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { shortAnswer, leastEffort, pictureReaderOf, _resting } = require('../src/services/ai/short-answer');
+const { shortAnswer, leastEffort, pictureReaderOf, visionReader, _resting } = require('../src/services/ai/short-answer');
 
 beforeEach(() => _resting.clear());
 // The deadline alone does not keep a process alive.
@@ -30,7 +30,7 @@ test('one short call to the picked model, without reasoning', async () => {
 
 test('each provider gets its own way to say «do not think»', () => {
   assert.deepEqual(leastEffort('OpenAI', 'gpt-6-luna'), { reasoning_effort: 'none' });
-  assert.deepEqual(leastEffort('DeepSeek', 'deepseek-v4-flash'), { thinking: { type: 'disabled' } });
+  for (const model of ['deepseek-v4-flash', 'deepseek-v4-pro', 'deepseek-flash', 'deepseek/deepseek-v4-pro']) assert.deepEqual(leastEffort('DeepSeek', model), { thinking: { type: 'disabled' } }, model);
   assert.deepEqual(leastEffort('Groq', 'llama-3.3-70b-versatile'), {});
 });
 
@@ -90,4 +90,35 @@ test('the model of the turn looks at the pictures when it sees; one that only re
   const reads = client(says('YES'));
   for (const runtime of [{ client: reads, provider: 'DeepSeek', model: 'deepseek-v4-pro' }, { client: null, provider: 'OpenAI', model: 'gpt-6-luna' }, null]) assert.equal(pictureReaderOf(runtime), null);
   assert.equal(reads.calls.length, 0);
+});
+
+// DeepSeek thinks by default, and its thoughts took the whole room of a short
+// answer: pictures were delivered without anybody having looked at them.
+test('whoever looks for a model that does not see does not think either, and a late one leaves time for the next', async () => {
+  const { createVisionClient, resetVisionDemotions } = require('../src/services/agent-runner/multimodal/vision-ladder');
+  resetVisionDemotions();
+  const eyes = (answers) => {
+    const asked = [];
+    const candidates = [{ provider: 'DeepSeek', model: 'deepseek-flash' }, { provider: 'Gemini', model: 'gemini-3.5-flash' }];
+    return { asked, client: createVisionClient(candidates, { createClient: ({ provider }) => ({ chat: { completions: { create: async (payload, options) => {
+      asked.push([provider, payload]);
+      return answers[provider](payload, options);
+    } } } }) }) };
+  };
+  const question = { system: 's', user: [{ type: 'text', text: 'u' }] };
+  const quick = eyes({ DeepSeek: says('YES') });
+  assert.equal(await visionReader(undefined, quick.client)({ ...question, timeoutMs: 15_000 }), 'YES');
+  assert.deepEqual([quick.asked.length, quick.asked[0][1].thinking], [1, { type: 'disabled' }]);
+
+  // One that is late, or that only thought, is followed by the next.
+  const late = (_payload, { signal }) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(new Error('Request was aborted.')), { once: true }); });
+  const slow = eyes({ DeepSeek: late, Gemini: says('NO: x') });
+  assert.equal(await visionReader(undefined, { chat: { completions: { create: (payload, options, rest) => slow.client.chat.completions.create(payload, options, { ...rest, eachMs: 20 }) } } })({ ...question, timeoutMs: 15_000 }), 'NO: x');
+  const empty = eyes({ DeepSeek: says('  '), Gemini: says('YES') });
+  assert.equal(await visionReader(undefined, empty.client)({ ...question, timeoutMs: 15_000 }), 'YES');
+
+  // A field of ours that it does not know is not a picture that it cannot see.
+  const strict = eyes({ DeepSeek: async (payload) => { if (payload.thinking) throw Object.assign(new Error('Unknown parameter: thinking'), { status: 400 }); return says('YES')(); } });
+  assert.equal(await visionReader(undefined, strict.client)({ ...question, timeoutMs: 15_000 }), 'YES');
+  assert.deepEqual(strict.asked.map(([provider, { thinking }]) => [provider, Boolean(thinking)]), [['DeepSeek', true], ['DeepSeek', false]]);
 });

@@ -31,7 +31,7 @@ const KEYS = ['OPENAI_API_KEY', 'FAL_KEY', 'FAL_API_KEY', 'OPENROUTER_API_KEY', 
 const CATALOG = [['fal-ai/flux/schnell', 'Fal'], ['gpt-image-2', 'OpenAI'], ['google/gemini-3.1-flash-image-preview', 'OpenRouter']]
   .map(([name, provider], index) => ({ id: `m${index}`, name, provider, type: 'IMAGE', isActive: true }));
 
-const real = { generateImage: engine.generateImage, editImage: engine.editImage, mostPictures: engine.mostPictures };
+const real = { generateImage: engine.generateImage, editImage: engine.editImage, mostPictures: engine.mostPictures, canEditImage: engine.canEditImage };
 const saved = {};
 let drawn;
 let refuse;
@@ -281,6 +281,42 @@ test('what is not there the first time is painted once more, and with nobody who
     assert.equal(plain.ok, true, plain.error);
     assert.deepEqual([alone.length, alone[0].maskBuffer], [1, undefined]);
   }
+});
+
+test('a picture drawn inside an answer is painted in high quality and looked at like any other', async () => {
+  const sharp = require('sharp');
+  const flat = (background) => sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer();
+  const specs = [];
+  const painter = (kind, background) => async (spec) => {
+    specs.push([kind, spec]);
+    return { ok: true, images: [{ b64: (await flat(background)).toString('base64'), mime: 'image/png' }], provider: 'test', model: spec.model, attempts: [] };
+  };
+  const drawIt = async (...verdicts) => {
+    specs.length = 0;
+    engine.generateImage = painter('generate', '#c02020');
+    engine.editImage = painter('edit', '#2040c0');
+    const questions = [];
+    const result = await run('generate_image', { prompt: 'un afiche que diga "Gran Pollada"' }, context({
+      catalog: [CATALOG[1]], userQuery: 'escribe un cuento y dibújalo', pictureReader: async () => async (question) => { questions.push(question); return verdicts.shift() || 'YES'; },
+    }));
+    assert.equal(result.ok, true, result.error);
+    return { questions, at: (await delivered(result)).at(100, 100), kinds: specs.map(([kind]) => kind) };
+  };
+  const right = await drawIt('YES');
+  assert.deepEqual([right.kinds, right.at, right.questions.length], [['generate'], [192, 32, 32], 1]);
+  assert.equal(specs[0][1].quality, 'hd');
+
+  const fixed = await drawIt('FIX: «Pollada» is misspelled.', 'YES');
+  assert.deepEqual([fixed.kinds, fixed.at], [['generate', 'edit'], [32, 64, 192]]);
+  assert.match(specs[1][1].prompt, /^Correct one thing of the supplied picture: «Pollada» is misspelled\.[^]*"Gran Pollada"/);
+  assert.equal(specs[1][1].touchesLittle, true);
+
+  // The one that was paid for is never lost with the second.
+  engine.canEditImage = () => false;
+  try {
+    const worse = await drawIt('NO: no chicken.', 'NO: two titles.', '1');
+    assert.deepEqual([worse.kinds, worse.questions.length], [['generate', 'generate'], 3]);
+  } finally { engine.canEditImage = real.canEditImage; }
 });
 
 test('an edit that its provider refuses goes to the next model, also when only a part is taken', async () => {

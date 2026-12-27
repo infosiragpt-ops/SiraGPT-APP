@@ -67,6 +67,7 @@ const VERSIONS = [
   [/^grok-imagine-image-(?:quality|pro)[\w.-]*$/, ['grok-imagine-image-2.0']],
 ];
 const REST_MS = 60 * 60_000;
+const LATE_REST_MS = 10 * 60_000; // a slow moment is not a model that is gone
 const resting = new Map(); // the ones that this account cannot use yet, or that did not answer in time
 
 /** The models that answer for this one, in the order they are tried. fal.ai has its own names, and says itself what each one runs. */
@@ -93,7 +94,7 @@ function givesWay({ provider, model }, err, late) {
   const status = Number(err?.status ?? err?.statusCode) || 0;
   const unusable = late || status === 403 || status === 404 || isImageModelGone(err) || (status === 400 && refusesSetting(err));
   if (!unusable && status >= 400 && status < 500) return false;
-  if (unusable) resting.set(model, Date.now() + REST_MS);
+  if (unusable) resting.set(model, Date.now() + (late ? LATE_REST_MS : REST_MS));
   console.warn(`[images] ${provider}/${model} did not answer; the version before it does:`, String(err?.message || err).slice(0, 200));
   return true;
 }
@@ -726,7 +727,7 @@ async function editWithGemini({ model, prompt, imageBuffer, mimeType, referenceI
   return [picture];
 }
 
-async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, n = 1, maskBuffer, background, canvas }) {
+async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceImages = [], signal, timeoutMs, aspectRatio, quality, n = 1, maskBuffer, background, canvas, touchesLittle }) {
   const client = createOpenAIClient({ apiKey: providerApiKey('openai') });
   let imageFile = imageBuffer;
   let maskFile = maskBuffer;
@@ -742,7 +743,7 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
   } catch { /* unit tests and runtimes without File still pass a Buffer */ }
   // 'auto' keeps the source frame; a fixed 1024x1024 squared every 16:9 / 3:4 edit.
   const size = openAIImageSizeFor(model, aspectRatio ? normalizeAspectRatio(aspectRatio) : null, canvas, quality && normalizeQuality(quality));
-  const request = (extra = {}) => withTimeout(
+  const send = (extra = {}) => withTimeout(
     client.images.edit({
       image: referenceFiles.length ? [imageFile, ...referenceFiles] : imageFile,
       prompt,
@@ -756,6 +757,14 @@ async function editWithOpenAI({ model, prompt, imageBuffer, mimeType, referenceI
     timeoutMs,
     `openai-edit:${model}`
   );
+  // OpenAI: planned less, a small change leaves what surrounds it as it was.
+  const planned = touchesLittle && /^gpt-image-2\.[5-9]/i.test(String(model)) ? { complexity: 'low' } : {};
+  const request = async (extra = {}) => {
+    try { return await send({ ...planned, ...extra }); } catch (err) {
+      if (!planned.complexity || Number(err?.status) !== 400 || !/complexity/i.test(`${err.param || ''} ${err.message || ''}`)) throw err;
+      return send(extra);
+    }
+  };
   if (background === 'transparent') {
     try {
       return editedImages(await request({ background: 'transparent', output_format: 'png' }));
@@ -869,6 +878,7 @@ async function sentPicture({ imageBuffer, mimeType, maskBuffer }) {
  * @param {string} [spec.provider]   explicit provider ('gemini'|'openai')
  * @param {boolean} [spec.pinned]    the person named this model: no other version answers for it
  * @param {boolean} [spec.isNew]     a new picture is made with all of them: none is the one that changes
+ * @param {boolean} [spec.touchesLittle] only a part changes and the rest stays as it is
  */
 async function editImage(spec = {}) {
   const prompt = String(spec.prompt || '').trim();
@@ -910,7 +920,7 @@ async function editImage(spec = {}) {
       const batch = await EDITORS[provider]({
         model, prompt: referencePrompt, imageBuffer, mimeType, referenceImages,
         signal, timeoutMs, aspectRatio: spec.aspectRatio,
-        quality: spec.quality, maskBuffer, background: spec.background, canvas: spec.canvas,
+        quality: spec.quality, maskBuffer, background: spec.background, canvas: spec.canvas, touchesLittle: spec.touchesLittle === true,
         n: provider === 'openai' ? n - b64s.length : 1,
       });
       if (!batch?.length) throw new Error('No se recibió una imagen editada.');

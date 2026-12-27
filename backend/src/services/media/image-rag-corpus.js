@@ -551,6 +551,33 @@ const IMAGE_TYPE_BOOSTS = {
 };
 
 let _corpusIndex = null;
+let _keywordsOf = null;
+
+/** The words that say that a picture is of each kind; how that kind is lit or framed says nothing of a request. */
+function keywordsOf(id) {
+  _keywordsOf ??= new Map(IMAGE_RAG_ARCHETYPES.map((arch) => [arch.id, new Set(documentTokens(`${arch.title} ${arch.keywords}`))]));
+  return _keywordsOf.get(id);
+}
+
+// These change how a picture is made, so somebody has to say it.
+const SAID_AS = {
+  isometric_3d_illustration: /\b(?:3\s?d|tridimensional\w*|isometric\w*|dioramas?|maquetas?|render\w*|clay|plastilina)\b/,
+  childrens_storybook_whimsical: /\b(?:cuentos?|infantil(?:es)?|ilustra\w+|dibuj\w+|fabulas?|storybooks?|children|illustrat\w+|fairy|crayola|crayones)\b/,
+};
+
+/**
+ * Whether the request is about that kind of picture, and does not only mention a
+ * word of it. «3 gatos negros sobre un sofá rojo» came out as a 3D diorama for
+ * its «3», and «una mujer tomando café en Miraflores» as a plate of food. What is
+ * named first is the subject.
+ */
+function isAbout(id, query, words) {
+  if (SAID_AS[id]) return SAID_AS[id].test(query);
+  const known = keywordsOf(id);
+  const said = words.map((forms) => forms.some((form) => known.has(form)));
+  const times = said.filter(Boolean).length;
+  return said[0] === true || times >= 2 || (times > 0 && times * 2 >= words.length);
+}
 
 function tokenizeVisualCorpus(text) {
   return documentTokens(String(text || ''));
@@ -626,7 +653,9 @@ function searchVisualDirectionCorpus(query, opts = {}) {
   const rawQuery = String(query || '');
   const normQuery = normalizeFacetQuery(rawQuery);
   const rawHits = index.search(rawQuery, { topK: 6 });
-  const scoreMap = new Map(rawHits.map((h) => [h.id, h.score]));
+  // A number is how many there are. Each word is one, with all of its forms.
+  const words = [...new Set(normQuery.split(/[^\p{L}\p{N}]+/u))].filter((word) => !/^\d+$/.test(word)).map(tokenizeVisualCorpus).filter((forms) => forms.length);
+  const scoreMap = new Map(rawHits.filter(({ id }) => isAbout(id, normQuery, words)).map((h) => [h.id, h.score]));
 
   const styleKey = String(opts.style || '').trim().toLowerCase();
   const typeKey = String(opts.imageType || '').trim().toLowerCase();
