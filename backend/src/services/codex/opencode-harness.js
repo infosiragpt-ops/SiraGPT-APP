@@ -25,7 +25,7 @@ const { throwIfAborted } = require('../../utils/abort-signal');
  *      un repo github.com HTTPS en el workspace del runner (fetch --depth=1),
  *      sin allowlist de operador (el allowlist sigue en `self-hosting.js`
  *      para el flujo self-host). Con el OAuth del usuario (`accessToken`, en
- *      memoria, vía `-c http.<github>.extraheader`) alcanza sus repos
+ *      memoria, solo en el entorno de ese fetch) alcanza sus repos
  *      PRIVADOS; el remote queda siempre limpio. Reutiliza `workspace.js`/
  *      `git-workflow.js`. NO clona en máquinas de usuario (AGENTS.md §6).
  *   3. Publicar en GitHub desde la web: `buildPublishPlan` valida el diff
@@ -198,16 +198,14 @@ function parsePublicGithubRepo(input) {
 }
 
 /**
- * Credencial de un solo uso para `git fetch` sobre github.com: cabecera
- * Authorization inyectada con `-c http.<url>.extraheader=…` (el patrón de
- * actions/checkout). Va SOLO en los argumentos de ese fetch: el remote queda
- * limpio, nunca se escribe en .git/config ni en disco.
+ * Credencial de un solo uso para un `git fetch` sobre github.com, como cabecera
+ * Authorization. El runner la pone en el entorno de ESE comando: nunca va en
+ * sus argumentos, el remote queda limpio y nada se escribe en .git/config ni
+ * en disco.
  */
-function githubAuthConfigArgs(accessToken) {
+function githubAuth(accessToken) {
   const token = String(accessToken || '').trim();
-  if (!token) return [];
-  const basic = Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64');
-  return ['-c', `http.https://${GITHUB_HOST}/.extraheader=AUTHORIZATION: basic ${basic}`];
+  return token ? `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, 'utf8').toString('base64')}` : undefined;
 }
 
 /** Strip a transient credential (and its base64 form) from any git output. */
@@ -224,13 +222,13 @@ function scrubCredential(text, accessToken) {
 async function execGitOrThrow(runner, projectId, args, opts = {}) {
   throwIfAborted(opts?.signal);
   const { accessToken = null, ...execOpts } = opts || {};
-  const out = await runner.exec(projectId, ['git', ...args], execOpts);
+  const out = await runner.exec(projectId, ['git', ...args], { ...execOpts, gitAuth: githubAuth(accessToken) });
   throwIfAborted(opts?.signal);
   if (out?.exitCode === 0) return out;
   const err = new Error('repository bootstrap failed');
   err.code = 'git_operation_failed';
   err.details = {
-    operation: args.find((a) => typeof a === 'string' && !a.startsWith('-') && !/=/.test(a)) || args[0],
+    operation: args[0],
     exitCode: Number.isInteger(out?.exitCode) ? out.exitCode : 1,
     detail: scrubCredential(out?.stderr || out?.stdout, accessToken),
   };
@@ -288,7 +286,7 @@ async function clonePublicRepo({
   await execGitOrThrow(
     runner,
     projectId,
-    [...githubAuthConfigArgs(accessToken), 'fetch', '--depth=1', 'origin', `refs/heads/${baseBranch}`],
+    ['fetch', '--depth=1', 'origin', `refs/heads/${baseBranch}`],
     { timeoutMs: Math.max(10_000, Number(fetchTimeoutMs) || 120_000), accessToken, signal },
   );
   await execGitOrThrow(runner, projectId, ['checkout', '-B', baseBranch, 'FETCH_HEAD'], { signal });
@@ -436,7 +434,7 @@ module.exports = {
   visibleTools,
   parsePublicGithubRepo,
   clonePublicRepo,
-  githubAuthConfigArgs,
+  githubAuth,
   scrubCredential,
   buildPublishPlan,
   buildCompareUrl,

@@ -22,10 +22,13 @@ function makeBinding(map = {}) {
 }
 function gitRunner({ oldBase = 'aaa111', newBase = 'aaa111', rebaseFails = false } = {}) {
   const calls = [];
+  const authorized = [];
   return {
     calls,
-    exec: async (p, cmd) => {
+    authorized,
+    exec: async (p, cmd, { gitAuth } = {}) => {
       calls.push(cmd.join(' '));
+      if (gitAuth) authorized.push([cmd.join(' '), gitAuth]);
       const a = cmd.slice(1);
       if (a[0] === 'rev-parse' && a.includes('FETCH_HEAD')) return { exitCode: 0, stdout: `${newBase}\n`, stderr: '' };
       if (a[0] === 'rev-parse') return { exitCode: 0, stdout: `${oldBase}\n`, stderr: '' };
@@ -47,7 +50,7 @@ const changesDouble = {
   prepareWorkspaceBranch: async ({ runId, title }) => ({ status: 'prepared', branch: `run/${runId}`, commitSha: 'ccc333', committed: true, title }),
 };
 const harnessDouble = {
-  githubAuthConfigArgs: (t) => (t ? ['-c', 'http.extraheader=AUTH'] : []),
+  githubAuth: (t) => (t ? `AUTH ${t}` : undefined),
   scrubCredential: (s) => String(s || ''),
   buildPublishPlan: async ({ title, body }) => ({ ok: true, status: 'ready_to_publish', title, body, files: ['lib/x.ts', 'new.md'] }),
 };
@@ -114,6 +117,7 @@ test('project_open_pull_request: happy path commits, syncs the base, publishes w
   assert.equal(out.baseSynced.changed, true);
   assert.ok(runner.calls.some((c) => /rebase --onto FETCH_HEAD aaa111 run\/agentes-test-202609171200/.test(c)));
   assert.ok(runner.calls.some((c) => /branch -f production-main FETCH_HEAD/.test(c)));
+  assert.deepEqual(runner.authorized, [['git fetch --depth=1 origin refs/heads/production-main', 'AUTH gho_secret_token']]);
   assert.equal(hostingCalls.length, 1);
   assert.equal(hostingCalls[0].sourceBranch, 'production-main');
   assert.equal(hostingCalls[0].env.CODEX_SELF_HOST_GITHUB_TOKEN, 'gho_secret_token');

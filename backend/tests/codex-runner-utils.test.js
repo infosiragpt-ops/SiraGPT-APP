@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const {
   existsSync,
   lstatSync,
@@ -28,6 +29,7 @@ const {
   previewDocumentReady,
   shouldIgnoreExportPath,
   buildRunnerEnv,
+  gitAuthEnv,
   isControlRequestAuthorized,
   controlTokenForEnv,
   projectIdentity,
@@ -220,6 +222,18 @@ test('buildRunnerEnv starts from an allowlist and never forwards secrets', () =>
     HOME: '/runner-home/p1',
     PORT: '5173',
   });
+});
+
+test('the credential of a repository reaches git by its environment, and only git against GitHub', () => {
+  const auth = `AUTHORIZATION: basic ${Buffer.from('x-access-token:ficticio').toString('base64')}`;
+  const env = gitAuthEnv(['git', 'fetch', 'origin'], auth);
+  const asked = (url) => execFileSync('git', ['config', '--get-urlmatch', 'http.extraheader', url], {
+    env: { PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', ...env }, encoding: 'utf8',
+  }).trim();
+  assert.equal(asked('https://github.com/acme/tienda.git'), auth);
+  assert.throws(() => asked('https://github.com.example.test/acme/tienda.git'), 'no other host is given it');
+  for (const cmd of [['node', '-e', '0'], ['cat', '/proc/self/environ'], [], 'git fetch', undefined]) assert.equal(gitAuthEnv(cmd, auth), null);
+  for (const bad of ['', 'x', `${auth}\nX: y`, 'AUTHORIZATION: bearer abc', `AUTHORIZATION: basic ${'A'.repeat(5000)}`, {}, 7]) assert.equal(gitAuthEnv(['git', 'fetch'], bad), null);
 });
 
 test('control auth keeps /health public, supports tokenless dev, and validates bearer tokens', () => {
