@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import { useTranslations } from "next-intl"
-import { INDEX_MINIMUM, promptInView, samePrompts, type ConversationPrompt } from "@/lib/chat/conversation-index"
+import { INDEX_MINIMUM, promptInView, readingLine, samePrompts, type ConversationPrompt } from "@/lib/chat/conversation-index"
 import "./conversation-index.css"
 
 type Props = {
@@ -36,7 +36,7 @@ export const ConversationIndex = React.memo(function ConversationIndex({ prompts
       const rows = Array.from(viewport.querySelectorAll<HTMLElement>("article.msg--user[data-message-id]"), node => ({
         id: node.dataset.messageId!, top: node.getBoundingClientRect().top,
       }))
-      if (rows.length) setCurrent(promptInView(rows, box.top + box.height * 0.4))
+      if (rows.length) setCurrent(promptInView(rows, box.top + readingLine(box.height, viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight)))
     }
     const onScroll = () => { frame ||= requestAnimationFrame(read) }
     onScroll()

@@ -19,6 +19,15 @@ export function samePrompts(a: readonly ConversationPrompt[], b: readonly Conver
   return a === b || (a.length === b.length && a.every((prompt, at) => prompt.id === b[at].id && prompt.text === b[at].text))
 }
 
+/**
+ * How far down the screen a question counts as being read: near the middle,
+ * and all the way down at the end, where the last ones cannot rise any more.
+ */
+export function readingLine(height: number, remaining: number) {
+  const near = 1 - Math.min(1, Math.max(0, remaining) / (height * 0.5 || 1))
+  return height * (0.4 + 0.6 * near)
+}
+
 /** The question being read: the last one that starts above `line`. Rows come in reading order. */
 export function promptInView(rows: readonly { id: string; top: number }[], line: number): string | null {
   let current: string | null = null

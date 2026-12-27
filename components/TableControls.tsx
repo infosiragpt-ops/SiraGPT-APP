@@ -113,7 +113,7 @@ const TableControls: React.FC<TableControlsProps> = ({ content, messageId, title
         <div
             data-copy-exclude=""
             // Above the table, in the room before it: over the header it hid the last column.
-            className="absolute right-0 top-3 z-10 flex -translate-y-[calc(100%-1rem)] items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity duration-200 ease-out group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+            className="absolute right-0 top-3 z-10 flex -translate-y-[calc(100%-0.125rem)] items-center gap-0.5 text-muted-foreground opacity-0 transition-opacity duration-200 ease-out group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"
         >
             <Button
                 variant="ghost"

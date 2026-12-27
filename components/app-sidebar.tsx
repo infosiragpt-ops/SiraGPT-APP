@@ -283,7 +283,7 @@ function SearchKeys() {
   const [mac, setMac] = React.useState(true)
   React.useEffect(() => { setMac(/mac|iphone|ipad/i.test(navigator.platform)) }, [])
   return (
-    <kbd aria-hidden="true" className="ml-auto text-[11px] text-muted-foreground/70 [@media(hover:none)]:hidden">
+    <kbd aria-hidden="true" className="ml-auto font-sans text-[11px] text-muted-foreground/70 [@media(hover:none)]:hidden">
       {mac ? "⌘K" : "Ctrl K"}
     </kbd>
   )

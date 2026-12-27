@@ -143,7 +143,7 @@
     padding-block: calc(var(--chat-header-height, 64px) + .75rem) max(10dvh, var(--chat-mobile-bottom-clearance));
   }
   /* Two even columns instead of rows of different lengths. */
-  .workspace-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+  .workspace-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem .5rem; }
   .workspace-actions > button:first-of-type:nth-last-of-type(odd) { grid-column: 1 / -1; }
   .workspace-actions > * { width: 100%; min-width: 0; }
   .workspace-actions button { padding-inline: .8rem; }
@@ -177,6 +177,7 @@
   backdrop-filter: none;
 }
 .chat-tools-menu.liquid-menu-surface::before, .chat-tools-menu.liquid-menu-surface::after { content: none; }
+.chat-tools-menu .liquid-menu-item { padding-block: .2rem !important; }
 .chat-tools-menu .liquid-menu-item > div { gap: .75rem !important; }
 .chat-tools-menu .liquid-menu-item .liquid-label { font-size: .8125rem !important; line-height: 1.15rem; }
 .chat-tools-menu .liquid-menu-item .text-xs { font-size: .71875rem !important; line-height: 1rem; }
