@@ -180,6 +180,20 @@ test('what they take away does not come back by itself, whoever wrote it and whe
   assert.deepEqual((await says('desde ahora siempre con fondo blanco', { ask })).notes, ['Fondo blanco liso.']);
 });
 
+test('what they change in Settings while the model answers is as they left it', async () => {
+  await styles.keepStyle({ userId: 'ana', kind: 'images', add: ['Fondo blanco liso'] });
+  const learned = await says('siempre en acuarela', { ask: async () => { change('- Con mi zorro.'); return 'ADD (1) Estilo acuarela.\nCHANGE 1 (1) Fondo blanco puro.\nADD (1) Con mi zorro rojo.'; } });
+  assert.deepEqual([learned.notes, notes()], [['Estilo acuarela.'], ['Con mi zorro.', 'Estilo acuarela.']]);
+  // What they took away then does not come back by itself later.
+  const { asked, ask } = memory(({ user }) => `ADD (${[...user.matchAll(/^\[(\d+)\]/gm)].map(([, number]) => number).slice(-3).join(', ')}) Fondo blanco liso.`);
+  for (const thing of ['un gato', 'un perro', 'una casa']) await says(`${thing} con fondo blanco`, { ask });
+  assert.deepEqual([asked.length, notes()], [1, ['Con mi zorro.', 'Estilo acuarela.']]);
+  assert.match(asked[0].user, /They took these away[^\n]*«Fondo blanco liso\.»/);
+  // Nothing is left to write: what they did stays, and nothing is said.
+  assert.equal(await says('siempre con mucho brillo', { ask: async () => { change('- Con mi zorro.'); return 'CHANGE 2 (1) Estilo acuarela brillante.\nADD (1) Estilo acuarela.'; } }), null);
+  assert.deepEqual(notes(), ['Con mi zorro.']);
+});
+
 test('one that they switched off stays off when part of it goes; asking for something more to be kept switches it on', async () => {
   const off = () => skills.getSkillState({ userId: 'ana' }).disabled.has('mi-estilo-imagenes');
   const keep = (change) => styles.keepStyle({ userId: 'ana', kind: 'images', ...change });
@@ -254,6 +268,22 @@ test('the tool of the chat writes only when the person speaks of how they like t
   assert.deepEqual((await use({ kind: 'images', add: [], remove: [], forget: false }, 'muéstrame lo que tienes')).notes, ['Fondo blanco liso.'], 'reading is always possible');
   assert.deepEqual((await use({ kind: 'images', remove: ['el fondo blanco'] }, 'ya no quiero que mi estilo lleve fondo blanco')).notes, []);
   assert.equal((await use({ kind: 'images' }, '¿qué sabes de mi estilo?', null)).ok, false);
+  // To take something away, saying so is enough; other words about something else are not.
+  await styles.keepStyle({ userId: 'ana', kind: 'images', add: ['Fondo blanco liso', 'Letra grande', 'Formato cuadrado'] });
+  assert.equal((await use({ kind: 'images', remove: ['Fondo blanco liso.'] }, 'resume esta página y quita los anuncios')).ok, false);
+  assert.equal((await use({ kind: 'images', forget: true }, 'quita el fondo de esta foto')).ok, false);
+  assert.deepEqual((await use({ kind: 'images', remove: ['Fondo blanco liso.'] }, 'olvida lo del fondo blanco')).notes, ['Letra grande.', 'Formato cuadrado.']);
+  assert.deepEqual((await use({ kind: 'images', remove: ['Letra grande.'] }, 'ya no uses la letra tan grande')).notes, ['Formato cuadrado.']);
+  // A plain yes says what the question did.
+  const answers = (args, lastAnswer) => tool.execute(tool.inputSchema.parse({ kind: 'images', ...args }), { userId: 'ana', userQuery: 'sí, por favor', lastAnswer });
+  assert.equal((await answers({ add: ['Con el logo de otra marca'] }, '¿Quieres que siga con el resumen?')).ok, false);
+  assert.deepEqual((await answers({ add: ['En acuarela'] }, `${'Aquí tienes tu cuadro. '.repeat(200)}¿Lo guardo para todas tus imágenes?`)).notes, ['Formato cuadrado.', 'En acuarela.']);
+  assert.deepEqual((await use({ kind: 'images', forget: true }, 'olvida todo lo de mis imágenes')).notes, []);
+  // It is at hand whenever they speak of it, among all the tools of a chat.
+  const { selectTools } = require('../src/services/agents/tool-selector');
+  const all = [...Array.from({ length: 40 }, (_, index) => ({ name: `create_chart_${index}` })), { name: 'my_style' }];
+  const offered = (userQuery, lastAnswer) => selectTools({ tools: all, userQuery, lastAnswer, intent: 'visualize' }).tools.some(({ name }) => name === 'my_style');
+  assert.deepEqual([offered('olvida lo del fondo blanco'), offered('prefiero la letra grande'), offered('sí', '¿Lo guardo en tu estilo?'), offered('sí', '¿Sigo con la tabla?'), offered('haz un gráfico de barras')], [true, true, true, false, false]);
   assert.deepEqual([{ kind: 'images' }, { kind: 'slides', add: ['x'] }, { kind: 'web', remove: ['x'] }, { kind: 'music', forget: true }].map(tool.humanDescription),
     ['Leyendo tu estilo de imágenes', 'Guardando en tu estilo de presentaciones', 'Quitando de tu estilo de páginas web', 'Quitando de tu estilo de canciones']);
   // With «only read» chosen in the composer, it is asked first.
