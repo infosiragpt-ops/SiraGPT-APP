@@ -89,6 +89,7 @@ export interface PendingAIRequestEnvelope {
   disableWebSearch?: boolean
   codeReviewProjectId?: string
   readingExcerpts?: true
+  voiceCall?: true
   enableWebGrounding?: boolean
   webGroundingQuery?: string
   webSearchMode?: string

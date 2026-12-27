@@ -266,8 +266,8 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(approved.permissionTitle).toBe("Acceso completo")
   expect(approved.permissionLevel).toBe("full")
   expect(approved.effortLabel).toBe("")
-  expect(approved.effortAria).toBe("Modo rápido desactivado")
-  expect(approved.effortPressed).toBe("false")
+  expect(approved.effortAria).toBe("Iniciar llamada por voz")
+  expect(approved.effortPressed).toBe("")
   expect(approved.hasInlineAgentToggle).toBe(false)
   expect(approved.toolbarOrder).toEqual([...approved.toolbarOrder].sort((a, b) => a - b))
 
@@ -446,17 +446,23 @@ test("context popover and model menu with effort submenu use real data", async (
   await effortMenu.getByRole("menuitemradio", { name: /Alto/ }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem("sira:composer:effort"))).toBe("Alto")
 
-  // The lightning is a one-click fast-mode switch that persists.
+  // Fast mode is a switch of the same menu, which stays open; its button says it is on.
   await page.keyboard.press("Escape")
-  const fastToggle = page.getByTestId("composer-fast-toggle")
-  await expect(fastToggle).toHaveAttribute("aria-pressed", "false")
+  const modelButton = page.locator(".composer-model-inline .chat-model-trigger")
+  if (await modelMenu.isHidden()) await modelButton.click()
+  const fastToggle = modelMenu.getByRole("menuitemcheckbox", { name: /Modo rápido/ })
+  await expect(fastToggle).toHaveAttribute("aria-checked", "false")
   await fastToggle.click()
-  await expect(fastToggle).toHaveAttribute("aria-pressed", "true")
+  await expect(fastToggle).toHaveAttribute("aria-checked", "true")
   await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("sira.composer.session:v2:composer-size-user") || "{}").fast)).toBe(true)
+  await page.screenshot({ path: "test-results/model-menu-fast.png" })
+  await page.keyboard.press("Escape")
+  await expect(modelMenu).toBeHidden()
+  await expect(modelButton.getByRole("img", { name: "Modo rápido activado" })).toBeVisible()
   await page.screenshot({ path: "test-results/composer-toolbar.png", clip: await page.locator('[data-testid="chat-composer-surface"]:visible').last().boundingBox() || undefined })
 
   await page.reload({ waitUntil: "domcontentloaded" })
-  await expect(page.getByTestId("composer-fast-toggle")).toHaveAttribute("aria-pressed", "true", { timeout: 120_000 })
+  await expect(modelButton.getByRole("img", { name: "Modo rápido activado" })).toBeVisible({ timeout: 120_000 })
 })
 
 test("composer popovers remain inside a mobile viewport", async ({ page }) => {
