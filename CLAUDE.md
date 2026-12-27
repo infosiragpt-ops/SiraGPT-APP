@@ -4587,8 +4587,12 @@ en GLB, STL (imprimir) u OBJ (editar); y se cambia con palabras («más grueso»
   - `FLAT` (logo, letras, dibujo plano): `flat-picture.js` separa sus colores y traza sus bordes, `raised-shapes.js` les da
     grosor y `glb.js` lo escribe. Se hace en el servidor, en ~1,5 s, sin proveedor ni costo, con los colores exactos.
   - `SOLID` (lo que tiene cuerpo): si la foto no lo muestra solo y entero, antes se dibuja y se revisa; luego
-    `solid-from-picture.js` lo construye con el proveedor de los videos. Si no está disponible se dice antes de dibujar.
-  - `SAME` conserva el modelo del chat y cambia solo color, acabado, grosor, tamaño o tipo de archivo.
+    `solid-from-picture.js` lo construye con el proveedor de los videos. Si no está disponible se dice antes de dibujar. Si
+    el primer constructor no responde sigue otro y la respuesta lo dice; con fotos de varios lados no hay otro, porque los
+    demás solo miran la de frente.
+  - `SAME` conserva el modelo del chat y cambia solo color, acabado, grosor, tamaño o tipo de archivo. Rehecho desde su
+    imagen («ponle un sombrero», `from`) conserva lo que no se dijo: tamaño, acabado, grosor y los colores que se le dieron
+    (`recoloured`).
 - **Dónde** (`media/model-task.js`): `POST /api/ai/generate-3d` es una tarea del chat (`direct-task`, tipo `model3d`) y sigue
   con la página cerrada; con palabras al lado o en la cola lo hace la herramienta `create_3d_model`. La imagen de origen queda
   con el modelo (`pictureId`): el cambio siguiente parte de ella. `GET /api/ai/generate-3d/:fileId/:tipo` convierte.

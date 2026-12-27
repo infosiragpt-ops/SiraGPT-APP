@@ -59,6 +59,13 @@ function stlOf(asked) {
   return new Uint8Array(file.buffer);
 }
 
+/** Where a picture is read past its edge: at the edge, or in it again, straight or turned round. */
+function within(way) {
+  if (way === 33071) return (value) => Math.min(1, Math.max(0, value));
+  if (way === 33648) return (value) => 1 - Math.abs(value - 2 * Math.floor(value / 2) - 1);
+  return (value) => value - Math.floor(value);
+}
+
 /** The colour of each point of a part, from 0 to 1: its own, or that of the picture that covers it. */
 function coloursOf(asked, { primitive }) {
   const { baseColorFactor = [1, 1, 1], baseColorTexture } = asked.model.materials?.[primitive.material]?.pbrMetallicRoughness || {};
@@ -68,10 +75,11 @@ function coloursOf(asked, { primitive }) {
   const uv = skin && primitive.attributes[`TEXCOORD_${baseColorTexture.texCoord || 0}`];
   if (uv === undefined || !skin) return () => flat;
   const places = numbersOf(asked, uv);
-  const inside = (value) => value - Math.floor(value);
+  const { wrapS, wrapT } = asked.model.samplers?.[asked.model.textures[baseColorTexture.index].sampler] || {};
+  const [across, down] = [within(wrapS), within(wrapT)];
   return (point) => {
-    const x = Math.min(skin.width - 1, Math.floor(inside(places[point * 2]) * skin.width));
-    const y = Math.min(skin.height - 1, Math.floor(inside(places[point * 2 + 1]) * skin.height));
+    const x = Math.min(skin.width - 1, Math.floor(across(places[point * 2]) * skin.width));
+    const y = Math.min(skin.height - 1, Math.floor(down(places[point * 2 + 1]) * skin.height));
     return [0, 1, 2].map((k) => (skin.data[(y * skin.width + x) * 3 + k] / 255).toFixed(4));
   };
 }

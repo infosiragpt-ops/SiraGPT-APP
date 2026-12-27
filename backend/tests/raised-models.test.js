@@ -118,6 +118,18 @@ test('STL and OBJ have every face, with its size and its colours', async () => {
   assert.match(obj, /^v -?[\d.]+ -?[\d.]+ -?[\d.]+/m);
 });
 
+test('OBJ takes each colour from where the picture has it, also at its very edge', async () => {
+  // Red, green / blue, white: a point at 1 is the last of them, not the first again.
+  const buffer = await sharp(Buffer.from([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]), { raw: { width: 2, height: 2, channels: 3 } }).png().toBuffer();
+  const face = { position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array([1, 0, 1, 1, 0, 1]), index: new Uint32Array([0, 1, 2]) };
+  const glb = writeGlb([face], { picture: { buffer, mimeType: 'image/png' } });
+  const colours = async (way) => (await convertGlb(Buffer.from(glb.toString('latin1').replaceAll('33071', way), 'latin1'), 'obj'))
+    .toString().match(/^v .*$/gm).map((line) => line.split(' ').slice(4).map((part) => Math.round(Number(part))).join(''));
+  assert.deepEqual(await colours('33071'), ['010', '111', '001']);
+  assert.deepEqual(await colours('33648'), ['010', '111', '001'], 'turned round, the edge is the edge too');
+  assert.deepEqual(await colours('10497'), ['100', '100', '100'], 'one that repeats begins again there');
+});
+
 test('a model of parts that are moved is measured as it is seen', () => {
   const face = { colour: NAVY, position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array(6), index: new Uint32Array([0, 1, 2]) };
   const { model } = readGlb(writeGlb([face], { size: 0.5 }));

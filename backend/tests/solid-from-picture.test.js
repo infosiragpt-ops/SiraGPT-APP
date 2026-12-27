@@ -37,7 +37,9 @@ function provider(answers) {
 
 test('one picture is built by the first maker, and by the other when it is down', async () => {
   const fal = provider([refusal(503, 'no machine is free'), 'model.glb']);
-  const glb = await buildSolid({ front: { buffer: await cup() } }, { fal });
+  let told = 0;
+  const glb = await buildSolid({ front: { buffer: await cup() } }, { fal, another: () => { told += 1; } });
+  assert.equal(told, 1, 'that another one builds it is not kept quiet');
   assert.ok(readGlb(glb).model.meshes.length);
   assert.deepEqual(fal.calls.map(({ endpoint }) => endpoint), ['fal-ai/trellis-2', 'fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d']);
   assert.equal(fal.calls[0].input.image_url, 'https://files.example/picture-1');
@@ -56,6 +58,10 @@ test('several sides go to the maker that reads them all', async () => {
   await buildSolid({ front: picture, back: picture, left: picture }, { fal });
   assert.equal(fal.calls[0].endpoint, 'fal-ai/hunyuan-3d/v3.1/pro/image-to-3d');
   assert.deepEqual(Object.keys(fal.calls[0].input).sort(), ['back_image_url', 'enable_pbr', 'input_image_url', 'left_image_url']);
+  // With that one down, no other builds it from the front alone.
+  const down = provider([refusal(503, 'no machine is free'), 'model.glb']);
+  await assert.rejects(buildSolid({ front: picture, back: picture }, { fal: down }), { code: 'E_PROVIDER', several: true });
+  assert.equal(down.calls.length, 1);
 });
 
 test('what another maker cannot cure goes back at once, with its code', async () => {

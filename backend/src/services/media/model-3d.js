@@ -19,6 +19,7 @@ const MOST = 4; // models of one message
 const TOGETHER = 2;
 const LONGEST_DRAWING = 1800;
 const USUAL_SIZE = 20; // centimetres
+const SAME_COLOUR = 60 ** 2; // how far a colour can be from itself when it is drawn again
 const FORMATS = ['stl', 'obj'];
 
 const SOLID_PICTURE = 'One single subject, whole, with nothing cut off or hidden, centred and filling most of the frame, in a three-quarter view from slightly above. A plain pure white background with nothing on it: no floor, no shadow, no text, no frame. Soft even light, sharp focus, true colours.';
@@ -36,7 +37,7 @@ function aboutThose(models) {
   const line = ({ made, image }, index) => `${several ? `${index + 1}) ` : ''}«${made.title}», ${kindOf(made)}${made.colours?.length ? `, with the colours ${made.colours.join(', ')}` : ''}, ${made.size || USUAL_SIZE} cm long${image ? `, made from image ${image}` : ''}`;
   return `There ${several ? 'are 3D models' : 'is a 3D model'} in the chat:
 ${models.map(line).join('\n')}
-When they ask for something about ${several ? 'one' : 'it'} («más grueso», «metálico», «en STL», «de 30 cm»${flat ? ', «en rojo»' : ''}), MAKE: SAME${several ? ' and its number, «SAME 2»,' : ''} keeps it, and only what the other lines say changes. When its shape or its parts change («con sombrero»), ${solid ? 'or the colours or the material of a SOLID one («ahora en rojo», «de madera»), ' : ''}it is made again from its picture: «PICTURE: ${first.image || 'NONE'} | …», with what changes and that all the rest stays exactly the same. When they ask for another thing, those have nothing to do with it.`;
+When they ask for something about ${several ? 'one' : 'it'} («más grueso», «metálico», «en STL», «de 30 cm»${flat ? ', «en rojo»' : ''}), MAKE: SAME${several ? ' and its number, «SAME 2»,' : ''} keeps it, and only what the other lines say changes. When its shape or its parts change («con sombrero»), ${solid ? 'or the colours or the material of a SOLID one («ahora en rojo», «de madera»), ' : ''}it is made again from its picture: «PICTURE: ${first.image || 'NONE'} | …», with what changes and that all the rest stays exactly the same. Its size, its finish, its thickness and the colours that it was given stay by themselves: say only the ones that change. When they ask for another thing, those have nothing to do with it.`;
 }
 
 const instructions = ({ images, models }) => `You decide how a real 3D model is made of what the person asks for: an object that they turn round on the screen, print or take to a game. There are two ways.
@@ -129,6 +130,9 @@ function readPlans(answer, { images, models = [] }) {
       }
       // The only picture there is, when it names none.
       if (!plan.pictures.length && !plan.words && images.length === 1) plan.pictures = [1];
+      // Made again from the picture of one that is there: it is that one, changed.
+      const own = models.findIndex(({ image }) => image && plan.pictures[0] === image);
+      if (own >= 0) plan.from = own;
       return Boolean(plan.pictures.length || plan.words);
     }),
   };
@@ -152,7 +156,7 @@ function plainPlans({ request, images, models = [] }) {
     const which = models.length - 1;
     if (plan.finish || plan.depth || plan.size || plan.formats.length) return [{ ...plan, make: 'same', which }];
     const { made, image } = models[which];
-    return [{ ...plan, title: made.title, make: made.make, pictures: image ? [image] : [], words: image ? `The same as the image, with this change: «${request}». All the rest stays exactly the same.` : `${made.title}, with this change: «${request}»` }];
+    return [{ ...plan, title: made.title, make: made.make, from: which, pictures: image ? [image] : [], words: image ? `The same as the image, with this change: «${request}». All the rest stays exactly the same.` : `${made.title}, with this change: «${request}»` }];
   }
   if (shown.length) return shown.slice(0, MOST).map((number) => ({ ...plan, make: 'any', pictures: [number] }));
   return [{ ...plan, make: has('logo|letra|nombre|texto|palabra|icono|letrero|llavero|letter|name|text|word|icon') ? 'flat' : 'solid', pictures: [], words: `What this person asks for: «${request}»` }];
@@ -211,11 +215,14 @@ async function wrongIn(picture, { words, look }) {
 
 const distance = (a, b) => [1, 3, 5].reduce((sum, at) => sum + (parseInt(a.slice(at, at + 2), 16) - parseInt(b.slice(at, at + 2), 16)) ** 2, 0);
 /**
- * What each colour of a drawing is after all the changes that were asked for, one after another.
+ * What each colour of a drawing is now: as it was changed before, and then after all that they ask for, one after another.
  * The colour that they speak of is the one of the model that is nearest to it.
  */
-function recoloured(colours, wanted) {
-  const now = new Map(colours.map((colour) => [colour, colour]));
+function recoloured(colours, before, wanted) {
+  const now = new Map(colours.map((colour) => {
+    const [was, is] = [...before].sort(([a], [b]) => distance(a, colour) - distance(b, colour))[0] || [];
+    return [colour, was && distance(was, colour) < SAME_COLOUR ? is : colour];
+  }));
   for (const [from, to] of wanted) {
     const spoken = from !== 'ALL' && [...now.values()].sort((a, b) => distance(a, from) - distance(b, from))[0];
     for (const [own, seen] of now) if (from === 'ALL' || seen === spoken) now.set(own, to);
@@ -224,11 +231,13 @@ function recoloured(colours, wanted) {
 }
 
 /** A drawing with its depth, as `made` says it. Null when it has no shape. */
-async function raise(picture, made, signal) {
-  const raised = await raiseDrawing(picture.buffer, { name: made.title, depth: made.depth || 1, finish: made.finish, signal });
+async function raise(picture, made, { before, wanted, signal }) {
+  const raised = await raiseDrawing(picture.buffer, { name: made.title, depth: made.depth || 1, finish: made.finish || 'matte', signal });
   if (!raised) return null;
-  const colours = recoloured(raised.colours, made.wanted || []);
-  return { glb: changeGlb(raised.glb, { size: made.size / 100, colours: [...colours] }), colours: [...new Set(colours.values())] };
+  const colours = [...recoloured(raised.colours, before, wanted)];
+  return {
+    glb: changeGlb(raised.glb, { size: made.size / 100, colours }), colours: [...new Set(colours.map(([, is]) => is))], recoloured: colours.filter(([was, is]) => was !== is),
+  };
 }
 
 /**
@@ -239,18 +248,18 @@ async function raise(picture, made, signal) {
  */
 async function makeModel(plan, { models, images, open, draw, build, look = null, doing = () => {}, signal }) {
   const before = plan.make === 'same' ? models[plan.which] : null;
-  const same = before?.made || {};
+  // What they say nothing about stays as it was, also when it is made again from its picture.
+  const was = (before || models[plan.from])?.made || {};
+  const [finish, depth] = [plan.finish || was.finish, plan.depth || was.depth];
   const made = {
-    title: plan.title || same.title || 'Modelo 3D',
-    make: same.make || plan.make,
-    size: plan.size || same.size || USUAL_SIZE,
-    finish: plan.finish || same.finish || 'matte',
-    ...(plan.depth || same.depth ? { depth: plan.depth || same.depth } : {}),
-    ...(plan.colours?.length || same.wanted?.length ? { wanted: [...(same.wanted || []), ...(plan.colours || [])] } : {}),
+    title: plan.title || was.title || 'Modelo 3D', make: (before && was.make) || plan.make, size: plan.size || was.size || USUAL_SIZE, ...(finish ? { finish } : {}), ...(depth ? { depth } : {}),
   };
+  let changes = { before: was.recoloured || [], wanted: plan.colours || [], signal };
   let drawn = 0;
   let built = false;
-  const end = ({ glb, picture, colours = [] }) => ({ glb, picture, drawn, built, made: { ...made, ...(colours.length ? { colours } : {}) }, formats: plan.formats || [] });
+  const end = ({ glb, picture, colours = [], recoloured: changed = [] }) => ({
+    glb, picture, drawn, built, made: { ...made, ...(colours.length ? { colours } : {}), ...(changed.length ? { recoloured: changed } : {}) }, formats: plan.formats || [],
+  });
   // Before anything is drawn for it.
   const mustBuild = () => { if (!build) throw Object.assign(new Error('nothing here builds a solid'), { code: 'E_AUTH' }); };
   const paint = async (words, sources, flat) => {
@@ -268,20 +277,20 @@ async function makeModel(plan, { models, images, open, draw, build, look = null,
     return second || first;
   };
   const raised = async (picture) => {
-    const shape = await raise(picture, made, signal);
+    const shape = await raise(picture, made, changes);
     if (!shape) throw Object.assign(new Error('there is no shape in the drawing'), { code: 'E_SHAPE' });
     return { ...shape, picture };
   };
 
   if (before && (made.make === 'solid' || !before.picture)) {
-    const colours = recoloured(same.colours || [], plan.colours || []);
+    const colours = recoloured(was.colours || [], [], plan.colours || []);
     return end({ glb: changeGlb(before.glb, { name: made.title, size: made.size / 100, finish: plan.finish, colours: [...colours] }), picture: before.picture, colours: [...new Set(colours.values())] });
   }
   if (before) {
     const shape = await raised(before.picture);
     if (shape.colours.length || !plan.colours?.length) return end(shape);
     // Its colours are shades: they change in its picture.
-    delete made.wanted;
+    changes = { before: [], wanted: [], signal };
     return end(await raised(await paint(`${SAME_DRAWING} Only its colours change: ${plan.colours.map(([was, is]) => `${was === 'ALL' ? 'all of it' : `what is ${was}`} is now ${is}`).join(', ')}.`, [before.picture], true)));
   }
 
@@ -303,7 +312,7 @@ async function makeModel(plan, { models, images, open, draw, build, look = null,
   doing('Dándole volumen');
   const glb = await build(sides, { signal });
   built = true;
-  return end({ glb: changeGlb(glb, { name: made.title, size: made.size / 100, finish: plan.finish }), picture: sides.front });
+  return end({ glb: changeGlb(glb, { name: made.title, size: made.size / 100, finish }), picture: sides.front });
 }
 
 /**

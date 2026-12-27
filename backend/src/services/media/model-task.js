@@ -56,7 +56,8 @@ async function readView({ userId, chatId, before = null, sentIds = [], repliedId
   const sent = rows.filter(({ mimeType }) => isPictureType(mimeType)).slice(0, MOST_SENT);
   const first = [
     ...(repliedId ? [{ id: repliedId, needed: true, about: `the one that the person is replying to${inChat.some(({ id }) => id === repliedId) ? `, ${describe(inChat.find(({ id }) => id === repliedId))}` : ''}` }] : []),
-    ...sent.map(({ id, originalName }) => ({ id, needed: true, about: `sent with this message as «${short(originalName)}»` })),
+    // The one that they are replying to comes with the message too.
+    ...sent.filter(({ id }) => id !== repliedId).map(({ id, originalName }) => ({ id, needed: true, about: `sent with this message as «${short(originalName)}»` })),
   ];
   const seen = first.length ? first : picturesInView(messages).pictures.map((picture) => ({ id: picture.id, shown: true, about: describe(picture) }));
   return {
@@ -92,6 +93,7 @@ function whyNot(error) {
   if (UNAVAILABLE.has(error?.code) && !error.attempts) return 'No pude crear el modelo 3D: el servicio que les da volumen a las cosas no está disponible en este momento. Inténtalo más tarde. Un logo, unas letras o un dibujo plano sí los puedo pasar a 3D ahora.';
   if (error?.code === 'E_CONTENT') return 'No pude crear el modelo 3D: el servicio que lo construye no aceptó esa imagen. Prueba con otra foto o descríbeme lo que quieres.';
   if (error?.code === 'E_SHAPE') return 'No encontré una forma clara en esa imagen para darle volumen. Prueba con una más nítida y con el fondo liso.';
+  if (error?.code === 'E_PROVIDER' && error.several) return 'No pude crear el modelo 3D: el servicio que une las fotos de varios lados no respondió. Pídelo otra vez en unos minutos, o dime que lo haga solo con la foto de frente.';
   if (error?.code === 'E_PICTURE') return 'No encontré esa imagen en este chat. Adjúntala y pídelo otra vez.';
   return error?.attempts ? require('../image-error-classifier').classifyImageGenError(error, {}).message : '';
 }
@@ -142,10 +144,12 @@ async function makeAsked({ userId, chatId, plan, prompt, view, timeZone, signal,
   const { plans, images } = asked;
   expect(wayOf(plans), Math.ceil(plans.length / TOGETHER));
   const fal = plans.some(({ make }) => make === 'solid' || make === 'any') ? await solidMaker({ prisma }) : null;
+  let second = false;
+  const another = () => { second = true; doing('Sigo con otro servicio 3D'); };
   const { models: ready, failures } = await makeModels(plans, {
     models: there, images, open, look, signal, doing,
     draw: drawnBy(plan),
-    build: fal && ((sides) => buildSolid(sides, { fal, signal })),
+    build: fal && ((sides) => buildSolid(sides, { fal, signal, another })),
   });
   const files = (await Promise.all(ready.map((model) => saved(model, userId)))).flat();
   const missing = ready.flatMap(({ made, formats, files: given }) => formats.filter((type) => !given.some((file) => file.type === type)).map((type) => `${type.toUpperCase()} de «${made.title}»`));
@@ -155,6 +159,7 @@ async function makeAsked({ userId, chatId, plan, prompt, view, timeZone, signal,
     tokens: 1000 * ready.reduce((sum, { drawn, built }) => sum + drawn + Number(built), 0),
     reply: [
       asked.reply || DONE_ES(ready.map(({ made }) => made.title)),
+      second && ready.some(({ built }) => built) && 'El servicio que uso primero no respondió, así que lo construyó otro.',
       missing.length > 0 && `No pude preparar el ${missing.join(' ni el ')}: descárgalo en GLB, que abre en cualquier programa 3D.`,
       failures.length > 0 && `${failures.length > 1 ? 'Faltaron' : 'Faltó'} ${failures.map(({ title }) => `«${title || 'uno'}»`).join(', ')}. ${whyNot(failures[0].error) || 'Vuelve a pedirlo en unos minutos.'}`,
     ].filter(Boolean).join('\n\n'),
@@ -189,8 +194,8 @@ async function inAnotherType(userId, fileId, type, signal) {
 }
 
 /** The pictures and the documents that came with the message, as its bubble shows them. */
-const asSent = (rows, userId) => (rows.length ? JSON.stringify(rows.map(({ id, originalName, filename, mimeType }) => ({
-  id, fileId: id, name: originalName, filename, type: mimeType, url: publicUploadUrl(`/uploads/${userId}/${filename}`),
+const asSent = (rows, userId) => (rows.length ? JSON.stringify(rows.map((record) => ({
+  id: record.id, fileId: record.id, name: record.originalName, filename: record.filename, type: record.mimeType, url: publicUploadUrl(shownAt({ record }, userId)),
 }))) : undefined);
 
 module.exports = { readView, makeAsked, inAnotherType, asSent, whyNot };

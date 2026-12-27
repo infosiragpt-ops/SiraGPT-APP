@@ -37,7 +37,7 @@ test('a logo that shows it alone is raised as it is: nothing is drawn nor built'
   const by = hands();
   const { models: [model] } = await makeModels(plans, { ...by, models: [], images });
   assert.deepEqual([by.seen.drawn.length, by.seen.built.length], [0, 0]);
-  assert.deepEqual(model.made, { title: 'Logo Café Norte', make: 'flat', size: 30, finish: 'metal', wanted: [['ALL', '#C9A227']], colours: ['#C9A227'] });
+  assert.deepEqual(model.made, { title: 'Logo Café Norte', make: 'flat', size: 30, finish: 'metal', colours: ['#C9A227'], recoloured: [[NAVY, '#C9A227']] });
   assert.ok(Math.abs(Math.max(...sizeOf(readGlb(model.glb).model)) - 0.3) < 1e-4);
   assert.deepEqual(model.files.map(({ type }) => type), ['stl']);
   assert.equal(model.picture.id, 'logo');
@@ -123,6 +123,25 @@ test('the shape of a solid changes in its picture; its size and its file, in the
   const again = hands();
   const { models: [model] } = await makeModels(small.plans, { ...again, models: chat, images: small.images });
   assert.deepEqual([again.seen.drawn.length, again.seen.built.length, model.made.size, model.files.length], [0, 0, 8, 1]);
+});
+
+test('made again with something more, it keeps its size, its finish and the colours that it was given', async () => {
+  const fox = [{ glb: BLOCK, picture: { ...await photo(), id: 'fox' }, made: { title: 'Zorro', make: 'solid', size: 35, finish: 'metal' } }];
+  const hat = await planModels({ request: 'ponle un sombrero', models: fox, ask: told('TITLE: Zorro con sombrero\nMAKE: SOLID\nPICTURE: 1 | the same fox with a straw hat') });
+  const { models: [dressed] } = await makeModels(hat.plans, { ...hands(), models: fox, images: hat.images });
+  assert.deepEqual(dressed.made, { title: 'Zorro con sombrero', make: 'solid', size: 35, finish: 'metal' });
+  assert.ok(readGlb(dressed.glb).model.materials.every(({ pbrMetallicRoughness }) => pbrMetallicRoughness.metallicFactor === 1));
+
+  const drawn = [{ glb: BLOCK, picture: { ...await logo(), id: 'logo' }, made: { title: 'Logo', make: 'flat', size: 12, depth: 2, colours: ['#C9A227'], recoloured: [[NAVY, '#C9A227']] } }];
+  const star = { id: 'star', mimeType: 'image/png', buffer: await png(`<path d="M50 50h220v70H130v150H50z" fill="${NAVY}"/><circle cx="220" cy="210" r="50" fill="#E4002B"/>`) };
+  const more = await planModels({ request: 'ponle un punto rojo', models: drawn, ask: told('TITLE: Logo con punto\nMAKE: FLAT\nPICTURE: 1 | the same logo with a red dot') });
+  const { models: [dotted] } = await makeModels(more.plans, { ...hands({ drawings: [star] }), models: drawn, images: more.images });
+  assert.deepEqual([dotted.made.size, dotted.made.depth, dotted.made.colours.sort()], [12, 2, ['#C9A227', '#E4002B']], 'gold as it was, and the new part with its own colour');
+
+  // Another thing has nothing to do with it.
+  const cup = readPlans('TITLE: Taza\nMAKE: SOLID\nPICTURE: NONE | a white mug', { images: more.images, models: drawn }).plans;
+  const { models: [mug] } = await makeModels(cup, { ...hands(), models: drawn, images: more.images });
+  assert.deepEqual(mug.made, { title: 'Taza', make: 'solid', size: 20 });
 });
 
 test('several things are several models, and the one that fails does not take away the others', async () => {

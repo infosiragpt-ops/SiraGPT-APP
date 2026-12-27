@@ -17,14 +17,13 @@ const LIMIT_MS = 6 * 60_000;
 const links = ({ front, back, left, right }) => ({
   input_image_url: front, ...(back && { back_image_url: back }), ...(left && { left_image_url: left }), ...(right && { right_image_url: right }),
 });
-const QUICK = { endpoint: 'fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d', input: ({ front }) => ({ input_image_url: front, enable_pbr: true }) };
 /** The one that answers first, and the one that takes over when it is down. */
 const MAKERS = [
   { endpoint: 'fal-ai/trellis-2', input: ({ front }) => ({ image_url: front, resolution: 1024, decimation_target: 60_000, texture_size: 2048 }) },
-  QUICK,
+  { endpoint: 'fal-ai/hunyuan-3d/v3.1/rapid/image-to-3d', input: ({ front }) => ({ input_image_url: front, enable_pbr: true }) },
 ];
-/** Seen from several sides, nothing of it is guessed. */
-const MAKERS_OF_SIDES = [{ endpoint: 'fal-ai/hunyuan-3d/v3.1/pro/image-to-3d', input: (sides) => ({ ...links(sides), enable_pbr: true }) }, QUICK];
+/** Seen from several sides, nothing of it is guessed: no other one reads them all, so none takes its place. */
+const MAKERS_OF_SIDES = [{ endpoint: 'fal-ai/hunyuan-3d/v3.1/pro/image-to-3d', input: (sides) => ({ ...links(sides), enable_pbr: true }) }];
 
 const failure = (code, message, cause) => Object.assign(new Error(message, { cause }), { code });
 
@@ -75,19 +74,21 @@ async function solidMaker({ prisma, fal } = {}) {
 
 /**
  * @param {{ front: { buffer: Buffer }, back?: { buffer: Buffer }, left?: { buffer: Buffer }, right?: { buffer: Buffer } }} sides
- * @param {{ fal: object, signal?: AbortSignal }} by
+ * @param {{ fal: object, signal?: AbortSignal, another?: () => void }} by  `another`: told when a second maker takes over
  * @returns {Promise<Buffer>}  a GLB
  */
-async function buildSolid(sides, { fal, signal }) {
+async function buildSolid(sides, { fal, signal, another = () => {} }) {
   const sent = {};
   for (const [side, picture] of Object.entries(sides)) {
     if (!picture) continue;
     const { buffer, mimeType } = await framed(picture.buffer); // eslint-disable-line no-await-in-loop
     sent[side] = await fal.storage.upload(new Blob([buffer], { type: mimeType })).catch((error) => { throw readFailure(error) || failure('E_PROVIDER', 'the picture could not be sent', error); }); // eslint-disable-line no-await-in-loop
   }
-  let last;
-  for (const { endpoint, input } of Object.keys(sent).length > 1 ? MAKERS_OF_SIDES : MAKERS) {
+  const several = Object.keys(sent).length > 1;
+  let last = null;
+  for (const { endpoint, input } of several ? MAKERS_OF_SIDES : MAKERS) {
     signal?.throwIfAborted();
+    if (last) another();
     const limit = AbortSignal.any([signal, AbortSignal.timeout(LIMIT_MS)].filter(Boolean));
     let request = null;
     // Nobody waits for it any more: the provider does not go on with it.
@@ -112,7 +113,7 @@ async function buildSolid(sides, { fal, signal }) {
       limit.removeEventListener('abort', leave);
     }
   }
-  throw failure('E_PROVIDER', 'no maker could build it', last);
+  throw Object.assign(failure('E_PROVIDER', 'no maker could build it', last), { several });
 }
 
 module.exports = { solidMaker, buildSolid, framed };

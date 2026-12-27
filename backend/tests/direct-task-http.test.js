@@ -508,7 +508,7 @@ test('3D model: it is drawn, built and kept in its chat, and what is asked next 
   const later = await opened();
   assert.equal(later.content, 'Aquí está tu zorro, listo para imprimir.');
   const [model, print] = JSON.parse(later.files);
-  assert.deepEqual([model.type, model.title, model.name, model.mimeType, model.made], ['model3d', 'Zorro con mochila', 'zorro-con-mochila.glb', 'model/gltf-binary', { make: 'solid', size: 25, finish: 'matte' }]);
+  assert.deepEqual([model.type, model.title, model.name, model.mimeType, model.made], ['model3d', 'Zorro con mochila', 'zorro-con-mochila.glb', 'model/gltf-binary', { make: 'solid', size: 25 }]);
   assert.match(model.url, /^\/uploads\/images\/generated-.*\.glb$/);
   assert.ok(model.pictureId && model.posterUrl, 'the picture that it was built from is kept');
   assert.deepEqual([print.type, print.name], ['document', 'zorro-con-mochila.stl']);
@@ -544,11 +544,14 @@ test('3D model: the picture that is replied to is raised as it is, and made agai
   const fileId = await shownDrawing();
   Object.assign(provider, { instant: true, models: 'TITLE: Zapatillas\nMAKE: FLAT\nPICTURE: 1 | ASIS\nFORMAT: STL\nREPLY: Tus zapatillas en relieve.\n\nTITLE: Taza\nMAKE: SOLID\nPICTURE: NONE | a white mug' });
   provider.withoutMaker = false;
-  const { body } = await launch('model3d', { repliedId: fileId }, 'esta en 3D y una taza en 3D');
+  const { body } = await launch('model3d', { repliedId: fileId, fileIds: [fileId] }, 'esta en 3D y una taza en 3D');
   assert.equal(body.metadata.request.repliedId, fileId);
   await until(() => provider.asked.length, 'the mug being drawn');
   await ended(body.taskId);
   assert.match(provider.questions.at(-1), /Image 1: the one that the person is replying to, drawn in this chat for «unas zapatillas»/);
+  assert.doesNotMatch(provider.questions.at(-1), /Image 2:/, 'it came with the message too, and is one picture');
+  const question = h.db.rows.findLast(({ role }) => role === 'USER');
+  assert.deepEqual(JSON.parse(question.files).map(({ fileId: id, url }) => [id, url]), [[fileId, '/uploads/images/generated-shoes.png']], 'its question shows it from where it is');
   const first = await opened();
   const made = JSON.parse(first.files).filter(({ type }) => type === 'model3d');
   assert.deepEqual(made.map(({ title }) => title), ['Zapatillas', 'Taza']);
