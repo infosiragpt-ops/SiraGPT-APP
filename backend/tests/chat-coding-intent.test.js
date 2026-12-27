@@ -3,11 +3,13 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const cases = require('./fixtures/chat-coding-intents.json');
 const { detectCodingIntent, chatGithubRepository, codingProjectName } = require('../src/services/agents/software-build-intent');
-for (const { text, options, kind } of cases) test(`chat intent: ${text} ${JSON.stringify(options)}`, () => {
+for (const { text, options, kind, repository } of cases) test(`chat intent: ${text} ${JSON.stringify(options)}`, () => {
   const result = detectCodingIntent(text, options);
   assert.equal(result.kind, kind);
   assert.equal(result.active, Boolean(kind));
   if (kind) assert.ok(result.projectName && result.projectName.length <= 80);
+  // A repository that is asked about, told of or compared with is read like any page: it is not the one to clone.
+  if (repository !== undefined) assert.equal(Boolean(result.repositoryUrl), repository);
 });
 test('repository URLs identify only GitHub repos and remove git suffix', () => {
   assert.equal(chatGithubRepository('revisa https://github.com/example/bikes.git'), 'https://github.com/example/bikes');

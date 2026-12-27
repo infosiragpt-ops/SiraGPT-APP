@@ -88,10 +88,11 @@ async function authorizeCodeReview({ user, chatId, db, body, signal, env = proce
  * happens after the canonical SSE stream opens, with the very same resolver.
  * A client codingWorkspace hint can never create a project by itself.
  * `coding`: the user has Coding open, so in its project every message that is
- * not a greeting, a picture or a document is about the code.
+ * not a greeting, a picture or a document is about the code. `codingOpen`: it
+ * is open too when this turn works without tools, and its refusal is said.
  */
 async function prepareChatCodingWorkspace({
-  user, chatId, db, prompt, hasAttachments = false, modality = null, coding = false,
+  user, chatId, db, prompt, hasAttachments = false, modality = null, coding = false, codingOpen = coding,
   disableAgentic = false, provision = true, env = process.env, signal, expectedProjectId = null,
 }, deps = {}) {
   throwIfAborted(signal);
@@ -113,7 +114,7 @@ async function prepareChatCodingWorkspace({
   // Without access there is no project, and that is said to who opened Coding.
   // Anywhere else the chat answers: it writes code, and pages that open in it.
   if (!enabled(env) || !canUse(user, env)) {
-    return preliminary.active && coding
+    return preliminary.active && codingOpen
       ? codingFailure(403, 'coding_forbidden', 'La programación no está habilitada para esta cuenta.')
       : talk;
   }

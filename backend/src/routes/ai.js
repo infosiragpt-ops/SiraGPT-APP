@@ -3118,6 +3118,7 @@ router.post(
           || (['about', 'both'].includes(req.body.pictureIntent) && codingWorkspaceService.namesNoSource(prompt) ? 'image' : null),
         // «Solo lectura» and the fast mode answer without tools: only a clear order for the project says so.
         coding: workspaceMode === 'coding' && req.body.disableAgentic !== true,
+        codingOpen: workspaceMode === 'coding',
         disableAgentic: req.body.disableAgentic === true,
         signal,
       };

@@ -108,8 +108,6 @@ function namesProduct(n) {
 
 const SOURCE_FILE_RE = /\b[\w.-]+\.(?:[cm]?[jt]sx?|py|rb|rs|go|java|kt|swift|c|cpp|cs|h|html|css|scss|sql|sh)\b/;
 const WORKS_ON_CODE = new RegExp(`^(?:cre(?:a|ar|es)|ha(?:z|gas|cer)|gener(?:a|ar)|desarroll(?:a|ar|es)|constru(?:ye|yas|ir)|implement(?:a|ar|es)|program(?:a|ar)|corr(?:ige|ija|ijas|egir)|arregl(?:a|ar|es)|repar(?:a|ar|es)|edit(?:a|ar|es)|modifi(?:ca|car|ques)|cambi(?:a|ar|es)|refactori(?:za|zar|ces)|optimi(?:za|zar|ces)|mejor(?:a|ar|es)|actuali(?:za|zar|ces)|quit(?:a|ar|es)|elimin(?:a|ar|es)|integr(?:a|ar|es)|migr(?:a|ar|es)|anad(?:e|ir|as)|agreg(?:a|ar|ues)|depur(?:a|ar)|revis(?:a|ar|es|e)|verifi(?:ca|car|que|ques)|anali(?:za|zar|ce|ces)|prueb(?:a|e|es)|probar|ejecut(?:a|ar|es)|clon(?:a|ar)|abr(?:e|ir|as)|pon(?:gas)?|build|create|make|develop|fix|debug|review|inspect|test|refactor|update|implement|clone|open|add|remove|change|edit)${WITH_PRONOUN}$`);
-// With the address of a repository, «trabajemos en…», «dame en local…» are about it too; «resume…» or «explica…» only read it.
-const ON_REPOSITORY_RE = /\b(?:en local|trabaj(?:a|ar|emos|es)|levant(?:a|ar|es)|corre(?:lo|r|rlo)?|ejecut(?:a|ar|alo|es)|import(?:a|ar|alo|es)|instal(?:a|ar|alo|es)|despleg(?:ar|ues)|despliega|continu(?:a|ar|es)|run|install|deploy|locally)\b/;
 const REVIEWS = new RegExp(`^(?:revis(?:a|ar|es|e)|verifi(?:ca|car|que|ques)|anali(?:za|zar|ce|ces)|review|inspect)${WITH_PRONOUN}$`);
 const ANOTHER_CODE = '(?!\\s+(?:qr|postal|civil|penal|procesal|tributario|laboral|sanitario|genetico|etico|morse|deontologico|de\\s+(?:verificacion|seguridad|acceso|descuento|seguimiento|activacion|barras|whatsapp|etica|conducta|trabajo|comercio|vestimenta|honor|la\\s+ley|hammurabi|familia)))';
 const CODE_RE = new RegExp(`\\bcodigo\\b${ANOTHER_CODE}|\\b(?:source code|codebase|backend|frontend|fullstack|full stack|endpoint|github|api)\\b`);
@@ -132,6 +130,7 @@ function changes(order) {
   if (order.no || !WORKS_ON_CODE.test(order.verb)) return false;
   if (MAKES.test(order.verb) && !PART_RE.test(order.object.join(' '))) return false;
   if (/^(?:abr|open)/.test(order.verb)) return speaksOfCode(order.said); // «ábreme la aplicación de música»
+  if (NOT_CODE_TEXT_RE.test(order.object.join(' ')) && !OWN_SOFTWARE_RE.test(order.said.split(',')[0])) return false; // «actualiza mi currículum: hice una app en React»
   if (SHOWS_RE.test(order.said) && !OWN_SOFTWARE_RE.test(order.said) && !REPOSITORY_RE.test(order.said) && !SOURCE_FILE_RE.test(order.said)) return false;
   return speaksOfCode(order.said) || speaksOfCode(order.sentence)
     || (REVIEWS.test(order.verb) ? OWN_RE : OWN_SOFTWARE_RE).test(order.said) || OWN_RE.test(order.sentence);
@@ -175,26 +174,82 @@ function isAnswer(text) {
   return COURTESY_RE.test(said) && ANSWER_RE.test(said);
 }
 
-function chatGithubRepository(text) {
-  const raw = withoutFences(String(text || ''));
-  const url = /(?:^|[\s(<"'])(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9._-]{1,100})/i.exec(raw);
-  const named = url || /\b(?:repo(?:sitorio)?|github|pr\s+en|pull request\s+en)\s+(?:de\s+|en\s+)?([A-Za-z0-9][A-Za-z0-9_-]{0,38})\/([A-Za-z0-9._-]{1,100})/i.exec(raw);
+const REPOSITORY_URL_RE = /(?:^|[\s(<"'])((?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9._-]{0,38})\/([A-Za-z0-9._-]{1,100})[^\s,;)>"'«»]*)/i;
+const NAMED_REPOSITORY_RE = /\b(?:repo(?:sitorio)?|github|pr\s+en|pull request\s+en)\s+(?:de\s+|en\s+)?(([A-Za-z0-9][A-Za-z0-9_-]{0,38})\/([A-Za-z0-9._-]{1,100}))/i;
+
+/** The first repository that the message names, and where. */
+function findRepository(raw) {
+  const named = REPOSITORY_URL_RE.exec(raw) || NAMED_REPOSITORY_RE.exec(raw);
   if (!named) return null;
-  const owner = named[1];
-  const repo = named[2].replace(/\.git$/i, '').replace(/[.,]+$/, '');
+  const owner = named[2];
+  const repo = named[3].replace(/[.,?!:]+$/, '').replace(/\.git$/i, '');
   if (!repo || owner.includes('..') || repo.includes('..') || /^(?:settings|login|signup|features|topics)$/i.test(owner)) return null;
-  return `https://github.com/${owner}/${repo}`;
+  const from = named.index + named[0].length - named[1].length;
+  return { address: `https://github.com/${owner}/${repo}`, from, to: from + named[1].replace(/[.,?!:]+$/, '').length };
+}
+
+function chatGithubRepository(text) {
+  return findRepository(withoutFences(String(text || '')))?.address || null;
+}
+
+const LINK = '«enlace»';
+const TELLS_RE = /^(?:dim|dinos|decir|explic|explique|ensen|cuent[ae]|defin|resum|traduc|compar|opin|tell|explain|summari|translat|defin)/;
+const BRINGS_RE = /^(?:clon|fork|import|instal|descarg|baj|levant|ejecut|corr[ae]|despl[ei]|mont|trabaj|continu|sig[ua]|us[ae]|prueb|prob|sub|tra[ei]|arranc|dockeriz|document|install|run|deploy|use|work|test)/;
+const LOCAL_RE = /\b(?:en local|locally)\b/;
+// «como en…», «es el mismo de…»: it is only compared with. «la librería…», «este ejemplo…»: it is for another thing.
+const ALIKE_RE = /\b(?:como|igual|mism[oa]|similar|parecid[oa]|inspirad[oa]s?|segun|like|same)\b/;
+const AID_RE = /\b(?:libreria|paquete|dependencia|modulo|library|package|dependency|documentacion|docs|referencia|ejemplo|example|reference)(?: (?:llamad[oa]|named|called))? ?$/;
+const FOR_ANOTHER_RE = /^ (?:(?:a|en|in|into|to|with|con|para|for) (?:mi|mis|nuestr[oa]s?|my|our|el|la|the|este|esta|this) (?:apps?|web|sitio|pagina|proyecto|software|codigo|tienda|aplicacion|website|site|project|code)|(?:como|de|as(?: an?)?) (?:referencia|ejemplo|guia|inspiracion|reference|example|guide|inspiration))\b/;
+const ASKS_OF_RE = /^\S+ (?:si|que|cuando|cuant[oa]s?|quien(?:es)?|por que|como|if|whether|what|when|who|why|how)\b/;
+const STATES_RE = /\b(?:esta|estan|es|son|hay|tienen?|hacen?|is|are|has|have|does)\b/;
+const NOT_CODE_TEXT_RE = /\b(?:correos?|cartas?|e?mails?|mensajes?|cv|curriculum|letters?|messages?|parrafos?|traduccion)\b/;
+// What comes before the address of what is worked on: nothing, «en», «mira», «mi repo es», «tengo un error en».
+const PRESENTS_RE = /^(?:en|de|con|sobre|in|on|from|for|with|mir[ae]|abr[ea]|tom[ae]|use|usa|ve a|entra (?:a|en)|revis[ae]|look at|open|take|check)?$|\b(?:repo(?:sitorio|sitory)?|proyecto|codigo|app|web|project|code|readme|enlace|link|error(?:es)?|bugs?|fallos?|problemas?)\b/;
+
+/** «corrige el login de «enlace»», «clona «enlace»»; not «haz un resumen de «enlace»» nor «agrega «enlace» a mi app». */
+function worksOnLink({ no, verb, said, sentence }) {
+  const at = said.indexOf(LINK);
+  if (no || at < 0 || TELLS_RE.test(verb) || ASKS_OF_RE.test(said)) return false;
+  const before = said.slice(0, at);
+  const after = said.slice(at + LINK.length);
+  if (ALIKE_RE.test(before) || AID_RE.test(before) || FOR_ANOTHER_RE.test(after) || (MAKES.test(verb) && WRITING_RE.test(before))) return false;
+  if (MAKES.test(verb) && /\b(?:con|usando|utilizando|with|using) $/.test(before) && !/^ (?:como|as) (?:una? |a )?(?:base|plantilla|template)\b/.test(after)) return false;
+  const told = sentence.slice(0, Math.max(sentence.indexOf(LINK), 0));
+  const clause = told.slice(told.lastIndexOf(',') + 1);
+  if (clause !== told && STATES_RE.test(clause) && !/^ que\b/.test(clause)) return false; // «arregla esto, la documentación está en…»
+  return WORKS_ON_CODE.test(verb) || BRINGS_RE.test(verb) || LOCAL_RE.test(said);
+}
+
+/**
+ * The repository that the message orders to bring or to change. One that is
+ * asked about, told of or compared with is read like any page, never cloned.
+ */
+function repositoryToWorkOn(text) {
+  const raw = withoutFences(String(text || ''));
+  const found = findRepository(raw);
+  if (!found) return null;
+  const others = (part) => part.replace(/\bhttps?:\/\/\S+/gi, 'eso');
+  const head = others(raw.slice(0, found.from));
+  const tail = others(raw.slice(found.to));
+  const { orders } = readOrders(`${head} https://repositorio ${tail}`);
+  if (orders.some(worksOnLink)) return found.address;
+  const before = normalize(head).split(/[.,;:!?¡¿)(]/).at(-1).trim();
+  const opens = /^(?:sub[ea]|(?:\S+ ){0,3}work on)$/.test(before); // they are not read as orders: «la sube», «my work»
+  if (ALIKE_RE.test(before) || !(opens || PRESENTS_RE.test(before))) return null;
+  const apart = [...orders, ...readOrders(tail).orders].some(({ no, verb, said, object }) => !no && !said.includes(LINK) && !TELLS_RE.test(verb)
+    && (WORKS_ON_CODE.test(verb) || BRINGS_RE.test(verb)) && ![WRITING_RE, NOT_CODE_TEXT_RE, ALIKE_RE, AID_RE].some((other) => other.test(object.join(' '))));
+  const asks = /[?¿]/.test(raw);
+  return apart || (!asks && (opens || /^\W*(?:en local|locally)\b/.test(normalize(tail)))) ? found.address : null;
 }
 
 // «una rama de la medicina», «the main idea», «¿qué es un repositorio?»: the words of Git are also everyday words.
 const GIT_RE = /\bgit (?:clone|push|pull|commit|checkout|rebase|merge)\b/;
 const GIT_WORDS_RE = /\b(?:pull requests?|prs?|commits?|push|fork|checkout|(?:mi|la|una|otra|esta|nueva|the|a|my|new) (?:rama|branch)(?! de (?:la|las|los|el)\b)|(?:rama|branch) (?:main|master|principal|production\S*)|a (?:github|main|master)|ci|github actions?)\b/;
-const TELLS_RE = /^(?:dim|dinos|decir|explic|explique|ensen|cuent[ae]|defin|resum|traduc|compar|opin|tell|explain|summari|translat|defin)/;
 
-/** Whether it orders something of a repository: «clona mi repo», «haz commit y push», «revisa el CI». Its address is enough. */
+/** Whether it orders something of a repository: «clona mi repo», «haz commit y push», «revisa el CI». */
 function ordersRepositoryWork(text) {
   const said = withoutFences(String(text || ''));
-  if (chatGithubRepository(said) || GIT_RE.test(normalize(said))) return true;
+  if (repositoryToWorkOn(said) || GIT_RE.test(normalize(said))) return true;
   return readOrders(said).orders.some(({ no, verb, said: order }) => !no && !TELLS_RE.test(verb) && (REPOSITORY_RE.test(order) || GIT_WORDS_RE.test(order)));
 }
 
@@ -229,17 +284,17 @@ function readCodingRequest(text, options = {}) {
     if ((DOCUMENT_NOUN_RE.test(n) || DIAGRAM_RE.test(n)) && !orders.some((order) => changes(order) && !DOCUMENT_NOUN_RE.test(order.said))) return none;
   }
   if (/\b(?:crea|genera|hazme)\b\s+(?:(?:una?|la|el)\s+)?(?:imagen|video|musica|cancion|audio|voz)\b/.test(n)) return none;
-  const repositoryUrl = chatGithubRepository(text);
+  const repositoryUrl = repositoryToWorkOn(raw);
+  const asksOfAnother = !repositoryUrl && Boolean(chatGithubRepository(raw)); // «how do I run github.com/…?» is not about the project of the chat
   const works = orders.filter((order) => !order.no && WORKS_ON_CODE.test(order.verb));
   const runs = ({ verb, said: order }) => !options.hasWorkspace && RUNS_RE.test(verb) && RUNS_IT_RE.test(order);
   const onCode = works.filter((order) => changes(order) && !runs(order));
   const pasted = INLINE_CODE_RE.test(raw);
   let kind = null;
-  if ((works.length && (repositoryUrl || works.some((order) => REPOSITORY_RE.test(order.sentence))))
-    || (repositoryUrl && ON_REPOSITORY_RE.test(n))) kind = 'repository';
+  if (repositoryUrl || works.some((order) => REPOSITORY_RE.test(order.sentence))) kind = 'repository';
   else if (software) kind = 'create';
   else if (onCode.length || (pasted && works.some((order) => !runs(order)))) kind = (onCode.length ? onCode : works).some(({ verb }) => REVIEWS.test(verb)) ? 'review' : 'edit';
-  else if (options.hasWorkspace && !options.hasAttachments && (n.split(' ').length > LONG_WORDS
+  else if (options.hasWorkspace && !options.hasAttachments && !asksOfAnother && (n.split(' ').length > LONG_WORDS
     ? GOES_ON_RE.test(orders.find(({ no }) => !no)?.verb || '') || works.some(({ said: order }) => SCREEN_PART_RE.test(order.split(' ').slice(0, 9).join(' ')))
     : CODE_FOLLOWUP_RE.test(n) || (WORKSPACE_EDIT_ACTION_RE.test(n) && WORKSPACE_EDIT_TARGET_RE.test(n)) || WORKSPACE_APPEARANCE_RE.test(n))) kind = 'followup';
   else if (inProject) kind = 'followup';

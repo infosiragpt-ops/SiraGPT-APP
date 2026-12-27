@@ -56,6 +56,7 @@ const READERS = {
   readComputerRequest,
   readCodingRequest,
   chatGithubRepository,
+  aboutARepository: (said) => readCodingRequest(`${said} https://github.com/acme/tienda, ${said}`),
   readNeeds,
   buildRequestBrief: (prompt) => buildRequestBrief({ prompt }),
   buildUniversalTaskContract: (said) => buildUniversalTaskContract({ rawUserRequest: said.slice(0, 12_000) }), // the most it takes

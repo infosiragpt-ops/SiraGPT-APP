@@ -33,6 +33,7 @@ beforeEach(() => {
   h.calls.length = 0; h.effects.length = 0; h.failures.length = 0; h.db.rows.length = 0; h.generations.length = 0;
   h.binding.current = null;
   process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'owner';
+  require('../src/services/agents/filters/rate-limit')._resetForTests(); // more messages than a person sends in a minute
 });
 
 const without = () => { process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'someone-else'; };
@@ -88,6 +89,24 @@ test('a repository that is not named is asked for: nothing is opened, cloned or 
   }
 });
 
+test('a repository that is asked about, told of or refused is not opened, with or without access and in either mode', async () => {
+  const L = 'https://github.com/acme/tienda';
+  for (const prompt of [`¿Es seguro instalar ${L}?`, `Mi equipo trabaja con ${L}, ¿qué opinas?`, `No instales nada: explícame ${L}`, `How do I run ${L}?`, 'No instales el repo acme/tienda: explícame para qué sirve']) {
+    for (const [access, workspaceMode, project] of [[true, undefined, null], [true, 'coding', null], [true, 'chat', h.project], [true, undefined, h.project], [false, undefined, null], [false, 'coding', null]]) {
+      if (!access) without();
+      h.binding.current = project;
+      const about = `${prompt} · access ${access} · ${workspaceMode} · project ${Boolean(project)}`;
+      const turn = await say(prompt, { workspaceMode, codingWorkspace: true });
+      assert.equal(turn.status, 200, about);
+      assert.ok(turn.text.includes(ANSWER), `${about}: ${turn.text.slice(-300)}`);
+      assert.ok(!turn.kinds.includes('coding_workspace'), about);
+      assert.deepEqual([created, cloned, h.effects, h.failures], [[], [], [], []], about);
+      process.env.CODEX_AGENT_ALLOWED_USER_IDS = 'owner';
+      h.calls.length = 0;
+    }
+  }
+});
+
 test('what the body says of a project is not one: only the server says which it is', async () => {
   without();
   h.binding.current = h.project;
@@ -107,9 +126,11 @@ test('the account gate: with Coding open it says no, and nothing is read, create
   without();
   h.binding.current = h.project;
   for (const prompt of ['Créame una web de ventas de bicicletas', 'Corrige el error de login en app.js', 'Corrige el login de https://github.com/acme/tienda']) {
-    const turn = await say(prompt, { workspaceMode: 'coding', codingWorkspace: true });
-    assert.equal(turn.status, 403, prompt);
-    assert.deepEqual([turn.body.error, turn.body.message], ['coding_forbidden', FORBIDDEN]);
+    for (const how of [{}, { permission: 'read' }, { disableAgentic: true }]) { // «Solo lectura» and the fast mode do not hide it
+      const turn = await say(prompt, { workspaceMode: 'coding', codingWorkspace: true, ...how });
+      assert.equal(turn.status, 403, `${prompt} ${JSON.stringify(how)}`);
+      assert.deepEqual([turn.body.error, turn.body.message], ['coding_forbidden', FORBIDDEN]);
+    }
   }
   assert.deepEqual([created, cloned, h.effects, h.calls], [[], [], [], []]);
 });
