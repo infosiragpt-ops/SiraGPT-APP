@@ -8644,13 +8644,16 @@ router.post(
 
             // Nothing runs in the plain stream: what was ordered to run is told
             // first, whatever the model writes after it.
-            const executionProof = require('../services/agents/execution-proof');
-            __notRun = executionProof.plainAnswerNote(prompt, __stepsTaken, { readOnly: chatPermission === 'read' });
+            const executionRecord = require('../services/agents/execution-record');
+            const __lastAnswer = messages.findLast(({ role }) => role === 'assistant')?.content;
+            __notRun = executionRecord.plainAnswerNote(prompt, __stepsTaken, {
+              readOnly: chatPermission === 'read', before: typeof __lastAnswer === 'string' ? __lastAnswer : '',
+            });
             if (__notRun) {
               __beforeAnswer += __notRun;
               req._beforeAnswer = __beforeAnswer;
-              if (messages[0]?.role === 'system') messages[0].content += executionProof.NOTHING_RUNS_HERE;
-              systemBlocks.push({ kind: 'constraints', text: executionProof.NOTHING_RUNS_HERE, cacheable: false });
+              if (messages[0]?.role === 'system') messages[0].content += executionRecord.NOTHING_RUNS_HERE;
+              systemBlocks.push({ kind: 'constraints', text: executionRecord.NOTHING_RUNS_HERE, cacheable: false });
             }
 
             } // End conversational tool routing.
@@ -8773,8 +8776,12 @@ router.post(
             turnStop.checkpoint();
             if (memoryContextChanged) return '';
             closeAgentRun(Boolean(String(out || '').trim()));
-            // Nothing ran there: what the answer gives as run, or passed, goes out of it.
-            if (__notRun && out) out = require('../services/agents/execution-proof').withoutClaims(out, prompt);
+            // Nothing could run there: an answer that gives something as run or passed opens with that.
+            if (!__notRun && !res._siraGenerateSseError) {
+              __notRun = require('../services/agents/execution-record').noteOfClaims(out, { steps: __stepsTaken, goal: prompt });
+              __beforeAnswer += __notRun;
+              if (__notRun) req._beforeAnswer = __beforeAnswer;
+            }
             if (__notRun && (res._siraGenerateSseError || !String(out || '').trim())) {
               __beforeAnswer = __beforeAnswer.slice(0, -__notRun.length);
               req._beforeAnswer = __beforeAnswer;

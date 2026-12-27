@@ -112,9 +112,9 @@ function validateAgentTaskFinalize({
   steps = [],
   unavailableTools = [],
   answer = '',
-  about = null,
+  offered = null,
 } = {}) {
-  const base = validateFinalize(finalizeProfile || { requiredTools: [] }, steps, { unavailableTools, answer, about });
+  const base = validateFinalize(finalizeProfile || { requiredTools: [] }, steps, { unavailableTools, answer, offered });
   if (!base?.ok) return base;
   // What was let through above is not asked for again by the phases of the plan.
   const waived = unique([...(Array.isArray(unavailableTools) ? unavailableTools : []), ...(base.waivedTools || [])]);

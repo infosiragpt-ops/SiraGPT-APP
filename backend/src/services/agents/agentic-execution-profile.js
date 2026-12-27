@@ -12,7 +12,7 @@
 const PROFILE_VERSION = 'docsira-agentic-profile-2026-04';
 const { detectMediaIntents } = require('./media-intent');
 const { readNeeds } = require('./request-needs');
-const { whatRan, claimOf, RUN_WITH } = require('./execution-proof');
+const { runsOf, ranAnything, claimsARun, RUN_WITH } = require('./execution-record');
 const {
   buildCognitiveImprovementBundle,
   buildCognitiveImprovementPrompt,
@@ -76,7 +76,7 @@ function classifyAttachmentKinds(fileMetadata = []) {
   return { imageCount, documentCount, total: imageCount + documentCount };
 }
 
-function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImageAttachment = false, hasRecentImage = false, picture = null } = {}) {
+function buildExecutionProfile({ goal, before = '', fileIds = [], fileMetadata = [], hasImageAttachment = false, hasRecentImage = false, picture = null } = {}) {
   const rawGoal = String(goal || '');
   const normalized = normalize(rawGoal);
   const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
@@ -100,7 +100,7 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
     (PATTERNS.transcription.test(rawGoal) || PATTERNS.transcription.test(normalized))
     && !(PATTERNS.explicitTranscriptionArtifact.test(rawGoal) || PATTERNS.explicitTranscriptionArtifact.test(normalized));
   // The words say what the message is about; its orders, what has to be done.
-  const needs = readNeeds(rawGoal, { hasFiles, fileMetadata });
+  const needs = readNeeds(rawGoal, { hasFiles, fileMetadata, before });
   const mentionsPrivateFiles = PATTERNS.privateFiles.test(needs.own);
   const documentMentioned = needs.file && (PATTERNS.document.test(rawGoal) || PATTERNS.document.test(normalized));
   const ownSoftware = needs.works && AGENT_SOFTWARE_RE.test(normalized);
@@ -211,12 +211,12 @@ function buildExecutionProfile({ goal, fileIds = [], fileMetadata = [], hasImage
     capabilities,
     requiredTools: unique(requiredTools),
     minimumToolCalls,
-    // «ejecuta las pruebas», «calcula…»: what the answer may not give as done unless a step shows it.
+    // «ejecuta las pruebas», «calcúlalo con Python»: the answer opens with it when nothing ran (execution-record).
     ordersToRun: needs.run,
-    // To run something makes a better answer; it is not the answer. It is asked
-    // for once, and one that is honest about it then stands: three refusals in a
-    // row threw a good analysis away.
-    checks: { python_exec: needs.run === 'code' ? 'code' : 'calculation', run_tests: 'tests' },
+    worksOnCode: needs.code,
+    // To run something makes a better answer; it is not the answer. It is asked for once: three
+    // refusals in a row threw a good analysis away.
+    onlyWorthIt: ['python_exec', 'run_tests'],
     qualityGates,
     cognitiveImprovements,
     universalAgents,
@@ -264,22 +264,8 @@ const timesSentBack = (steps) => (Array.isArray(steps) ? steps : []).filter((ste
     || (!actions.length && index < all.length - 1); // a plain text that was refused
 }).length;
 
-/** What the model has to correct when what had to be run is not shown by the steps. */
-function whatIsWrong(kind, { state, gave = [] }, tool) {
-  if (state === 'written') return 'The code that ran only printed figures that were written in it: compute them from the data of the request.';
-  if (state === 'figures') return `The last run gave ${gave.join(', ')} and the answer gives other figures: correct the answer, or the code if it is wrong.`;
-  if (state === 'unsure') return `What a command prints does not show what ran nor how it ended: run it with ${tool}, which tells it by itself. If it can only be run as a command, say that its output says so, and that it is not checked.`;
-  if (state === 'other') {
-    if (kind === 'tests') return 'The tests that ran are not of the code of the answer: test exactly the code that you give, calling its functions.';
-    if (kind === 'code') return 'The code that ran is not the one that was asked for: run that one, as it is.';
-    return 'The code that ran does not use the data of the request: compute the result from them, in the code.';
-  }
-  return `It had to be run and ${state === 'not_run' ? 'no step ran it' : `the last run ended as «${state}»`}: run it with ${tool} and correct what fails.`;
-}
-
 /**
- * @param {{ unavailableTools?: string[], answer?: string, about?: object }} [options] `about`: the request, to
- *   tell whether what ran is what was asked (execution-proof.whatRan)
+ * @param {{ unavailableTools?: string[], answer?: string, offered?: Set<string> }} [options] `offered`: the tools of the turn
  */
 function validateFinalize(profile, steps = [], options = {}) {
   const counts = successfulToolCalls(steps);
@@ -294,34 +280,26 @@ function validateFinalize(profile, steps = [], options = {}) {
   const missingTools = [];
   const waivedTools = [];
   for (const tool of profile.requiredTools || []) {
-    if (profile.checks?.[tool] || timesDone(counts, tool) >= (profile.minimumToolCalls?.[tool] || 1)) continue;
+    if (profile.onlyWorthIt?.includes(tool) || timesDone(counts, tool) >= (profile.minimumToolCalls?.[tool] || 1)) continue;
     if (unavailableTools.has(tool) || (tool === profile.capabilities?.mediaTool && mediaToolRefused(steps, tool))) waivedTools.push(tool);
     else missingTools.push(tool);
   }
 
-  // What has to be run is told by how it ended, not by how many times a tool was called; what was
-  // ordered, even when the turn has no tool for it.
-  const toRun = new Map((profile.requiredTools || []).filter((tool) => profile.checks?.[tool]).map((tool) => [profile.checks[tool], tool]));
-  const ordered = profile.checks && Object.keys(profile.checks).length ? profile.ordersToRun : null;
-  if (ordered && !toRun.has(ordered)) toRun.set(ordered, RUN_WITH[ordered].find((tool) => options?.about?.offered?.has(tool)) || RUN_WITH[ordered][0]);
-  const notShown = []; // the steps do not show it, or do not tie it to the request
-  for (const [kind, tool] of toRun) {
-    const outcome = whatRan(kind, steps, options?.about ? { ...options.about, answer: options.answer } : undefined);
-    const claim = claimOf(options?.answer, outcome);
-    const ranSomething = ['unsure', 'other', 'written', 'figures'].includes(outcome.state);
-    if (outcome.state !== 'done' && (kind === ordered || !ranSomething || claim)) notShown.push({ tool, kind, outcome, claim });
+  // Something was ordered to run, or is worth running, or is given as run, and nothing ran in the turn: asked for once.
+  const toRun = [];
+  let claims = false;
+  if (profile.onlyWorthIt?.length && !ranAnything(steps)) {
+    const { ordersToRun: ordered } = profile;
+    toRun.push(...(profile.requiredTools || []).filter((tool) => profile.onlyWorthIt.includes(tool)));
+    if (ordered && !toRun.length) toRun.push(RUN_WITH[ordered].find((tool) => options?.offered?.has(tool)) || RUN_WITH[ordered][0]);
+    claims = (profile.worksOnCode || /```[^\n`]*\n/.test(options?.answer || '')) && claimsARun(options?.answer);
+    if (claims && !toRun.length) toRun.push('run_tests');
   }
-
-  const onlyChecks = missingTools.length === 0 && notShown.length > 0;
-  const sentBack = timesSentBack(steps);
-  for (const { tool, outcome, claim } of notShown) {
-    // Asked for again it would be no use when it cannot run or was not allowed.
-    const enough = sentBack > 0 || ['denied', 'unavailable'].includes(outcome.state) || unavailableTools.has(tool);
-    // What says that it ran, or passed, when it did not, is asked to be corrected twice. If it still
-    // says so, those sentences are cut from the answer (execution-proof), and the rest is not lost.
-    if (enough && (claim !== 'false' || sentBack > 1)) waivedTools.push(tool);
-    else missingTools.push(tool);
-  }
+  const cannotRun = (tool) => unavailableTools.has(tool) || (options?.offered && !options.offered.has(tool));
+  const onlyToRun = missingTools.length === 0;
+  // A run that was denied or had nowhere to run was tried: asking again would be no use.
+  if (toRun.length && (timesSentBack(steps) > 0 || runsOf(steps).length > 0 || toRun.every(cannotRun))) waivedTools.push(...toRun);
+  else missingTools.push(...toRun.filter((tool) => !cannotRun(tool)));
 
   if (missingTools.length === 0) {
     return {
@@ -340,13 +318,11 @@ function validateFinalize(profile, steps = [], options = {}) {
     requiredTools: profile.requiredTools || [],
     successfulTools: Object.fromEntries(counts.entries()),
     message: `Finalization blocked by siraGPT execution gates. Missing required tools: ${missingTools.join(', ')}.`,
-    repairInstructions: (onlyChecks ? [
+    repairInstructions: (onlyToRun ? [
       'Do not explain this internal gate to the user.',
-      ...notShown.filter(({ tool }) => missingTools.includes(tool)).flatMap(({ tool, kind, outcome, claim }) => [
-        whatIsWrong(kind, outcome, tool),
-        ...(claim ? ['The answer gives it as run, passed or checked, and no step of this turn shows that: take it out and say plainly how it was.'] : []),
-      ]),
-      'Then call finalize again with what it gave. If it cannot be run, or there is nothing to run, call finalize again saying in one short sentence what was not run. Never say that it ran, passed or was checked when it did not.',
+      `No step of this turn ran anything: run it with ${missingTools.join(' or ')}, correct what fails and call finalize again with what it gave.`,
+      ...(claims ? ['The answer gives something as run, tested or passed, and nothing was: take it out unless you run it now.'] : []),
+      'If it cannot be run, or there is nothing to run, call finalize again with the answer. Never say that it ran, passed or was checked when it did not.',
     ] : [
       'Do not explain this internal gate to the user.',
       'Call the missing tools, inspect their observations, repair any failures, then call finalize again.',

@@ -109,7 +109,7 @@ async function fixture(testContext, options = {}) {
     '../services/web/search-in-chat': require('../src/services/web/search-in-chat'),
     '../services/media/picture-colors': require('../src/services/media/picture-colors'),
     '../services/style-notes': require('../src/services/style-notes'),
-    '../services/agents/execution-proof': require('../src/services/agents/execution-proof'),
+    '../services/agents/execution-record': require('../src/services/agents/execution-record'),
     '../services/agent-harness/run-agent-turn': require('../src/services/agent-harness/run-agent-turn'),
     '../services/codex/chat-coding-workspace': {
       ...workspace,

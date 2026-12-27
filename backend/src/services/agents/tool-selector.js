@@ -174,7 +174,7 @@ function selectTools(rawInput, deps = {}) {
   const live = browserPins(input.userQuery);
   const picture = signals.picture || wantsPicture(input.userQuery);
   // «ejecútalo», «calcúlalo con Python», «corre las pruebas»: where it runs is never left out.
-  const runsOn = toolsToRun(input.userQuery, { hasFiles: signals.hasFiles === true });
+  const runsOn = toolsToRun(input.userQuery, { hasFiles: signals.hasFiles === true, before: input.lastAnswer });
   for (const t of tools) {
     const n = toName(t).toLowerCase();
     if (live.includes(n) || runsOn.includes(n)) coreSet.add(toName(t));

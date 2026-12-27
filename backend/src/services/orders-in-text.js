@@ -49,6 +49,7 @@ const WHOLE = `haz haga hagan hagas hacer hagamos hace pon ponga pongan pongas p
  extrae extraiga extraigan extraigas extraer trae traiga traer contrae lee lea lean leas leer cree crea creame crear creen crees creemos crealo creala
  establece establezca establecer reconoce reconozca reconocer ofrece ofrezca ofrecer agradece reescribe reescriba reescribir
  mide mida medir pide pida pedir repite repita repetir despide mezcla traza traducelo anade anada anadan anadas anadir reune reuna reunir predice prediga predecir
+ escreva escrever rode roda rodar executa executar teste testa testar
  cita citame lista listame explica explicame ensename ayudame ayuda ayudanos muestrame enseñame cuenta cuentame dime dinos hazme haznos hazlo hazla ponme ponle ponlo ponla
  analyze analyse compute calculate determine find prove show explain describe compare build create generate make give tell write summarize summarise translate convert search look check verify review fix change add remove delete replace update edit improve rewrite draft design draw plot list name identify separate propose suggest recommend evaluate assess argue conclude finish end start begin use consider assume suppose answer reply return deliver prepare produce develop implement program code debug test refactor optimize optimise run install clone open close read extract transcribe export import classify group sort order count estimate simulate solve derive integrate simplify plan organize organise outline respond help include keep put set turn take send schedule remind deploy publish execute investigate research inspect continue rename move insert fill complete highlight format sign log connect authorize link checkout fork submit buy pay renew cancel apply subscribe unsubscribe enroll enrol visit browse navigate go upload download refund book call email contact register enter print claim`;
 
@@ -257,10 +258,11 @@ function orderAt(tokens, asking = false) {
     if (asked) return { verb: asked, at: next, no };
   }
   const verb = tokens[at];
-  // «corre los tests», «sube los cambios», «llama a mi mamá»; not «el río corre», «sube mucho», «se llama Ana».
-  if (/^(?:corre|sube)$/.test(verb) && (ARTICLES.has(tokens[at + 1]) || /^(?:esto|eso|todo)$/.test(tokens[at + 1])
+  // «corre los tests», «corre main.py», «sube los cambios», «llama a mi mamá»; not «el río corre», «sube mucho», «se llama Ana».
+  if (/^(?:corre|sube)$/.test(verb) && (ARTICLES.has(tokens[at + 1]) || /^(?:esto|eso|todo|todos|todas|npm|npx|yarn|pnpm|python3?|node|pytest|bash|[\w-]+\.[a-z]{1,5})$/.test(tokens[at + 1])
     || (/^(?:en|con)$/.test(tokens[at + 1]) && /^(?:python|javascript|codigo|node|r|github)$/.test(tokens[at + 2])))) return { verb, at, no };
   if (/^llam[ae]$/.test(verb) && /^(?:a|al)$/.test(tokens[at + 1])) return { verb, at, no };
+  if (verb === 'dale' && /^(?:run|play|un|una|el|la|mas|menos|formato|color|estilo)$/.test(tokens[at + 1])) return { verb, at, no }; // not «dale, gracias»
   if (!isVerb(verb)) return afterItsPlace(tokens, at);
   if (verb === 'lista' && tokens[at + 1] === 'para') return null; // «una rúbrica lista para imprimir»
   if (ALSO_NOUNS.has(verb) && (!tokens[at + 1] || NOUN_FOLLOWED.has(tokens[at + 1]))) return null;

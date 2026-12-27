@@ -3184,6 +3184,7 @@ const runTests = {
       passed: r.passed,
       failed: r.failed,
       counted: r.counted === true,
+      ...(r.note ? { note: r.note } : {}),
       timedOut: r.timedOut,
       durationMs: r.durationMs,
       failures: allFailures.slice(0, 10),

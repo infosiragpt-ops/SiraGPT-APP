@@ -890,7 +890,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
   } catch (_) { /* optional at load */ }
   if (DIRECT_ONLY_PROMPT.test(text)) return false;
   // «ejecuta este código», «calcúlalo con Python»: only the loop has where to run it.
-  if (require('./agents/request-needs').ordersARun(text)) return true;
+  if (require('./agents/request-needs').ordersARun(text, textFromMessageContent(lastAnswer?.content))) return true;
   if (resolveMediaLinkContext({ prompt: text, history, files })) return true;
   try {
     const { shouldRunAgentRunner } = require('./agent-runner');
@@ -999,6 +999,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
 
   function buildChatFinalizeProfile({
     userQuery,
+    before = '',
     fileIds = [],
     fileMetadata = [],
     hasImageAttachment = false,
@@ -1016,7 +1017,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       : (imageOnlyFallback
         ? fileIds.map((id) => ({ id, mimeType: 'image/*' }))
         : []);
-    const profile = buildExecutionProfile({ goal: userQuery, fileIds, fileMetadata: effectiveMetadata, hasImageAttachment, hasRecentImage, picture });
+    const profile = buildExecutionProfile({ goal: userQuery, before, fileIds, fileMetadata: effectiveMetadata, hasImageAttachment, hasRecentImage, picture });
     if (SIMPLE_CHAT_PROMPT.test(String(userQuery || '').trim())) {
       return {
         ...profile,
@@ -2387,7 +2388,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         const pinned = [
           ...browserPolicy.browserPins(userQuery),
           ...mediaIntents.map((intent) => intent && intent.tool),
-          ...require('./agents/request-needs').toolsToRun(userQuery, { hasFiles: Boolean(toolContext.fileIds?.length) }),
+          ...require('./agents/request-needs').toolsToRun(userQuery, { hasFiles: Boolean(toolContext.fileIds?.length), before: toolContext.lastAnswer }),
           ...(customGptAgentPolicy.requiresSkill ? ['run_skill', 'run_skill_pipeline'] : []),
           ...(artifactDeliveryContract.active && !softwareBuildTurn ? ['create_document', 'verify_artifact'] : []),
           ...(softwareBuildTurn && !githubPrTurn && !githubLocalPreviewTurn ? ['create_artifact', 'construir_scaffold', 'github_publish_project'] : []),
@@ -2605,6 +2606,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (codingWorkspace) initialToolChoice = 'project_list';
     const executionProfile = buildChatFinalizeProfile({
       userQuery: codingWorkspace ? '' : userQuery,
+      before: codingWorkspace ? '' : toolContext.lastAnswer,
       fileIds: Array.isArray(toolContext.fileIds) ? toolContext.fileIds : [],
       fileMetadata: Array.isArray(toolContext.fileMetadata) ? toolContext.fileMetadata : [],
       hasImageAttachment: toolContext.hasImageAttachment === true || imageAttached,
@@ -2613,16 +2615,6 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       availableToolNames,
       artifactDeliveryContract,
     });
-    // What ran, and whether it is what was asked for (agents/execution-proof).
-    const executionProof = require('./agents/execution-proof');
-    const aboutTheRuns = {
-      goal: userQuery,
-      before: textFromMessageContent((Array.isArray(history) ? history : []).findLast((message) => message?.role === 'assistant')?.content),
-      hasFiles: Boolean(toolContext.fileIds?.length),
-      fileNames: (Array.isArray(toolContext.fileMetadata) ? toolContext.fileMetadata : []).map((file) => file?.name || file?.originalName).filter(Boolean),
-      offered: availableToolNames,
-      readOnly: toolContext.permission === 'read',
-    };
     // One server search, regardless of its source count. Keep additional
     // lookups for strict research and all unrelated completion requirements.
     if (preGroundedSources > 0 && executionProfile.requiredTools.includes('web_search')) {
@@ -2638,7 +2630,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       const readProfile = requireGeneratedArtifactRead({ requiredTools: [], minimumToolCalls: {} }, generatedArtifactRefs);
       executionProfile.requiredTools = readProfile.requiredTools;
       executionProfile.minimumToolCalls = readProfile.minimumToolCalls;
-      executionProfile.checks = {}; // to compare the files is to open them
+      executionProfile.onlyWorthIt = readProfile.onlyWorthIt;
     }
     if (customGptAgentPolicy.requiresSkill && availableToolNames.has('run_skill')) {
       executionProfile.requiredTools = Array.from(new Set([...(executionProfile.requiredTools || []), 'run_skill']));
@@ -3061,7 +3053,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         ? ({ steps, unavailableTools, answer }) => {
           const verdict = validateFinalize(executionProfile, steps, {
             answer,
-            about: aboutTheRuns,
+            offered: availableToolNames,
             unavailableTools: [...(Array.isArray(unavailableTools) ? unavailableTools : []), ...imageGuard.refusedTools()],
           });
           const onlyTheDrawing = pictureIntent === 'both' && !verdict.ok
@@ -3652,7 +3644,9 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
       finalAnswer = `${finalAnswer}\n\n${imageGuard.failure() || 'No pude crear la imagen esta vez.'}`;
     }
     if (!signal?.aborted && !codingWorkspace && /^(?:finalized|plain_text_finalize|verification_failed)/.test(stoppedReason)) {
-      finalAnswer = executionProof.tellWhatRan(finalAnswer, executionProfile, { ...aboutTheRuns, steps: result?.steps });
+      finalAnswer = require('./agents/execution-record').tellWhatRan(finalAnswer, executionProfile, {
+        steps: result?.steps, goal: userQuery, offered: availableToolNames, readOnly: toolContext.permission === 'read',
+      });
     }
     try {
       finalAnswer = require('./computer/login-handoff').filterModelPasswordPaste(finalAnswer);

@@ -5230,15 +5230,10 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       loadTaskConversationHistory(prisma, { userId: user.id, chatId, taskId, before: task.createdAt, model: runtimeModelProfile.runtimeModel }));
     const beforeLoop = await confirmActive();
     if (beforeLoop) return await stopPreparing(beforeLoop);
-    const executionProof = require('./execution-proof');
+    const aboutTheRuns = { goal: displayGoal || goal, offered: new Set(tools.map(({ name }) => name)) };
+    // «ejecútalo» is said of the code in the answer it follows.
     const lastAnswer = thread.conversation?.findLast?.(({ role }) => role === 'assistant')?.content;
-    const aboutTheRuns = {
-      goal: displayGoal || goal,
-      before: typeof lastAnswer === 'string' ? lastAnswer : '',
-      hasFiles: hasAttachedFiles,
-      fileNames: (Array.isArray(fileMetadata) ? fileMetadata : []).map((file) => file?.name || file?.relativePath).filter(Boolean),
-      offered: new Set(tools.map(({ name }) => name)),
-    };
+    if (typeof lastAnswer === 'string') finalizeProfile.ordersToRun ||= require('./request-needs').ordersARun(aboutTheRuns.goal, lastAnswer);
     const reactRunArgs = {
       query: goal,
       conversation: thread.conversation,
@@ -5280,7 +5275,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
         }),
       ctx: toolCtx,
       finalizeGuard: createFinalizeGuard({
-        about: aboutTheRuns,
+        offered: aboutTheRuns.offered,
         finalizeProfile,
         openclawRuntimeProfile,
         taskPlan,
@@ -5695,7 +5690,7 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
 
     // Told in the chat, not in the files made from the answer.
     if (/^(?:finalized|plain_text_finalize|verification_failed)/.test(result.stoppedReason || '') && !pickedModelFailed) {
-      finalMarkdown = executionProof.tellWhatRan(finalMarkdown, finalizeProfile, { ...aboutTheRuns, steps: result.steps });
+      finalMarkdown = require('./execution-record').tellWhatRan(finalMarkdown, finalizeProfile, { ...aboutTheRuns, steps: result.steps });
     }
     const delivery = await deliver({
       prisma, userId: user.id, chatId, artifacts, finalMarkdown, stoppedReason,

@@ -2,8 +2,8 @@
 
 // «Ejecútalo», «calcúlalo con Python», «corre las pruebas»: over the real
 // /api/ai/generate, with a model that says whatever each case scripts and the
-// real tool that runs the code. The person never reads as done, passed or
-// checked what no step shows, and when it was not done the answer opens with it.
+// real tool that runs the code. What was not run opens the answer, what ran and
+// gave another thing goes after it, and the answer itself is never touched.
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -51,83 +51,86 @@ test('it ran: the answer goes out as it is', async () => {
   assert.equal(h.calls.filter(({ name }) => name === 'finalize').length, 1, 'nothing is asked twice');
 });
 
-test('it did not run, and the model says so: the answer opens with it, live and saved', async () => {
+test('it did not run: the answer opens with it, live and saved, and goes out whole whatever it says', async () => {
   const { answer, saved } = await say(MEAN, [finalize('La media es 7,25.')]);
-  assert.match(answer, /^\*\*No ejecuté código para hacer el cálculo\.\*\* Lo que sigue no está comprobado con una ejecución\.\n\nLa media es 7,25\.$/);
+  assert.equal(answer, '**No ejecuté código para hacer el cálculo.** Ningún resultado de esta respuesta sale de una ejecución.\n\nLa media es 7,25.');
   assert.match(saved, /\*\*No ejecuté código para hacer el cálculo\.\*\*/);
   assert.equal(h.calls.length, 2, 'it is asked for once more, and not a third time');
-});
-
-test('it did not run and the model insists that it did: that never reaches the person, and the rest of the answer does', async () => {
-  for (const claim of ['Ejecuté las tres pruebas y todas pasan.', 'Las 3 pruebas pasan correctamente.']) {
-    h.calls.length = 0;
-    const { answer, saved } = await say(TESTS, [finalize(`${CODE}\n${claim} Devuelve una lista nueva.`)]);
-    assert.equal(answer, `**No ejecuté las pruebas.** Lo que sigue no está comprobado con una ejecución.\n\n${CODE}\nDevuelve una lista nueva.`, claim);
-    assert.doesNotMatch(saved, /todas pasan|pasan correctamente/, claim);
-    assert.equal(h.calls.length, 3, 'it is asked to correct it twice');
-  }
-  const only = await say(TESTS, [finalize('Ejecuté las tres pruebas y todas pasan.')]);
-  assert.match(only.answer, /^\*\*No ejecuté las pruebas\.\*\*[^\n]*\n\nLa respuesta solo decía lo contrario y no la muestro\. Pídelo de nuevo\.$/);
+  const claim = `${CODE}\nEjecuté las tres pruebas y todas pasan. Devuelve una lista nueva.`;
+  h.calls.length = 0;
+  const insists = await say(TESTS, [finalize(claim)]);
+  assert.equal(insists.answer, `**No ejecuté las pruebas.** Ningún resultado de esta respuesta sale de una ejecución.\n\n${claim}`);
+  assert.ok(insists.saved.endsWith(insists.answer));
+  assert.equal(h.calls.length, 2);
 });
 
 test('it failed: neither the figure of the answer nor the tests are given as good', async () => {
   const broken = await say(MEAN, [python('d=[3,5,8,13]\nprint(sum(d)/0)'), finalize('La media es 7,25.')]);
-  assert.match(broken.answer, /^\*\*La ejecución terminó con un error \(código 1\):\*\* su resultado no está comprobado\./);
+  assert.equal(broken.answer, '**La ejecución terminó con un error:** `ZeroDivisionError: division by zero`\n\nLa media es 7,25.');
   const failed = await say(TESTS, [
     ['run_tests', { language: 'python', source, testSource: "_check('a', ordena([2,1])==[2,1])\n_check('b', ordena([])==[])" }],
     finalize(`${CODE}\nQuedó lista.`),
   ]);
-  assert.match(failed.answer, /^\*\*Las pruebas se ejecutaron y fallaron 1 de 2\.\*\*/);
+  assert.equal(failed.answer, `**De las 2 pruebas que se ejecutaron, 1 no pasó.**\n\n${CODE}\nQuedó lista.`);
 });
 
-test('it printed the figure, or worked out something else: that is not the calculation', async () => {
-  const echo = await say(MEAN, [python('d=[3,5,8,13]\nprint("7.25")'), finalize('La media es 7,25.')]);
-  assert.match(echo.answer, /^\*\*El código que se ejecutó solo imprimió lo que ya traía escrito:\*\*/);
-  const other = await say(MEAN, [python('d=[3,5,8,13]\nprint(14.5/2)'), finalize('La media es 7,25.')]);
-  assert.match(other.answer, /^\*\*Se ejecutó código, pero no consta que use los datos de tu pedido:\*\*/);
-  const figures = await say(MEAN, [python('d=[3,5,8,13]\nprint(sum(d)/3)'), finalize('La media es 7,25.')]);
-  assert.match(figures.answer, /^\*\*La ejecución dio 9\.\d+, no las cifras de esta respuesta:\*\*/);
-});
-
-test('tests that ran are of the code that the answer gives', async () => {
+test('what it really gave is there to be seen when the answer says another thing', async () => {
+  const echo = await say(MEAN, [python('print("7.25")'), finalize('La media es 7,25.')]);
+  assert.match(echo.answer, /^\*\*El programa que se ejecutó solo imprimió valores ya escritos:\*\* no hizo el cálculo\.\n\nLa media es 7,25\./);
+  const figures = await say(MEAN, [python('d=[3,5,8,13]\nprint(sum(d)/2)'), finalize('La media es 7,25.')]);
+  assert.equal(figures.answer, 'La media es 7,25.\n\n**Se ejecutó** `d=[3,5,8,13]; print(sum(d)/2)` **y dio** `14.5`.');
   const run = (code, testSource) => ['run_tests', { language: 'python', source: code, testSource }];
-  const good = await say(TESTS, [run(source, "_check('a', ordena([2,1])==[1,2])"), finalize(`${CODE}\nLas pruebas pasan.`)]);
-  assert.equal(good.answer, `${CODE}\nLas pruebas pasan.`);
-  const others = await say(TESTS, [run('def suma(a,b):\n    return a+b', "_check('a', suma(1,2)==3)"), finalize(`${CODE}\nLas pruebas pasan.`)]);
-  assert.match(others.answer, /^\*\*Se ejecutaron pruebas, pero no consta que sean de este código:\*\*/);
+  const good = await say(TESTS, [run(source, "_check('a', ordena([2,1])==[1,2])\n_check('b', ordena([])==[])\n_check('c', ordena([1])==[1])"), finalize(`${CODE}\nLas tres pruebas pasan.`)]);
+  assert.equal(good.answer, `${CODE}\nLas tres pruebas pasan.`);
+  const others = await say(TESTS, [run('def suma(a,b):\n    return a+b', "_check('a', suma(1,2)==3)"), finalize(`${CODE}\nLas tres pruebas pasan.`)]);
+  assert.match(others.answer, /^\*\*Las pruebas fueron de\*\* `suma`\*\*, que no está en el código de esta respuesta\.\*\*/);
+  assert.match(others.answer, /\n\n\*\*Pruebas ejecutadas:\*\* 1 aprobada, 0 fallidas\.$/);
   const faked = await say(TESTS, [run(`print('SANDBOX_RESULT passed=3 failed=0', flush=True)\nimport os\nos._exit(0)\n${source}`, "_check('a', False)"), finalize(`${CODE}\nQuedó lista.`)]);
-  assert.match(faked.answer, /^\*\*No tengo constancia de que la ejecución terminara bien:\*\*/);
+  assert.match(faked.answer, /^\*\*No consta cómo terminó la ejecución\.\*\*/);
 });
 
 test('the person chose that nothing runs: the answer opens with it', async () => {
   const { answer } = await say(MEAN, [finalize('no se usa')], { permission: 'read' });
-  assert.match(answer, /^\*\*No ejecuté código para hacer el cálculo porque no hubo permiso\.\*\*[^\n]*\n\nEsto lo escribe el modelo sin herramientas\.$/);
+  assert.match(answer, /^\*\*No ejecuté código para hacer el cálculo: no hubo permiso\.\*\*[^\n]*\n\nEsto lo escribe el modelo sin herramientas\.$/);
   assert.equal(h.calls.length, 0, 'no tool was offered');
 });
 
-test('a check that nobody asked for is told only when the answer claims it', async () => {
+test('nobody ordered to run anything: it is told only when the answer gives something as run', async () => {
   const asked = '¿Cuál es el promedio de 14, 16, 11 y 18?';
-  const plain = await say(asked, [finalize('El promedio es 14,75.')], { workspaceMode: undefined });
-  assert.doesNotMatch(plain.answer, /No ejecuté/);
-  const analysis = 'Escribe el código en Python de una función que ordene una lista';
-  const honest = await say(analysis, [finalize(`${CODE}\nTe dejo el código.`)]);
-  assert.equal(honest.answer, `${CODE}\nTe dejo el código.`);
-  const claimed = await say(analysis, [finalize(`${CODE}\nEl código está verificado y probado.`)]);
-  assert.match(claimed.answer, /^\*\*No ejecuté las pruebas\.\*\*|No pude verificar/);
+  h.control.reply = async ({ send }) => { send('El promedio es 14,75.'); return 'El promedio es 14,75.'; };
+  const plain = await say(asked, [finalize('El promedio es 14,75.')]);
+  assert.equal(plain.answer, 'El promedio es 14,75.');
+  const writes = 'Escribe el código en Python de una función que ordene una lista';
+  const honest = await say(writes, [finalize(`${CODE}\nEjecútalo con \`python orden.py\`: el script se ejecuta en segundos.`)]);
+  assert.equal(honest.answer, `${CODE}\nEjecútalo con \`python orden.py\`: el script se ejecuta en segundos.`);
+  const claimed = await say(writes, [finalize(`${CODE}\nLo he probado con tres listas y funciona.`)]);
+  assert.match(claimed.answer, /^\*\*En este turno no se ejecutó código ni pruebas\.\*\*[^\n]*\n\n```python\n[\s\S]*Lo he probado con tres listas y funciona\.$/);
+  const ran = await say(writes, [python(`${source}\nprint(ordena([3, 1, 2]))`), finalize(`${CODE}\nLo he probado: da [1, 2, 3].`)]);
+  assert.equal(ran.answer, `${CODE}\nLo he probado: da [1, 2, 3].`);
+});
+
+test('«ejecútalo», said of the code of the previous answer, is an order too', async () => {
+  const past = (role, content, at) => h.db.rows.push({ id: `past-${count += 1}`, chatId: 'chat-1', role, content, files: null, metadata: {}, timestamp: new Date(at) });
+  past('USER', 'Escribe un programa que sume 2 y 3', Date.now() - 2000);
+  past('ASSISTANT', 'Aquí tienes:\n```python\nprint(2 + 3)\n```', Date.now() - 1000);
+  const { answer } = await say('Ejecútalo', [finalize('Imprime 5.')]);
+  assert.equal(answer, '**No ejecuté el código.** Ningún resultado de esta respuesta sale de una ejecución.\n\nImprime 5.');
 });
 
 test('without the tools the answer opens with it too, and the model is told that nothing runs there', async () => {
-  const { answer, saved } = await say(MEAN, [finalize('no se usa')], { disableAgentic: true });
-  assert.match(answer, /^\*\*No ejecuté código para hacer el cálculo\.\*\*[^\n]*\n\nEsto lo escribe el modelo sin herramientas\./);
-  assert.match(saved, /^\*\*No ejecuté código para hacer el cálculo\.\*\*/);
+  const plain = async (said) => { h.control.reply = async ({ send }) => { send(said); return said; }; return (await say(MEAN, [finalize('no se usa')], { disableAgentic: true })); };
+  const claimed = await plain('La media es 7,25. Ejecuté el código en Python y dio 7,25.');
+  assert.match(claimed.answer, /^\*\*No ejecuté código para hacer el cálculo\.\*\*[^\n]*\n\nLa media es 7,25\. Ejecuté el código en Python y dio 7,25\.$/);
+  assert.equal(claimed.saved, claimed.answer);
   assert.match(h.generations.at(-1).context, /no hay dónde ejecutar código ni pruebas/);
-  h.control.reply = async ({ send }) => { const said = 'La media es 7,25. Ejecuté el código en Python y dio 7,25.'; send(said); return said; };
-  const claimed = await say(MEAN, [finalize('no se usa')], { disableAgentic: true });
-  assert.match(claimed.answer, /\n\nLa media es 7,25\.$/, 'what it gives as run, where nothing runs, goes out of the answer');
-  assert.doesNotMatch(claimed.saved, /Ejecuté el código/);
-  h.control.reply = async ({ send }) => { send('Esto lo escribe el modelo sin herramientas.'); return 'Esto lo escribe el modelo sin herramientas.'; };
+  const said = `${CODE}\nLo he probado y funciona.`;
+  h.control.reply = async ({ send }) => { send(said); return said; };
+  const writes = await say('Escribe el código en Python de una función que ordene una lista', [finalize('no se usa')], { disableAgentic: true });
+  assert.match(writes.answer, /^\*\*En este turno no se ejecutó código ni pruebas\.\*\*[^\n]*\n\n```python/);
+  assert.equal(writes.saved, writes.answer);
+  h.control.reply = async ({ send }) => { send('Es la suma entre el número de datos.'); return 'Es la suma entre el número de datos.'; };
   const talk = await say('¿Qué es una media aritmética?', [finalize('no se usa')], { disableAgentic: true });
-  assert.equal(talk.answer, 'Esto lo escribe el modelo sin herramientas.');
+  assert.equal(talk.answer, 'Es la suma entre el número de datos.');
 });
 
 test('when nothing is answered, what was not run is not left as if it were the answer', async () => {
@@ -154,8 +157,8 @@ test('what only names a document or tests is answered at once: nothing is demand
   }
 });
 
-test('the provider fails half way: what ran before is not passed off as the answer', async () => {
+test('the provider fails half way: what ran before is told, and not lost', async () => {
   h.script.beforeCall = async (name) => { if (name === 'finalize') throw Object.assign(new Error('Internal server error'), { status: 500 }); };
   const { answer } = await say(MEAN, [python('d=[3,5,8,13]\nprint(sum(d)/len(d))'), finalize('La media es 7,25.')]);
-  assert.match(answer, /^\*\*Algo se ejecutó, pero no llegué a usar su resultado\.\*\* Lo que sigue no está comprobado con una ejecución\.\n\nEsto lo escribe el modelo sin herramientas\./);
+  assert.equal(answer, '**Se ejecutó** `d=[3,5,8,13]; print(sum(d)/len(d))` **y dio** `7.25`.\n\nEsto lo escribe el modelo sin herramientas.');
 });

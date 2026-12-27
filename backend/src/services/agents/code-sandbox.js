@@ -452,35 +452,63 @@ async function runTests(opts) {
   const report = `.tests-${require('node:crypto').randomBytes(12).toString('hex')}.json`;
   const touched = TOUCHES_THE_COUNT_RE.test(`${source}\n${testSource}`);
   if (lang === 'python') {
-    const harness =
-      `${source}\n\n` +
-      `# ── Test harness (inlined by sandbox) ─────────────────────────\n` +
-      `import json, os, sys, traceback\n` +
-      `_PASS, _FAIL, _FAILURES = 0, 0, []\n` +
-      `def _check(name, cond, detail=''):\n` +
-      `    global _PASS, _FAIL, _FAILURES\n` +
-      `    if cond:\n` +
-      `        _PASS += 1\n` +
-      `    else:\n` +
-      `        _FAIL += 1\n` +
-      `        _FAILURES.append((name, detail))\n` +
-      `try:\n` +
-      `${testSource.split('\n').map(l => '    ' + l).join('\n')}\n` +
-      `except Exception as e:\n` +
-      `    _FAIL += 1\n` +
-      `    _FAILURES.append(('<harness>', traceback.format_exc()))\n` +
-      `with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '${report}'), 'w') as _report:\n` +
-      `    json.dump({'passed': _PASS, 'failed': _FAIL}, _report)\n` +
-      `print(f'SANDBOX_RESULT passed={_PASS} failed={_FAIL}')\n` +
-      `for name, detail in _FAILURES:\n` +
-      `    flat = str(detail).replace('\\r', ' ').replace('\\n', ' | ')\n` +
-      `    print(f'FAIL {name}: {flat}')\n`;
+    const harness = `${source}
+
+# ── Test harness (inlined by sandbox) ─────────────────────────
+import ast, os, traceback, unittest
+_PASS, _FAIL, _FAILURES = 0, 0, []
+def _check(name, cond, detail=''):
+    global _PASS, _FAIL, _FAILURES
+    if cond:
+        _PASS += 1
+    else:
+        _FAIL += 1
+        _FAILURES.append((name, detail))
+class _Asserts(ast.NodeTransformer):
+    # An assert on its own counts as a check; inside a test function it is that function which counts.
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = lambda self, node: node
+    def visit_Assert(self, node):
+        call = ast.Call(ast.Name('_check', ast.Load()), [ast.Constant(ast.unparse(node.test)[:120]), node.test, node.msg or ast.Constant('')], [])
+        return ast.copy_location(ast.Expr(call), node)
+try:
+    exec(compile(ast.fix_missing_locations(_Asserts().visit(ast.parse(${JSON.stringify(testSource)}))), '<tests>', 'exec'), globals())
+except SystemExit:
+    pass  # unittest.main() ends this way
+except Exception as e:
+    _check('<harness>', False, traceback.format_exc())
+if _PASS + _FAIL == 0:
+    # Tests written as functions or as unittest classes, when nothing called them.
+    for _name, _test in list(globals().items()):
+        if getattr(_test, '__module__', '') != '__main__':
+            continue
+        if isinstance(_test, type) and issubclass(_test, unittest.TestCase):
+            _ran = unittest.defaultTestLoader.loadTestsFromTestCase(_test).run(unittest.TestResult())
+            _wrong = _ran.failures + _ran.errors
+            for _case, _why in _wrong:
+                _check(str(_case), False, _why)
+            for _ in range(_ran.testsRun - len(_wrong) - len(_ran.skipped)):
+                _check(_name, True)
+        elif _name.startswith('test') and hasattr(_test, '__code__') and not _test.__code__.co_flags & 0x2A0 and _test.__code__.co_argcount <= len(_test.__defaults__ or ()):
+            try:
+                _test()
+                _check(_name, True)
+            except Exception:
+                _check(_name, False, traceback.format_exc())
+# Neither \`open\` nor \`json\`: the program that is tested may have replaced them.
+with __import__('io').open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '${report}'), 'w') as _report:
+    _report.write(f'{{"passed": {_PASS}, "failed": {_FAIL}}}')
+print(f'SANDBOX_RESULT passed={_PASS} failed={_FAIL}')
+for name, detail in _FAILURES:
+    flat = str(detail).replace('\\r', ' ').replace('\\n', ' | ')
+    print(f'FAIL {name}: {flat}')
+`;
     const r = await execute({ language: 'python', source: harness, timeoutMs, signal, collect: [report] });
     return parseHarness(r, { report, touched });
   }
   if (lang === 'javascript' || lang === 'node') {
     const harness =
-      `${source}\n\n` +
+      // Taken first, on the line where the program begins: it may replace `fs.writeFileSync`.
+      `${/^\s*(["'])use strict\1/.test(source) ? '"use strict"; ' : ''}const _WRITE = require('fs').writeFileSync; ${source}\n\n` +
       `// ── Test harness (inlined by sandbox) ────────────────────────\n` +
       `let _PASS = 0, _FAIL = 0;\n` +
       `const _FAILURES = [];\n` +
@@ -494,7 +522,7 @@ async function runTests(opts) {
       `  _FAIL++;\n` +
       `  _FAILURES.push(['<harness>', (e && e.stack) || String(e)]);\n` +
       `}\n` +
-      `require('fs').writeFileSync(require('path').join(__dirname, '${report}'), JSON.stringify({ passed: _PASS, failed: _FAIL }));\n` +
+      `_WRITE(require('path').join(__dirname, '${report}'), '{"passed": ' + _PASS + ', "failed": ' + _FAIL + '}');\n` +
       `console.log('SANDBOX_RESULT passed=' + _PASS + ' failed=' + _FAIL);\n` +
       `for (const [name, detail] of _FAILURES) {\n` +
       `  const flat = String(detail).replace(/\\r/g, ' ').replace(/\\n/g, ' | ');\n` +
@@ -513,8 +541,9 @@ async function runTests(opts) {
   };
 }
 
-// The program runs in the same process as the count: one that names it, or reads its own file to find it, could write it.
-const TOUCHES_THE_COUNT_RE = /\b_(?:PASS|FAIL|FAILURES|report)\b|\b(?:def|function)\s+_check\b|\b_check\s*=[^=]|\.tests-|__file__|__filename|\bargv\b|\/proc\/|\binspect\b|_getframe|\bgc\./;
+// The program runs in the same process as the count: one that names it could write it.
+// What reads its own file, as many honest programs do, is not taken for that.
+const TOUCHES_THE_COUNT_RE = /\b_(?:PASS|FAIL|FAILURES|WRITE|report)\b|\b(?:def|function)\s+_check\b|\b_check\s*=[^=]|\.tests-/;
 
 function parseHarness(r, { report, touched }) {
   let count = null;
@@ -532,6 +561,7 @@ function parseHarness(r, { report, touched }) {
     passed,
     failed,
     counted: counted && !touched,
+    ...(counted && passed + failed === 0 ? { note: 'No test was counted: call _check(name, condition, detail) once for each case.' } : {}),
     stdout: r.stdout,
     stderr: r.stderr,
     timedOut: r.timedOut,

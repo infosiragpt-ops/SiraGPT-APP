@@ -68,19 +68,14 @@ test('a task that ran the calculation delivers its answer as it is', async () =>
   assert.equal(answer, 'La media es 7,25.');
 });
 
-test('a task that did not run it, or whose run failed, opens with it', async () => {
+test('a task that did not run it, or whose run failed, opens with it and delivers its answer whole', async () => {
   const none = await task(MEAN, [finalize('La media es 7,25.')]);
-  assert.match(none.answer, /^\*\*No ejecuté código para hacer el cálculo\.\*\*[^\n]*\n\nLa media es 7,25\.$/);
+  assert.equal(none.answer, '**No ejecuté código para hacer el cálculo.** Ningún resultado de esta respuesta sale de una ejecución.\n\nLa media es 7,25.');
   const failed = await task(MEAN, [python('d=[3,5,8,13]\nprint(sum(d)/0)'), finalize('La media es 7,25.')]);
-  assert.match(failed.answer, /^\*\*La ejecución terminó con un error \(código 1\):\*\*/);
-});
-
-test('a task that gives as passed tests that never ran delivers the code without that', async () => {
-  const { answer } = await task(TESTS, [finalize(`${CODE}\nEjecuté las tres pruebas y todas pasan. Devuelve una lista nueva.`)]);
-  assert.match(answer, /^\*\*No ejecuté las pruebas\.\*\*/);
-  assert.match(answer, /def ordena/);
-  assert.match(answer, /Devuelve una lista nueva\.$/);
-  assert.doesNotMatch(answer, /todas pasan/);
+  assert.equal(failed.answer, '**La ejecución terminó con un error:** `ZeroDivisionError: division by zero`\n\nLa media es 7,25.');
+  const claim = `${CODE}\nEjecuté las tres pruebas y todas pasan. Devuelve una lista nueva.`;
+  const { answer } = await task(TESTS, [finalize(claim)]);
+  assert.equal(answer, `**No ejecuté las pruebas.** Ningún resultado de esta respuesta sale de una ejecución.\n\n${claim}`);
 });
 
 test('«…presupuesto 120. Responde solo: Listo» is answered «Listo», also as a task: no document is demanded nor made', async () => {
@@ -98,44 +93,45 @@ const scripted = (script) => { let i = 0; return { chat: { completions: { create
 async function takenUpAgain({ goal, first, result, answer }) {
   const tool = { name: first[0], description: 'runs code', parameters: { type: 'object', properties: {} }, execute: async () => result };
   const profile = buildExecutionProfile({ goal });
-  const about = { goal, before: '', hasFiles: false, fileNames: [], offered: new Set([first[0]]) };
-  const finalizeGuard = ({ steps, answer: said, unavailableTools }) => validateFinalize(profile, steps, { answer: said, about, unavailableTools });
+  const offered = new Set([first[0]]);
+  const finalizeGuard = ({ steps, answer: said, unavailableTools }) => validateFinalize(profile, steps, { answer: said, offered, unavailableTools });
   const saved = [];
   await reactAgent.run(scripted([first]), { query: goal, tools: [tool], maxSteps: 1, finalizeGuard, onCheckpoint: (state) => saved.push(JSON.stringify(state)) });
   const again = await reactAgent.run(scripted([finalize(answer)]), { query: goal, tools: [tool], maxSteps: 9, finalizeGuard, resumeCheckpoint: JSON.parse(saved.at(-1)) });
-  const { tellWhatRan } = require('../src/services/agents/execution-proof');
-  return { answer: tellWhatRan(again.finalAnswer, profile, { ...about, steps: again.steps }), stopped: again.stoppedReason, refused: again.steps.flatMap(({ actions }) => actions || []).filter(({ observation }) => observation?.error === 'finalize_guard_failed').length };
+  const { tellWhatRan } = require('../src/services/agents/execution-record');
+  return { answer: tellWhatRan(again.finalAnswer, profile, { goal, offered, steps: again.steps }), stopped: again.stoppedReason, refused: again.steps.flatMap(({ actions }) => actions || []).filter(({ observation }) => observation?.error === 'finalize_guard_failed').length };
 }
 const ended = (fields) => ({ ok: true, exitCode: 0, timedOut: false, aborted: false, stderr: '', ...fields });
 const LONG = `${'una línea de la salida que ocupa bastante sitio\n'.repeat(80)}`; // cut when the turn is saved
 
-test('a run with a long output counts, once the turn is taken up again, only when it ended well', async () => {
+test('a run with a long output keeps, once the turn is taken up again, how it ended and what it gave', async () => {
   const first = python('d=[3,5,8,13]\nprint(sum(d)/len(d))');
-  const good = await takenUpAgain({ goal: MEAN, first, result: ended({ stdout: `7.25\n${LONG}` }), answer: 'La media es 7,25.' });
+  const good = await takenUpAgain({ goal: MEAN, first, result: ended({ stdout: `${LONG}7.25\n` }), answer: 'La media es 7,25.' });
   assert.deepEqual([good.answer, good.stopped, good.refused], ['La media es 7,25.', 'finalized', 0], 'nothing is run twice nor asked for again');
-  const failed = await takenUpAgain({ goal: MEAN, first, result: ended({ ok: false, exitCode: 1, stdout: `7.25\n${LONG}`, stderr: 'ZeroDivisionError' }), answer: 'La media es 7,25.' });
-  assert.match(failed.answer, /^\*\*La ejecución terminó con un error \(código 1\):\*\*/);
-  const late = await takenUpAgain({ goal: MEAN, first, result: ended({ ok: false, exitCode: null, timedOut: true, stdout: `7.25\n${LONG}` }), answer: 'La media es 7,25.' });
-  assert.match(late.answer, /^\*\*La ejecución no terminó a tiempo:\*\*/);
+  const other = await takenUpAgain({ goal: MEAN, first, result: ended({ stdout: `${LONG}7.25\n` }), answer: 'La media es 8,5.' });
+  assert.match(other.answer, /^La media es 8,5\.\n\n\*\*Se ejecutó\*\* `d=\[3,5,8,13\]; print\(sum\(d\)\/len\(d\)\)` \*\*y dio[\s\S]*\n7\.25\n```$/, 'and never its exit code nor its time as if they were the result');
+  const failed = await takenUpAgain({ goal: MEAN, first, result: ended({ ok: false, exitCode: 1, stdout: LONG, stderr: `${LONG}ZeroDivisionError: division by zero` }), answer: 'La media es 7,25.' });
+  assert.equal(failed.answer, '**La ejecución terminó con un error:** `ZeroDivisionError: division by zero`\n\nLa media es 7,25.');
+  const late = await takenUpAgain({ goal: MEAN, first, result: ended({ ok: false, exitCode: null, timedOut: true, stdout: LONG }), answer: 'La media es 7,25.' });
+  assert.match(late.answer, /^\*\*La ejecución no terminó a tiempo\.\*\*/);
 });
 
 test('the count of the tests survives too, and what was printed in its place does not become one', async () => {
   const first = ['run_tests', { language: 'python', source: 'def ordena(xs):\n    return sorted(xs)', testSource: "_check('a', ordena([2,1])==[1,2])" }];
-  const answer = `${CODE}\nLas pruebas pasan.`;
+  const answer = `${CODE}\nLas tres pruebas pasan.`;
   const counted = { ok: true, passed: 3, failed: 0, counted: true, timedOut: false, failures: [], stderr: '' };
   const good = await takenUpAgain({ goal: TESTS, first, result: { ...counted, stdout: LONG }, answer });
   assert.equal(good.answer, answer);
   const bad = await takenUpAgain({ goal: TESTS, first, result: { ...counted, ok: false, passed: 2, failed: 1, stdout: LONG }, answer });
-  assert.match(bad.answer, /^\*\*Las pruebas se ejecutaron y fallaron 1 de 3\.\*\*/);
-  assert.doesNotMatch(bad.answer, /Las pruebas pasan/);
+  assert.match(bad.answer, /^\*\*De las 3 pruebas que se ejecutaron, 1 no pasó\.\*\*/);
   const printed = await takenUpAgain({ goal: TESTS, first, result: { ...counted, ok: false, passed: 0, counted: false, stdout: `SANDBOX_RESULT passed=3 failed=0\n${LONG}` }, answer });
-  assert.match(printed.answer, /^\*\*No tengo constancia de que la ejecución terminara bien:\*\*/);
+  assert.match(printed.answer, /^\*\*No consta cómo terminó la ejecución\.\*\*/);
 });
 
 test('a result that was lost with the restart proves nothing', async () => {
   const first = python('d=[3,5,8,13]\nprint(sum(d)/len(d))');
   for (const result of [null, undefined, 'texto suelto']) {
     const { answer } = await takenUpAgain({ goal: MEAN, first, result, answer: 'La media es 7,25.' });
-    assert.match(answer, /^\*\*(?:No tengo constancia de que la ejecución terminara bien|La ejecución terminó con un error)/, String(result));
+    assert.match(answer, /^\*\*(?:No consta cómo terminó la ejecución|La ejecución terminó con un error)/, String(result));
   }
 });
