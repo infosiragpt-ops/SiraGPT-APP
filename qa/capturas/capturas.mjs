@@ -43,6 +43,10 @@ const chat = { userId: user.id, id: "c1", title: "Horario nocturno de la cafeter
     { id: "m-u1", chatId: "c1", role: "USER", content: "¿Me conviene abrir de noche la cafetería? Usa las ventas de noviembre.", timestamp: ago(0.4) },
     { id: "m-a1", chatId: "c1", role: "ASSISTANT", content: answer, timestamp: ago(0.35),
       generationUsage: { tokensIn: 42000, tokensOut: 900, total: 42900, contextTokens: 42000, contextWindow: 500000, model: models[1].name } },
+    { id: "m-u3", chatId: "c1", role: "USER", content: "¿Cuánto personal necesito esas noches?", timestamp: ago(0.34) },
+    { id: "m-a3", chatId: "c1", role: "ASSISTANT", content: "Tres personas: dos en barra y una en sala. Los viernes conviene sumar una cuarta entre las 8 y las 10 p. m.", timestamp: ago(0.33) },
+    { id: "m-u4", chatId: "c1", role: "USER", content: "Arma el turno de jueves a sábado", timestamp: ago(0.32) },
+    { id: "m-a4", chatId: "c1", role: "ASSISTANT", content: "Listo. Jueves de 6 a 11 p. m.; viernes y sábado de 6 a 11:30 p. m., con un descanso de 20 minutos por persona.", timestamp: ago(0.31) },
     { id: "m-u2", chatId: "c1", role: "USER", content: "Resúmelo en una frase para mi socio.", timestamp: ago(0.3) },
     { id: "m-a2", chatId: "c1", role: "ASSISTANT", content: "Abramos de noche solo de jueves a sábado: esos días dejan S/ 2,210 de margen por semana y los demás pierden dinero.", timestamp: ago(0.25) },
   ] }
@@ -89,6 +93,12 @@ add("plus-desktop-light", { view: desktop, theme: "light" }, page => page.locato
 add("model-desktop-dark", { view: desktop, theme: "dark" }, page => page.locator(".chat-model-trigger:visible").first().click())
 add("sidebar-phone-light", { view: phone, theme: "light" }, page => page.getByTestId("chat-mobile-sidebar-open").click())
 add("search-desktop-light", { view: desktop, theme: "light" }, page => page.getByTestId("workspace-search-chats").click())
+add("index-desktop-light", { view: desktop, theme: "light", open: true }, page => page.getByTestId("conversation-index").hover())
+add("index-desktop-dark", { view: desktop, theme: "dark", open: true }, page => page.getByTestId("conversation-index").hover())
+add("search-desktop-dark", { view: desktop, theme: "dark" }, page => page.getByTestId("workspace-search-chats").click())
+add("command-desktop-light", { view: desktop, theme: "light" }, async page => { await page.keyboard.press("Control+k"); await page.keyboard.type("conf") })
+add("plus-phone-light", { view: phone, theme: "light" }, page => page.locator(".composer-plus-liquid-button:visible").first().click())
+add("coding-phone-light", { view: phone, theme: "light" }, page => page.getByTestId("workspace-coding").first().click())
 add("login-desktop", { view: desktop, theme: "light", signedOut: true, url: "/auth/login" })
 add("login-phone", { view: phone, theme: "light", signedOut: true, url: "/auth/login" })
 
