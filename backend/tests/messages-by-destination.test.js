@@ -18,6 +18,7 @@ const { buildExecutionProfile } = require('../src/services/agents/agentic-execut
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
 const { buildRequestBrief } = require('../src/services/request-brief');
 const { declinesWebSearch } = require('../src/services/computer/web-search-directive');
+const { needsFreshWebContext } = require('../src/orchestration/web-search-tools');
 const { messages } = require('./fixtures/messages-by-destination.json');
 
 const is = ({ asks, also = [] }, ...kinds) => kinds.some((kind) => asks === kind || also.includes(kind));
@@ -64,6 +65,10 @@ test('what nobody knows without looking today is looked up, and nothing else', (
     '¿Cuál fue el resultado de mi ejercicio de hoy? 3+4=7', 'Escribe un cuento de un hotel en París donde hoy sube el precio', '¿cuánto cuesta el dólar hoy? No busques en internet, dime lo que sepas'];
   for (const text of changes) assert.equal(readNeeds(text).search, true, text);
   for (const text of theirs) assert.equal(readNeeds(text).search, false, text);
+});
+
+test('the web is read before answering for what changes with time, and nothing else waits for it', () => {
+  assert.deepEqual(wrong((message) => (needsFreshWebContext(message.text) ? is(message, 'search', 'errand') : !only('search')(message))), []);
 });
 
 test('an answer is not held back for a tool that nobody asked for', () => {

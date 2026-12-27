@@ -50,6 +50,9 @@ const TO_LOOK_AT_RE = /\b(?:tipo de cambio|exchange rate|(?:a (?:cuanto|como)|cu
 // «un hotelito en Chiquinquirá para dos noches», «vuelos de Lima a Cusco»: what there is, and free, is looked up.
 const A_STAY_RE = /^\S+ (?:(?:un|una|unos|unas|el|la|los|las|a|an|the|algun|alguna|buen|buena|some|me) ){0,3}(?:hotel\w*|hostal\w*|hospedaje|alojamiento|airbnb|vuelos?|pasajes? (?:a|de|para)|flights?|hostels?)\b/;
 const LOOKS_THERE_RE = /\b(?:mir[ae]\w*|fij[ae]te|revis[ae]\w*|consult[ae]\w*|chequ?e\w*|verifi\w+|comprueb\w+|check|look|see) (?:\w+ ){0,3}(?:en|por|on|in) (?:internet|la web|google|the web|line)\b/;
+const WANTS_RE = /^(?:quier|quisier|necesit|dese|want|need)/;
+const TO_KNOW_RE = /^\S+ (?:(?:to|que me) )?(?:saber|conocer|averiguar|enterarme|digas|cuentes|informacion|noticias?|datos|know|find out|information)\b/;
+const LOOKS_UP_RE = /^(?:consult|compar|recomiend|recomend|suger|sugier|recommend|suggest|check)/;
 const TELLS_ME_RE = /^(?:d(?:i|ime|inos|ices|igame|igas|a|ame|anos|as|eme)|cuent|inform|muestr|enter|tell|give|show|quiero|necesito|want|need)/;
 
 /** Whether nobody knows it without looking today. */
@@ -57,6 +60,19 @@ const isOfToday = (said) => TO_LOOK_AT_RE.test(said) || (WHEN_RE.test(said) && C
 function asksForToday(raw, { orders, questions, askings }) {
   if (askings.some(isOfToday) || orders.some(({ no, verb, said }) => !no && TELLS_ME_RE.test(verb) && isOfToday(said))) return true;
   return !orders.length && !questions.length && isOfToday(askedIn(raw)); // «dólar hoy sunat»
+}
+
+/**
+ * What a message asks to be told, without accents: its questions, what it says
+ * to tell or to look for, or all of a short one that orders nothing («precio del
+ * bitcoin ahora»). Not what it tells, nor the text it gives to be changed.
+ */
+function askedToKnow(raw) {
+  const { orders, questions, askings } = readOrders(raw);
+  if (!orders.length && !questions.length) return [askedIn(raw) || (wordCount(raw) <= 12 ? plain(raw) : '')].filter((said) => said && !asksForAFile(raw));
+  const told = orders.filter(({ no, verb, said }) => !no && (WANTS_RE.test(verb) ? TO_KNOW_RE.test(said)
+    : TELLS_ME_RE.test(verb) || SEARCHES_RE.test(verb) || LOOKS_UP_RE.test(verb)));
+  return [...askings.filter((said) => !ABOUT_WORDS_RE.test(said)), ...told.map(({ said }) => said)];
 }
 
 function needsSearch(raw, read) {
@@ -244,4 +260,4 @@ function toolsToRun(goal, { hasFiles = false, fileMetadata = [] } = {}) {
   ];
 }
 
-module.exports = { readNeeds, ordersARun, toolsToRun };
+module.exports = { readNeeds, askedToKnow, ordersARun, toolsToRun };

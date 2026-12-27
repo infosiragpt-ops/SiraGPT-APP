@@ -46,6 +46,24 @@ test('needsFreshWebContext: follow-up «ahora» and calculations are not freshne
   }
 });
 
+// Its words count in what is asked to be told, not in a text to write, to change or to explain.
+test('needsFreshWebContext: «hoy», «precio» or «último» in what is told or written is not a search', () => {
+  for (const prompt of ['Redacta aquí el acta del comité de hoy con tres acuerdos inventados', 'Hoy me levanté tarde, dame ánimo',
+    'traduce: mañana sube el precio del euro', 'Escribe un correo para pedir un descuento', 'haz un poema sobre el clima de Lima',
+    '¿Qué es la inflación?', 'explica qué es una elección en matemáticas', 'crea un cuadro de precios: pan 1, leche 4',
+    '¿Cómo se calcula el precio de venta?', 'corrige: el precio actual es alto', '¿qué significa «latest» en español?',
+    'mañana expongo, dame tres consejos', 'resume el último capítulo que te mandé', 'mi último trabajo fue de cajero, mejora mi CV',
+    'cuál es la fórmula de excel para el margen si el costo está en B2 y el precio en C2', '¿quién gana si los consumidores quieren comprar más?',
+    '¿cuánto cuesta el dólar hoy? No busques en internet, dime lo que sepas']) {
+    assert.equal(needsFreshWebContext(prompt), false, prompt);
+  }
+  for (const prompt of ['¿Cuáles son los últimos modelos de iPhone?', '¿qué laptops recomiendas comprar este año?', 'recomiéndame un hotel en Cusco',
+    '¿a qué hora abre el museo Larco?', '¿salió ya la película de Mario?', '¿quién es el actual presidente de Perú?', '¿Cuánto vale un Toyota Yaris usado?',
+    'dame las noticias de hoy', 'requisitos para sacar el pasaporte en Perú 2026', 'what time does the Louvre close?', '¿dónde puedo comprar tela de yute?']) {
+    assert.equal(needsFreshWebContext(prompt), true, prompt);
+  }
+});
+
 test('looksLikeCalculation: arithmetic or a math verb with numbers, never a date', () => {
   for (const prompt of ['3x + 5 = 20', '2+2', '(a+b)^2 = 49', 'calcula el 15% de 80', 'solve 4y = 12']) {
     assert.equal(looksLikeCalculation(prompt), true, prompt);
