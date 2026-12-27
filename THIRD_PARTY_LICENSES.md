@@ -444,7 +444,7 @@ Each entry below carries a non-permissive declared license but is permitted with
 | `d3-zoom` | 3.0.0 | ISC | [link](https://github.com/d3/d3-zoom) |
 | `delaunator` | 5.1.0 | ISC | [link](https://github.com/mapbox/delaunator) |
 | `dezalgo` | 1.0.4 | ISC | [link](https://github.com/npm/dezalgo) |
-| `earcut` | 3.0.2 | ISC | [link](https://github.com/mapbox/earcut) |
+| `earcut` | 2.2.4, 3.0.2 | ISC | [link](https://github.com/mapbox/earcut) |
 | `electron-to-chromium` | 1.5.419 | ISC | [link](https://github.com/Kilian/electron-to-chromium) |
 | `express-async-errors` | 3.1.1 | ISC | [link](https://github.com/davidbanham/express-async-errors) |
 | `fastq` | 1.20.1 | ISC | [link](https://github.com/mcollina/fastq) |

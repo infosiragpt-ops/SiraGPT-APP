@@ -50,9 +50,11 @@ test('a vector has the shapes of the design, sharp at any size', async () => {
   const [shown, vector] = await pictureFiles(logo, { types: ['svg'] });
   assert.deepEqual([shown.type, vector.type, vector.mimeType], ['png', 'svg', 'image/svg+xml']);
   const text = String(vector.buffer);
-  assert.match(text, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="600" height="400" viewBox="0 0 2400 1600">/);
+  assert.match(text, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="600" height="400" viewBox="0 0 600 400"/);
   assert.doesNotMatch(text, /<image|<script|base64/, 'not a photo inside a vector');
-  assert.ok((text.match(/<path/g) || []).length < 12);
+  // Its own two colours, each one shape, in a few curves.
+  assert.deepEqual([...text.matchAll(/<path[^>]*fill="(#[0-9A-F]{6})"/gi)].map(([, colour]) => colour.toUpperCase()), ['#D9480F', '#FFFFFF']);
+  assert.ok(text.length < 2000, String(text.length));
   const redrawn = await sharp(vector.buffer).resize(600, 400).ensureAlpha().raw().toBuffer();
   const colourAt = (x, y) => [...redrawn.subarray((y * 600 + x) * 4, (y * 600 + x) * 4 + 4)];
   const near = (actual, expected) => assert.ok(actual.every((value, index) => Math.abs(value - expected[index]) < 6), `${actual} ≠ ${expected}`);
