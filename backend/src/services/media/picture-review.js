@@ -82,7 +82,7 @@ function readReview(reply) {
   const listed = lines.map((line) => LISTED_RE.exec(line)?.[1]);
   const start = listed.findIndex(Boolean);
   const verdict = said((start < 0 ? lines : lines.slice(0, start)).join(' '));
-  const [, word, wrong] = verdict.match(/^\W*(no|fix)\b\W*(\w.*)$/i) || [];
+  const [, word, wrong] = verdict.match(/^\W*(no|fix)\b[\s:.,;*_\-–—]*(\S*[\p{L}\p{N}].*)$/iu) || [];
   return {
     wrong: wrong?.slice(0, 400) || null,
     fix: /^fix$/i.test(word || ''),

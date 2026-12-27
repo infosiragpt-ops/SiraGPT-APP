@@ -56,6 +56,7 @@ test('a fault that can be put right on the same picture is told from one that ca
   assert.deepEqual([fixed.wrong, fixed.fix, fixed.next], ['the word «Mañana» lacks its tilde.', true, ['Hazla de noche']]);
   assert.equal((await review('NO: there are two girls.')).fix, false);
   assert.equal((await review('FIX')).wrong, null);
+  assert.equal((await review('FIX: «Pollada» is misspelled.')).wrong, '«Pollada» is misspelled.', 'its first quote stays');
 });
 
 test('a large picture is also seen close up, and its words are read against the ones that were meant', async () => {
