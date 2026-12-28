@@ -5130,7 +5130,6 @@ async function _runAgentTaskJobImpl(payload = {}, job = null) {
       // the client's own model instead of a hard-coded OpenAI id.
       model: runtimeModelProfile.runtimeModel,
       signal: controller.signal,
-      endsAt: Date.now() + maxRuntimeMs,
       // Whoever sees the pictures that it makes (generate_image, edit_image).
       pictureReader: async () => require('../ai/short-answer').pictureReaderOf(
         { client: openai, provider: runtimeModelProfile.runtimeProvider, model: runtimeModelProfile.runtimeModel }, controller.signal,

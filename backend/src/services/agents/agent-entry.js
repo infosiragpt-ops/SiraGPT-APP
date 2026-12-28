@@ -282,7 +282,6 @@ async function runAgent(opts) {
   const ctx = {
     // Whoever sees the pictures that it makes before they are delivered.
     pictureReader: async () => require('../ai/short-answer').pictureReaderOf({ client: openai, provider, model }, signal),
-    ...(opts.maxRuntimeMs ? { endsAt: Date.now() + opts.maxRuntimeMs } : {}),
     ...(opts.toolContext && typeof opts.toolContext === 'object' ? opts.toolContext : {}),
     openai,
     userId,

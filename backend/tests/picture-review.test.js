@@ -201,12 +201,21 @@ test('the answer of each point is read in the ways in which a model writes it', 
     ['1: YES, the sign reads «NO FUMAR»\n2: the sign reads "NO FUMAR". YES\n3: NO text is visible. YES', [['1 YES the sign reads «NO FUMAR»', '2 YES the sign reads "NO FUMAR"', '3 YES NO text is visible'], [], null, [], true]],
     ['1: NO: the title has to read «¡NO TE LO PIERDAS!» [10,5,80,12] «dice NO TE LO PIERDAZ»\n2: YES\n3: YES', [['1 NO the title has to read «¡NO TE LO PIERDAS!» [10,5,80,12] «dice NO TE LO PIERDAZ»', '2 YES', '3 YES'], [], null, [], true]],
     ['1: YES, but there are four llamas\n2: YES\n3: NO [10,5,80,12]: the hand', [['1 NO but there are four llamas', '2 YES', '3 NO the hand [10,5,80,12]'], [], null, [], true]],
-    ['1: YES\n2: YES\n3: YES\nBROKEN: a hand with six fingers [40,50,10,10]\n1. quita el texto\n2. hazla de noche', [['1 YES', '2 YES', '3 YES'], ['a hand with six fingers'], null, [], true]],
+    ['1: YES\n2: YES\n3: YES\nBROKEN: a hand with six fingers [40,50,10,10]\n1. quita el texto\n2. que NO tenga marco', [['1 YES', '2 YES', '3 YES'], ['a hand with six fingers'], null, ['Quita el texto', 'Que NO tenga marco'], true]],
     ['NO: the dog is missing.\n- quita el texto', [[], [], 'the dog is missing.', ['Quita el texto'], true]],
     ['1: YES there are NO people in it\n2: YES the dog is there but NO hat\n3: YES', [['1 YES there are NO people in it', '2 NO the dog is there but NO hat', '3 YES'], [], null, [], true]],
     // Nothing is broken, in other words; a hand that is not there is.
     ['1: YES\nBROKEN: None visible.\nBROKEN: Nothing spoils it at first sight.\nBROKEN: There is nothing broken\nBROKEN: ninguno', [['1 YES'], [], null, [], true], 1],
     ['1: YES\nBROKEN: no left hand at the end of the arm [40,50,10,10]', [['1 YES'], ['no left hand at the end of the arm'], null, [], true], 1],
+    ['1: YES\nBROKEN: no face on the second man «no se le ve la cara»', [['1 YES'], ['no face on the second man'], null, [], true], 1],
+    // Nobody is told that a detail is not right: «ninguno».
+    ['1: YES\nBROKEN: none «ninguno»\nBROKEN: none [0,0,0,0] «nada»\nBROKEN: no visible defects «ningún defecto visible»\nBROKEN: —', [['1 YES'], [], null, [], true], 1],
+    ['1: YES\nBROKEN: The image has no visible flaws.\nBROKEN: Everything looks clean and complete.\nBROKEN: hands, faces and letters are fine', [['1 YES'], [], null, [], true], 1],
+    ['1: YES\n**BROKEN:**\n- the hand has six fingers [40,50,10,10] «una mano con seis dedos»\n- none\n- quita el texto', [['1 YES'], ['the hand has six fingers'], null, ['Quita el texto'], true], 1],
+    // A YES at the end is of all that was said before it; «but NO» after a YES takes it back.
+    ['1: there are cars but NO people. YES\n2: SÍ\n3: "NO": a brown dog', [['1 YES there are cars but NO people', '2 YES', '3 NO a brown dog'], [], null, [], true]],
+    ['### 1. Poster\nYES\n### 2. Dog\nNO: a brown dog\n3. ❌ there are four «hay cuatro»', [['1 YES Poster', '2 NO Dog; a brown dog', '3 NO there are four «hay cuatro»'], [], null, [], true]],
+    ['1: too dark. UNSURE\nNo, thanks.\n2: YES', [['2 YES'], [], null, [], true]],
     // What is quoted in the order is of the picture, not said to the person.
     ['1: the sign is blank. NO: the sign has to say «Abierto»', [['1 NO the sign is blank; the sign has to say «Abierto»'], [], null, [], true], 1],
     ['1: the sign is blank. NO: the sign has to say «Abierto» «el letrero está vacío»', [['1 NO the sign is blank; the sign has to say «Abierto» «el letrero está vacío»'], [], null, [], true], 1],

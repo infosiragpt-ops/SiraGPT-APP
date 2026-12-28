@@ -121,9 +121,9 @@ test('whoever sees for the others does not think either, and one that does not a
   limits.length = 0;
   await looks(says('NO'), 6000);
   assert.deepEqual(limits, [6000, 6000]);
-  // One that does not know the order not to think is asked without it.
-  const strict = await looks(async (payload) => { if (payload.thinking) throw Object.assign(new Error('Unknown parameter: thinking'), { status: 400 }); return says('NO')(); });
-  assert.deepEqual(strict.answers, ['NO', 'NO']);
+  // One that does not know the order not to think is asked without it, whatever it says, and is not taken for one that does not see.
+  const strict = await looks(async (payload) => { if (payload.thinking) throw Object.assign(new Error('Bad request'), { status: 400 }); return says('NO')(); });
+  assert.deepEqual([strict.answers, strict.asked], [['NO', 'NO'], 'deepseek-flash deepseek-flash deepseek-flash deepseek-flash']);
 });
 
 test('the model of the turn looks at the pictures when it sees; one that only reads text does not', async () => {

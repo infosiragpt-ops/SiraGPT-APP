@@ -3384,15 +3384,19 @@ se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas 
 - **Costo**: la persona paga una imagen. Son dos intentos; un tercero solo en una tarea de una sola imagen y por algo que
   cualquiera comprueba (una letra, un número, algo que ella dio). Tras diez seguidos que no mejoran nada, una hora sin repetir.
   Quien mira tarde o no responde nunca detiene la entrega, y sin nadie que vea se pinta una vez, como antes. En una serie, y dentro
-  de una respuesta del chat (`clockOf` en `visual-media-tools.js`), se corrige solo si queda tiempo para lo que falta.
+  de una respuesta del chat (`clockOf` en `visual-media-tools.js`), se corrige solo si queda tiempo para lo que falta. Una respuesta
+  con imágenes dura más (`pictureRuntimeMs` en `react-agent.js`), también si el mensaje no parecía pedirlas («sí, hazlas»).
 - **El pedido llega entero**: si el modelo elegido no contesta, redacta la imagen el que las ve, no las reglas. Un pueblo, un lugar,
   una época o un movimiento no son un artista (`image-rag-director.js` `isPlaceOrTime`): «al estilo de Cusco» llega al modelo; un
   artista por su nombre sigue sin imitarse (AGENTS.md §10.3; `NAMES`: los que terminan como un pueblo, «Mondrian»). Una palabra de
   paso no decide el tipo de imagen (`image-rag-corpus.js` `isAbout`: «3 gatos negros» salía como maqueta 3D); un estilo nombrado, sí.
 - **Motor** (`image-engine.js`): cuando cambia solo una parte va con `complexity: 'low'` (`touchesLittle`; lo recomienda OpenAI), y una
   respuesta lenta aparta a la versión nueva 10 minutos, no una hora. Dentro de una respuesta del chat se pinta en calidad alta.
-- **Sin fondo**: «un logo sin fondo» se pinta sobre un color que no está en él, que se quita aquí (`image-background-key.js`
-  `onKey` / `takeOff`): transparencia real con cualquier modelo. «Un pozo sin fondo» sí tiene el suyo (`wantsNoBackground`).
+- **Sin fondo** (`image-background-key.js`): «un logo sin fondo» se pinta sobre un color que no está en él ni se nombra (`keyFor`; un
+  código como «#E6007E» también cuenta) y ese color se quita aquí (`takeOff`), con el borde limpio: transparencia real con cualquier
+  modelo. De «un logo sin fondo y una tarjeta», solo el logo (`image-cutout.js` `isWithoutBackground`); un pozo sin fondo tiene el
+  suyo. Lo que se le pida después («ahora en azul») la conserva: se cambia sobre ese color (`putOnKey`), salvo que el pedido le
+  ponga un fondo o la lleve a otro sitio («ponlo en una taza»; `getsBackground`).
 - **Dónde**: `/generate-image` (`drawChecked`), `generate_image` y `edit_image` del chat (`picture-change.js` `paintAnew` y
   `paintChange`) y las publicaciones sociales. Una vía nueva que pinte pasa por `paintUntilRight`.
 - **Medir**: `node backend/scripts/run-picture-eval.js --model=<modelo>` dice cuántos defectos conocidos encuentra un modelo real y

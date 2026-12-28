@@ -997,6 +997,7 @@ function sanitizeFinalAnswerDiagnostics(answer) {
  * @param {number} [opts.maxSteps=8]
  * @param {function} [opts.onBeforeStep] async control hook for pause,
  *                    steering, cancellation and external budgets.
+ * @param {number}   [opts.pictureRuntimeMs]  how long the run may last once it makes a picture, when that is more than maxRuntimeMs
  * @param {function} [opts.onStep]
  * @param {object}   [opts.ctx]            passed as 2nd arg to every tool.execute
  * @param {string}   [opts.model="gpt-4o"] model to drive the loop
@@ -1022,6 +1023,7 @@ async function run(openai, opts) {
     tools,
     maxSteps = DEFAULT_MAX_STEPS,
     maxRuntimeMs = DEFAULT_MAX_RUNTIME_MS,
+    pictureRuntimeMs = 0,
     onBeforeStep = null,
     onStepStart = () => {},
     onStepDone = () => {},
@@ -1236,6 +1238,7 @@ async function run(openai, opts) {
   let completionMetadata = null;
   let stoppedReason = 'max_steps';
   let startedAt = Date.now();
+  let runtimeMs = maxRuntimeMs;
 
   // Prevent infinite loops when tools fail silently and the model
   // keeps making the same call. Track tool error frequency per step.
@@ -1462,7 +1465,7 @@ async function run(openai, opts) {
       stoppedReason = 'aborted';
       break;
     }
-    if (Date.now() - startedAt > maxRuntimeMs) {
+    if (Date.now() - startedAt > runtimeMs) {
       stoppedReason = 'runtime_budget_exhausted';
       break;
     }
@@ -1518,7 +1521,7 @@ async function run(openai, opts) {
     // recent provider latency trend says another exploration step would blow
     // the runtime budget mid-flight ("dejó de responder").
     const isLast = step === maxSteps - 1;
-    const remainingMs = maxRuntimeMs - (Date.now() - startedAt);
+    const remainingMs = runtimeMs - (Date.now() - startedAt);
     const recentDurations = stepDurations.slice(-3);
     const avgStepMs = recentDurations.length
       ? recentDurations.reduce((a, b) => a + b, 0) / recentDurations.length
@@ -1915,7 +1918,7 @@ async function run(openai, opts) {
     // concurrently. Their results are consumed in original order below, so
     // nothing about ordering, budgets, or the finalize guard changes.
     const reads = createReadWindow({
-      limit: TOOL_PARALLEL_MAX, signal: ctx?.signal, deadline: startedAt + Number(maxRuntimeMs),
+      limit: TOOL_PARALLEL_MAX, signal: ctx?.signal, deadline: startedAt + Number(runtimeMs),
     });
     const alternativeReads = new Set();
     const dispatchRead = (name, args) => reads.submit(signal => dispatchTool(registry, name, args, ctx, signal));
@@ -1939,7 +1942,7 @@ async function run(openai, opts) {
           finalized = true;
           break;
         }
-        if (Date.now() - startedAt > maxRuntimeMs) {
+        if (Date.now() - startedAt > runtimeMs) {
           stoppedReason = 'runtime_budget_exhausted';
           finalized = true;
           break;
@@ -2021,6 +2024,11 @@ async function run(openai, opts) {
         }
 
         const dispatchedAt = Date.now();
+        // Its time is there also when the message did not seem to ask for one: «sí, hazlas».
+        if (PICTURE_TOOL_NAMES.has(toolName)) {
+          runtimeMs = Math.max(runtimeMs, pictureRuntimeMs);
+          if (ctx) ctx.endsAt = startedAt + runtimeMs;
+        }
         let dispatch = prefetched.has(call.id)
           ? prefetched.get(call.id)
           : isParallelSafeTool(toolName, registry)

@@ -106,10 +106,24 @@ function wrongWords(wanted, copied) {
   });
 }
 
-/** The lines of a copy where a text is written, well or badly. */
+/**
+ * The lines of a copy where a text is written, well or badly: the one that has most of it, and then the ones that have something
+ * else of it. «Entrada de 9 a 5» has a «de» like «Feria de Lima», and is not one of its lines.
+ */
 const linesOf = (text, copied) => {
   const words = wordsOf(text).map(({ word }) => word);
-  return copied.filter((line) => wordsOf(line.text).some(({ word }) => words.some((one) => (word.length < LEAST_LONG ? one === word : isLike(one, word)))));
+  const tells = words.filter((word) => word.length >= LEAST_LONG || /\p{N}/u.test(word));
+  const found = new Set();
+  return copied
+    .map((line) => ({ line, its: wordsOf(line.text) }))
+    .map(({ line, its }) => ({ line, has: (tells.length ? tells : words).filter((one) => its.some(({ word }) => (word.length < LEAST_LONG ? one === word : isLike(one, word)))) }))
+    .sort((a, b) => b.has.join('').length - a.has.join('').length)
+    .filter(({ has }) => {
+      const more = has.some((word) => !found.has(word));
+      for (const word of has) found.add(word);
+      return more;
+    })
+    .map(({ line }) => line);
 };
 
 /** «M-i-s-t-u-r-a»: an image model that got a word wrong gets it right when it is spelled. */

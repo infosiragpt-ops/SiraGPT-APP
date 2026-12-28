@@ -363,12 +363,13 @@ const { pictureOrdinal, pictureCount } = require('../media/media-request');
 // when a call takes longer, so its pictures are ready, or given up, before.
 const PICTURE_TIMEOUT_MS = 250_000;
 const TO_SAVE_MS = 20_000;
-const TO_ANSWER_MS = 60_000;
+const TO_ANSWER_MS = 140_000; // the loop goes on, to a Word or to its answer, while there is time for a step and a half like the last ones
+const TO_GO_ON_MS = 10_000; // from one picture to the next, the model says what it shows
 const callsOf = new WeakMap(); // the signal of a turn -> how many times it has asked for pictures
 /**
- * The time of the `count` pictures of a call, and how much of it there is to look at them and paint one again. As much is left for the rest
- * of the answer that they are in, and for each picture of the message that is still to come; when it does not say how many there are, more
- * with each call.
+ * The time of the `count` pictures of a call, and how much of it there is to look at them and paint one again. The pictures of the message
+ * that are still to come, and the rest of the answer, have theirs first. When it does not say how many there are, as many are expected as
+ * there were, and one more.
  */
 function clockOf(ctx, startedAt, count) {
   const end = startedAt + PICTURE_TIMEOUT_MS - TO_SAVE_MS;
@@ -376,11 +377,11 @@ function clockOf(ctx, startedAt, count) {
   const before = callsOf.get(ctx.signal) || 0;
   if (ctx.signal) callsOf.set(ctx.signal, before + 1);
   const asked = count > 1 ? null : pictureCount(String(ctx.userQuery || ''));
-  const parts = asked ? Math.max(2, asked - before + 1) : 2 + before;
+  const toCome = asked ? Math.max(0, asked - before - 1) : before + 1;
   const timeLeft = () => end - Date.now();
   return {
     timeLeft,
-    spare: () => Math.min(timeLeft(), ((ctx.endsAt || Infinity) - TO_ANSWER_MS - Date.now()) / parts),
+    spare: () => Math.min(timeLeft(), (ctx.endsAt || Infinity) - TO_ANSWER_MS - Date.now() - toCome * (Date.now() - startedAt + TO_GO_ON_MS)),
     /** One call of the image engine. Cut by the end of the time, its provider was late: nobody stopped it. */
     paint: async (draw) => {
       const result = await draw(require('../media/picture-harness').untilThen(end - Date.now(), stops));
@@ -557,7 +558,8 @@ const generateImage = {
       const engine = getImageEngine();
       const ask = await whoSees(ctx);
       const request = ctx.userQuery || ctx.displayGoal || rawPrompt;
-      const clear = [ctx.userQuery, rawPrompt].some(require('../media/image-cutout').wantsNoBackground);
+      const { wantsNoBackground, isWithoutBackground } = require('../media/image-cutout');
+      const clear = wantsNoBackground(rawPrompt) || isWithoutBackground(ctx.userQuery, rawPrompt);
       const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => {
         const route = { model: imageModel, provider: ctx.imageProvider || undefined, pinned };
         const spec = { ...route, aspectRatio, canvas: sizeOf(format), quality: ctx.imageQuality || quality };
@@ -789,7 +791,8 @@ const editImage = {
       let ask = null;
       let change = null;
       const { prepareEditCanvas, finishEditCanvas } = require('../media/image-edit-canvas');
-      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground } = require('../media/image-cutout');
+      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground, getsBackground } = require('../media/image-cutout');
+      const { isCutOut, putOnKey, withNewSides } = require('../media/image-background-key');
       const bgRequest = backgroundIntent(cleanInstruction);
       const background = (!selection && (editDirective.operation === 'remove-background' || requiresAlpha(bgRequest)))
         ? 'transparent'
@@ -900,10 +903,13 @@ const editImage = {
           if (ragEdit.prompt) editDirective.prompt = ragEdit.prompt;
           ragEditMeta = ragEdit;
         }
-        canvas = (reframe || selection || change?.source) ? await prepareEditCanvas({
+        // A logo with nothing behind it stays so when it changes, unless it goes on or in something.
+        const isClear = !background && !(change?.source === null) && !getsBackground(asked, change?.behind ?? (reshapes || null)) && await isCutOut(source.buffer).catch(() => false);
+        canvas = (reframe || selection || change?.source || isClear) ? await prepareEditCanvas({
           imageBuffer: source.buffer, operation: reframe ? 'reframe' : 'edit',
           aspectRatio: format ? pictureFormats.wholeRatio(format) : ratio, selection,
         }) : null;
+        if (isClear) canvas = await putOnKey(canvas, `${asked} ${editDirective.prompt}`);
       };
       const edit = async (imageModel, pinned) => {
         if (!prepared) await prepare();
@@ -915,7 +921,7 @@ const editImage = {
           ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || 'hd', signal,
           canvas: view || (reframe ? { width: canvas.width, height: canvas.height } : size), aspectRatio: view ? pictureFormats.nearestRatio(view) : ratio,
         }));
-        if (canvas?.maskBuffer || change) {
+        if (canvas?.maskBuffer || canvas?.key || change) {
           return pictureChange.paintChange({
             ...look, canvas, change, ask, material, keepsShape: !reshapes, cutOut: Boolean(background), paint: from, count: Math.min(5, Math.max(1, count || 1)),
           });
@@ -943,8 +949,11 @@ const editImage = {
       })
         ? await cutoutBackground(source.buffer, { signal: ctx.callSignal || ctx.signal })
         : null;
-      const result = cutout || converts
-        ? { ok: true, images: [{ b64: (cutout || await upright(source.buffer)).toString('base64') }] }
+      const padded = !converts && reframe && sources.length === 1 && await isCutOut(source.buffer).catch(() => false);
+      // What this server makes by itself, without an image model.
+      const here = cutout || (converts ? await upright(source.buffer) : padded ? await withNewSides(source.buffer, format) : null);
+      const result = here
+        ? { ok: true, images: [{ b64: here.toString('base64') }] }
         : await drawWithActiveModel(ctx, { model, editing: true, background }, (imageModel, pinned) => (
           isImplicitHistoryContinuation && drawnHere(source) && !canPixelEdit(imageModel, pinned) ? redraw : edit)(imageModel, pinned));
 
@@ -962,7 +971,8 @@ const editImage = {
       const artifacts = [];
       const documents = [];
       for (const image of result.images) {
-        const buffer = cutout || converts ? Buffer.from(image.b64, 'base64') : await asDelivered(image);
+        const buffer = here || await asDelivered(image);
+        const isClear = Boolean(cutout || padded || background) || (Boolean(canvas?.key) && !image.left?.some(({ kind }) => kind === 'background'));
         const lineage = {
           parentFileId: source.fileId || null,
           version: (Number(source.metadata?.version) || 1) + 1,
@@ -974,7 +984,7 @@ const editImage = {
             : (Array.isArray(source.metadata?.activeOverrides) && source.metadata.activeOverrides.length
               ? { activeOverrides: source.metadata.activeOverrides }
               : {})),
-          ...(cutout ? { processing: 'local-cutout' } : converts ? { processing: 'local-format' } : { model: result.model, provider: result.provider }),
+          ...(here ? { processing: cutout ? 'local-cutout' : 'local-format' } : { model: result.model, provider: result.provider }),
           aspectRatio: lineageRatio,
         };
         const [artifact, ...others] = await deliverPicture(ctx, {
@@ -984,7 +994,7 @@ const editImage = {
             ...lineage,
             referenceFileIds: sources.map((image) => image.fileId).filter(Boolean),
             rootFileId: source.metadata?.rootFileId || source.fileId,
-            ...(cutout ? { background: 'transparent' } : {}),
+            ...(isClear ? { background: 'transparent' } : {}),
             quality: ctx.imageQuality || quality,
             ...((ragEditMeta?.visualAnchor || source.metadata?.visualAnchor)
               ? { visualAnchor: ragEditMeta?.visualAnchor || source.metadata?.visualAnchor }
@@ -995,7 +1005,7 @@ const editImage = {
         artifacts.push(artifact);
         documents.push(...others);
       }
-      if (!cutout && !converts) await chargePictures(ctx, result.model, artifacts.length);
+      if (!here) await chargePictures(ctx, result.model, artifacts.length);
       const artifact = artifacts[0];
 
       emitEvent(ctx, 'tool_output', {

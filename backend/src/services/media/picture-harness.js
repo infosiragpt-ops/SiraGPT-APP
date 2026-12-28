@@ -17,7 +17,7 @@ const { writeChecks } = require('./picture-checks');
 const { editExactly } = require('./exact-edit');
 const { measurePicture } = require('./picture-measures');
 const { lookAtPicture, languageOf } = require('./picture-review');
-const { takeOff } = require('./image-background-key');
+const { flat, takeOff, onItsKey } = require('./image-background-key');
 const { within } = require('../../utils/within');
 
 const LOOK_MS = 12_000; // what a look usually takes
@@ -126,7 +126,7 @@ const untilThen = (ms, signal) => AbortSignal.any([signal, AbortSignal.timeout(M
  *   `request`, the words of the person; `piece`: what this one shows, when they asked for more things. `ask`: who sees it, or null.
  *   `checks`: what has to be seen in it (picture-checks.js), also while it is being written. `original`: the picture that changes,
  *   and `whole`, that all of it is painted again. `given`, `colours`: as in lookAtPicture. `key`: the colour that a picture with nothing behind
- *   it is painted on (image-background-key.js), which is taken off here. `began`: when the first one began to be painted, if it was before.
+ *   it is painted on (image-background-key.js), which is taken off here; its `original` has nothing behind it either. `began`: when the first one began to be painted, if it was before.
  *   `turns`: how many times the work of this one there still is, with this one. `most`: attempts, with the first one.
  *   `keep`: is told of the best one so far. `onAgain`: another one begins, and how many there were.
  * @returns {Promise<object>} what the engine answered for the best one, with `next`, what they will ask of it, and `left`, what is still not right in it
@@ -141,28 +141,31 @@ async function paintUntilRight({
   // It is written while the first one is painted: nobody waits for it.
   const list = Promise.resolve(!ask ? [] : checks ?? writeChecks({ ask, request, piece, original, whole })).catch(() => []);
   const told = [];
+  let onKey = null;
+  /** The one that changes, on the same colour as what is painted. */
+  const before = () => (key && original ? (onKey ??= flat(original, key.hex)) : original);
 
   /** Null when it could not be done. */
   const attempt = async (how, work) => {
     const startedAt = told.length ? Date.now() : began;
     let result = await work();
     if (!result) return null;
-    const bare = key && await takeOff(Buffer.from(result.images[0].b64, 'base64'), key).catch(() => null);
-    if (bare) result = { ...result, images: [{ ...result.images[0], b64: bare.toString('base64') }] };
     // One that cannot be opened here is delivered as it came.
-    if (ask && finish) result = await finish(result).catch(() => { signal?.throwIfAborted(); return result; });
+    if ((ask || key) && finish) result = await finish(result).catch(() => { signal?.throwIfAborted(); return result; });
+    const painted = Buffer.from(result.images[0].b64, 'base64');
+    const off = key && await takeOff(painted, key, original).catch(() => null);
+    const picture = off?.picture || painted;
+    if (off?.picture) result = { ...result, images: [{ ...result.images[0], b64: picture.toString('base64') }] };
     if (!told.length) keep(result);
-    const picture = Buffer.from(result.images[0].b64, 'base64');
     // The ones that are still waiting are painted, and looked at, before this one is looked at any longer.
     const spare = timeLeft() - LOOK_MS - (turns() - 1) * (Date.now() - startedAt + LOOK_MS);
-    const { blank, facts } = key ? { blank: false, facts: [] }
-      : await measurePicture(picture, { original: whole && !result.exact ? original : null }).catch(() => ({ blank: false, facts: [] }));
+    const { blank, facts } = await measurePicture(painted, { original: whole && !result.exact ? await before() : null, cutOut: Boolean(key) }).catch(() => ({ blank: false, facts: [] }));
     const { seen, faults, next } = await lookAtPicture({
-      ask: spare > 0 ? eyes : null, request, piece, result: picture, original, given, colours, checks: (spare > 0 && await inTime(list)) || [], known: `${request}\n${instruction}`, measured: facts, clear: key && Boolean(bare), closer: spare > LOOK_MS,
+      ask: spare > 0 ? eyes : null, request, piece, result: picture, original, given, colours, checks: (spare > 0 && await inTime(list)) || [], known: `${request}\n${instruction}`, measured: facts, clear: key && Boolean(off?.clear), closer: spare > LOOK_MS,
     }).catch(() => ({ seen: false, faults: [], next: [] }));
     signal?.throwIfAborted();
     // Whoever sees an empty picture knows whether it is what they asked for.
-    const one = { result, picture, seen, next, faults, blank: blank && !seen && !PLAIN_RE.test(request), took: Date.now() - startedAt };
+    const one = { result, painted, seen, next, faults, blank: blank && !seen && !PLAIN_RE.test(request), took: Date.now() - startedAt };
     told.push(`${how}: ${one.blank ? 'empty' : faults.map(({ kind }) => kind).join(', ') || (seen ? 'right' : 'not looked at')}`);
     return one;
   };
@@ -174,10 +177,9 @@ async function paintUntilRight({
   let inVain = false; // the last thing that was put right did not leave it better
   while (lacks(best) > 0 && told.length < (best.faults.some(isCertain) ? most : Math.min(most, USUAL_ATTEMPTS))
     && timeLeft() > best.took * turns() && Date.now() >= inARow.restUntil) {
-    const { faults, blank, picture, result } = best;
+    const { faults, blank, painted, result } = best;
     const wrong = blank ? [{ kind: 'empty', wrong: 'it came out empty' }] : faults;
-    // What is put right in its place would have a background again.
-    const inPlace = Boolean(repair) && !key && !blank && !inVain && isPartOfIt(faults, { changes: Boolean(original) });
+    const inPlace = Boolean(repair) && !blank && !inVain && isPartOfIt(faults, { changes: Boolean(original) });
     const material = faults.flatMap((fault) => fault.given || []);
     const boxes = faults.flatMap(({ box, kind }) => (box ? [withRoom(box, kind)] : []));
     console.log(`[images] the picture is not what was asked for (${wrong.map(({ kind }) => kind).join(', ')}); ${inPlace ? 'putting it right' : 'drawing it once more'}`);
@@ -186,7 +188,8 @@ async function paintUntilRight({
     // eslint-disable-next-line no-await-in-loop
     const next = await attempt(inPlace ? 'put right' : 'painted again', async () => {
       if (!inPlace) return paint(againWords(instruction, wrong), true);
-      const { exact, ...repaired } = await repair(picture, { words: repairWords(wrong, material), boxes, elsewhere: boxes.length < faults.length, material }) || {};
+      const words = repairWords(wrong, material);
+      const { exact, ...repaired } = await repair(painted, { words: key ? onItsKey(words, key) : words, boxes, elsewhere: boxes.length < faults.length, material }) || {};
       // On its place in the picture, that one is still as finished as it was.
       return repaired.images && { ...repaired, ...(exact && { exact: result.exact, finished: result.finished }) };
     }).catch((error) => {
@@ -215,8 +218,12 @@ async function paintUntilRight({
 
 const MOST_TOLD = 3;
 const LONGEST_FIX = 80;
+const LONGEST_SAID = 160;
 // Part of it may be copied from the picture, where anybody may have written it: it is read, and is never a link nor another picture of the chat.
-const plain = (said) => said.replace(/\b(?:https?:\/\/|www\.)+/gi, '').replace(/[[\]<>`\\\s]+/g, ' ').replace(/(?<=«) | (?=»)/g, '').trim();
+const plain = (said) => {
+  const words = said.slice(0, 2000).replace(/\w{0,12}:\/\/+/g, '').replace(/(?:\bwww\.)+/gi, '').replace(/[[\]<>`\\\s]+/g, ' ').replace(/(?<=«) | (?=»)/g, '').replace(/[\s.,;:]+$/, '').trim();
+  return words.length > LONGEST_SAID ? `${words.slice(0, LONGEST_SAID).trim()}…` : words;
+};
 const together = (parts, and) => [parts.slice(0, -1).join('; '), parts.at(-1)].filter(Boolean).join(` ${and} `);
 
 /**

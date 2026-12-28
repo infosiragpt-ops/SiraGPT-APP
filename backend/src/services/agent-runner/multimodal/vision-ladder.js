@@ -193,7 +193,7 @@ function defaultCreateClient(candidate) {
   }
 }
 
-/** One candidate, with its own time. A field of ours that it does not take is left out: the picture is not to blame. */
+/** One candidate, with its own time. When it refuses the request it is asked without the fields of ours, that it may not take: only then is the picture to blame. */
 async function askOne(client, request, own, opts, eachMs) {
   const send = async (body) => {
     if (!eachMs) return client.chat.completions.create(body, opts);
@@ -209,7 +209,7 @@ async function askOne(client, request, own, opts, eachMs) {
     return await send(request);
   } catch (err) {
     const fields = Object.keys(own);
-    if (!fields.length || errorStatus(err) !== 400 || !fields.some((field) => String(err?.param || err?.message || '').includes(field))) throw err;
+    if (!fields.length || errorStatus(err) !== 400) throw err;
     const plain = { ...request };
     for (const field of fields) delete plain[field];
     return send(plain);

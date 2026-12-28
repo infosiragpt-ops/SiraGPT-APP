@@ -11939,7 +11939,7 @@ router.post(
       if (operation === 'generate' && (fileId || referenceFileIds?.length || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Para trabajar sobre una imagen existente, elige editar.', code: 'E_PARAMS' });
       }
-      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground, wantsNoBackground } = require('../services/media/image-cutout');
+      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground, wantsNoBackground, isWithoutBackground, getsBackground } = require('../services/media/image-cutout');
       const backgroundRequest = backgroundIntent(prompt);
       if (operation === 'edit' && !editSelection && !maskDataUrl && requiresAlpha(backgroundRequest)) {
         background = 'transparent';
@@ -12163,8 +12163,12 @@ router.post(
         return null;
       };
 
+      const { keyFor, onKey, onItsKey, onPlain, isCutOut, putOnKey, withNewSides } = require('../services/media/image-background-key');
       // What this server makes by itself, without an image model.
       const madeHere = async (canvas, { source, shape }) => {
+        if (operation === 'reframe' && await isCutOut(source.buffer).catch(() => false)) {
+          return { buffer: await withNewSides(source.buffer, canvas.format || { ...canvas.size, exact: false }), processing: 'local-format', isClear: true };
+        }
         const cutout = source && cutoutEligible({
           intent: backgroundRequest, target: editTarget, sourceCount: sourceImages.length, count: imageCount,
           selection: editSelection, mask: maskDataUrl, operation,
@@ -12191,7 +12195,6 @@ router.post(
       const { paintUntilRight, inItsPlace, untilThen, whatIsLeft } = require('../services/media/picture-harness');
       const { within } = require('../utils/within');
       const exactEdit = require('../services/media/exact-edit');
-      const { keyFor, onKey } = require('../services/media/image-background-key');
       const { withExactColours } = require('../services/media/picture-colors');
       const { styleNote } = require('../services/style-notes');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
@@ -12211,6 +12214,8 @@ router.post(
       let written = null;
       // What changes, or who stays: the rest of the picture keeps every pixel (exact-edit.js).
       let part = null;
+      // A logo with nothing behind it stays so when it changes, unless it goes on or in something. Null when nobody who sees it said it.
+      let behind = null;
       // «solo azul y blanco», «no uses los colores de esta foto»: measured in what is painted (picture-colors.js).
       let colours = null;
       // One for each picture of a set (picture-set.js), with its name; none when the rules word it.
@@ -12244,6 +12249,7 @@ router.post(
             });
             written = change?.instruction || null;
             part = change?.part || null;
+            behind = change?.behind ?? null;
             colours = change?.colours || null;
             pieces = change?.pieces || [];
             sheet = change?.place;
@@ -12370,9 +12376,17 @@ router.post(
       const inEveryFormat = 'what they show in every one of its formats; each format is made apart, and none of them is in the list';
       /** «Un logo y una tarjeta»: the card is another piece of the same brand, and not the logo on another canvas. */
       const isAnotherPiece = ({ canvas: { format }, target: { canvases: [first] } }) => Boolean(format?.redesign && format.name !== first.format?.name);
-      /** A new one with nothing behind it. «Uno sin fondo y otro con fondo blanco»: each one as it was described. */
-      const comesClear = ({ piece, target: { source } }) => operation === 'generate' && !source && wantsNoBackground(prompt)
-        && (pieces.length < 2 || (prompt.match(/fondo|background/gi) || []).length < 2 || wantsNoBackground([piece?.text, piece?.prompt].join('. ')));
+      /** The new ones with nothing behind them: of «un logo sin fondo y una tarjeta», the logo; of «uno sin fondo y otro con fondo blanco», the one that was described so. */
+      const anchorIsClear = Boolean(historyAnchorSource) && !getsBackground(prompt) && await isCutOut(historyAnchorSource.buffer).catch(() => false);
+      const clearOnes = () => {
+        if (anchorIsClear) return jobs;
+        if (operation !== 'generate' || !wantsNoBackground(prompt)) return [];
+        const own = pieces.length > 1 && prompt.match(/fondo|background/gi)?.length > 1 ? jobs.filter(({ piece }) => wantsNoBackground([piece?.text, piece?.prompt].join('. '))) : [];
+        if (own.length) return own;
+        const called = [({ piece, canvas }) => (pieces.length > 1 ? piece?.name : canvas.format?.name), ({ piece }) => piece?.prompt];
+        return called.map((words) => jobs.filter((job) => isWithoutBackground(prompt, words(job)))).find(({ length }) => length) || jobs;
+      };
+      const comesClear = (job) => !job.target.source && clearOnes().includes(job);
       /** What has to be seen in a picture is written once: the same design on another canvas, and the variants of a request, have to have the same. */
       const checksOf = (job, { ask, ...asked }) => {
         const { target: its, piece, canvas } = job;
@@ -12391,12 +12405,11 @@ router.post(
       // put right, or painted again, when the ones that are still waiting have time
       // too, and the best one is delivered. Whoever looks at it also foresees what
       // they will ask of it next (picture-harness.js).
-      const drawChecked = async (job, { draw, instruction, original = null, given = [], looks = true, repairs = true, whole = true }) => {
+      const drawChecked = async (job, { draw, instruction, original = null, given = [], looks = true, repairs = true, whole = true, key = comesClear(job) ? keyFor(instruction) : null }) => {
         const { signal } = requestAbortController;
         // One that is painted from words, by a model that cannot change the picture that they speak of, is not to blame for not being the same.
         const ask = looks && !historyAnchorSource ? await whoSees() : null;
         const request = original ? asks : prompt;
-        const key = comesClear(job) ? keyFor(instruction) : null;
         const inColours = (result) => (whole ? withExactColours(result, instruction, { not: colours?.not, signal }) : result);
         const repair = inItsPlace({
           shapeFor, signal, mayRepeat: () => timeLeft() > 2 * drawingTime(),
@@ -12405,7 +12418,7 @@ router.post(
           }),
         });
         return paintUntilRight({
-          instruction: key ? onKey(instruction, key) : instruction, key, request, piece: shownIn(job), ask, original, given, colours, whole, timeLeft, signal,
+          instruction: key ? (original ? onItsKey : onKey)(instruction, key) : instruction, key, request, piece: shownIn(job), ask, original, given, colours, whole, timeLeft, signal,
           checks: ask && checksOf(job, { ask, request, original, whole }),
           paint: async (words, again) => inColours(await inTurn(() => draw(words, drawingTime(), again))),
           repair: repairs && imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })
@@ -12473,6 +12486,11 @@ router.post(
         const turnIntent = require('../services/media/image-turn-intent');
         const { sources, source } = its;
         its.editCanvas ??= await prepareEditCanvas({ imageBuffer: source.buffer, operation });
+        if (operation === 'edit' && !background && !getsBackground(asks, behind ?? (its.canvases.some(({ reshapes }) => reshapes) || null))) {
+          its.onKey ??= isCutOut(source.buffer).then((is) => is && putOnKey(its.editCanvas, [asks, written, ...pieces.map((one) => one.prompt)].join(' '))).catch(() => false);
+          its.editCanvas = await its.onKey || its.editCanvas;
+        }
+        const { key = null, bare } = its.editCanvas;
         const newCanvas = canvas.reshapes ? turnIntent.newCanvas(canvas.format, safeArea(canvas)) : safeArea(canvas);
         const instructed = piece?.prompt || written;
         let editPrompt = operation === 'reframe'
@@ -12570,7 +12588,8 @@ router.post(
           // What the person marked, or their picture inside of its new sides, is not touched twice: it is painted again.
           repairs: !maskBuffer && operation !== 'reframe',
           whole: !changes && operation !== 'reframe',
-          original: source.buffer,
+          original: bare || source.buffer,
+          key,
           given: gathered.given,
         });
       };
@@ -12640,7 +12659,7 @@ router.post(
       };
       const drawNew = async (job, first) => {
         const { canvas, piece, from } = job;
-        const seen = first && { buffer: first.picture, mimeType: 'image/png' };
+        const seen = first && { buffer: comesClear(from) ? await onPlain(first.picture) : first.picture, mimeType: 'image/png' };
         if (seen && from.canvas !== canvas) {
           const { adaptationPrompt, companionPrompt } = require('../services/media/image-turn-intent');
           const isAnother = isAnotherPiece(job);
@@ -12685,7 +12704,7 @@ router.post(
       const drawJob = async (job) => {
         const { canvas, target: its } = job;
         const here = canvas.here === undefined ? await madeHere(canvas, its) : canvas.here;
-        if (here) return { b64: here.buffer.toString('base64'), processing: here.processing };
+        if (here) return { b64: here.buffer.toString('base64'), processing: here.processing, isClear: here.isClear };
         if (refusal) throw Object.assign(new Error(refusal.error), { code: refusal.code });
         const first = await job.from?.made?.catch(() => null);
         requestAbortController.signal.throwIfAborted();
@@ -12726,7 +12745,7 @@ router.post(
         documents.push(...others);
         job.left = result.left;
         const { fix } = whatIsLeft([job], prompt);
-        const isClear = Boolean(background) || (comesClear(job) && !job.left?.some(({ kind }) => kind === 'background'));
+        const isClear = Boolean(background || result.isClear) || (Boolean(comesClear(job) || its.editCanvas?.key) && !job.left?.some(({ kind }) => kind === 'background'));
         const next = result.next?.length ? result.next : usuallyNext(prompt, { of: its.source?.source, cutOut: isClear || processing === 'local-cutout' });
         job.file = {
           type: 'image',

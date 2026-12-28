@@ -327,7 +327,7 @@ test('the pictures of a story are put right while there is time for all of it: t
   const { run: turnOf } = require('../src/services/react-agent');
   const now = Date.now;
   const picture = (await photo).toString('base64');
-  const story = async (pictures, paintSeconds, lookSeconds) => {
+  const story = async (pictures, paintSeconds, lookSeconds, query = `escribe un cuento de un gato con ${pictures} imágenes y dámelo en word`) => {
     let late = 0;
     const takes = (seconds) => { late += seconds * 1000; };
     let [looks, paintings, drawn, words] = [0, 0, 0, 0];
@@ -342,23 +342,24 @@ test('the pictures of a story are put right while there is time for all of it: t
       if (choice?.function?.name === 'finalize' || asked > pictures) return calls('finalize', { answer: 'Aquí está el cuento.' });
       return asked === pictures ? calls('create_document', {}) : calls('generate_image', { prompt: `a cat, scene ${asked}` });
     } } } };
-    const query = `escribe un cuento de un gato con ${pictures} imágenes y dámelo en word`;
     Date.now = () => now() + late;
     try {
       const { stoppedReason } = await turnOf(writer, {
-        query, model: 'gpt-6-luna', provider: 'OpenAI', maxSteps: 16, maxRuntimeMs: 490_000,
+        query, model: 'gpt-6-luna', provider: 'OpenAI', maxSteps: 16, maxRuntimeMs: 300_000, pictureRuntimeMs: 490_000,
         tools: [
           VISUAL_MEDIA_TOOLS.find(({ name }) => name === 'generate_image'),
           { name: 'create_document', description: 'a Word', parameters: { type: 'object', properties: {} }, execute: async () => { takes(20); words += 1; return { ok: true }; } },
           { name: 'finalize', description: 'the answer', parameters: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, execute: async (answer) => answer },
         ],
-        ctx: context({ userQuery: query, imageModel: 'gpt-image-2', endsAt: Date.now() + 490_000, pictureReader: async () => eyes, onEvent: ({ type }) => { if (type === 'file_artifact') drawn += 1; } }),
+        ctx: context({ userQuery: query, imageModel: 'gpt-image-2', pictureReader: async () => eyes, onEvent: ({ type }) => { if (type === 'file_artifact') drawn += 1; } }),
       });
       return [stoppedReason, drawn, words, paintings];
     } finally { Date.now = now; }
   };
   for (const [asked, expected] of [
     [[1, 65, 25], ['finalized', 1, 1, 2]], [[1, 110, 25], ['finalized', 1, 1, 1]], [[3, 65, 12], ['finalized', 3, 1, 4]], [[4, 40, 12], ['finalized', 4, 1, 6]],
+    // Nobody said how many, nor that they are pictures: none of the ones to come is lost to the ones that are put right.
+    [[4, 45, 12, 'sí, hazlas'], ['finalized', 4, 1, 5]], [[6, 45, 12, 'sí, hazlas'], ['finalized', 6, 1, 7]],
   ]) assert.deepEqual(await story(...asked), expected, `${asked[0]} pictures, ${asked[1]} s to paint and ${asked[2]} to look`);
 });
 
@@ -376,6 +377,34 @@ test('a sticker without a background, inside an answer, has nothing behind it', 
   const [name] = fs.readdirSync(artifacts, { recursive: true }).map(String).filter((file) => file.includes(result.id) && file.endsWith('.png'));
   const seen = async (x, y) => (await sharp(path.join(artifacts, name)).ensureAlpha().extract({ left: x, top: y, width: 1, height: 1 }).raw().toBuffer())[3];
   assert.deepEqual([await seen(2, 2), await seen(128, 128)], [0, 255]);
+});
+
+test('a mark with nothing behind it stays so when the chat changes it', async () => {
+  const sharp = require('sharp');
+  const draw = (inside) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="700" height="500">${inside}</svg>`)).png().toBuffer();
+  const mark = await draw('<circle cx="350" cy="280" r="150" fill="none" stroke="#14234b" stroke-width="50"/>');
+  const star = await draw('<path d="M350 20l24 52h54l-44 34 16 54-50-32-50 32 16-54-44-34h54z" fill="#d4a017"/>');
+  const given = [];
+  engine.editImage = async ({ prompt, imageBuffer, model }) => {
+    given.push({ prompt, corner: [...(await sharp(imageBuffer).ensureAlpha().extract({ left: 3, top: 3, width: 1, height: 1 }).raw().toBuffer())] });
+    return { ok: true, images: [{ b64: (await sharp(imageBuffer).composite([{ input: star }]).png().toBuffer()).toString('base64'), mime: 'image/png' }], provider: 'test', model, attempts: [] };
+  };
+  const change = async (instruction) => {
+    const result = await run('edit_image', { instruction, imageUrl: await urlOf(mark) }, context());
+    assert.equal(result.ok, true, result.error);
+    const [name] = fs.readdirSync(artifacts, { recursive: true }).map(String).filter((file) => file.includes(result.id) && file.endsWith('.png'));
+    const picture = sharp(path.join(artifacts, name)).ensureAlpha();
+    const { width, height } = await picture.metadata();
+    const at = async (x, y) => [...(await picture.clone().extract({ left: x, top: y, width: 1, height: 1 }).raw().toBuffer())];
+    return { at, width, height };
+  };
+  const starred = await change('ponle una estrella dorada arriba');
+  assert.deepEqual([given.length, given[0].corner], [1, [255, 0, 255, 255]]);
+  assert.match(given[0].prompt, /magenta \(#FF00FF\) that is taken off later/);
+  assert.deepEqual([(await starred.at(3, 3))[3], (await starred.at(350, 280))[3], await starred.at(200, 280), await starred.at(350, 90)], [0, 0, [20, 35, 75, 255], [212, 160, 23, 255]]);
+
+  const tall = await change('ponla en vertical');
+  assert.deepEqual([given.length, tall.height > tall.width, (await tall.at(3, 3))[3]], [1, true, 0], 'on another canvas there is nothing to paint');
 });
 
 test('an edit that nobody could word is looked at all the same', async () => {

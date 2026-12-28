@@ -15,6 +15,7 @@ const { several, readSet } = require('./picture-set');
 const { severalPictures, readBoxes, takeMaterial, usesOf } = require('./picture-material');
 const { SAY_COLOURS, measured, takeColours } = require('./picture-colors');
 const { MOST_PARTS } = require('./picture-sheet');
+const { isCutOut, plainFor } = require('./image-background-key');
 
 const LONGEST_SIDE = 1024; // enough to see the scene and read its text
 const SIDES = [[4, LONGEST_SIDE], [9, 768], [Infinity, 640]]; // of each one, when there are many
@@ -50,6 +51,9 @@ const RESHAPE = 'The picture keeps its canvas. Only when the request names a pla
 // What nobody asked to change keeps every pixel: exact-edit.js puts the change on the original.
 const PART = (together) => `When only a part of the picture ${together ? 'that is the BASE ' : ''}changes, start with a line that says where it will be seen: ONLY x,y,w,h, the box around it in percent of ${together ? 'that picture' : 'the first image'} from its top left corner, loose enough for all that appears, disappears or moves, with its shadow and its reflection. Several boxes are separated with |. When all of it changes except someone or something that stays as it is («cambia el fondo», «ponlo en la playa»), that line is KEEP x,y,w,h, with a box around each one that stays. A look, a style, the light or the quality of the whole picture, and a frame, a band or more scene around it, have no such line. The editing model may be shown only that part: name colours and shapes, never «like the one on the left».`;
 const PART_OF_EACH = 'When only a part of each picture changes, start with a line that says ONLY and nothing else; when all of it changes except who or what is in it, with a line that says KEEP. A look, a style, the light or the quality of the whole picture, and a frame or a band around it, have no such line.';
+// A logo in a PNG with nothing behind it stays so when its color changes, and not when it goes on a mug.
+const BARE = (which, whose) => `${which} nothing behind it: the plain colour that you see there is not part of it. ${whose} has nothing behind it either, and the instruction says nothing of a background. Only when the request gives it one, or puts it in or on something, or makes of it a piece that has one (a scene, a wall, a mug, a card, a story), start with the line BACKGROUND.`;
+const BEHIND_RE = /^[^\w\n]*BACKGROUND[^\w\n]*$/m;
 const PART_RE = /^\W*(ONLY|KEEP)\b([\s\d.,;:|%x×()[\]=*-]*)$/;
 const IS_PART_RE = /^\W*(ONLY|KEEP)\b(.*)$/;
 const NAMED_BOX_RE = /^[\s:([*]*((?:\d+(?:\.\d+)?[\s,;:%)\]*]+){4})(.*)$/;
@@ -91,11 +95,12 @@ function takePart(reply) {
   return { part: null, text: reply };
 }
 
+/** A picture for whoever looks at it, on a plain colour where all of it is seen when it has nothing behind it. */
 async function smallCopy(buffer, side = LONGEST_SIDE) {
   const jpeg = await sharp(buffer, { limitInputPixels: 80 * 1024 * 1024 })
     .rotate()
     .resize(side, side, { fit: 'inside', withoutEnlargement: true })
-    .flatten({ background: '#ffffff' })
+    .flatten({ background: await plainFor(buffer) })
     .jpeg({ quality: 82 })
     .toBuffer();
   return { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` } };
@@ -156,10 +161,11 @@ const labelOf = (index, name, colours) => ({
  *   `count`: how many results the words ask for. `each`: every picture changes by itself, in the same way, with
  *   the same `material` («ponle este logo a todas»).
  * @returns {Promise<{ instruction: string|null, pieces: Array<{ name: string, text: string, prompt: string, base?: number, part?: object }>, canvas: object|null,
- *   colours: object|null, part: object|null, place: object|null, split: object|null, given: { base: number|'new', uses: object[] }|null }>}
+ *   colours: object|null, part: object|null, place: object|null, split: object|null, behind?: boolean, given: { base: number|'new', uses: object[] }|null }>}
  *   no instruction when only the format changes or nobody could write it: the rules do. `pieces`: one for each result when
  *   they want several. `colours`: the ones it may have or must not have (picture-colors.js). `part`: what changes or what stays, when the rest has to keep every pixel (exact-edit.js).
- *   `place` and `split`: how the pictures are put together or cut, as they are (picture-sheet.js).
+ *   `place` and `split`: how the pictures are put together or cut, as they are (picture-sheet.js). `behind`: whether there is something
+ *   behind the result, when a picture has nothing there and somebody said it.
  *   `given`: with several pictures, which one changes and what the others give (picture-material.js).
  */
 async function writePictureInstruction({
@@ -176,10 +182,15 @@ async function writePictureInstruction({
     shown.push(await smallCopy(buffer, side));
   }
   const exact = !zone && !canvas && !cutOut && count === 1;
+  const bare = cutOut ? [] : (await Promise.all(pictures.map((buffer) => isCutOut(buffer).catch(() => false)))).flatMap((is, index) => (is ? [index + 1] : []));
   const { colours, text: answer } = takeColours(withoutThoughts(await ask({
     system: [
       WRITE(together), together && severalPictures({ sure: sure ? base : null }), together && PLACE, pictures.length === 1 && !zone && SPLIT,
       mayReshape && !canvas && RESHAPE, exact && (each ? PART_OF_EACH : PART(together)), SAY_COLOURS,
+      bare.length && BARE(
+        pictures.length < 2 ? 'The picture has' : bare.length > 1 ? `Pictures ${bare.join(', ')} have` : `Picture ${bare[0]} has`,
+        pictures.length < 2 ? 'The result' : each ? 'What is made of it' : 'A result whose BASE it is',
+      ),
     ].filter(Boolean).join('\n\n'),
     user: [{
       type: 'text',
@@ -200,13 +211,15 @@ async function writePictureInstruction({
     timeoutMs: shown.length > 8 ? 60_000 : 25_000,
     maxTokens: together || count > 1 ? 8000 : 3000,
   })));
-  const told = together ? takeMaterial(answer, pictures.length) : { base: null, uses: [], text: answer };
+  const words = answer.replace(BEHIND_RE, ' ');
+  const told = together ? takeMaterial(words, pictures.length) : { base: null, uses: [], text: words };
   const on = (sure ? null : told.base) ?? base ?? 1;
   const reply = takeCanvas(told.text);
   const { part, text } = takePart(reply.text);
   const done = {
     instruction: null, pieces: [], colours, canvas: mayReshape || (on === 'new' && !canvas) ? reply.canvas : null,
     part: null, place: together ? readPlace(text) : null, split: null, given: null,
+    ...(bare.length && answer.trim() ? { behind: words !== answer } : {}),
   };
   if (done.place) return done;
   if (pictures.length === 1 && !zone) done.split = readSplit(text);

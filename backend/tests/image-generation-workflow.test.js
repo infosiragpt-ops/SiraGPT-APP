@@ -1190,6 +1190,60 @@ test('a new picture without a background is painted on a colour that is taken of
   assert.doesNotMatch(poster.prompts[0], /taken off|delivered with nothing behind it/);
 });
 
+/** Paints a mark on the colour that it is told, or on its own one. */
+const obeys = (mark = '<circle cx="256" cy="220" r="115" fill="#b45309"/><rect x="110" y="380" width="292" height="30" fill="#111"/>') => async ({ prompt, canvas }) => {
+  const behind = /\((#[0-9A-F]{6})\) that (?:fills every|is taken off)/.exec(prompt)?.[1] || '#fff7ed';
+  return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="${behind}"/>${mark}</svg>`))
+    .resize(512, Math.round((512 * canvas.height) / canvas.width), { fit: 'contain', background: behind }).png().toBuffer();
+};
+/** How much of a picture there is nothing in, in percent. */
+const emptyShare = async (buffer) => {
+  const alpha = await sharp(buffer).ensureAlpha().extractChannel('alpha').raw().toBuffer();
+  return Math.round((100 * alpha.filter((v) => v < 8).length) / alpha.length);
+};
+
+test('of «un logo sin fondo y una tarjeta», the logo is the one with nothing behind it', async () => {
+  const { reader } = sees('YES');
+  const { request, calls } = await harness({ reader, painted: obeys() });
+  const res = await request({ operation: 'generate', prompt: 'crea un logo sin fondo y una tarjeta de presentación para Café Luna', ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual(res.body.files.map(({ formatLabel, background }) => [formatLabel.split(' · ')[0], background]), [['logo', 'transparent'], ['tarjeta de presentación', undefined]]);
+  const [logo, card] = await Promise.all(calls.saves.map(({ buffer }) => emptyShare(buffer)));
+  assert.ok(logo > 70 && card === 0, `${logo} % and ${card} %`);
+});
+
+test('what has nothing behind it stays so when it changes, and not when it goes on or in something', async () => {
+  const after = async (change, { painted = obeys(), reply, ...body } = {}) => {
+    const { reader, asked } = sees('YES', reply);
+    const { request, calls } = await harness({ stateful: true, reader, painted });
+    const first = await request({ operation: 'generate', prompt: 'crea un logo para mi cafetería, sin fondo', ...chatModel });
+    assert.ok(!first.body.error, first.body.error);
+    asked.checks.length = 0;
+    const res = await request({ prompt: change, ...chatModel, ...body });
+    assert.ok(!res.body.error, res.body.error);
+    return { empty: await emptyShare(calls.saves.at(-1).buffer), file: res.body.files[0], spec: calls.edit.at(-1), painted: calls.edit.length, look: asked.checks[0] };
+  };
+  const blue = await after('ahora en azul');
+  assert.deepEqual([blue.painted, blue.empty > 70, blue.file.background], [1, true, 'transparent']);
+  assert.deepEqual([...(await sharp(blue.spec.imageBuffer).extract({ left: 2, top: 2, width: 1, height: 1 }).raw().toBuffer())], [255, 0, 255], 'it is given on a colour, with no transparency that its painter could fill');
+  assert.match(blue.spec.prompt, /flat, uniform magenta \(#FF00FF\) that is taken off later/);
+  assert.match(blue.look.user[0].text, /It has none: the plain colour behind it/);
+
+  const mug = await after('ponlo en una taza', { reply: 'BACKGROUND\nA white ceramic mug on a wooden table with the round brown mark printed on its front, soft morning light from the left.' });
+  assert.deepEqual([mug.empty, mug.file.background], [0, undefined]);
+  assert.doesNotMatch(mug.spec.prompt, /taken off later|BACKGROUND/);
+  assert.equal((await after('ponle un fondo azul')).empty, 0, 'nor when they say it and whoever words it forgets it');
+
+  // On another canvas nothing is painted around it.
+  const wide = await after('hazlo horizontal', { operation: 'reframe', aspectRatio: '16:9' });
+  assert.deepEqual([wide.painted, wide.file.processing, wide.empty > 70, wide.file.background], [0, 'local-format', true, 'transparent']);
+  assert.ok(Math.abs(wide.file.width / wide.file.height - 16 / 9) < 0.01);
+
+  // A painter that fills the background is asked again, and then it is told.
+  const filled = await after('ahora en azul', { painted: async (spec) => (/taken off later/.test(spec.prompt) ? sharp({ create: { width: 512, height: 512, channels: 3, background: '#2f6f4f', noise: { type: 'gaussian', mean: 90, sigma: 40 } } }).png().toBuffer() : obeys()(spec)) });
+  assert.deepEqual([filled.painted, filled.file.background, filled.file.next[0]], [2, undefined, 'Quítale el fondo']);
+});
+
 // Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos
 // los formatos que le pido». A square came back.
 const canvasesOf = (specs) => specs.map(({ canvas }) => `${canvas.width}x${canvas.height}`);

@@ -2,6 +2,7 @@
 
 const sharp = require('sharp');
 const { setImmediate: yieldTurn } = require('node:timers/promises');
+const { mistakes } = require('./picture-words');
 
 // Conservative, non-generative operation for marks on plain or softly graded
 // backdrops. A null result means the selected alpha editor is still needed.
@@ -64,15 +65,91 @@ function backgroundIntent(text) {
   return removal ? 'transparent-edit' : 'alpha';
 }
 
-// A new picture with nothing behind it. «Un pozo sin fondo» is a deep one, and «sin fondo blanco» has another.
-const BOTTOMLESS = '(?:pozo|abismo|precipicio|mar|oceano|lago|laguna|saco|bols[ao]|barril|agujero|hoyo|vaso|tazon|pit|well|hole)s?';
-const BARE = new RegExp([
-  `(?<!\\b${BOTTOMLESS} (?:que )?)\\b(?:sin|no (?:tenga|tengan|lleve|lleven|le pongas|pongas)) (?:el |ningun )?fondo\\b(?! (?:de|musical|marino|plano|liso|blanco|negro|gris|rojo|azul|verde|amarillo|claro|oscuro)\\b)`,
-  '\\bfondo (?:que )?(?:(?:sea|este|quede) )?(?:totalmente |completamente )?transparente\\b', '\\bcon transparencia\\b',
-  '\\b(?:png|logo|logotipo|isotipo|emblema|icono|sticker|pegatina|calcomania|imagen) (?:en png )?transparente\\b',
-  '\\b(?:transparent (?:background|png)|background (?:is |to be )?transparent|with no background|without (?:a |any |the )?background)\\b(?! (?:colou?r|music|noise|objects?|elements?|text|people)\\b)',
-].join('|'));
-const wantsNoBackground = (text) => BARE.test(normalize(unquoted(text)));
+// A new picture with nothing behind it: «un logo sin fondo». What comes after it tells which background it has not («sin fondo blanco»,
+// «no background clutter»), unless the sentence goes on with something else; and «un pozo sin fondo» is a deep one.
+const asSaid = (text) => unquoted(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  .replace(/[?!.,;:()¿¡]+/g, ' , ').replace(/[-*_`\s]+/g, ' ').trim()
+  .replace(/\btr[a-z]{7,12}\b/g, (word) => (mistakes(word, 'transparente') < 3 && !word.endsWith('cy') ? 'transparente' : word))
+  .replace(/\b(?:si|s|sim)n? ?(?:fondo+|fomdo|fndo|fodno|fonod|fonfo)\b/g, 'sin fondo');
+const NOW = '(?: ,|$| (?:para|por|porfa\\w*|con|y|e|o|ni|que|en|pero|solo|solamente|unicamente|del|de (?:un|una|unos|unas|el|la|los|las|mi|mis|su|sus)|como|donde|al?|listo|png|svg|tipo|estilo|formato'
+  + '|transparente|alta|hd|minimalista|modern[oa]|elegante|profesional|vectorial|infantil|kawaii|\\d\\w*|please|for|with|and|or|on|in|so|that|which|just|only|to|at|flat|style)\\b)';
+const WHOLLY = '(?:(?:100 ?%|todo|total|totalmente|completamente|fully|completely) )?';
+const HAS_NONE = new RegExp([
+  '(?:sin(?: (?:poner|agregar|anadir|colocar)(?:les?)?)?|nada de|no quiero|no (?:quiero )?(?:que )?(?:(?:les?|me) )?(?:tengan?|lleven?|haya|pongas?|agregues?|hagas?|anadas?|coloques?|incluyas?))'
+    + ` (?:(?:el|un|ningun|ningun tipo de|nada de|color de) )?fondos?(?=${NOW})`,
+  'sin nada (?:detras|atras|(?:al|en el) fondo)\\b',
+  `(?:no|without(?: any| an?| the)?|zero) (?:bg|background|backdrop)s?(?=${NOW})`, 'background ?(?:free|less)\\b',
+].map((way) => `\\b${way}`).join('|'), 'g');
+const DEEP = /\b(?:pozo|abismo|precipicio|agujero|hoyo|foso|fosa|cueva|caverna|tunel|grieta|sima|mar|oceano|lago|laguna|estomago|bolsillo|pit|well|hole|abyss)(?:s|es)?(?: (?!con\b|para\b)[a-z]+){0,3} $/;
+const CUT = '(?:pngs?|logos?|logotipos?|isotipos?|imagotipos?|emblemas?|iconos?|stickers?|pegatinas?|calcomanias?|imagen(?:es)?|dibujos?|ilustracion(?:es)?|sellos?|firmas?|marcas? de agua|avatar(?:es)?|cliparts?|vector(?:es)?)';
+const IS_CLEAR = new RegExp([
+  `fondos? (?:que )?(?:(?:sea|este|quede|es|en|de) )?${WHOLLY}(?:transparente|invisible|png)\\b`,
+  '(?:sin|no [a-z]{4,10}) fondos? [^,]{1,40} ,(?: (?:que|sea|quede|este|mejor|sino|solo|pero|y|lo|la|quiero))* transparente(?= ,|$| por)',
+  `(?:bg|background|backdrop)s? (?:(?:is|to be|should be|must be|that is) )?${WHOLLY}transparente(?=${NOW})`,
+  '(?:bg|background|backdrop)s? (?:removed|erased|deleted)\\b',
+  '(?:transparente|see through) (?:back|bg|background|backdrop|png|logo|icon|sticker|emblem|image|picture|illustration|clipart|cutout|stamp|watermark|signature)s?\\b',
+  `${CUT} (?:(?:en |en formato |formato )?png )?transparente\\b(?! y (?!(?:un|una|otr[oa]|su|el|la|en|con|que|de|para)\\b))`,
+  '(?:png|webp|fondo|logo|logotipo|icono|sticker) con transparencias?\\b', '(?:png|webp|logo|icon|sticker|file) with (?:(?:an?|full) )?(?:transparency|alpha)\\b',
+  '(?:png cut ?outs?|cut ?out png)\\b',
+  '(?:centro|interior|medio|center|centre|middle|inside) (?:(?:que )?(?:sea|este|quede|is) )?transparente\\b', 'transparente (?:por dentro|center|centre|middle|inside)\\b',
+].map((way) => `\\b${way}`).join('|'), 'g');
+const NOT_SO = /(?:^| )(?:no|sin|ni|not|without)(?: (?:quiero|sea|tenga|lleve|con|el|un|an?|que|de|les?|me|pongas?|hagas?|uses))* $/;
+const TAKEN_OFF = new RegExp('\\b(?:(?:quit|elimin|borr|remuev|remov|retir|sac)(?!ar |er )[a-z]+ (?:(?:el|su|todo el) )?fondo\\b'
+  + `|(?:remov|eras|delet|strip)[a-z]+ (?:(?:the|its|any|all) )?background(?=${NOW}))`, 'g');
+
+/** Where a request says that a picture has nothing behind it, as [start, end] in `said`. */
+function bareIn(said) {
+  const before = (index) => said.slice(Math.max(0, index - 60), index);
+  const found = (how, except) => [...said.matchAll(how)].filter(({ index }) => !except.test(before(index)));
+  const stays = REPLACE.test(said) || KEEP.test(said);
+  return [...found(HAS_NONE, DEEP), ...found(IS_CLEAR, NOT_SO), ...(stays ? [] : found(TAKEN_OFF, NOT_SO))].map(({ index, 0: words }) => [index, index + words.length]);
+}
+const wantsNoBackground = (text) => bareIn(asSaid(text)).length > 0;
+
+// Kinds of pictures. The first ones are cut out by their nature; the others have a background of their own.
+const KINDS = [
+  ['logo', /\b(?:logo|isotip|imagotip|emblem)[a-z]*/g], ['sticker', /\b(?:sticker|pegatina|calcomania|decal)s?\b/g], ['icon', /\b(?:icon|favicon)[a-z]*/g], ['badge', /\b(?:insignia|badge|sello|stamp)s?\b/g],
+  ['cover', /\b(?:portada|caratula|cover)s?\b/g], ['poster', /\b(?:afiches?|posters?|cartel(?:es)?|flyers?|volantes?|folletos?|banners?)\b/g], ['card', /\b(?:tarjeta|card|invitacion|invitation)(?:e?s)?\b/g],
+  ['photo', /\b(?:foto|photo)[a-z]*/g], ['drawing', /\b(?:dibujo|drawing|ilustracion|illustration)(?:e?s)?\b/g], ['post', /\b(?:posts?|publicacion(?:es)?|historias?|story|stories)\b/g],
+];
+const CUT_OUT = new Set(['logo', 'sticker', 'icon', 'badge']);
+const kindsIn = (said) => KINDS.flatMap(([kind, how]) => [...said.matchAll(how)].map(({ index }) => ({ kind, index }))).sort((a, b) => a.index - b.index);
+const OF_ALL = /\b(?:tod[oa]s|amb[oa]s|l[oa]s (?:dos|tres|cuatro|\d+)|cada un[oa]|both|all|each)(?: [a-z]+){0,3} $/;
+
+/**
+ * Whether a thing that a request asks for is the one without a background: of «un logo sin fondo y una tarjeta», the logo.
+ * @param {string} request
+ * @param {string} thing  how it is called, or described
+ */
+function isWithoutBackground(request, thing) {
+  const said = asSaid(request);
+  const places = bareIn(said).slice(0, 8); // nobody says it more times
+  const all = kindsIn(said);
+  const about = new Set(places.flatMap(([start, end]) => {
+    if (OF_ALL.test(said.slice(Math.max(0, start - 60), start))) return [];
+    const named = all.filter(({ index }) => index < end);
+    const clause = said.lastIndexOf(' , ', start);
+    return [...named.slice(-1), ...named.filter(({ kind, index }) => index > clause && CUT_OUT.has(kind))].map(({ kind }) => kind);
+  }));
+  // Nothing else is asked for, or nobody said of which it is.
+  if (!about.size || all.every(({ kind }) => about.has(kind))) return places.length > 0;
+  return kindsIn(asSaid(thing)).some(({ kind }) => about.has(kind));
+}
+
+// What is in one of these is still by itself: «ponle una estrella en la esquina», «en una sola línea».
+const PLACES = '(?:esquina|parte|centro|medio|mitad|lado|izquierda|derecha|punta|borde|orilla|sol[ao]|linea|version|formato|tamano|color(?:es)?|tono|estilo|idioma|letra|texto|top|bottom|left|right|cent(?:er|re)|middle|corner|side|edge|single|style|colou?r)';
+const PUT_IN = new RegExp(`\\b(?:escena|scene|escenario|paisaje|landscape|mockup|maqueta)\\b|\\b(?:en|sobre|contra|in|on|over|against|onto|inside) (?:un|una|unos|unas|el|la|los|las|mi|mis|a|an|the|my) (?!${PLACES}\\b)[a-z]`);
+const NAMED = /\b(?:fondos?|background|backdrop)\b/;
+const LEFT_AS_IT_IS = /\b(?:sin|no|ni|mant[a-z]+|dej[a-z]+|conserv[a-z]+|keep|leave|without)\b[^,]{0,30}\b(?:fondos?|background|backdrop)\b/;
+/**
+ * Whether a picture with nothing behind it gets something there: «ponle un fondo azul», «ponlo en una taza».
+ * @param {string} text
+ * @param {boolean|null} [said]  by somebody who sees the picture; the words say it when nobody did, and always when they name a background
+ */
+function getsBackground(text, said = null) {
+  const words = normalize(unquoted(text));
+  return (NAMED.test(words) && !LEFT_AS_IT_IS.test(words)) || (said ?? PUT_IN.test(words));
+}
 
 function requiresAlpha(intent) {
   return intent === 'cutout' || intent === 'transparent-edit' || intent === 'alpha';
@@ -194,4 +271,4 @@ async function cutoutBackground(input, { signal } = {}) {
   return null;
 }
 
-module.exports = { cutoutBackground, backgroundIntent, requiresAlpha, cutoutEligible, wantsNoBackground };
+module.exports = { cutoutBackground, backgroundIntent, requiresAlpha, cutoutEligible, wantsNoBackground, isWithoutBackground, getsBackground };

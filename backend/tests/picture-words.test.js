@@ -58,6 +58,12 @@ test('the lines where a text is written are found also when it is misspelled', (
   const copied = ['MISTRUA', 'del 5 al 12', '2027'].map((text) => ({ text }));
   assert.deepEqual(linesOf('Mistura 2027', copied).map(({ text }) => text), ['MISTRUA', '2027']);
   assert.deepEqual(linesOf('Panadería', copied), []);
+
+  // Every poster has a «de». With the lines of others, the place of a title was half of the poster: too large to be read close up or put right.
+  const poster = ['FERIA GASTRONÓMICA', 'DE AREQUIPA', 'DEL 5 AL 8 DE AGOSTO', 'PLAZA DE ARMAS', 'ENTRADA DE 9 A 5', 'SÍ'].map((text) => ({ text }));
+  const placed = (text) => linesOf(text, poster).map((line) => line.text);
+  assert.deepEqual(placed('Feria Gastronómica de Arequipa'), ['FERIA GASTRONÓMICA', 'DE AREQUIPA']);
+  for (const text of ['Plaza de Armas', 'Del 5 al 8 de agosto', 'Entrada de 9 a 5', 'Sí']) assert.deepEqual(placed(text), [text.toUpperCase()]);
   assert.deepEqual([mistakes('mistura', 'mistrua'), mistakes('', 'ab'), spelled('Año')], [1, 2, 'A-ñ-o']);
   assert.deepEqual(wordsOf('  «Año» — nuevo… ').map(({ word }) => word), ['año', 'nuevo']);
 });

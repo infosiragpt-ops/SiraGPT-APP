@@ -15,7 +15,7 @@ const { paintSides } = require('./image-edit-canvas');
 const { writeChecks } = require('./picture-checks');
 const { paintUntilRight, inItsPlace } = require('./picture-harness');
 const { withExactColours } = require('./picture-colors');
-const { keyFor, onKey } = require('./image-background-key');
+const { keyFor, onKey, onItsKey } = require('./image-background-key');
 const { asSent, drawnHere } = require('./image-source');
 
 /** «la segunda» is the second one that the person sees: the ones of the chat, and then what they sent. */
@@ -33,7 +33,7 @@ const nameOf = (source) => (drawnHere(source) ? source.metadata?.title : source.
  * What somebody who sees the pictures says of the change.
  * @param {{ ask: Function, request: string, sources: object[], sentIds?: string[] }} edit  the first one of `sources` is the one
  *   that seems to change; the rest is as in writePictureInstruction
- * @returns {Promise<{ instruction: string, part: object|null, colours: object|null, source: object|null, canvas: object|null, given: { base: number|'new', uses: object[] }|null }|null>}
+ * @returns {Promise<{ instruction: string, part: object|null, colours: object|null, behind: boolean|null, source: object|null, canvas: object|null, given: { base: number|'new', uses: object[] }|null }|null>}
  *   `source`: the one that changes, null for a new one made with them, on the `canvas` that suits it. `given`: what each of the
  *   others gives, when it was said. Null when nobody could say.
  */
@@ -41,9 +41,9 @@ async function readChange({ ask, sources, sentIds = [], ...asked }) {
   const seen = inOrderSeen(sources, sentIds);
   const change = await writePictureInstruction({ ...asked, ask, pictures: seen.map(({ buffer }) => buffer), names: seen.map(nameOf), base: seen.indexOf(sources[0]) + 1 });
   if (!change?.instruction) return null;
-  const { instruction, part, colours, canvas, given } = change;
+  const { instruction, part, colours, behind, canvas, given } = change;
   return {
-    instruction, part, colours, canvas,
+    instruction, part, colours, behind, canvas,
     source: !given ? sources[0] : given.base === 'new' ? null : await asSent(seen[given.base - 1]),
     given: given && { base: given.base, uses: usesOf(given, instruction, seen.length).map((use) => ({ ...use, source: seen[use.picture - 1] })) },
   };
@@ -72,7 +72,7 @@ const asOne = (results) => {
  *   change?: object|null, ask?: Function|null, request?: string, count?: number, keepsShape?: boolean, cutOut?: boolean, finish?: Function|null,
  *   timeLeft: () => number, spare?: () => number, onAgain?: () => void, signal?: AbortSignal }} edit
  *   `paint`: one picture of the image engine. `material`: what goes with the one that changes (gather). `canvas`: that one
- *   (prepareEditCanvas), null for a new one. `count`: how many times it is made. `keepsShape`: the result goes on the same canvas.
+ *   (prepareEditCanvas, and putOnKey when it has nothing behind it), null for a new one. `count`: how many times it is made. `keepsShape`: the result goes on the same canvas.
  *   `finish`: a result as it is delivered. `spare`: how much of the time there is to look at it and paint it again.
  *   `onAgain`: one of them is put right or painted again
  * @returns what the engine answered, with each finished picture in it and, in its `left`, what is still not right
@@ -94,7 +94,8 @@ async function paintChange({
   const reframes = canvas?.operation === 'reframe';
   const changes = marked ? { only: [canvas.maskBounds] } : keepsShape && !cutOut && change?.part;
   const whole = !changes && !reframes;
-  const original = canvas?.imageBuffer || null;
+  const { key = null, bare = null } = canvas || {};
+  const original = bare || canvas?.imageBuffer || null;
   const eyes = cutOut ? null : ask;
   const checks = eyes && writeChecks({ ask, request, description: change?.instruction || '', original, whole });
   const inColours = (result) => (whole ? withExactColours(result, prompt, { not: change?.colours?.not, signal }) : result);
@@ -103,7 +104,7 @@ async function paintChange({
     const startedAt = Date.now();
     const mayRepeat = () => timeLeft() > Date.now() - startedAt;
     return paintUntilRight({
-      instruction: prompt, request, ask: eyes, checks, original, whole, given: material.given, colours: cutOut ? null : change?.colours, timeLeft: spare, signal, finish, onAgain,
+      instruction: key ? onItsKey(prompt, key) : prompt, key, request, ask: eyes, checks, original, whole, given: material.given, colours: cutOut ? null : change?.colours, timeLeft: spare, signal, finish, onAgain,
       paint: async (words, again) => {
         const view = one(words);
         if (reframes) return paintSides({ canvas, shapeFor, paint: view, mayRepeat, signal });

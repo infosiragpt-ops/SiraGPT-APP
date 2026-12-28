@@ -22,7 +22,7 @@ const { inWords, asPainted, REVIEW } = require('./picture-checks');
 const { copyOf, readTexts, numbersNobodyGave, detailOf, answersIn, NO_ORDERS, COPIED_SIDE } = require('./picture-reading');
 const { spelled, wordsOf, wrongWords, linesOf } = require('./picture-words');
 const { readBoxes } = require('./picture-material');
-const { onPlain } = require('./image-background-key');
+const { flat, plainFor } = require('./image-background-key');
 
 const MOST = 3;
 const LONGEST = 60;
@@ -69,15 +69,24 @@ SO?: what you see of that in the first image, and then YES if what is said of it
 ${NO_ORDERS}`;
 
 const LISTED_RE = /^\s*(?:[-–•*]|\d[.)])\s+(\S.*)$/;
-const POINT_RE = /^[^\p{L}\d]*(?:(?:point|punto)\s*)?(\d{1,2})(?!\d|[.,:]\d)[^\p{L}\d«"“]*(\S.*)$/iu;
-const BROKEN_RE = /^\W*BROKEN\b\W*(\S.*)$/;
+const POINT_RE = /^[^\p{L}\d]*(?:(?:point|punto|item)\W*)?(\d{1,2})(?!\d|[.,:]\d)[^\p{L}\d«"“✅✔❌✖✗]*(\S.*)$/iu;
+const BROKEN_RE = /^\W*(?:BROKEN\b|[Bb]roken\s*[:–—-])\W*(.*)$/;
+const BROKEN_BELOW_RE = /^\W*BROKEN[\s:*]*$/i;
 const BOX_RE = /[[(]\s*(\d+(?:\.\d+)?(?:[\s,;%]+\d+(?:\.\d+)?){3}\s*%?)\s*[\])]/;
 const QUOTED_RE = /«[^«»]*»|“[^“”]*”|"[^"]*"/g;
 const BUT_RE = /^\W*(?:but|except|however|although|though|pero|aunque|salvo)\b/i;
-const ALSO_NO_RE = /\b(?:but|pero) NO\b/;
+const ALSO_NO_RE = /\b(?:but|pero) NO\b/; // «YES, the dog is there but NO hat»
+const MARK_RE = /[✅✔❌✖✗]/u;
 const ABOUT_WORDS_RE = /\b(?:text|words?|letter(?:s|ing)?|writing|captions?|textos?|letras?|palabras?)\b/i;
-// «BROKEN: None visible», «BROKEN: Nothing spoils it at first sight».
-const NOT_BROKEN_RE = /^(?:none|nothing|no|not|ningun\p{L}*|nada|sin|there (?:is|are) (?:none|nothing|no|not))(?!\p{L})/iu;
+// Whoever has nothing to say of what spoils a picture still writes the line: «BROKEN: None visible», «BROKEN: Nothing spoils it at first
+// sight», «BROKEN: the image has no visible flaws», «BROKEN: none «ninguno»».
+const FLAWS = '(?:flaws?|defects?|issues?|problems?|errors?|artifacts?|defectos?|errores|problemas?|fall[ao]s?)';
+const NOTHING_RE = new RegExp(`^(?:none|nothing|ning[uú]n\\p{L}*|nada|n/a|no hay (?:nada|ning[uú]n\\p{L}*)|(?:none|no|sin|ning[uú]n) (?:\\p{L}+ ){0,2}${FLAWS}(?: \\p{L}+)?|todo (?:est[aá] )?(?:bien|correcto))\\P{L}*$`, 'iu');
+const NOT_BROKEN_RE = /^(?:none|nothing|no|not|ning[uú]n\p{L}*|nada|sin|there (?:is|are) (?:none|nothing|no|not))(?!\p{L})/iu;
+const ALL_RIGHT_RE = new RegExp(`\\bno (?:\\p{L}+ ){0,2}${FLAWS}\\b|\\b(?:is|are|looks?) (?:all )?(?:fine|good|clean|correct|right|ok|okay|intact)\\b`, 'iu');
+/** «no left hand at the end of the arm [40,50,10,10]» is something, and so is «no se lee el título». */
+const isBroken = ({ text, box, said: spoken }) => text.length > 3 && !NOTHING_RE.test(spoken || text)
+  && Boolean(box || spoken || !(NOT_BROKEN_RE.test(text) || ALL_RIGHT_RE.test(text)));
 // «it has to say «Abierto»»: what is quoted there is of the picture, not said to the person.
 const NAMES_IT_RE = /\b(?:says?|reads?|words?|texts?|titles?|labels?|names?|called|named|writes?|written|spells?|spelled|to|is|be|of|as|and|or|not|like|with|instead)[\s:,]*$/i;
 
@@ -113,14 +122,14 @@ function partsOf(line) {
 
 /** What a line says of its point; null when it says neither yes nor no. */
 function verdictIn(line) {
-  // «it says «NO FUMAR». YES»: what is quoted is of the picture. As long as it was, for the places to be the same.
-  const own = line.replace(QUOTED_RE, (words) => '·'.repeat(words.length));
+  // «it says «NO FUMAR». YES»: what is quoted is of the picture, unless it is the answer itself. As long as it was, for the places to be the same.
+  const own = line.replace(QUOTED_RE, (words) => (/^.(?:YES|NO|SÍ).$/.test(words) ? words.replace(/^.|.$/g, ' ') : '·'.repeat(words.length)));
   // A YES that begins the line, or a NO with a stop after it («NO text in it. YES» has none), or the last one, after what was seen.
-  const last = /^(?:YES\b|NO(?=\s*(?:$|[^\p{L}\s])))/u.exec(own) || [...own.matchAll(/\b(?:YES|NO)\b/g)].at(-1)
-    || /^(?:yes|no)\b(?=\s*(?:$|[^\p{L}\s]))/iu.exec(own) || /\b(?:yes|no)(?=\W*$)/i.exec(own);
+  const last = /^\W*?(?:YES\b|SÍ(?!\p{L})|NO(?=\s*(?:$|[^\p{L}\s])))/u.exec(own) || [...own.matchAll(/(?<!\p{L})(?:YES|NO|SÍ)(?!\p{L})/gu)].at(-1)
+    || /^(?:yes|no)\b(?=\s*(?:$|[^\p{L}\s]))/iu.exec(own) || /\b(?:yes|no)(?=\W*$)/i.exec(own) || MARK_RE.exec(own);
   if (!last) return null;
-  const after = line.slice(last.index + last[0].length);
-  return { yes: /yes/i.test(last[0]) && !BUT_RE.test(after) && !ALSO_NO_RE.test(own), before: line.slice(0, last.index), after };
+  const after = line.slice(last.index + last[0].length).replace(/^["”»]/, '');
+  return { yes: /yes|sí|[✅✔]/iu.test(last[0]) && !BUT_RE.test(after) && !ALSO_NO_RE.test(after), before: line.slice(0, last.index), after };
 }
 
 /**
@@ -135,26 +144,41 @@ function readLook(reply, count = 0) {
   const broken = [];
   const listed = [];
   const loose = [];
+  let begun = null; // «2. a brown dog», with its answer in the line below
+  let spoils = false; // «BROKEN» alone in its line: each thing goes below, after a hyphen
   for (const raw of withoutThoughts(reply).split('\n')) {
     const line = raw.slice(0, LONGEST_LINE);
-    const [, spoilt] = BROKEN_RE.exec(line) || [];
+    const [isSpoilt, spoilt] = BROKEN_RE.exec(line) || [];
     const [, number, rest] = POINT_RE.exec(line) || [];
-    const isPoint = number >= 1 && number <= count;
-    const verdict = isPoint ? verdictIn(rest) : null;
-    if (spoilt) broken.push(partsOf(spoilt));
+    // The requests that come after the list may have numbers too.
+    const isPoint = number >= 1 && number <= count && !points.has(number - 1);
+    const its = isPoint ? rest : begun ? line.trim() : '';
+    const answer = its && verdictIn(its);
+    const verdict = answer && (isPoint || !/\p{L}/u.test(answer.before)) ? answer : null;
+    const [, item] = LISTED_RE.exec(line) || [];
+    const below = spoils && item ? partsOf(item) : null;
+    if (isSpoilt) {
+      spoils = BROKEN_BELOW_RE.test(line);
+      if (spoilt) broken.push(partsOf(spoilt));
+    } else if (below?.box || below?.said) broken.push(below);
     else if (verdict) {
+      const [at, seen] = isPoint ? [number, verdict.before] : [begun.number, begun.rest];
       const { text, ...where } = partsOf(verdict.after);
-      points.set(number - 1, { yes: verdict.yes, ...where, text: [tidy(verdict.before).replace(/\.$/, ''), text].filter(Boolean).join('; ') });
+      points.set(at - 1, { yes: verdict.yes, ...where, text: [tidy(seen).replace(/\.$/, ''), text].filter(Boolean).join('; ') });
+      begun = null;
     // «2. two children play», without a verdict, is not something to ask for.
-    } else if (LISTED_RE.test(line) && (!isPoint || listed.length)) listed.push(LISTED_RE.exec(line)[1]);
-    else if (!listed.length) loose.push(line);
+    } else if (item && (!isPoint || listed.length)) listed.push(item);
+    else if (!listed.length && line.trim()) {
+      begun = isPoint && !/\bUNSURE\b/i.test(rest) ? { number, rest } : null;
+      loose.push(line);
+    }
   }
   const whole = points.size ? '' : said(loose.join(' '));
   return {
     points,
-    broken: broken.filter(({ text, box, said: spoken }) => text.length > 3 && (box || spoken || !NOT_BROKEN_RE.test(text))).slice(0, MOST_BROKEN),
+    broken: broken.filter(isBroken).slice(0, MOST_BROKEN),
     whole: whole.match(/^\W*(?:NO|No|no)\b(?:\s*[^\p{L}\s]|\s+(?=\p{Lu}))\W*(\w.*)$/u)?.[1].slice(0, 400) || null,
-    next: [...new Set(listed.map(orderIn).filter(Boolean))].slice(0, MOST),
+    next: [...new Set(listed.map(orderIn).filter((order) => order && !NOTHING_RE.test(order)))].slice(0, MOST),
     // Words that say neither yes nor no of anything are not a look.
     answered: points.size > 0 || broken.length > 0 || /^\W*(?:yes|no)\b/i.test(whole),
   };
@@ -253,14 +277,28 @@ function findingsOf({ list, look, copy, known, language }) {
   return found;
 }
 
+// Whoever looks sees a picture without a background on a plain colour, and its pixels say whether there was anything behind it.
+const ON_PLAIN = 'the plain colour behind it is only there for you to see it';
+const BEHIND_RE = /[,;]?\s*\b(?:(?:on|with|without|against|over|has|and|is) )?(?:(?:an?|the|its|no|any|nothing|fully|completely|plain|solid|flat|white) )*(?:transparen\w*|background|backdrop|behind)\b.*$/i;
+const PLAIN_BEHIND_RE = /\b(?:background|backdrop)\b.*\b(?:white|solid|plain|gr[ae]y|opaque|blue|transparent)\b|\b(?:white|solid|plain|gr[ae]y|opaque|blue)\b.*\b(?:background|backdrop)\b/i;
+/** A list without what it says of the background: «a round badge on a transparent background» is a round badge. */
+const withoutBehind = (checks) => checks.flatMap((check) => {
+  if (!/^(?:must|never)$/.test(check.kind) || !BEHIND_RE.test(check.text)) return [check];
+  const text = check.text.replace(BEHIND_RE, '').trim();
+  return /\s/.test(text) ? [{ ...check, text }] : [];
+});
+
 /** Looks again, close up, at each doubt. What turns out to be right is gone from what it gives back, and so is what nobody can tell. */
-async function lookCloser({ ask, result, original, list, doubts, language }) {
+async function lookCloser({ ask, result, original, list, doubts, clear, language }) {
   const questions = await Promise.all(doubts.map(async ({ kind, check, asks, box, given }, index) => [
     { type: 'text', text: `${index + 1}. ${kind === 'count' ? `COUNT ${list[check].what}` : `SO? «${asks}»`}` },
     ...(given ? [{ type: 'text', text: `${given.what || 'What had to go in it'}:` }, await smallCopy(given.buffer, 512)] : []),
     ...(box && kind !== 'count' ? [{ type: 'text', text: 'A detail of the first image, seen close up:' }, await detailOf(result, box)] : []),
   ]));
-  const pictures = [await smallCopy(result, COPIED_SIDE), ...(original ? [await smallCopy(original)] : [])];
+  const pictures = [
+    ...(clear ? [{ type: 'text', text: `They asked for the first image without a background, and it has none: ${ON_PLAIN}.` }] : []),
+    await smallCopy(result, COPIED_SIDE), ...(original ? [await smallCopy(original)] : []),
+  ];
   const answers = answersIn(await ask({ system: CLOSER(Boolean(original)), user: [...pictures, ...questions.flat()], timeoutMs: CLOSER_MS, ...REVIEW }));
   return doubts.flatMap((doubt, index) => {
     const answer = answers.get(index) || '';
@@ -291,7 +329,7 @@ async function lookCloser({ ask, result, original, list, doubts, language }) {
  *   is not there. `off`: how many more or fewer. `absent`: a text that is nowhere.
  *   `next`: what they will ask next. `seen`: somebody looked at it.
  */
-async function lookAtPicture({ ask, request, piece = '', result: delivered, original = null, given = [], colours = null, checks = [], known = null, measured = [], clear = null, closer = true }) {
+async function lookAtPicture({ ask, request, piece = '', result: delivered, original = null, given = [], colours = null, checks: asked = [], known = null, measured = [], clear = null, closer = true }) {
   const palette = colours && await coloursIn(delivered, colours).catch(() => null);
   const language = languageOf(request);
   const weighed = (faults) => faults.map(({ open, disputed, asks, right, ...fault }) => ({ ...fault, weight: WEIGHT[fault.kind] }));
@@ -306,8 +344,11 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   if (!ask) return unseen;
 
   const changes = Boolean(original);
-  const result = clear ? await onPlain(delivered) : delivered;
+  // Both on the same colour: what is behind them did not change.
+  const plain = clear && await plainFor(...[delivered, original].filter(Boolean));
+  const [result, before] = await Promise.all([delivered, original].map((picture) => (picture && plain ? flat(picture, plain) : picture)));
   const material = given.slice(0, MOST_GIVEN);
+  const checks = clear === null ? asked : withoutBehind(asked);
   const list = [
     ...checks,
     ...(checks.length ? material.flatMap((one) => (pointOf(one) ? [{ kind: 'given', text: pointOf(one), given: one }] : [])) : []),
@@ -316,7 +357,7 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   const things = checks.filter(({ kind }) => kind === 'count');
   const design = checks.some(({ kind }) => kind === 'words');
   const copies = things.length > 0 || design || checks.some(({ kind, text }) => kind === 'never' && ABOUT_WORDS_RE.test(text));
-  const pictures = await Promise.all([original, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
+  const pictures = await Promise.all([before, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
   for (const { buffer, what } of material) pictures.push({ type: 'text', text: `${what || 'Material for it'}:` }, await smallCopy(buffer, 512));
   const quietly = (asked) => Promise.resolve(asked).catch(() => null);
   const [reply, copy] = await Promise.all([
@@ -333,7 +374,7 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
           piece && `This picture is only for one of the things that they asked for: ${asPainted(piece)}`,
           list.length && ['The list:', ...list.map((check, index) => `${index + 1}. ${inPoint(check)}`)].join('\n'),
           palette && `They said which colours it may have: ${colours.said}. These were measured in the result: ${palette.measured}.${palette.extra.length ? ` It has ${palette.extra.join(' and ')}, which should not be there: that is a NO, with which colour it takes instead, unless it is skin, hair, food, a plant, wood or another thing that is so by nature, or a trace that nobody would see.` : ''}`,
-          clear !== null && `They asked for it without a background. ${clear ? 'It has none: the plain colour behind it is only there for you to see it' : 'The one that you see is taken off later'}, so it is never a NO nor BROKEN.`,
+          clear !== null && `They asked for it without a background. ${clear ? `It has none: ${ON_PLAIN}` : 'The one that you see is taken off later'}, so it is never a NO nor BROKEN. A card or a box around it that nobody asked for is BROKEN.`,
           measured.length && `Measured in the ${changes ? 'second image' : 'image'}: ${measured.join('; ')}. Unless that is what they asked for, it is ${list.length ? 'BROKEN' : 'a NO'}.`,
         ].filter(Boolean).join('\n\n'),
       }, ...pictures],
@@ -344,12 +385,13 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
 
   const look = readLook(reply, list.length);
   if (!look.answered && !copy) return unseen;
+  if (clear) Object.assign(look, { broken: look.broken.filter(({ text }) => !PLAIN_BEHIND_RE.test(text)), whole: PLAIN_BEHIND_RE.test(look.whole) ? null : look.whole });
   const found = findingsOf({ list, look, copy, known: design && !changes ? known : null, language });
   const doubts = closer ? [...found.filter(({ sure, open }) => !sure && !open), ...found.filter(({ open }) => open)].slice(0, MOST_DOUBTS) : [];
   const texts = list.flatMap(({ kind, text }, check) => (kind === 'words' ? [{ check, text, told: look.points.get(check)?.yes ?? null, box: look.points.get(check)?.box }] : []));
   const [read, left] = await Promise.all([
     texts.length ? readTexts({ ask, picture: result, copy, texts, closer }).catch(() => []) : [],
-    doubts.length ? lookCloser({ ask, result, original, list, doubts, language }).catch(() => doubts) : [],
+    doubts.length ? lookCloser({ ask, result, original: before, list, doubts, clear, language }).catch(() => doubts) : [],
   ]);
   const misread = read.flatMap((one, index) => (one ? [{ check: texts[index].check, kind: 'words', ...wordsFault(texts[index].text, one.wrong, language), box: one.box, sure: one.sure }] : []));
   const faults = [
