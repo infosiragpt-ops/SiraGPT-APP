@@ -4623,6 +4623,27 @@ Pedido de Luis: «mejorar la interfaz a una versión más avanzada». Blanco y n
 - Tests: `tests/lib/conversation-index.test.ts`, `tests/components/conversation-index.test.tsx`, casos en
   `chat-search-dialog.test.tsx` y `e2e/chat-navigation.spec.ts`.
 
+## Imágenes más fieles: quien mira, corrige y elige (added 2026-12-27)
+
+Pedido de Luis: «la mejora de las imágenes del harness de generación de imágenes aún no es perfecta». Causas y reglas:
+- **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y con el
+  espacio de una respuesta corta no quedaba veredicto: la imagen salía sin que nadie la mirara. Cada modelo de la escalera
+  recibe su «no pienses» (`tune`) y su propio tiempo (`eachMs`); uno lento deja paso al siguiente.
+- **Corregir, no repetir** (`media/picture-rounds.js`): quien mira responde `YES`, `FIX:` (una palabra, una mano: se corrige
+  sobre la misma imagen, con `exact-edit`) o `NO:` (se pinta otra vez). La segunda también se mira y, si las dos fallan, se
+  entrega la mejor (`betterPicture`). Nunca se pintan más de dos: cada una se paga.
+- **Mira de cerca** (`media/picture-review.js`): una imagen de 1400 px o más se ve entera y por cuartos, y sus textos se
+  comparan letra a letra con los que llevaba el encargo (`wordsIn`).
+- **También lo que redactan las reglas**, otro formato del mismo diseño y lo que dibuja el chat dentro de una respuesta
+  (`generate_image`, ahora en calidad alta). Si el modelo elegido no contesta, redacta el que ve imágenes.
+- **Las reglas no cambian el pedido** (`image-rag-corpus.js` `isAbout`): «3 gatos negros…» salía como maqueta 3D por su «3».
+- **Pueblos, lugares y épocas no son artistas** (`image-rag-director.js` `isPlaceOrTime`): «al estilo de Cusco» o «Peruvian
+  cumbia flyers» llegan al modelo; un artista por su nombre sigue sin imitarse (AGENTS.md §10.3).
+- **Motor**: un cambio pequeño va con `complexity: 'low'` (`touchesLittle`; lo recomienda OpenAI) y una respuesta lenta aparta
+  a la versión nueva 10 minutos, no una hora.
+- Tests: casos en `picture-review`, `short-answer`, `image-engine-versions`, `image-rag-director`, `chat-picture-tools` e
+  `image-generation-workflow`.
+
 ## Llamada por voz en el chat (added 2026-12-27)
 
 Pedido de Luis: «El botón de modo rápido quería que fuese Iniciar Llamada por Voz así como en Claude, que funcione». El rayo

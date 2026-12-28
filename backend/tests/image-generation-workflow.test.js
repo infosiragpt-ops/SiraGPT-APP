@@ -1015,7 +1015,7 @@ test('a change that is not in the picture is drawn once more, saying what is mis
   assert.equal(calls.edit.length, 2);
   assert.match(calls.edit[1].prompt, /the sneakers still look like the same photograph\./);
   assert.equal(calls.edit[1].imageBuffer, calls.edit[0].imageBuffer, 'it starts again from the original');
-  assert.equal(asked.checks.length, 1);
+  assert.equal(asked.checks.length, 2, 'the second one is looked at too');
   assert.equal(calls.saves.length, 1);
 
   // When the second one fails, the first is still delivered.
@@ -1311,8 +1311,57 @@ test('a new picture is looked at before it is delivered, and drawn again when a 
   const { request, calls } = await harness({ source: false, writer: writes().writer, reader });
   const res = await request({ prompt: 'crea un afiche que diga Cafetería', ...chatModel });
   assert.ok(!res.body.error, res.body.error);
-  assert.deepEqual([seen.length, calls.generate.length, calls.saves.length], [1, 2, 1]);
+  assert.deepEqual([calls.generate.length, calls.edit.length, calls.saves.length], [2, 0, 1]);
   assert.match(calls.generate[1].prompt, /the word «Cafetería» is misspelled\./);
+  // It looks at both and, as neither is right, says which one goes.
+  assert.deepEqual(seen.map(({ system }) => /Two pictures were painted/.test(system)), [false, false, true]);
+});
+
+test('one thing that is wrong is put right on the same picture, and between two with faults the better one goes', async () => {
+  const flat = (background) => sharp({ create: { width: 1024, height: 1024, channels: 3, background } }).png().toBuffer();
+  const made = async (...replies) => {
+    const said = [...replies];
+    const colours = ['#c02020', '#2040c0'];
+    const { request, calls } = await harness({
+      source: false, writer: writes(`${BRIEF} The title reads "Cafetería Aroma" at the top.`).writer, reader: async (question) => { asked.push(question); return said.shift() || 'YES'; }, painted: () => flat(colours.shift() || '#000000'),
+    });
+    const asked = [];
+    const res = await request({ prompt: 'crea un afiche para mi cafetería', ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    const [red, , blue] = (await sharp(calls.saves[0].buffer).removeAlpha().extract({ left: 5, top: 5, width: 1, height: 1 }).raw().toBuffer());
+    return { calls, asked, first: red > blue };
+  };
+  const fixed = await made('FIX: the title at the top says «Cafeteria» without its accent.', 'YES');
+  assert.deepEqual([fixed.calls.generate.length, fixed.calls.edit.length, fixed.calls.saves.length, fixed.first], [1, 1, 1, false]);
+  assert.match(fixed.calls.edit[0].prompt, /^Correct one thing of the supplied picture: the title at the top says «Cafeteria» without its accent\./);
+  assert.match(fixed.calls.edit[0].prompt, /Everything else stays exactly as it is[^]*"Cafetería Aroma"/);
+  assert.equal(fixed.calls.edit[0].touchesLittle, true);
+  assert.notEqual(fixed.calls.saves[0].options.preservePixels, true, 'it is given its format like any new picture');
+  assert.match(fixed.asked[0].user[0].text, /The words that were meant for it: «Cafetería Aroma»\./);
+
+  assert.equal((await made('NO: there is no cup.', 'NO: it has three hands.', '1')).first, true);
+  assert.equal((await made('NO: there is no cup.', 'NO: it has three hands.', '2')).first, false);
+  const right = await made('YES');
+  assert.deepEqual([right.calls.generate.length + right.calls.edit.length, right.asked.length], [1, 1], 'a good one costs one look');
+});
+
+test('when the model of the chat does not answer, the one that sees writes the picture and looks at it', async () => {
+  const questions = [];
+  const reader = async (question) => { questions.push(question); return typeof question.user === 'string' ? BRIEF : 'YES'; };
+  const silent = { provider: 'DeepSeek', model: 'deepseek-v4-flash', client: { chat: { completions: { create: async () => { throw new Error('503'); } } } } };
+  const { request, calls } = await harness({ source: false, reader, writer: silent });
+  const res = await request({ prompt: '3 gatos negros sobre un sofá rojo', imageCount: 1, ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.ok(calls.generate[0].prompt.startsWith(BRIEF), calls.generate[0].prompt.slice(0, 200));
+  assert.equal(questions.length, 2);
+
+  // With nobody who writes it, the rules do, without another subject or medium, and it is looked at.
+  const looked = [];
+  const alone = await harness({ source: false, reader: async (question) => { looked.push(question); return typeof question.user === 'string' ? null : 'YES'; } });
+  assert.ok(!(await alone.request({ prompt: '3 gatos negros sobre un sofá rojo', imageCount: 1, ...chatModel })).body.error);
+  assert.match(alone.calls.generate[0].prompt, /gatos negros/);
+  assert.doesNotMatch(alone.calls.generate[0].prompt, /isometric|diorama|clay/i);
+  assert.equal(looked.filter(({ user }) => Array.isArray(user)).length, 1);
 });
 
 test('«solo azul marino y blanco»: the colours are measured, what has another is drawn again, and each one is its exact code', async () => {

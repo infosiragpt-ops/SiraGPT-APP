@@ -171,3 +171,29 @@ test('Stop asks nobody else', async () => {
   assert.equal((await draw({ signal: stop.signal })).code, 'ABORTED');
   assert.deepEqual(asked, [NEW]);
 });
+
+test('a change that touches little is planned less, only by a model that takes it, and never stops for it', async () => {
+  const sent = [];
+  let takes = true;
+  engine._internal.setOpenAIFactory(() => ({ images: { edit: async (body) => {
+    sent.push([body.model, body.complexity]);
+    if (body.complexity && !takes) throw failed(400, "Unknown parameter: 'complexity'.", { param: 'complexity' });
+    return { data: [{ b64_json: 'aW1hZ2U=' }] };
+  } } }));
+  assert.equal((await change({ touchesLittle: true })).model, NEW);
+  assert.equal((await change()).model, NEW);
+  assert.equal((await change({ touchesLittle: true, pinned: true })).model, OLD);
+  takes = false;
+  assert.equal((await change({ touchesLittle: true })).model, NEW, 'the new version still answers');
+  assert.deepEqual(sent, [[NEW, 'low'], [NEW, undefined], [OLD, undefined], [NEW, 'low'], [NEW, undefined]]);
+});
+
+test('one slow answer does not send the new version away for an hour', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-27T12:00:00Z') });
+  answer = ({ model }, { signal }) => (model === NEW ? new Promise((_, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }); }) : null);
+  assert.equal((await draw({ timeoutMs: 20 })).model, OLD);
+  answer = null;
+  assert.equal((await draw()).model, OLD);
+  t.mock.timers.tick(11 * 60_000);
+  assert.equal((await draw()).model, NEW);
+});

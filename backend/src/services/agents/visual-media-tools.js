@@ -397,7 +397,7 @@ const generateImage = {
       prompt: { type: 'string', description: 'The picture, in English, as the art director of a studio would brief it (80 to 200 words): the medium and what it is for; the subject with everything the person said (what, how many, where, colours, action); composition and angle; light; three to five colours; finish. Words that appear in it go in quotes, in the language of the person and well spelled, with their place and lettering. Never make up dates, prices, telephones, addresses or names, and do not praise («stunning», «8k»).' },
       style: { type: 'string', description: 'Optional style hint: "realistic", "vivid", "natural", "photographic", "digital-art", "anime", "oil-painting", "line-art". Default: "vivid".' },
       aspectRatio: { type: 'string', description: 'The canvas: a ratio («3:2», «4:5») that suits the picture, or the exact size in pixels («1280x720») of the place or piece the person names (a YouTube thumbnail, an Instagram story, an A4 sheet, the banner of any site). For several formats, one call for each.' },
-      quality: { type: 'string', enum: ['standard', 'hd'], description: 'Quality level. Default: "standard".' },
+      quality: { type: 'string', enum: ['standard', 'hd'], description: 'Omit it: pictures are painted in high quality. "standard" only when the person asks for a quick draft.' },
       model: { type: 'string', description: 'Image model id, only when the person names one (e.g. "gpt-image-2.6-sunburst", "fal-ai/flux/schnell"). Omit it otherwise.' },
       count: { type: 'integer', minimum: 1, maximum: 5, description: 'Optional number of image variants to generate (1..5). Defaults to the count stated in the prompt, or 1.' },
     },
@@ -474,6 +474,7 @@ const generateImage = {
     const count = Number.isFinite(parsedCount)
       ? Math.min(5, Math.max(1, parsedCount))
       : directive.count;
+    const startedAt = Date.now();
     emitEvent(ctx, 'tool_call', { tool: 'generate_image', preview: prompt });
     // What they say of how they like their pictures is read while this one is drawn.
     const noted = learn({
@@ -521,21 +522,53 @@ const generateImage = {
       emitEvent(ctx, 'tool_output', { tool: 'generate_image', preview: count > 1 ? `Generando ${count} imágenes…` : 'Generando imagen…', partial: true });
 
       const engine = getImageEngine();
-      const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => engine.generateImage({
-        prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
-        model: imageModel,
-        provider: ctx.imageProvider || undefined,
-        pinned,
-        aspectRatio,
-        canvas: sizeOf(format),
-        quality: ctx.imageQuality || quality,
-        n: count,
-        signal: ctx.callSignal || ctx.signal,
-      }));
+      const signal = ctx.callSignal || ctx.signal;
+      let drewWith = null;
+      const draw = (imageModel, pinned, { n = 1, wrong = null, timeoutMs } = {}) => {
+        const { paintedAgain } = require('../media/picture-rounds');
+        const words = [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n');
+        return engine.generateImage({
+          prompt: wrong ? paintedAgain(words, wrong) : words,
+          model: imageModel,
+          provider: ctx.imageProvider || undefined,
+          pinned,
+          aspectRatio,
+          canvas: sizeOf(format),
+          quality: ctx.imageQuality || quality,
+          n,
+          signal,
+          ...(timeoutMs ? { timeoutMs } : {}),
+        });
+      };
+      const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => {
+        drewWith = [imageModel, pinned];
+        return draw(imageModel, pinned, { n: count });
+      });
 
       if (!result.ok || !result.images?.length) return pictureFailure(ctx, 'generate_image', result, ctx.imageModel || model);
       const { withExactColours } = require('../media/picture-colors');
-      const painted = await withExactColours(result, `${rawPrompt} ${ctx.userQuery || ''}`, { signal: ctx.callSignal || ctx.signal });
+      const exactly = (made) => withExactColours(made, `${rawPrompt} ${ctx.userQuery || ''}`, { signal });
+      const painted = await require('../media/picture-rounds').lookedAt({
+        result: await exactly(result),
+        ask: await Promise.resolve(ctx.pictureReader?.()).catch(() => null),
+        request: String(rawPrompt),
+        took: Date.now() - startedAt,
+        timeLeft: () => startedAt + PICTURE_TIMEOUT_MS - 20_000 - Date.now(),
+        paint: async (wrong, timeoutMs) => {
+          const again = await draw(...drewWith, { wrong, timeoutMs });
+          if (!again.ok || !again.images?.length) throw new Error(again.error || 'not painted');
+          return exactly(again);
+        },
+        correct: typeof engine.canEditImage === 'function' && engine.canEditImage({ model: drewWith[0], provider: ctx.imageProvider || undefined, pinned: drewWith[1] })
+          ? async (picture, words, timeoutMs) => {
+            const again = await engine.editImage({
+              prompt: words, imageBuffer: picture, mimeType: 'image/png', model: drewWith[0], provider: ctx.imageProvider || undefined, pinned: drewWith[1],
+              aspectRatio, canvas: sizeOf(format), quality: ctx.imageQuality || quality, n: 1, touchesLittle: true, signal, timeoutMs,
+            });
+            if (!again.ok || !again.images?.length) throw new Error(again.error || 'not corrected');
+            return exactly(again);
+          } : null,
+      });
 
       // Every image becomes its own downloadable artifact (back-compat: the
       // first artifact is also exposed at the top level).
@@ -855,7 +888,7 @@ const editImage = {
             shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view,
             timeLeft,
             paint: ({ canvas: view, ...spec }) => engine.editImage({
-              ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || undefined, timeoutMs: Math.max(10_000, Math.min(120_000, timeLeft())),
+              ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || 'hd', timeoutMs: Math.max(10_000, Math.min(120_000, timeLeft())),
               canvas: view || (reframe ? { width: canvas.width, height: canvas.height } : size), aspectRatio: view ? pictureFormats.nearestRatio(view) : ratio, signal: ctx.callSignal || ctx.signal,
             }),
           });
@@ -869,7 +902,7 @@ const editImage = {
           mimeType: source.mimeType,
           referenceImages: material.images,
           ...route,
-          quality: ctx.imageQuality || quality || undefined,
+          quality: ctx.imageQuality || quality || 'hd',
           background,
           n: count || 1,
           aspectRatio: ratio,

@@ -580,3 +580,31 @@ test('resolveVisualContinuity: 3+ turn storyboard ledger preserves founding prot
   assert.match(turn4.prompt, /latest frame \("el mismo personaje examinando un engranaje dorado/);
   assert.doesNotMatch(turn4.prompt, /gráfico financiero/, 'never contaminates chain with unrelated older images');
 });
+
+// «al estilo de Cusco», «in the style of Peruvian cumbia flyers»: the name of a
+// people, a place or a time was taken for an artist's, and the style was lost.
+test('the style of a people, a place or a time reaches the model; the name of an artist does not', () => {
+  for (const kept of [
+    'A flyer in the style of Peruvian cumbia flyers from the 80s', 'A tapestry in the style of Andean weavings', 'A cover in the style of Swiss modernist design',
+    'A poster in the style of Art Deco travel brochures', 'A portrait in the style of Victorian daguerreotypes', 'un flyer al estilo de Perú con llamas', 'una casa al estilo de Cusco colonial',
+  ]) assert.deepEqual(neutralizeNamedArtistImitation(kept), { prompt: kept, neutralized: false, matchedNames: [] });
+  for (const name of ['Frida Kahlo', 'Vincent van Gogh', 'Banksy', 'Yayoi Kusama', 'Christian Dior', 'Fernando Botero', 'Titian']) {
+    const { prompt, neutralized } = neutralizeNamedArtistImitation(`A portrait in the style of ${name}`);
+    assert.equal(neutralized, true, name);
+    assert.doesNotMatch(prompt, new RegExp(name));
+  }
+});
+
+test('a word in passing does not decide how a picture is made', () => {
+  const { searchVisualDirectionCorpus } = require('../src/services/media/image-rag-corpus');
+  const kindOf = (request) => searchVisualDirectionCorpus(request).primary.id;
+  assert.equal(kindOf('3 gatos negros sobre un sofá rojo'), 'faithful_subject_focus');
+  assert.equal(kindOf('crea una imagen de 3 gatos negros sobre un sofá rojo'), 'faithful_subject_focus');
+  assert.equal(kindOf('un señor vendiendo fruta en el mercado'), 'faithful_subject_focus');
+  assert.notEqual(kindOf('una mujer tomando café en Miraflores'), 'culinary_gastronomy');
+  assert.notEqual(kindOf('un niño leyendo un libro'), 'childrens_storybook_whimsical');
+  for (const [request, kind] of Object.entries({
+    'una hamburguesa con papas fritas': 'culinary_gastronomy', 'casa isométrica 3d': 'isometric_3d_illustration', 'cuento infantil de un zorro': 'childrens_storybook_whimsical',
+    'botella de perfume sobre mármol': 'commercial_product_studio', 'un anillo de diamantes': 'jewelry_horology_luxury', 'flyer para mi pollada este sábado': 'poster_cover_editorial_layout',
+  })) assert.equal(kindOf(request), kind, request);
+});

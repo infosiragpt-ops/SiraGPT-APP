@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { reviewPicture, usuallyNext } = require('../src/services/media/picture-review');
+const { reviewPicture, betterPicture, wordsIn, usuallyNext } = require('../src/services/media/picture-review');
 
 const picture = (width = 1600, height = 800, background = '#335577') => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
 const review = async (reply, { request = 'una tarjeta de Navidad de una niña en bicicleta', ...more } = {}) => {
@@ -48,6 +48,36 @@ test('its colours are measured: who sees it has the last word, and with nobody o
 test('only a plain «no, this is wrong» asks for another picture', async () => {
   for (const reply of ['YES', 'Yes, the render is there.', 'NO', null, 'Not sure', 'Not bad at all.', 'Nothing is missing: it is a render.', '<think>NO: the hand is wrong</think>YES']) {
     assert.equal((await review(reply)).wrong, null, String(reply));
+  }
+});
+
+test('a fault that can be put right on the same picture is told from one that cannot', async () => {
+  const fixed = await review('FIX: the word «Mañana» lacks its tilde.\n- hazla de noche');
+  assert.deepEqual([fixed.wrong, fixed.fix, fixed.next], ['the word «Mañana» lacks its tilde.', true, ['Hazla de noche']]);
+  assert.equal((await review('NO: there are two girls.')).fix, false);
+  assert.equal((await review('FIX')).wrong, null);
+  assert.equal((await review('FIX: «Pollada» is misspelled.')).wrong, '«Pollada» is misspelled.', 'its first quote stays');
+});
+
+test('a large picture is also seen close up, and its words are read against the ones that were meant', async () => {
+  const words = wordsIn('A poster. The title "Gran Pollada" at the top, «Sábado 3 pm» below, and “Gran Pollada” once. Call it «the supplied picture». A frame of "—".');
+  assert.deepEqual(words, ['Gran Pollada', 'Sábado 3 pm']);
+  const { question } = await review('YES', { result: await picture(2000, 1000), words });
+  assert.deepEqual(await sizes(question), Array.from({ length: 5 }, () => [1024, 512]));
+  assert.match(question.system, /The last four images are parts of that same picture/);
+  assert.match(question.user[0].text, /meant for it: «Gran Pollada», «Sábado 3 pm»\./);
+  // A change is compared whole with what it changes.
+  const { question: change } = await review('YES', { result: await picture(2000, 1000), original: await picture(2000, 1000), words });
+  assert.equal((await sizes(change)).length, 2);
+  assert.doesNotMatch(change.user[0].text, /meant for it/);
+});
+
+test('of two pictures with faults, whoever sees them says which one goes; the second when nobody can', async () => {
+  const pictures = [await picture(500, 500), await picture(600, 600)];
+  for (const [reply, goes] of [['1', 0], ['Picture 1.', 0], ['2', 1], ['**2**', 1], ['12', 1], [null, 1], ['either', 1]]) {
+    let question;
+    assert.equal(await betterPicture({ ask: async (asked) => { question = asked; return reply; }, request: 'x', pictures }), goes, String(reply));
+    assert.deepEqual(await sizes(question), [[500, 500], [600, 600]]);
   }
 });
 

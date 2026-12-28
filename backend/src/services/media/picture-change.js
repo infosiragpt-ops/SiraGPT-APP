@@ -11,7 +11,8 @@ const { writePictureInstruction } = require('./picture-instruction');
 const { gather, usesOf } = require('./picture-material');
 const { editExactly } = require('./exact-edit');
 const { paintSides } = require('./image-edit-canvas');
-const { reviewPicture } = require('./picture-review');
+const { reviewPicture, betterPicture } = require('./picture-review');
+const { paintUntilRight, paintedAgain, bufferOf } = require('./picture-rounds');
 const { withExactColours } = require('./picture-colors');
 const { asSent, drawnHere } = require('./image-source');
 
@@ -23,6 +24,7 @@ function inOrderSeen(sources, sentIds) {
 
 /** A part that is painted close up may have to be painted again with the whole picture in sight. */
 const ENOUGH_FOR_TWO = 150_000;
+const TO_LOOK_MS = 45_000;
 
 const nameOf = (source) => (drawnHere(source) ? source.metadata?.title : source.record?.originalName) || '';
 
@@ -70,7 +72,7 @@ async function paintChange({
     const result = await paint({
       prompt: [note, material.named(words), material.note].filter(Boolean).join('\n\n'),
       imageBuffer: first.buffer, mimeType: first.mimeType, referenceImages: others,
-      ...(maskBuffer ? { maskBuffer } : {}), ...(canvas ? {} : { isNew: true }), ...(size ? { canvas: size } : {}),
+      ...(maskBuffer ? { maskBuffer } : {}), ...(canvas ? {} : { isNew: true }), ...(size ? { canvas: size } : {}), ...(changes?.only ? { touchesLittle: true } : {}),
     });
     if (!result.ok || !result.images?.length) throw refused(result);
     return result;
@@ -85,17 +87,20 @@ async function paintChange({
     return withExactColours(await view(canvas || {}), prompt, { not: change?.colours?.not, signal });
   };
   try {
-    const result = await attempt(prompt);
-    const took = Date.now() - startedAt;
-    if (!ask || !change || cutOut || canvas?.maskBuffer) return result;
-    const { wrong } = await reviewPicture({ ask, request, original: canvas?.imageBuffer || null, given: material.given, colours: change.colours, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
-    if (!wrong || timeLeft() <= took * 1.2) return result;
-    console.log('[images] the change is not what was asked for; painting it once more');
-    return await attempt(`${prompt}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, true).catch((error) => {
-      signal?.throwIfAborted();
-      if (!error.refused) console.warn('[images] second attempt failed:', error?.message || error);
-      return result;
+    if (!ask || !change || cutOut || canvas?.maskBuffer) return await attempt(prompt);
+    const original = canvas?.imageBuffer || null;
+    const { next, ...result } = await paintUntilRight({
+      paint: (wrong) => attempt(wrong ? paintedAgain(prompt, wrong) : prompt, Boolean(wrong)),
+      look: (painted) => reviewPicture({ ask, request, original, given: material.given, colours: change.colours, result: bufferOf(painted) }),
+      better: (first, second) => betterPicture({ ask, request, original, pictures: [bufferOf(first), bufferOf(second)] }),
+      mayRepeat: (took) => timeLeft() > took * 1.2,
+      mayLook: () => timeLeft() > TO_LOOK_MS,
+      onError: (error) => {
+        signal?.throwIfAborted();
+        if (!error.refused) console.warn('[images] second attempt failed:', error?.message || error);
+      },
     });
+    return result;
   } catch (error) {
     if (error.refused) return error.refused;
     throw error;

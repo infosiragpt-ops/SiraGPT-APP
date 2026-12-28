@@ -193,6 +193,29 @@ function defaultCreateClient(candidate) {
   }
 }
 
+/** One candidate, with its own time. A field of ours that it does not take is left out: the picture is not to blame. */
+async function askOne(client, request, own, opts, eachMs) {
+  const send = async (body) => {
+    if (!eachMs) return client.chat.completions.create(body, opts);
+    const limit = AbortSignal.timeout(eachMs);
+    try {
+      return await client.chat.completions.create(body, { ...opts, signal: opts?.signal ? AbortSignal.any([opts.signal, limit]) : limit });
+    } catch (err) {
+      if (limit.aborted && !opts?.signal?.aborted) throw Object.assign(new Error(`timed out after ${eachMs} ms`), { status: 408 });
+      throw err;
+    }
+  };
+  try {
+    return await send(request);
+  } catch (err) {
+    const fields = Object.keys(own);
+    if (!fields.length || errorStatus(err) !== 400 || !fields.some((field) => String(err?.param || err?.message || '').includes(field))) throw err;
+    const plain = { ...request };
+    for (const field of fields) delete plain[field];
+    return send(plain);
+  }
+}
+
 /**
  * OpenAI-compatible façade over the vision candidates (same shape
  * makeVisionVerifier expects). Returns null when there is no candidate.
@@ -211,7 +234,11 @@ function createVisionClient(candidates, {
     if (!clients.has(key)) clients.set(key, createClient(c));
     return clients.get(key);
   };
-  async function create(payload, opts, { accept } = {}) {
+  /**
+   * `tune`: the fields that one candidate takes besides the request (how much it
+   * thinks). `eachMs`: how long one may take before the next one is asked.
+   */
+  async function create(payload, opts, { accept, tune, eachMs } = {}) {
     let lastError = null;
     let unusable = null;
     for (const c of order) {
@@ -219,12 +246,13 @@ function createVisionClient(candidates, {
       const until = demoted.get(key);
       if (until && until > now()) continue;
       try {
-        const request = { ...payload, model: c.model, ...(c.extra || {}) };
+        const own = (typeof tune === 'function' && tune(c)) || {};
+        const request = { ...payload, model: c.model, ...own, ...(c.extra || {}) };
         if (String(c.provider || '').toLowerCase() === 'openai' && Object.prototype.hasOwnProperty.call(request, 'max_tokens')) {
           if (!Object.prototype.hasOwnProperty.call(request, 'max_completion_tokens')) request.max_completion_tokens = request.max_tokens;
           delete request.max_tokens;
         }
-        const response = await clientFor(c).chat.completions.create(request, opts);
+        const response = await askOne(clientFor(c), request, own, opts, eachMs);
         if (typeof accept === 'function' && !accept(response)) {
           unusable = unusable || response;
           try {
