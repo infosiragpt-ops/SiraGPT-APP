@@ -153,6 +153,10 @@ test('a place is understood as each model says it', () => {
   assert.deepEqual(part('ONLY [600, 500, 900, 950]').part, { only: [{ x: 60, y: 50, width: 30, height: 45 }] }, 'the opposite corner');
   assert.deepEqual(part('ONLY 90,90,30,30').part, { only: [{ x: 90, y: 90, width: 10, height: 10 }] }, 'nothing ends outside');
   assert.deepEqual(part('ONLY 10,20,30').part, { only: [] });
+  // With what is in each box, or with the instruction in the same line.
+  const named = part('ONLY 38,2,20,15 the hat | 10,70,20,20: its 2 shoes');
+  assert.deepEqual([named.part, named.text.trim()], [{ only: [{ x: 38, y: 2, width: 20, height: 15 }, { x: 10, y: 70, width: 20, height: 20 }] }, RENDER]);
+  assert.deepEqual(takePart(`KEEP (38, 2, 20, 15) ${RENDER}`), { part: { stays: [{ x: 38, y: 2, width: 20, height: 15 }] }, text: RENDER });
   for (const reply of ['Only the hat changes: 3 stripes and 2 bows.', 'ONLY the hat', 'ONLY x=38 y=2 …', 'KEEP the cat', '']) assert.equal(takePart(reply).part, null, reply);
 });
 

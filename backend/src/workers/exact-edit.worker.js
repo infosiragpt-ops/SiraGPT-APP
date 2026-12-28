@@ -161,9 +161,18 @@ function register(original, painted, among, from = null, far = false) {
     };
     const [still, moved, mask, lying] = [small(original), small(painted), keep(new cv.Mat()), keep(new cv.Mat())];
     cv.resize(matOf(keep, { ...original, data: among }, cv.CV_8UC1), mask, shape, 0, 0, cv.INTER_NEAREST);
+    // Only the details say where something is: in another light, a sky or a gradient seems to be a little further on.
+    const detailsOf = (grey) => {
+      const [all, wide, details] = [keep(new cv.Mat()), keep(new cv.Mat()), keep(new cv.Mat())];
+      grey.convertTo(all, cv.CV_32FC1);
+      cv.GaussianBlur(all, wide, new cv.Size(0, 0), 6, 6, cv.BORDER_REPLICATE);
+      cv.subtract(all, wide, details);
+      return details;
+    };
+    const [stillDetails, movedDetails] = [detailsOf(still), detailsOf(moved)];
     const error = (matrix) => {
-      cv.warpAffine(moved, lying, matrix, shape, cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE, new cv.Scalar());
-      const [a, b, m] = [still.data, lying.data, mask.data];
+      cv.warpAffine(movedDetails, lying, matrix, shape, cv.INTER_LINEAR | cv.WARP_INVERSE_MAP, cv.BORDER_REPLICATE, new cv.Scalar());
+      const [a, b, m] = [stillDetails.data32F, lying.data32F, mask.data];
       let sum = 0; let points = 0;
       for (let i = 0; i < m.length; i += 1) if (m[i]) { sum += Math.abs(a[i] - b[i]); points += 1; }
       return points ? sum / points : Infinity;
@@ -351,7 +360,7 @@ function difference(reading, painted, tone) {
  * What of the repainted picture is taken: what changed, from its zones outwards when they are known.
  * @returns {{ mask: Uint8Array, inside: boolean }}  `inside`: it stood out where it was said to be
  */
-function changedIn({ maps: { plain, loose, soft }, size, only, calm, trust }) {
+function changedIn({ maps: { plain, loose, soft }, size, only, calm, trust, inOnePiece = false }) {
   const n = size.width * size.height;
   // What the repaint moves by itself, where nothing was asked for, says how much a change has to stand out.
   const strong = between(11, percentile(loose, calm, 0.97) * 1.6 + 6, 34);
@@ -376,6 +385,8 @@ function changedIn({ maps: { plain, loose, soft }, size, only, calm, trust }) {
     inside = which === 0 || which === 1;
     // Too slight to be told apart, or already asked for twice: the zone is taken as it came.
     seeds = which < 0 ? zone.map((v, i) => (v || (trust && seeds[i]) ? 255 : 0)) : over(...tries[which]);
+    // Point by point, strokes of the old letters would stay among the new ones.
+    if (inside && inOnePiece) seeds = seeds.map((v, i) => (v || zone[i] ? 255 : 0));
   }
   let mask = reached(closed(Uint8Array.from(any, (v, i) => (v || seeds[i] ? 255 : 0)), size, 3), seeds, size);
   mask = select(mask, size, ({ area }) => area >= n * 0.00006);
@@ -426,12 +437,12 @@ function seam(mask, maps, size) {
 }
 
 /**
- * @param {{ original: Picture, painted: Picture, only?: Box[]|null, stays?: Box[]|null, trust?: boolean }} edit
+ * @param {{ original: Picture, painted: Picture, only?: Box[]|null, stays?: Box[]|null, trust?: boolean, inOnePiece?: boolean }} edit
  *   `only`: where the change is. `stays`: who does not change when the rest does. Without them, whatever changed.
- *   `trust`: the zone is taken as it came, with whatever else changed.
+ *   `trust`: the zone is taken as it came, with whatever else changed. `inOnePiece`: the zone is taken as it came when what changed is in it.
  * @returns {{ mask: Uint8Array, matrix: number[], light: { gain: number[], shift: number[] }, tone: Float32Array[], size: Size, taken: number, seam: number, relit?: boolean }|null}
  */
-function match({ original, painted, only = null, stays = null, trust = false }) {
+function match({ original, painted, only = null, stays = null, trust = false, inOnePiece = false }) {
   const size = sizeAt(original);
   const n = size.width * size.height;
   const still = shrink(original, size);
@@ -471,13 +482,13 @@ function match({ original, painted, only = null, stays = null, trust = false }) 
   laid = under(laid, light);
   let tone = toneBetween(still, laid, calm);
   let maps = difference(reading, laid, tone);
-  let { mask, inside } = changedIn({ maps, size, only, calm, trust });
+  let { mask, inside } = changedIn({ maps, size, only, calm, trust, inOnePiece });
   const quiet = opposite(spread(mask, size, 6));
   if (count(quiet) > n * 0.05) {
     // Read again, now that it is known what did not change.
     tone = toneBetween(still, laid, quiet);
     maps = difference(reading, laid, tone);
-    ({ mask, inside } = changedIn({ maps, size, only, calm: quiet, trust }));
+    ({ mask, inside } = changedIn({ maps, size, only, calm: quiet, trust, inOnePiece }));
   }
   // Everything came smaller or moved. By accident, or to make room for what was asked for: a frame, a band below.
   if (leftOut(matrix, size) > 0.04 && !(inside && hasRoom(only))) return null;
@@ -553,11 +564,12 @@ function compose({
  * the whole picture when it gains new sides. What was painted is laid over it by
  * what surrounds each opening, takes its light there and meets it without a line.
  *
- * @param {{ original: Picture, painted: Picture, kept: Uint8Array, grew?: boolean }} edit
+ * @param {{ original: Picture, painted: Picture, kept: Uint8Array, grew?: boolean, inOnePiece?: boolean }} edit
  *   `kept`: what stays, at SIDE. `grew`: what is open are new sides, and in the original there is nothing under them.
+ *   `inOnePiece`: all of what is open is taken, and not only what changed in it.
  * @returns {{ data: Uint8Array|null, taken: number, seam: number }}  no data when what came with the new sides is another picture
  */
-function meet({ original, painted, kept, grew = false, placed = false }) {
+function meet({ original, painted, kept, grew = false, inOnePiece = false, placed = false }) {
   const size = sizeAt(original);
   const n = size.width * size.height;
   const still = shrink(original, size);
@@ -590,7 +602,7 @@ function meet({ original, painted, kept, grew = false, placed = false }) {
     } else {
       const { mask } = changedIn({ maps, size, only: [boundsOf(opening, size)], calm: beside, trust: !fits });
       const changed = shared(mask, opening);
-      const what = fits && count(changed) >= Math.max(12, count(opening) * 0.002) ? changed : opening;
+      const what = fits && !inOnePiece && count(changed) >= Math.max(12, count(opening) * 0.002) ? changed : opening;
       const within = spread(opening, size, -Math.round(2 * SOFTNESS));
       const inside = shared(what, within);
       // A stroke is thinner than its own edge: it goes whole.

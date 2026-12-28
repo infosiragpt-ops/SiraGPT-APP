@@ -3,58 +3,221 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { reviewPicture, usuallyNext } = require('../src/services/media/picture-review');
+const { lookAtPicture, readLook, languageOf, usuallyNext } = require('../src/services/media/picture-review');
+const { readChecks } = require('../src/services/media/picture-checks');
+const { whoSees, wordsIn, picturesIn } = require('./helpers/picture-questions');
 
 const picture = (width = 1600, height = 800, background = '#335577') => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
-const review = async (reply, { request = 'una tarjeta de Navidad de una niña en bicicleta', ...more } = {}) => {
-  let question;
-  const said = await reviewPicture({ ask: async (asked) => { question = asked; return reply; }, request, result: await picture(500, 500), ...more });
-  return { ...said, question };
-};
-const sizes = ({ user }) => Promise.all(user.filter(({ type }) => type === 'image_url')
-  .map(async ({ image_url: { url } }) => { const { width, height } = await sharp(Buffer.from(url.split(',')[1], 'base64')).metadata(); return [width, height]; }));
+const dotted = (words) => words.split(' ').map((word) => [...word].join('·')).join('  ');
+/** What was seen of a picture by somebody who answers `says`, and what they were asked. */
+async function look(says, { request = 'una tarjeta de Navidad de una niña en bicicleta', list = '', ...more } = {}) {
+  const ask = whoSees(typeof says === 'string' || !says ? { look: says } : says);
+  const seen = await lookAtPicture({ ask, request, result: await picture(500, 500), checks: readChecks(list), ...more });
+  return { ...seen, asked: ask.asked, kinds: ask.asked.map(({ kind }) => kind).join(' '), told: seen.faults.map(({ kind, wrong }) => `${kind}: ${wrong}`) };
+}
+const sizes = (question) => Promise.all(picturesIn(question).map(async (buffer) => { const { width, height } = await sharp(buffer).metadata(); return [width, height]; }));
 
-test('a picture is looked at once: what is wrong in it, and what will be asked of it', async () => {
-  const { wrong, next, question } = await review('NO: the word «Mañana» is cut off at the left.\n- «Quita el texto».\n- hazla para estado de WhatsApp\n- que la niña salude con la mano\n- y otra más');
-  assert.equal(wrong, 'the word «Mañana» is cut off at the left.');
+test('without a list, a picture is looked at as a whole: what is wrong in it, and what will be asked of it', async () => {
+  const { seen, told, next, asked } = await look('NO: the word «Mañana» is cut off at the left.\n- «Quita el texto».\n- hazla para estado de WhatsApp\n- que la niña salude con la mano\n- y otra más');
+  assert.deepEqual([seen, told], [true, ['whole: the word «Mañana» is cut off at the left.']]);
   assert.deepEqual(next, ['Quita el texto', 'Hazla para estado de WhatsApp', 'Que la niña salude con la mano']);
-  assert.match(question.user[0].text, /<request>\nuna tarjeta de Navidad/);
-  assert.deepEqual(await sizes(question), [[500, 500]]);
+  assert.match(asked[0].words, /<request>\nuna tarjeta de Navidad/);
+  assert.deepEqual(await sizes(asked[0].question), [[500, 500]]);
+  assert.ok(asked.every(({ question }) => question.rests === 'review'));
 });
 
 test('a change is compared with the picture that it changes', async () => {
-  const { wrong, question } = await review('NO: the sneakers still look like the same photograph.', { request: 'en 3d', original: await picture() });
-  assert.equal(wrong, 'the sneakers still look like the same photograph.');
-  assert.match(question.system, /^The first image is a picture and the second/);
-  assert.deepEqual(await sizes(question), [[1024, 512], [500, 500]]);
+  const { told, asked } = await look('NO: the sneakers still look like the same photograph.', { request: 'en 3d', original: await picture() });
+  assert.deepEqual(told, ['whole: the sneakers still look like the same photograph.']);
+  assert.match(asked[0].question.system, /^The first image is a picture and the second/);
+  assert.deepEqual(await sizes(asked[0].question), [[1024, 512], [500, 500]]);
+  assert.match(asked[1].question.system, /the second is the one that it was made from/);
+  assert.deepEqual(await sizes(asked[1].question), [[500, 500], [1024, 512]]);
+});
+
+const FAIR = 'MUST a poster of a food fair\nMUST a brown dog\nCOUNT 3 llamas «llamas»';
+
+test('each point of the list is looked at by itself, and how many there are is told by who does not know it', async () => {
+  const says = {
+    look: '1: a poster with food stalls. YES\n2: a cat and no dog. NO: a brown dog runs beside the cat [55,60,25,30] «falta el perro»\n3: three llamas. YES\n- quita el texto',
+    copy: 'NONE\nCOUNT 1: 4',
+    closer: '1: there is only a cat. NO\n2: one at the left, two at the centre, one behind. TOTAL 4',
+  };
+  const { faults, next, asked, kinds } = await look(says, { list: FAIR });
+  assert.equal(kinds, 'look copy closer');
+  assert.deepEqual(faults, [
+    { check: 1, kind: 'must', wrong: 'a cat and no dog; a brown dog runs beside the cat', said: 'falta el perro', box: { x: 55, y: 60, width: 25, height: 30 }, sure: true, weight: 2 },
+    { check: 2, kind: 'count', wrong: 'llamas: there are 4 and there have to be exactly 3, no more and no fewer', said: 'hay 4 llamas y pediste 3', box: null, sure: true, off: 1, weight: 3 },
+  ]);
+  assert.deepEqual(next, ['Quita el texto']);
+  assert.match(asked[0].words, /The list:\n1\. a poster of a food fair\n2\. a brown dog\n3\. llamas: 3, no more and no fewer/);
+  assert.doesNotMatch(asked[1].words, /3/);
+  assert.match(asked[2].words, /1\. SO\? «a brown dog»\nA detail of the first image, seen close up:\n2\. COUNT llamas$/);
+});
+
+test('what turns out to be right when it is looked at again is not told, nor what one more or one less would change', async () => {
+  const says = { look: '1: YES\n2: NO: a brown dog «falta el perro»\n3: YES', copy: 'COUNT 1: 4' };
+  assert.deepEqual((await look({ ...says, closer: '1: it is behind the stall. YES\n2: TOTAL 3' }, { list: FAIR })).told, []);
+  // Nobody answers it: one that somebody saw wrong is still wrong, and it was seen once.
+  const { faults } = await look(says, { list: FAIR });
+  assert.deepEqual(faults.map(({ kind, sure }) => [kind, sure]), [['must', false], ['count', false]]);
+  const crowd = 'MUST a party\nCOUNT 9 balloons «globos»';
+  assert.deepEqual((await look({ look: '1: YES\n2: YES', copy: 'COUNT 1: 10' }, { list: crowd })).told, []);
+  assert.deepEqual((await look({ look: '1: YES\n2: YES', copy: 'COUNT 1: 5', closer: '1: TOTAL 5' }, { list: crowd })).faults.map(({ off }) => off), [-4]);
+});
+
+test('a point that nobody could tell is looked at again: it is neither right nor wrong until then', async () => {
+  // It did not say the second one, and it was not sure of the first.
+  const says = { look: '1: it is too dark. UNSURE\n3: YES', copy: 'COUNT 1: 3' };
+  const { asked, told } = await look({ ...says, closer: '1: a poster. YES\n2: there is no dog. NO' }, { list: FAIR });
+  assert.match(asked.find(({ kind }) => kind === 'closer').words, /1\. SO\? «a poster of a food fair»\n2\. SO\? «a brown dog»/);
+  assert.deepEqual(told, ['must: this has to be so and it is not: a brown dog']);
+  assert.deepEqual((await look(says, { list: FAIR })).told, [], 'nobody said anything against it');
+  // Whoever refuses to look has not looked.
+  const refused = await look({ look: "I'm sorry, I can't help with that." }, { list: 'MUST a cat' });
+  assert.deepEqual([refused.seen, refused.told], [false, []]);
+  assert.equal((await look(null)).seen, false);
+});
+
+test('a text is right when it is read right, whatever who knew it says of it', async () => {
+  const list = 'MUST a poster\nWORDS "Mistura 2027"';
+  const box = '10,10,60,12';
+  const right = { look: '1: YES\n2: the title says Mistrua. NO: «dice Mistrua»', copy: `READ ${box}: MISTURA 2027`, spell: `1: ${dotted('MISTURA 2027')}` };
+  assert.deepEqual((await look(right, { list })).told, []);
+  const wrong = { look: '1: YES\n2: YES', copy: `READ ${box}: MISTRUA 2027`, spell: `1: ${dotted('MISTRUA 2027')}` };
+  const { faults } = await look(wrong, { list });
+  assert.deepEqual(faults, [{
+    check: 1, kind: 'words', wrong: 'the words "Mistura 2027" are misspelled: "MISTRUA" has to be exactly "Mistura" (M-i-s-t-u-r-a)',
+    said: 'dice «MISTRUA» en vez de «Mistura»', box: { x: 10, y: 10, width: 60, height: 12 }, sure: true, weight: 3,
+  }]);
+  assert.equal((await look(wrong, { list, request: 'a poster that says "Mistura 2027"' })).faults[0].said, 'it says «MISTRUA» instead of «Mistura»');
+  assert.match((await look({ look: '1: YES\n2: NO: the title', copy: 'NONE' }, { list })).told[0], /^words: the words "Mistura 2027" are missing or cannot be read/);
+});
+
+test('a text where there had to be none, and a telephone that nobody gave', async () => {
+  const none = (closer, more = {}) => look({ look: '1: YES\n2: YES', copy: 'READ 10,80,30,6: SAMPLE', closer, ...more.says }, { list: 'MUST a beach\nNEVER any text', ...more });
+  const sample = await none('1: it is written over the sand. YES');
+  assert.deepEqual(sample.faults.map(({ wrong, said, sure }) => [wrong, said, sure]), [['it has the words «SAMPLE» painted in it and it must not have them', 'aparece el texto «SAMPLE»', true]]);
+  assert.match(sample.asked.find(({ kind }) => kind === 'closer').words, /«SAMPLE» is lettering that was added over the picture, .*not what is on a product, a sign/);
+  // The label of a bottle is not a text of the picture; and nobody answers it.
+  for (const closer of ['1: it is the label of the bottle. NO', null]) assert.deepEqual((await none(closer)).told, []);
+  // «Que diga «Feliz día» y ningún otro texto»: that one is not another one.
+  const title = { list: 'WORDS "Feliz día"\nNEVER any other text', says: { copy: `READ 10,10,60,12: FELIZ DÍA`, spell: `1: ${dotted('FELIZ DÍA')}` } };
+  assert.deepEqual([(await none('1: YES', title)).told, (await none('1: YES', title)).kinds], [[], 'look copy spell']);
+  title.says.copy += '\nREAD 10,80,30,6: Lorem ipsum';
+  assert.deepEqual((await none('1: YES', title)).faults.map(({ said }) => said), ['aparece el texto «Lorem ipsum»']);
+
+  const list = 'MUST a flyer\nWORDS "Gran pollada"';
+  const says = { look: '1: YES\n2: YES', copy: 'READ 10,10,60,12: GRAN POLLADA\nREAD 10,80,40,6: Tel. 455-7788', spell: `1: ${dotted('GRAN POLLADA')}` };
+  const flyer = (closer, more) => look({ ...says, closer }, { list, known: 'afiche de mi pollada del 14 de febrero', ...more });
+  const { faults, asked } = await flyer('1: a telephone at the bottom. YES');
+  assert.deepEqual(faults.map(({ kind, said, sure }) => [kind, said, sure]), [['invented', 'tiene un dato que no me diste, «Tel. 455-7788»', true]]);
+  assert.match(asked.find(({ kind }) => kind === 'closer').words, /«Tel\. 455-7788» is written there as a fact/);
+  assert.deepEqual((await flyer('1: it is the plate of a car. NO')).told, []);
+  assert.deepEqual((await flyer(null)).told, [], 'what the numbers say alone is not enough');
+  assert.deepEqual((await flyer('1: YES', { known: 'mi pollada, al 455 7788' })).told, []);
+  assert.deepEqual((await flyer('1: YES', { original: await picture() })).told, [], 'it was already in the one that they sent');
+});
+
+test('what is wrong in a text beside its letters is looked at again: another sign, a word twice, another order', async () => {
+  const read = (words, closer, told = 'NO: the sign is of dollars and it has to be S/ «dice $ y no S/»') => look({
+    look: `1: YES\n2: ${told}`, copy: `READ 10,10,60,12: ${words}`, spell: `1: ${dotted(words)}`, closer,
+  }, { list: 'MUST a menu\nWORDS "Menú S/ 25"' });
+  const dollars = await read('Menú $ 25', '1: it says $ 25. NO');
+  assert.deepEqual(dollars.faults.map(({ kind, check, said, sure }) => [kind, check, said, sure]), [['words', 1, 'dice $ y no S/', true]]);
+  assert.match(dollars.asked.find(({ kind }) => kind === 'closer').words, /SO\? ««Menú S\/ 25» is written in it exactly like that, with the same signs/);
+  assert.deepEqual((await read('Menú S/ 25', '1: it is there. YES')).told, [], 'who read it right twice is right');
+  assert.deepEqual((await read('Menú S/ 25', null)).told, []);
+  // One that is misspelled is told once, whatever else was seen in it.
+  assert.deepEqual((await read('Mneú S/ 25', '1: NO')).faults.map(({ said }) => said), ['dice «Mneú» en vez de «Menú»']);
+  // Only what is missing of it.
+  assert.deepEqual((await read('Menú', null, 'NO')).faults.map(({ said }) => said), ['falta «25» en «Menú S/ 25»']);
+});
+
+test('what came with the request is looked for beside the picture, and what spoils it close up', async () => {
+  const logo = { buffer: await picture(300, 100, '#E4002B'), what: 'the logo' };
+  const says = {
+    look: '1: YES\n2: there is another logo. NO: the red one [70,5,20,10] «el logo no es el tuyo»\nBROKEN: a hand with six fingers [40,50,10,10] «una mano con seis dedos»\nBROKEN: none\n- quita el texto',
+    closer: '1: it is a blue one. NO\n2: five fingers. NO',
+  };
+  const { faults, asked } = await look(says, { list: 'MUST a mug', given: [logo] });
+  assert.deepEqual(faults.map(({ kind, said, sure, given }) => [kind, said, sure, given]), [['given', 'el logo no es el tuyo', true, logo]]);
+  assert.match(asked[0].words, /2\. what is shown under «the logo» is in it and is recognisably the same/);
+  assert.match(asked[0].words, /the logo:$/);
+  assert.match(asked[1].words, /1\. SO\? «what is shown under «the logo»[^\n]*»\nthe logo:\nA detail of the first image, seen close up:\n2\. SO\? «a hand with six fingers»/);
+  assert.equal(picturesIn(asked[1].question).length, 4);
+  assert.deepEqual((await look({ look: 'YES' }, { given: [logo] })).told, []);
 });
 
 test('its colours are measured: who sees it has the last word, and with nobody only what cannot be anything else', async () => {
   const half = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="400" height="400" fill="#1F62D6"/><rect width="60" height="400" fill="#DC1F26"/><rect x="60" width="60" height="400" fill="#E3B48F"/></svg>')).png().toBuffer();
   const { takeColours } = require('../src/services/media/picture-colors');
   const { colours } = takeColours('COLOURS ONLY blue, white\nCOLOURS NOT red');
-  const seen = await review('NO: the band is red and it has to be blue.', { result: half, colours });
-  assert.equal(seen.wrong, 'the band is red and it has to be blue.');
-  assert.match(seen.question.user[0].text, /They said which colours it may have: COLOURS ONLY blue, white; COLOURS NOT red\. These were measured in the result: blue \(70 %\), .*It has .*red \(15 %\).*, which should not be there/);
-  assert.equal((await review('YES', { result: half, colours })).wrong, null, 'a red apple may be there');
-  assert.doesNotMatch((await review('YES', { colours })).question.user[0].text, /should not be there/);
+  const seen = await look('NO: the band is red and it has to be blue.', { result: half, colours });
+  assert.deepEqual(seen.told, ['whole: the band is red and it has to be blue.']);
+  assert.match(seen.asked[0].words, /They said which colours it may have: COLOURS ONLY blue, white; COLOURS NOT red\. These were measured in the result: blue \(70 %\), .*It has .*red \(15 %\).*, which should not be there/);
+  assert.deepEqual((await look('YES', { result: half, colours })).told, [], 'a red apple may be there');
+  assert.doesNotMatch((await look('YES', { colours })).asked[0].words, /should not be there/);
+  // With a list, it is one more point of it, and what was measured is the second look.
+  const listed = await look('1: YES\n2: a red band. NO: it has to be blue [0,0,15,100]', { result: half, colours, list: 'MUST a flag' });
+  assert.deepEqual([listed.told, listed.faults[0].sure, listed.kinds], [['colours: a red band; it has to be blue'], true, 'look']);
 
-  const alone = (its) => reviewPicture({ ask: null, request: 'x', result: half, colours: its });
-  assert.deepEqual(await alone(colours), { wrong: 'It has red (15 %), which must not be in it.', next: [] });
-  assert.equal((await alone(takeColours('COLOURS NOT brown, orange').colours)).wrong, null, 'it may be skin');
-  assert.equal((await alone(null)).wrong, null);
+  const alone = async (its) => (await lookAtPicture({ ask: null, request: 'x', result: half, colours: its })).faults.map(({ wrong }) => wrong);
+  assert.deepEqual(await alone(colours), ['it has red (15 %), which must not be in it']);
+  assert.deepEqual(await alone(takeColours('COLOURS NOT brown, orange').colours), [], 'it may be skin');
+  assert.deepEqual(await alone(null), []);
+});
+
+test('an artist that is named is not looked for in it: whoever paints does not get the name either', async () => {
+  const { asked } = await look('YES', { request: 'un retrato al estilo de Frida Kahlo', piece: 'a portrait in the style of Frida Kahlo' });
+  assert.match(asked[0].words, /<request>/);
+  assert.doesNotMatch(asked[0].words, /Kahlo/);
+});
+
+test('one of several is looked at for what it shows, and what its pixels say goes with the question', async () => {
+  const { asked } = await look({ look: '1: YES' }, { request: 'los 12 signos', piece: 'Aries: a golden ram', list: 'MUST a ram', measured: ['there are plain bands at the top'] });
+  assert.match(asked[0].words, /<request>\nlos 12 signos\n<\/request>\n\nThis picture is only for one of the things that they asked for: Aries: a golden ram/);
+  assert.match(asked[0].words, /Measured in the image: there are plain bands at the top\. Unless that is what they asked for, it is BROKEN\./);
 });
 
 test('only a plain «no, this is wrong» asks for another picture', async () => {
-  for (const reply of ['YES', 'Yes, the render is there.', 'NO', null, 'Not sure', 'Not bad at all.', 'Nothing is missing: it is a render.', '<think>NO: the hand is wrong</think>YES']) {
-    assert.equal((await review(reply)).wrong, null, String(reply));
+  for (const reply of ['YES', 'Yes, the render is there.', 'NO', null, 'Not sure', 'Not bad at all.', 'Nothing is missing: it is a render.', 'No issues found: everything is there.', '<think>NO: the hand is wrong</think>YES']) {
+    assert.deepEqual((await look(reply)).told, [], String(reply));
   }
+  assert.equal(readLook('NO\nThe dog is missing.').whole, 'The dog is missing.');
+});
+
+test('the answer of each point is read in the ways in which a model writes it', () => {
+  const brief = (reply, count = 3) => {
+    const { points, broken, whole, next, answered } = readLook(reply, count);
+    const of = ([index, { yes, text, box, said }]) => [index + 1, yes ? 'YES' : 'NO', text, box && `[${Object.values(box)}]`, said && `«${said}»`].filter(Boolean).join(' ');
+    return [[...points].map(of), broken.map(({ text }) => text), whole, next, answered];
+  };
+  for (const [reply, expected, count] of [
+    ['1 YES\n2 NO: a brown dog runs beside the cat\n3 YES\n- quita el texto', [['1 YES', '2 NO a brown dog runs beside the cat', '3 YES'], [], null, ['Quita el texto'], true]],
+    ['Point 1: YES\n**Point 2:** NO: four llamas\nPoint 3: YES', [['1 YES', '2 NO four llamas', '3 YES'], [], null, [], true]],
+    // Without a verdict it is not said, nor is it something to ask for.
+    ['1. There are three llamas\n2. Two children play\n3. YES\n- quita el texto', [['3 YES'], [], null, ['Quita el texto'], true]],
+    ['1: YES, the sign reads «NO FUMAR»\n2: the sign reads "NO FUMAR". YES\n3: NO text is visible. YES', [['1 YES the sign reads «NO FUMAR»', '2 YES the sign reads "NO FUMAR"', '3 YES NO text is visible'], [], null, [], true]],
+    ['1: NO: the title has to read «¡NO TE LO PIERDAS!» [10,5,80,12] «dice NO TE LO PIERDAZ»\n2: YES\n3: YES', [['1 NO the title has to read «¡NO TE LO PIERDAS!» [10,5,80,12] «dice NO TE LO PIERDAZ»', '2 YES', '3 YES'], [], null, [], true]],
+    ['1: YES, but there are four llamas\n2: YES\n3: NO [10,5,80,12]: the hand', [['1 NO but there are four llamas', '2 YES', '3 NO the hand [10,5,80,12]'], [], null, [], true]],
+    ['1: YES\n2: YES\n3: YES\nBROKEN: a hand with six fingers [40,50,10,10]\n1. quita el texto\n2. hazla de noche', [['1 YES', '2 YES', '3 YES'], ['a hand with six fingers'], null, [], true]],
+    ['NO: the dog is missing.\n- quita el texto', [[], [], 'the dog is missing.', ['Quita el texto'], true]],
+    ['1: YES there are NO people in it\n2: YES the dog is there but NO hat\n3: YES', [['1 YES there are NO people in it', '2 NO the dog is there but NO hat', '3 YES'], [], null, [], true]],
+    // Nothing is broken, in other words; a hand that is not there is.
+    ['1: YES\nBROKEN: None visible.\nBROKEN: Nothing spoils it at first sight.\nBROKEN: There is nothing broken\nBROKEN: ninguno', [['1 YES'], [], null, [], true], 1],
+    ['1: YES\nBROKEN: no left hand at the end of the arm [40,50,10,10]', [['1 YES'], ['no left hand at the end of the arm'], null, [], true], 1],
+    // What is quoted in the order is of the picture, not said to the person.
+    ['1: the sign is blank. NO: the sign has to say «Abierto»', [['1 NO the sign is blank; the sign has to say «Abierto»'], [], null, [], true], 1],
+    ['1: the sign is blank. NO: the sign has to say «Abierto» «el letrero está vacío»', [['1 NO the sign is blank; the sign has to say «Abierto» «el letrero está vacío»'], [], null, [], true], 1],
+    ['', [[], [], null, [], false]],
+  ]) assert.deepEqual(brief(reply, count), expected, reply);
 });
 
 test('what is foreseen is an order that fits in a button', async () => {
   const long = '- hazla en un formato que se pueda imprimir en una hoja de tamaño grande para la pared';
-  assert.deepEqual((await review(`YES\n\n1. **Ponle nieve**\n${long}\n• ponle nieve.\n• Ponle nieve\n- hazla de noche`)).next, ['Ponle nieve', 'Hazla de noche']);
-  assert.deepEqual((await review('YES')).next, []);
+  assert.deepEqual((await look(`YES\n\n1. **Ponle nieve**\n${long}\n• ponle nieve.\n• Ponle nieve\n- hazla de noche`)).next, ['Ponle nieve', 'Hazla de noche']);
+  assert.deepEqual((await look('YES')).next, []);
 });
 
 test('a picture that nobody looked at gets what is usually asked of its kind', () => {
@@ -65,4 +228,5 @@ test('a picture that nobody looked at gets what is usually asked of its kind', (
   // A change goes by what is changed.
   assert.deepEqual(usuallyNext('ahora en azul', { of: 'un logo para mi cafetería' })[0], 'Dámelo sin fondo');
   assert.deepEqual(usuallyNext('quítale el fondo', { cutOut: true })[0], 'Ponle un fondo blanco');
+  assert.deepEqual([languageOf('a poster with my dog'), languageOf('un afiche'), languageOf('logo')], ['en', 'es', 'es']);
 });

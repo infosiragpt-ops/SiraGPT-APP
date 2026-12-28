@@ -49,6 +49,20 @@ test('runAgent rejects depth over MAX_SPAWN_DEPTH', async () => {
   }
 });
 
+test('a run that makes pictures has somebody who looks at them before they are delivered', async (t) => {
+  let ctx;
+  t.mock.method(require('../src/services/react-agent'), 'run', async (_client, run) => { ctx = run.ctx; return { finalAnswer: 'ok', steps: [], stoppedReason: 'finalize' }; });
+  const openai = { chat: { completions: { create: async () => ({ choices: [{ message: { content: 'YES' } }] }) } } };
+  const run = { userId: 'u1', prompt: 'dibuja un gato', openai, model: 'gpt-6-luna', provider: 'OpenAI', thinking: 'low' };
+  await runAgent(run);
+  const look = await ctx.pictureReader();
+  assert.equal(await look({ system: 's', user: [{ type: 'text', text: 'u' }] }), 'YES');
+  // Whoever starts it may bring its own.
+  const own = async () => null;
+  await runAgent({ ...run, toolContext: { pictureReader: own } });
+  assert.equal(ctx.pictureReader, own);
+});
+
 test('buildAllTools returns a non-empty array of unique tool objects', () => {
   const { buildAllTools } = require('../src/services/agents/agent-entry');
   const tools = buildAllTools('low');

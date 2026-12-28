@@ -1,6 +1,7 @@
 'use strict';
 
 const MAX_SOCIAL_IMAGE_BYTES = 5 * 1024 * 1024;
+const PICTURE_MS = 4 * 60_000; // a post that is still being published after ten minutes is taken for lost (worker.js)
 
 function postConfig(post) {
   return post?.config && typeof post.config === 'object' && !Array.isArray(post.config)
@@ -46,10 +47,53 @@ async function defaultTransformImage(buffer) {
   return { buffer: output, mime: 'image/jpeg' };
 }
 
+/**
+ * The picture of a post. Some are published without anybody seeing them, so this one is
+ * looked at first and what is wrong in it is put right once (media/picture-harness.js).
+ */
+async function paintForPost(prompt, { paint, look }) {
+  // eslint-disable-next-line global-require
+  const engine = require('../media/image-engine');
+  // eslint-disable-next-line global-require
+  const { nearestRatio } = require('../media/picture-format');
+  // eslint-disable-next-line global-require
+  const { paintUntilRight, inItsPlace, untilThen } = require('../media/picture-harness');
+  const endsAt = Date.now() + PICTURE_MS;
+  const timeLeft = () => endsAt - Date.now();
+  const canvas = { aspectRatio: '1:1', quality: '1K', n: 1 };
+  /** A refusal ends it with its own reason. */
+  const painted = async (work) => {
+    const result = await work;
+    if (result?.ok && result.images?.[0]?.b64) return result;
+    throw Object.assign(new Error(result?.error || 'Image provider returned no image'), { code: result?.code || 'SOCIAL_IMAGE_GENERATION_FAILED' });
+  };
+  let route = null; // the one that painted it puts it right
+  return paintUntilRight({
+    instruction: prompt,
+    request: prompt,
+    // eslint-disable-next-line global-require
+    ask: look === undefined ? require('../ai/short-answer').visionReader() : look,
+    paint: async (words) => {
+      const result = await painted(paint({ ...canvas, prompt: words, signal: untilThen(timeLeft()) }));
+      route = { provider: result.provider, model: result.model };
+      return result;
+    },
+    repair: (picture, part) => (engine.canEditImage(route) ? inItsPlace({
+      edit: ({ canvas: view, ...spec }) => painted(engine.editImage({
+        ...canvas, ...spec, ...route, ...(view ? { canvas: view, aspectRatio: nearestRatio(view) } : {}), signal: untilThen(timeLeft()),
+      })),
+      shapeFor: (view) => engine.paintedShape({ ...route, canvas: view }),
+      mayRepeat: () => false,
+    })(picture, part) : null),
+    timeLeft,
+  });
+}
+
 async function prepareMediaForPost({
   post,
   imageGenerator = null,
   transformImage = defaultTransformImage,
+  look = undefined,
 } = {}) {
   const prompt = mediaPrompt(post);
   if (!prompt) {
@@ -61,21 +105,9 @@ async function prepareMediaForPost({
 
   try {
     // eslint-disable-next-line global-require
-    const generateImage = imageGenerator
-      || require('../media/image-engine').generateImage;
-    const result = await generateImage({
-      prompt,
-      aspectRatio: '1:1',
-      quality: '1K',
-      n: 1,
-    });
-    const encoded = result?.images?.[0]?.b64;
-    if (!result?.ok || !encoded) {
-      const error = new Error(result?.error || 'Image provider returned no image');
-      error.code = result?.code || 'SOCIAL_IMAGE_GENERATION_FAILED';
-      throw error;
-    }
-    const raw = Buffer.from(encoded, 'base64');
+    const paint = imageGenerator || require('../media/image-engine').generateImage;
+    const result = await paintForPost(prompt, { paint, look });
+    const raw = Buffer.from(result.images[0].b64, 'base64');
     if (!raw.length) {
       const error = new Error('Image provider returned an empty image');
       error.code = 'SOCIAL_IMAGE_EMPTY';

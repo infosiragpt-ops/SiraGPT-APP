@@ -2714,6 +2714,10 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
     if (mediaIntents.some(({ kind }) => kind === 'model-3d')) {
       maxRuntimeOverride = Math.max(maxRuntimeOverride, require('./agent-harness/tools/model-3d-tool').TIMEOUT_MS + 3 * 60 * 1000);
     }
+    // So has a picture: somebody looks at it, and what is wrong is put right before it is shown.
+    if (mediaIntents.some(({ kind }) => /^image/.test(kind))) {
+      maxRuntimeOverride = Math.max(maxRuntimeOverride, require('./agents/visual-media-tools').PICTURE_TIMEOUT_MS + 4 * 60 * 1000);
+    }
     // Prompted mode: budgets enforced in code, not prompts. Weak models drift
     // on long horizons; a tighter step budget converges to finalize sooner
     // (the loop already force-narrows to finalize on the last step).
@@ -3386,6 +3390,7 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
           projectFileTurn: require('./codex/project-file-turn').createProjectFileTurn(reactAgent.DEFAULT_OBS_MAX_CHARS),
           documentEditLlm: { client: openai, model, provider, toolCallMode },
           signal,
+          endsAt: Date.now() + maxRuntimeOverride,
           provider,
           onEvent,
           toolGate,

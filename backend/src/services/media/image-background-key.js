@@ -1,9 +1,10 @@
 'use strict';
 
 /**
- * Real transparency for editors whose API refuses `background: transparent`.
- * The SAME model paints a flat key color behind the subject and the key is
- * removed here, so the user's chosen model never changes.
+ * Real transparency for editors whose API refuses `background: transparent`,
+ * and for new pictures, that no API paints without one. The SAME model paints
+ * a flat key color behind the subject and the key is removed here, so the
+ * user's chosen model never changes.
  */
 const sharp = require('sharp');
 const MAX_PIXELS = 40 * 1024 * 1024;
@@ -27,6 +28,23 @@ async function pickKeyColor(buffer) {
   }
   return best;
 }
+
+// What a picture has when these are said of it: that color would be taken off with the key.
+const HAS = {
+  magenta: /\b(?:magenta|fucsia|fuchsia|rosa|rosad\w*|rosas|pinks?|morad\w*|purple|violet\w*|lilas?|purpura|flamencos?|flamingos?|unicorni\w*|unicorns?)\b/g,
+  green: /\b(?:verd\w*|greens?|lim[ao]n?|limes?|plantas?|plants?|hojas?|leaf|leaves|arbol\w*|trees?|cesped|grass|ranas?|frogs?|cactus|dinosaur\w*)\b/g,
+  cyan: /\b(?:cian|cyan|turques\w*|turquoise|celestes?|aqua\w*|azul\w*|blues?|agua|water|cielo|sky|mar|sea)\b/g,
+};
+
+/** The key color for a picture that is not painted yet: the one that is said least of it. */
+function keyFor(words) {
+  const said = String(words || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const times = ({ name }) => (said.match(HAS[name]) || []).length;
+  return [...KEYS].sort((a, b) => times(a) - times(b))[0];
+}
+
+/** What is told to who paints a new picture with nothing behind it. */
+const onKey = (prompt, key) => `${prompt}\n\nThe picture is delivered with nothing behind it, cut out along its edges. For that, paint it whole and by itself, with a margin on every side, on a perfectly flat, uniform ${key.name} background (${key.hex}) that fills every background pixel, including the holes inside it. Wherever the words above say transparent, white or without a background, it is that ${key.name}, and never a checkerboard. No shadow, gradient, texture, reflection or glow on the background, and no ${key.name} in the picture itself. Keep the edges clean.`;
 
 function keyedPrompt(prompt, key) {
   return `${prompt}\n\nPlace the unchanged subject on a perfectly flat, uniform ${key.name} background (${key.hex}) that fills every background pixel, including holes inside the subject. No shadow, gradient, texture, reflection or glow on the background, and no ${key.name} on the subject. Keep the edges clean.`;
@@ -62,4 +80,19 @@ async function removeKeyBackground(buffer, key) {
   return sharp(data, { raw: { width, height, channels: 4 } }).png().toBuffer();
 }
 
-module.exports = { pickKeyColor, keyedPrompt, removeKeyBackground, KEYS };
+/** A picture without its key, or without the plain background that was painted instead. Null when neither can be taken off. */
+const takeOff = (buffer, key) => removeKeyBackground(buffer, key).catch(async () => (
+  // The grey and white squares would still be seen through its holes.
+  await require('./picture-measures').paintedSquares(buffer) ? null : require('./image-cutout').cutoutBackground(buffer)
+));
+
+/** A picture with nothing behind it, on the plain color on which it is seen: a white logo is lost on white. */
+async function onPlain(buffer) {
+  const open = () => sharp(buffer, { limitInputPixels: MAX_PIXELS });
+  const { data } = await open().resize(64, 64, { fit: 'inside', kernel: 'nearest' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  let [light, seen] = [0, 0];
+  for (let i = 0; i < data.length; i += 4) if (data[i + 3] > 127) { light += Math.max(data[i], data[i + 1], data[i + 2]); seen += 1; }
+  return open().flatten({ background: seen && light / seen > 200 ? '#404040' : '#ffffff' }).png().toBuffer();
+}
+
+module.exports = { pickKeyColor, keyFor, keyedPrompt, onKey, removeKeyBackground, takeOff, onPlain, KEYS };

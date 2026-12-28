@@ -24,6 +24,7 @@ const { classifyImageGenError } = require('../src/services/image-error-classifie
 const { chatTitleAfter } = require('../src/services/chat-title');
 const { checkPaidTokenCap } = require('../src/services/plan-quota');
 const { streamControlKey } = require('../src/services/ai/stream-control');
+const { whoSees } = require('./helpers/picture-questions');
 const routeFile = path.resolve(__dirname, '../src/routes/ai.js');
 const routeSource = fsSync.readFileSync(routeFile, 'utf8');
 const routeStart = routeSource.indexOf("router.post(\n  '/generate-image',");
@@ -399,8 +400,8 @@ test('twenty pictures go in one, also when they are more than a model takes at o
 
 /** Whoever sees the pictures says what the lines of `reply` say, and that the result is right. */
 const readAs = (reply) => {
-  const questions = [];
-  return { questions, reader: async (question) => { questions.push(question); return question.system.startsWith('You write') ? reply : 'YES'; } };
+  const reader = whoSees({ write: reply, look: 'YES' });
+  return { reader, of: (kind) => reader.asked.filter((one) => one.kind === kind).map(({ question }) => question) };
 };
 const sent = async (buffer) => {
   const { data, info } = await sharp(buffer).removeAlpha().raw().toBuffer({ resolveWithObject: true });
@@ -409,7 +410,7 @@ const sent = async (buffer) => {
 
 test('«ponle a la segunda el sombrero de la primera»: the second one changes, and of the first only the hat goes', async () => {
   const pictures = { one: await image('#ff0000', 800, 400), two: await image('#00ff00', 640, 480), three: await image('#0000ff', 100, 100) };
-  const { questions, reader } = readAs('BASE 2\nUSE 1 30,0,40,50: the straw hat\nThe woman of [2] now wears the straw hat of [1], and everything else of the picture stays exactly as it is.');
+  const { of, reader } = readAs('BASE 2\nUSE 1 30,0,40,50: the straw hat\nThe woman of [2] now wears the straw hat of [1], and everything else of the picture stays exactly as it is.');
   const { request, calls } = await harness({ pictures, reader, source: false });
   const words = 'ponle a la segunda el sombrero de la primera';
   const res = await request({ operation: 'edit', fileId: 'one', referenceFileIds: ['one', 'two', 'three'], prompt: words, ...chatModel });
@@ -425,8 +426,8 @@ test('«ponle a la segunda el sombrero de la primera»: the second one changes, 
   const [{ parentFileId, referenceFileIds }] = res.body.files;
   assert.deepEqual([parentFileId, [...referenceFileIds]], ['two', ['two', 'one']]);
   // It read them in the order they were sent, with the name of each, and whoever looks at the result sees the hat too.
-  assert.deepEqual(questions[0].user.filter(({ text }) => /^Picture/.test(text)).map(({ text }) => text), ['1 («one.png»), whose colours are red #FF0000', '2 («two.png»), whose colours are lime green #00FF00', '3 («three.png»), whose colours are blue #0000FF'].map((its) => `Picture ${its} (100 %):`));
-  assert.ok(questions[1].user.some(({ text }) => text === 'the straw hat:'));
+  assert.deepEqual(of('write')[0].user.filter(({ text }) => /^Picture/.test(text)).map(({ text }) => text), ['1 («one.png»), whose colours are red #FF0000', '2 («two.png»), whose colours are lime green #00FF00', '3 («three.png»), whose colours are blue #0000FF'].map((its) => `Picture ${its} (100 %):`));
+  assert.ok(of('look')[0].user.some(({ text }) => text === 'the straw hat:'));
 });
 
 test('a new picture is made with what several have, and none of them is its canvas', async () => {
@@ -985,13 +986,9 @@ const chatModel = { chatProvider: 'OpenAI', chatModel: 'gpt-6-luna' };
 const RENDER = 'Rebuild the same black sneakers as a polished 3D render, a solid digital model in three-quarter view with studio light.';
 /** The model that looks at the pictures: it words the change, then says whether it is there. */
 function sees(verdict = 'YES', instruction = RENDER) {
-  const asked = { writes: [], checks: [] };
-  const reader = async (question) => {
-    const checking = question.user.filter(({ type }) => type === 'image_url').length === 2 && /was fulfilled/.test(question.system);
-    asked[checking ? 'checks' : 'writes'].push(question);
-    return checking ? (typeof verdict === 'function' ? verdict() : verdict) : instruction;
-  };
-  return { reader, asked };
+  const reader = whoSees({ write: instruction, look: verdict });
+  const of = (kind) => reader.asked.filter((one) => one.kind === kind).map(({ question }) => question);
+  return { reader, asked: { get writes() { return of('write'); }, get checks() { return of('look'); } } };
 }
 
 test('a model that sees the picture words the change for the one that draws, and checks it', async () => {
@@ -1015,7 +1012,7 @@ test('a change that is not in the picture is drawn once more, saying what is mis
   assert.equal(calls.edit.length, 2);
   assert.match(calls.edit[1].prompt, /the sneakers still look like the same photograph\./);
   assert.equal(calls.edit[1].imageBuffer, calls.edit[0].imageBuffer, 'it starts again from the original');
-  assert.equal(asked.checks.length, 1);
+  assert.equal(asked.checks.length, 2, 'the second one is looked at too');
   assert.equal(calls.saves.length, 1);
 
   // When the second one fails, the first is still delivered.
@@ -1161,9 +1158,9 @@ test('a request with several parts is drawn whole: a new format, a look and anot
   // The new format alone keeps its own instruction, and every pixel when it can.
   const cover = await ask('adáptala para portada de Facebook', 'FORMAT');
   assert.match(cover.spec.prompt, /THIS SAME design to a new canvas[\s\S]*horizontal 2\.63:1 \(portada de Facebook\)/);
-  assert.equal(cover.checks, 0);
+  assert.equal(cover.checks, 1, 'and it is looked at like any other');
   const upright = await ask('hazla vertical');
-  assert.deepEqual([Boolean(upright.spec.maskBuffer), upright.wrote.length], [true, 0]);
+  assert.deepEqual([Boolean(upright.spec.maskBuffer), upright.wrote.length, upright.checks], [true, 0, 0], 'their picture keeps every pixel, and nobody else sees it');
 
   // «ponlas en una playa» is another background, not none.
   assert.equal((await ask('quita el fondo y ponlas en una playa')).spec.background, undefined);
@@ -1171,6 +1168,26 @@ test('a request with several parts is drawn whole: a new format, a look and anot
   assert.equal(cut.spec.background, 'transparent');
   assert.match(cut.wrote[0], /delivered without a background/);
   assert.match(cut.spec.prompt, /background fully transparent/);
+});
+
+test('a new picture without a background is painted on a colour that is taken off here, and is delivered transparent', async () => {
+  const on = (colour) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="${colour}"/><circle cx="128" cy="128" r="70" fill="#103070"/></svg>`)).png().toBuffer();
+  const ask = async (prompt, colour, body = {}) => {
+    const { reader, asked } = sees('YES');
+    const { request, calls } = await harness({ reader, painted: () => on(colour) });
+    const res = await request({ operation: 'generate', prompt, ...chatModel, ...body });
+    assert.ok(!res.body.error, res.body.error);
+    const [corner] = await sharp(calls.saves[0].buffer).ensureAlpha().extract({ left: 2, top: 2, width: 1, height: 1 }).toColourspace('srgb').raw().toBuffer().then((data) => [data[3]]);
+    return { prompts: calls.generate.map(({ prompt: words }) => words), file: res.body.files[0], corner, look: asked.checks[0] };
+  };
+  const logo = await ask('crea un logo sin fondo para mi cafetería', '#ff00ff');
+  assert.deepEqual([logo.prompts.length, logo.corner, logo.file.background], [1, 0, 'transparent']);
+  assert.match(logo.prompts[0], /flat, uniform magenta background \(#FF00FF\)/);
+  assert.match(logo.look.user[0].text, /They asked for it without a background\. It has none/);
+  // With a background, nothing of it.
+  const poster = await ask('crea un afiche con fondo magenta para mi cafetería', '#ff00ff');
+  assert.deepEqual([poster.corner, poster.file.background], [255, undefined]);
+  assert.doesNotMatch(poster.prompts[0], /taken off|delivered with nothing behind it/);
 });
 
 // Luis, 2026-12-24: «le pedí en miniatura y no me dio, debería darme en todos
@@ -1226,6 +1243,37 @@ test('a new design in several formats is one design', async () => {
   assert.deepEqual([pieces.calls.generate.length, pieces.calls.edit.length], [1, 1]);
   assert.doesNotMatch(pieces.calls.edit[0].prompt, /THIS SAME design/);
   assert.match(pieces.calls.edit[0].prompt, /tarjeta de presentación/);
+});
+
+test('each one of several is looked at for what it has to show, and not for what the others do', async () => {
+  const ask = async (prompt, more) => {
+    const reader = whoSees({ list: 'MUST a cup of coffee', look: '1: YES\n2: YES' });
+    const { request, calls } = await harness({ source: false, reader });
+    const res = await request({ prompt, ...chatModel, ...more });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.generate.length + calls.edit.length, res.body.files.length, 'each one is painted once');
+    const of = (kind) => reader.asked.filter((one) => one.kind === kind).map(({ words }) => words);
+    return { lists: of('list'), looks: of('look') };
+  };
+  // The same design in two formats: the list is of what both of them show.
+  for (const [request, first] of [['crea una foto de una taza de café para historia de Instagram y para portada de Facebook', 'historia'], ['crea un afiche para mi cafetería y su portada de Facebook', 'afiche']]) {
+    const formats = await ask(request);
+    assert.equal(formats.lists.length, 1, request);
+    assert.match(formats.lists[0], /The list is only for one of the things that they asked for: what they show in every one of its formats/);
+    assert.match(formats.looks[0], new RegExp(`This picture is only for one of the things that they asked for: the one for this canvas, [^\\n]*${first}`));
+    assert.match(formats.looks[1], /2\. it is the design that is shown under «The same design on another canvas», arranged for this one/);
+  }
+  // A logo and a card are two pieces of the same brand.
+  const brand = await ask('crea un logo y una tarjeta de presentación para mi cafetería');
+  assert.equal(brand.lists.length, 2);
+  assert.doesNotMatch(brand.lists[0], /every one of its formats/);
+  assert.match(brand.lists[1], /only for one of the things that they asked for: the one for this canvas, [^\n]*tarjeta de presentación/);
+  assert.match(brand.looks[1], /2\. it is a finished tarjeta de presentación of the same brand as the picture under «Another piece of the same brand»/);
+  assert.doesNotMatch(brand.looks[1], /same design/);
+  // «3 imágenes de un gato»: none of them can be three.
+  const three = await ask('dame 3 imágenes de una taza de café', { imageCount: 3 });
+  assert.deepEqual([three.lists.length, three.looks.length], [1, 3]);
+  for (const words of [...three.lists, ...three.looks]) assert.match(words, /only for one of the things that they asked for: a single picture; the other 2 are made apart/);
 });
 
 test('a format that cannot be made does not take away the others', async () => {
@@ -1305,13 +1353,36 @@ test('the model picks the canvas when nobody named one, and the person when they
   assert.deepEqual(canvasesOf(named.calls.generate), ['1080x1920']);
 });
 
+test('when the model of the chat does not answer, the one that sees writes the picture; with nobody, the rules do and it is still what was asked for', async (t) => {
+  const { _resting } = require('../src/services/ai/short-answer');
+  t.after(() => _resting.clear());
+  const silent = (provider, model) => ({ provider, model, client: { chat: { completions: { create: async () => { throw new Error('503'); } } } } });
+  const drawn = async (writer, reader) => {
+    const { request, calls } = await harness({ source: false, writer, reader });
+    const res = await request({ prompt: '3 gatos negros sobre un sofá rojo', imageCount: 1, ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.generate.length, 1);
+    return { prompt: calls.generate[0].prompt, asked: reader.asked.map(({ kind }) => kind) };
+  };
+  const seen = await drawn(silent('DeepSeek', 'deepseek-v4-flash'), whoSees({ write: BRIEF, list: 'COUNT 3 black cats', look: '1: 3', copy: 'NONE\n1: 3' }));
+  assert.ok(seen.prompt.startsWith(BRIEF), seen.prompt.slice(0, 200));
+  assert.deepEqual([seen.asked[0], seen.asked.includes('list'), seen.asked.includes('look')], ['write', true, true]);
+
+  // Theirs sees: it is that same one, which has just not answered.
+  for (const writer of [silent('OpenAI', 'gpt-6-luna'), null]) {
+    const rules = await drawn(writer, whoSees({ write: writer ? BRIEF : null, look: 'YES' }));
+    assert.match(rules.prompt, /gatos negros/);
+    assert.doesNotMatch(rules.prompt, /detail1|isometric|diorama|clay/i);
+    assert.deepEqual([rules.asked.includes('write'), rules.asked.includes('look')], [!writer, true]);
+  }
+});
+
 test('a new picture is looked at before it is delivered, and drawn again when a word is wrong', async () => {
-  const seen = [];
-  const reader = async (question) => { seen.push(question); return 'NO: the word «Cafetería» is misspelled.'; };
+  const { reader, asked } = sees('NO: the word «Cafetería» is misspelled.');
   const { request, calls } = await harness({ source: false, writer: writes().writer, reader });
   const res = await request({ prompt: 'crea un afiche que diga Cafetería', ...chatModel });
   assert.ok(!res.body.error, res.body.error);
-  assert.deepEqual([seen.length, calls.generate.length, calls.saves.length], [1, 2, 1]);
+  assert.deepEqual([asked.checks.length, calls.generate.length, calls.saves.length], [2, 2, 1]);
   assert.match(calls.generate[1].prompt, /the word «Cafetería» is misspelled\./);
 });
 
@@ -1326,9 +1397,10 @@ test('«solo azul marino y blanco»: the colours are measured, what has another 
     assert.ok(!res.body.error, res.body.error);
     return calls;
   };
-  const seen = [];
-  const calls = await made(async (question) => { seen.push(question.user[0].text); return 'NO: the band at the bottom is red; it has to be navy blue.'; });
-  assert.match(seen[0], /They said which colours it may have: COLOURS ONLY #14234B navy blue, #FFFFFF white\. These were measured in the result: white \(6\d %\), blue \(1\d %\), red \(1\d %\)\. It has red \(1\d %\), which should not be there/);
+  const { reader, asked } = sees((question, before) => (before ? 'YES' : 'NO: the band at the bottom is red; it has to be navy blue.'));
+  const calls = await made(reader);
+  // Of the poster as it is delivered, without what is cut off at its sides.
+  assert.match(asked.checks[0].user[0].text, /They said which colours it may have: COLOURS ONLY #14234B navy blue, #FFFFFF white\. These were measured in the result: white \(6\d %\), blue \(2\d %\), red \(1\d %\)\. It has red \(1\d %\), which should not be there/);
   assert.doesNotMatch(calls.generate[0].prompt, /COLOURS ONLY/);
   assert.deepEqual([calls.generate.length, calls.saves.length], [2, 1]);
   assert.match(calls.generate[1].prompt, /the band at the bottom is red/);

@@ -1,0 +1,94 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const sharp = require('sharp');
+const { copyOf, readCopy, readTexts, numbersNobodyGave } = require('../src/services/media/picture-reading');
+const { whoSees, picturesIn } = require('./helpers/picture-questions');
+
+const poster = () => sharp({ create: { width: 1000, height: 500, channels: 3, background: '#f7efdc' } }).png().toBuffer();
+const BOX = { x: 10, y: 10, width: 60, height: 12 };
+const copied = (...lines) => ({ read: lines.map((text) => ({ text, box: BOX })), counts: new Map() });
+const dotted = (words) => words.split(' ').map((word) => [...word].join('·')).join('  ');
+const wrongIn = (read) => read.map((one) => one && one.wrong.map(({ word, read: seen }) => `${word}→${seen}`));
+
+test('what is written and how many there are is asked without saying what it had to be', async () => {
+  const ask = whoSees({ copy: 'READ 10,10,60,12: MISTRUA 2027\nREAD 5,80,40,6: «Del 5 al 12»\nCOUNT 1: 4\nCOUNT 2: there are 12' });
+  const three = { kind: 'count', count: 3, what: 'llamas', called: 'llamas' };
+  const twelve = { kind: 'count', count: 12, what: 'candles', called: 'velas' };
+  const { read, counts } = await copyOf({ ask, picture: await poster(), things: [three, twelve] });
+  assert.deepEqual(read, [{ text: 'MISTRUA 2027', box: BOX }, { text: 'Del 5 al 12', box: { x: 5, y: 80, width: 40, height: 6 } }]);
+  assert.deepEqual([counts.get(three), counts.get(twelve)], [4, 12]);
+  const [{ words, question }] = ask.asked;
+  assert.equal(words, 'Count these:\n1. llamas\n2. candles', 'neither the number nor the text');
+  assert.equal((await sharp(picturesIn(question)[0]).metadata()).width, 1000);
+  assert.equal(await copyOf({ ask: whoSees({ copy: "I'm sorry, I can't help with that." }), picture: await poster() }), null);
+  assert.deepEqual(readCopy('**READ** 10,10,60,12: Hola\nNONE').read.map(({ text }) => text), ['Hola']);
+  assert.deepEqual(readCopy('NONE'), { read: [], counts: new Map(), answered: true });
+  const many = (said) => readCopy(`COUNT 1: ${said}`, [three]).counts.get(three);
+  assert.deepEqual(['4', '4 (1 on the left, 3 on the right)', '1, 2, 3, 4', 'one at the left and three behind, 4', 'one by one: 2 and 2. TOTAL: 4', '**4** llamas'].map(many), [4, 4, 4, 4, 4, 4]);
+});
+
+test('a text is read again by itself, letter by letter, in its place of the picture', async () => {
+  const ask = whoSees({ spell: `1: ${dotted('MISTRUA 2027')}` });
+  const texts = [{ text: 'Mistura 2027', told: true }];
+  const [one] = await readTexts({ ask, picture: await poster(), copy: copied('MISTRUA 2027'), texts });
+  assert.deepEqual([one.wrong.map(({ word, read }) => [word, read]), one.box, one.sure], [[['Mistura', 'MISTRUA']], BOX, true]);
+  assert.deepEqual(ask.asked.map(({ kind }) => kind), ['spell'], 'the two that did not know it agree');
+  const { width, height } = await sharp(picturesIn(ask.asked[0].question)[0]).metadata();
+  assert.ok(width / height > 3, 'only that part of it is seen');
+  assert.doesNotMatch(ask.asked[0].words, /Mistura/);
+});
+
+test('one reading against the others is settled between the two words, and without an answer it is right', async () => {
+  const read = async (says, { copy = copied('Mistura 2027'), told = true } = {}) => {
+    const ask = whoSees(says);
+    const [one] = await readTexts({ ask, picture: await poster(), copy, texts: [{ text: 'Mistura 2027', told }] });
+    return [wrongIn([one])[0], one?.sure ?? null, ask.asked.map(({ kind }) => kind).join(' ')];
+  };
+  const spell = `1: ${dotted('Mistrua 2027')}`;
+  // «A» is what was read and «B», what it had to say.
+  assert.deepEqual(await read({ spell, which: '1: A' }), [['Mistura→Mistrua'], true, 'spell which']);
+  assert.deepEqual(await read({ spell, which: '1. B' }), [null, null, 'spell which']);
+  assert.deepEqual(await read({ spell, which: '1: NONE' }), [null, null, 'spell which']);
+  assert.deepEqual(await read({ spell }), [null, null, 'spell which']);
+  // Spelt right, against who copied all of it and who knew what it had to say.
+  const right = `1: ${dotted('Mistura 2027')}`;
+  assert.deepEqual(await read({ spell: right, which: '1: A' }, { copy: copied('Mistrua 2027'), told: false }), [['Mistura→Mistrua'], true, 'spell which']);
+  assert.deepEqual(await read({ spell: right, which: '1: B' }, { copy: copied('Mistrua 2027'), told: false }), [null, null, 'spell which']);
+  assert.deepEqual(await read({ spell: right }, { copy: copied('Mistrua 2027') }), [null, null, 'spell']);
+  // A detail that cut the text says nothing against it.
+  assert.deepEqual(await read({ spell: `1: ${dotted('2027')}` }), [null, null, 'spell']);
+});
+
+test('a text that is not there, and one that only who looked for it could read', async () => {
+  const read = async ({ copy, told, box = null, spell = null, closer = true }) => {
+    const [one] = await readTexts({ ask: whoSees({ spell }), picture: await poster(), copy, texts: [{ text: 'Gran remate', told, box }], closer });
+    return one && [wrongIn([one])[0], one.sure];
+  };
+  const gone = ['Gran→null', 'remate→null'];
+  assert.deepEqual(await read({ copy: copied('Otra cosa'), told: false }), [gone, true]);
+  assert.deepEqual(await read({ copy: copied('Otra cosa'), told: null }), [gone, false]);
+  assert.equal(await read({ copy: copied('Otra cosa'), told: true }), null, 'small print, or lettering that is drawn');
+  assert.equal(await read({ copy: null, told: true }), null);
+  assert.deepEqual(await read({ copy: null, told: false }), [[], false], 'nobody copied it');
+  assert.equal(await read({ copy: null, told: false, box: BOX, spell: `1: ${dotted('GRAN REMATE')}` }), null);
+  assert.deepEqual(await read({ copy: copied('GRAN REMTAE'), told: null, closer: false }), [['remate→REMTAE'], false], 'no time to look closer');
+});
+
+test('several texts are cut out and spelt in one question', async () => {
+  const ask = whoSees({ spell: `1: ${dotted('GRAN REMATE')}\n2: ${dotted('SOLO HOI')}` });
+  const texts = [{ text: 'Gran remate', told: true }, { text: 'Solo hoy', told: true }];
+  const picture = await poster();
+  const copy = { read: [{ text: 'GRAN REMATE', box: BOX }, { text: 'SOLO HOI', box: { ...BOX, y: 60 } }], counts: new Map() };
+  assert.deepEqual(wrongIn(await readTexts({ ask, picture, copy, texts })), [null, ['hoy→HOI']]);
+  assert.equal(picturesIn(ask.asked[0].question).length, 2);
+});
+
+test('a number that nobody gave is told from the ones of the request', () => {
+  const known = 'afiche de la pollada del 14 de febrero, S/ 25, al 987654321';
+  const lines = [`14 DE FEBRERO ${new Date().getFullYear()}`, 'S/ 25.00', 'Cel. 987 654 321', 'Av. Los Olivos 482', 'Tel. (01) 455-7788', 'Mesa 4'].map((text) => ({ text }));
+  assert.deepEqual(numbersNobodyGave(lines, known).map(({ text }) => text), ['Av. Los Olivos 482', 'Tel. (01) 455-7788']);
+  const hours = (request) => numbersNobodyGave(['5:00 PM', '17:00', '18:30'].map((text) => ({ text })), request).map(({ text }) => text);
+  assert.deepEqual([hours('mi fiesta, sábado 5 pm'), hours('mi fiesta, sábado a las 5')], [['18:30'], ['17:00', '18:30']]);
+});

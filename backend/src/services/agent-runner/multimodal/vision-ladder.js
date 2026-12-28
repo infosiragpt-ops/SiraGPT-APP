@@ -193,6 +193,29 @@ function defaultCreateClient(candidate) {
   }
 }
 
+/** One candidate, with its own time. A field of ours that it does not take is left out: the picture is not to blame. */
+async function askOne(client, request, own, opts, eachMs) {
+  const send = async (body) => {
+    if (!eachMs) return client.chat.completions.create(body, opts);
+    const limit = AbortSignal.timeout(eachMs);
+    try {
+      return await client.chat.completions.create(body, { ...opts, signal: opts?.signal ? AbortSignal.any([opts.signal, limit]) : limit });
+    } catch (err) {
+      if (limit.aborted && !opts?.signal?.aborted) throw Object.assign(new Error(`timed out after ${eachMs} ms`), { status: 408 });
+      throw err;
+    }
+  };
+  try {
+    return await send(request);
+  } catch (err) {
+    const fields = Object.keys(own);
+    if (!fields.length || errorStatus(err) !== 400 || !fields.some((field) => String(err?.param || err?.message || '').includes(field))) throw err;
+    const plain = { ...request };
+    for (const field of fields) delete plain[field];
+    return send(plain);
+  }
+}
+
 /**
  * OpenAI-compatible façade over the vision candidates (same shape
  * makeVisionVerifier expects). Returns null when there is no candidate.
@@ -202,7 +225,7 @@ function createVisionClient(candidates, {
   onFailover = () => {},
   now = () => Date.now(),
 } = {}) {
-  const order = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+  let order = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
   if (!order.length) return null;
   const clients = new Map();
   let lastUsed = null;
@@ -211,22 +234,31 @@ function createVisionClient(candidates, {
     if (!clients.has(key)) clients.set(key, createClient(c));
     return clients.get(key);
   };
-  async function create(payload, opts, { accept } = {}) {
+  /**
+   * `tune`: the fields that one candidate takes besides the request (how much it thinks). `eachMs`: how long one may
+   * take while there is another one to ask. `movesOn`: there are more questions of the same piece of work, so one
+   * that did not answer this one is the last to get the next.
+   */
+  async function create(payload, opts, { accept, tune, eachMs, movesOn = false } = {}) {
     let lastError = null;
     let unusable = null;
-    for (const c of order) {
+    const asked = order;
+    const goesLast = (c) => { if (movesOn) order = [...order.filter((one) => one !== c), c]; };
+    for (const c of asked) {
       const key = `${c.provider}:${c.model}`;
       const until = demoted.get(key);
       if (until && until > now()) continue;
       try {
-        const request = { ...payload, model: c.model, ...(c.extra || {}) };
+        const own = (typeof tune === 'function' && tune(c)) || {};
+        const request = { ...payload, model: c.model, ...own, ...(c.extra || {}) };
         if (String(c.provider || '').toLowerCase() === 'openai' && Object.prototype.hasOwnProperty.call(request, 'max_tokens')) {
           if (!Object.prototype.hasOwnProperty.call(request, 'max_completion_tokens')) request.max_completion_tokens = request.max_tokens;
           delete request.max_tokens;
         }
-        const response = await clientFor(c).chat.completions.create(request, opts);
+        const response = await askOne(clientFor(c), request, own, opts, c === asked.at(-1) ? 0 : eachMs);
         if (typeof accept === 'function' && !accept(response)) {
           unusable = unusable || response;
+          goesLast(c);
           try {
             onFailover({ provider: c.provider, model: c.model, status: 'unusable', demoted: false,
               message: 'respuesta sin veredicto utilizable' });
@@ -240,6 +272,7 @@ function createVisionClient(candidates, {
         lastError = err;
         const capability = isCapabilityError(err);
         if (!capability && !isTransientError(err)) throw err;
+        goesLast(c);
         const demote = capability && recordCapabilityStrike(key, err, payload, now());
         if (demote) demoted.set(key, now() + DEMOTE_MS);
         try {

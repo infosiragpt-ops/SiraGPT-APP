@@ -170,7 +170,9 @@ test('a picture has the time it takes, and stops with its call', async () => {
   let signal;
   engine.generateImage = async (job) => { ({ signal } = job); return { ok: false, code: 'ABORTED', error: 'aborted', attempts: [] }; };
   await run('generate_image', { prompt: 'un gato' }, context({ callSignal: call.signal }));
-  assert.equal(signal, call.signal);
+  assert.equal(signal.aborted, false);
+  call.abort();
+  assert.equal(signal.aborted, true);
 });
 
 test('each delivered picture is charged once, to the model that drew it; a failed one is not', async () => {
@@ -194,19 +196,17 @@ test('each delivered picture is charged once, to the model that drew it; a faile
 // ── As precise as a change that is asked for by itself ──────────────────────
 
 const { photo, withHat, repainted, pixels, near, same, clouds } = require('./helpers/repainted-picture');
+const { whoSees } = require('./helpers/picture-questions');
 const urlOf = async (picture) => `data:image/png;base64,${(await picture).toString('base64')}`;
 /** What was delivered, from its file. */
 const delivered = (result) => {
   const [name] = fs.readdirSync(artifacts, { recursive: true }).map(String).filter((file) => file.includes(result.id) && file.endsWith('.png'));
   return pixels(fs.readFileSync(path.join(artifacts, name)));
 };
-/** Whoever sees the pictures: how to word the change, and then what they think of it. */
+/** Whoever sees the pictures: how to word the change, and then what they think of each one that is painted. */
 const seenBy = (words, ...verdicts) => {
-  const questions = [];
-  return {
-    questions,
-    pictureReader: async () => async (question) => { questions.push(question); return questions.length === 1 ? words : verdicts[questions.length - 2] || 'YES'; },
-  };
+  const ask = whoSees({ write: words, look: (question, before) => verdicts[before] || 'YES' });
+  return { asked: ask.asked, pictureReader: async () => ask, of: (kind) => ask.asked.filter((one) => one.kind === kind) };
 };
 const HAT_ON = 'ONLY 40,8,22,22\nThe cat now wears a blue party hat; everything else stays exactly as it is.';
 /** What a model paints: the picture, or the part of it that it was shown close up. */
@@ -228,7 +228,7 @@ const paints = (...pictures) => {
 };
 
 test('a change made inside an answer takes only what changed, and the rest is the photo of the person', async () => {
-  const { questions, pictureReader } = seenBy(HAT_ON);
+  const { asked, of, pictureReader } = seenBy(HAT_ON);
   const specs = paints(repainted(await withHat));
   const result = await run('edit_image', { instruction: 'ponle un gorro azul al gato', imageUrl: await urlOf(photo) }, context({ pictureReader, userQuery: 'escríbeme un poema de mi gato y ponle un gorro azul en la foto' }));
   assert.equal(result.ok, true, result.error);
@@ -239,8 +239,8 @@ test('a change made inside an answer takes only what changed, and the rest is th
   assert.equal(specs.length, 1);
   assert.match(specs[0].prompt, /blue party hat/);
   assert.doesNotMatch(specs[0].prompt, /ONLY 40/);
-  assert.equal(questions.length, 2, 'who words it also looks at the result');
-  assert.match(JSON.stringify(questions[0].user), /escríbeme un poema/, 'with what the whole message asks for');
+  assert.deepEqual(asked.map(({ kind }) => kind), ['write', 'list', 'look'], 'who words it also looks at the result');
+  assert.match(of('write')[0].words, /escríbeme un poema/, 'with what the whole message asks for');
 });
 
 test('a colour that is given by its code is exactly that one, in a new picture and in a change', async () => {
@@ -250,21 +250,21 @@ test('a colour that is given by its code is exactly that one, in a new picture a
   const made = await run('generate_image', { prompt: 'un círculo plano #E4002B sobre blanco' }, context());
   assert.deepEqual((await delivered(made)).at(512, 512), [228, 0, 43]);
 
-  const { questions, pictureReader } = seenBy('COLOURS ONLY #14234B navy blue\nThe circle is now navy blue #14234B over the same white, redrawn whole in the same flat style.');
+  const { of, pictureReader } = seenBy('COLOURS ONLY #14234B navy blue\nThe circle is now navy blue #14234B over the same white, redrawn whole in the same flat style.');
   paints(flat('#0C2A5E'));
   const changed = await run('edit_image', { instruction: 'pásalo todo al azul de mi marca, #14234B', imageUrl: await urlOf(flat('#E4002B')) }, context({ pictureReader }));
   assert.deepEqual((await delivered(changed)).at(512, 512), [20, 35, 75]);
-  assert.match(questions[1].user[0].text, /COLOURS ONLY #14234B navy blue\. These were measured in the result/);
+  assert.match(of('look')[0].words, /COLOURS ONLY #14234B navy blue\. These were measured in the result/);
 });
 
 test('the part that was said apart is known to who words the change, to who paints it and to who looks at it', async () => {
-  const { questions, pictureReader } = seenBy('ONLY 44,26,14,8\nThe eyes are now bright blue; everything else stays exactly as it is.');
+  const { of, pictureReader } = seenBy('ONLY 44,26,14,8\nThe eyes are now bright blue; everything else stays exactly as it is.');
   const specs = paints(repainted(await photo));
   await run('edit_image', { instruction: 'ponlos azules', target: 'los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader }));
-  for (const text of [questions[0].user[0].text, specs[0].prompt, questions[1].user[0].text]) assert.match(text, /los ojos: ponlos azules/);
+  for (const text of [of('write')[0].words, specs[0].prompt, of('list')[0].words, of('look')[0].words]) assert.match(text, /los ojos: ponlos azules/);
   const named = seenBy(HAT_ON);
   await run('edit_image', { instruction: 'pon azules los ojos', target: 'Los ojos', imageUrl: await urlOf(photo) }, context({ pictureReader: named.pictureReader }));
-  assert.match(named.questions[0].user[0].text, /<request>\npon azules los ojos\n/, 'once is enough');
+  assert.match(named.of('write')[0].words, /<request>\npon azules los ojos\n/, 'once is enough');
 });
 
 test('what is not there the first time is painted once more, and with nobody who sees them it is painted as always', async () => {
@@ -281,6 +281,110 @@ test('what is not there the first time is painted once more, and with nobody who
     assert.equal(plain.ok, true, plain.error);
     assert.deepEqual([alone.length, alone[0].maskBuffer], [1, undefined]);
   }
+});
+
+test('a new picture is looked at too: what is missing is put in its place, for the price of one', async () => {
+  const draws = [];
+  engine.generateImage = async (spec) => { draws.push(spec); return { ok: true, images: [{ b64: (await photo).toString('base64'), mime: 'image/png' }], provider: 'openai', model: spec.model, attempts: [] }; };
+  const drawing = async (then, more = {}) => {
+    const eyes = whoSees({
+      list: 'MUST a cat\nMUST the cat wears a blue party hat', closer: '1: its head is bare. NO',
+      look: (_question, before) => (before ? then : '1: YES\n2: its head is bare. NO: a blue party hat on its head [40,8,22,22] «falta el gorro azul»'),
+    });
+    const charges = [];
+    draws.length = 0;
+    const specs = paints(repainted(await withHat));
+    const result = await run('generate_image', { prompt: 'a cat with a blue party hat' }, context({
+      imageModel: 'gpt-image-2', userQuery: 'escríbeme un poema y dibuja un gato con un gorro azul', pictureReader: async () => eyes, chargePictures: async (charge) => { charges.push(charge); }, ...more,
+    }));
+    assert.equal(result.ok, true, result.error);
+    return { eyes, charges, specs, result, after: await delivered(result) };
+  };
+  const { eyes, charges, specs, result, after } = await drawing('1: YES\n2: YES');
+  const before = await pixels(await photo);
+  assert.deepEqual([draws.length, specs.length, charges], [1, 1, [{ model: 'gpt-image-2', count: 1 }]]);
+  assert.match(specs[0].prompt, /The picture is finished except for this, and only this changes:\n.*blue party hat on its head\./);
+  // As good as the one that is asked for alone.
+  assert.deepEqual([draws[0].quality, specs[0].quality, specs[0].touchesLittle], ['hd', 'hd', true]);
+  assert.ok(near(after.at(450, 150), [31, 95, 208], 14), `the hat is there: ${after.at(450, 150)}`);
+  assert.deepEqual(after.at(800, 90), before.at(800, 90), 'what was right is not painted again');
+  assert.equal(result.warning, undefined);
+  // Of all the message, this one is only for the cat.
+  assert.match(eyes.asked.find(({ kind }) => kind === 'list').words, /only for one of the things that they asked for: a cat with a blue party hat[^]*<request>\nescríbeme un poema/);
+
+  // Not even then: the person is told, and it is not drawn a third time.
+  const still = await drawing('1: YES\n2: its head is bare. NO: a blue party hat on its head [40,8,22,22] «falta el gorro azul»');
+  assert.match(still.result.warning, /^The picture was delivered\. Do not draw it again unless the person asks[^]*Un detalle no quedó como pediste: falta el gorro azul\./);
+  assert.ok(still.result.warning.length <= 300);
+  assert.deepEqual([draws.length + still.specs.length, still.charges.length], [2, 1]);
+
+  // The answer that it is in is about to run out of time.
+  const late = await drawing('1: YES\n2: YES', { endsAt: Date.now() + 65_000 });
+  assert.deepEqual([draws.length, late.specs.length, late.eyes.asked.some(({ kind }) => kind === 'look')], [1, 0, false]);
+});
+
+test('the pictures of a story are put right while there is time for all of it: the ones to come, the Word and the answer', async () => {
+  const { run: turnOf } = require('../src/services/react-agent');
+  const now = Date.now;
+  const picture = (await photo).toString('base64');
+  const story = async (pictures, paintSeconds, lookSeconds) => {
+    let late = 0;
+    const takes = (seconds) => { late += seconds * 1000; };
+    let [looks, paintings, drawn, words] = [0, 0, 0, 0];
+    engine.generateImage = async ({ model }) => { paintings += 1; takes(paintSeconds); return { ok: true, images: [{ b64: picture, mime: 'image/png' }], provider: 'openai', model, attempts: [] }; };
+    engine.editImage = engine.generateImage;
+    // Each one is wrong the first time that it is painted.
+    const eyes = whoSees({ list: 'MUST a cat', look: () => { takes(lookSeconds); looks += 1; return looks % 2 ? '1: a dog. NO: a cat sits there «falta el gato»' : '1: YES'; }, closer: '1: a dog. NO' });
+    let asked = 0;
+    const calls = (name, args) => ({ choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: `c${asked += 1}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: 'tool_calls' }] });
+    const writer = { chat: { completions: { create: async ({ tool_choice: choice }) => {
+      takes(5);
+      if (choice?.function?.name === 'finalize' || asked > pictures) return calls('finalize', { answer: 'Aquí está el cuento.' });
+      return asked === pictures ? calls('create_document', {}) : calls('generate_image', { prompt: `a cat, scene ${asked}` });
+    } } } };
+    const query = `escribe un cuento de un gato con ${pictures} imágenes y dámelo en word`;
+    Date.now = () => now() + late;
+    try {
+      const { stoppedReason } = await turnOf(writer, {
+        query, model: 'gpt-6-luna', provider: 'OpenAI', maxSteps: 16, maxRuntimeMs: 490_000,
+        tools: [
+          VISUAL_MEDIA_TOOLS.find(({ name }) => name === 'generate_image'),
+          { name: 'create_document', description: 'a Word', parameters: { type: 'object', properties: {} }, execute: async () => { takes(20); words += 1; return { ok: true }; } },
+          { name: 'finalize', description: 'the answer', parameters: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, execute: async (answer) => answer },
+        ],
+        ctx: context({ userQuery: query, imageModel: 'gpt-image-2', endsAt: Date.now() + 490_000, pictureReader: async () => eyes, onEvent: ({ type }) => { if (type === 'file_artifact') drawn += 1; } }),
+      });
+      return [stoppedReason, drawn, words, paintings];
+    } finally { Date.now = now; }
+  };
+  for (const [asked, expected] of [
+    [[1, 65, 25], ['finalized', 1, 1, 2]], [[1, 110, 25], ['finalized', 1, 1, 1]], [[3, 65, 12], ['finalized', 3, 1, 4]], [[4, 40, 12], ['finalized', 4, 1, 6]],
+  ]) assert.deepEqual(await story(...asked), expected, `${asked[0]} pictures, ${asked[1]} s to paint and ${asked[2]} to look`);
+});
+
+test('a sticker without a background, inside an answer, has nothing behind it', async () => {
+  const sharp = require('sharp');
+  const words = [];
+  engine.generateImage = async ({ prompt, model }) => {
+    words.push(prompt);
+    const picture = await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#ff00ff"/><circle cx="128" cy="128" r="70" fill="#103070"/></svg>')).png().toBuffer();
+    return { ok: true, images: [{ b64: picture.toString('base64'), mime: 'image/png' }], provider: 'test', model, attempts: [] };
+  };
+  const result = await run('generate_image', { prompt: 'a round navy badge' }, context({ userQuery: 'escribe un lema y dibuja mi insignia sin fondo' }));
+  assert.equal(result.ok, true, result.error);
+  assert.match(words[0], /a round navy badge[^]*flat, uniform magenta background/);
+  const [name] = fs.readdirSync(artifacts, { recursive: true }).map(String).filter((file) => file.includes(result.id) && file.endsWith('.png'));
+  const seen = async (x, y) => (await sharp(path.join(artifacts, name)).ensureAlpha().extract({ left: x, top: y, width: 1, height: 1 }).raw().toBuffer())[3];
+  assert.deepEqual([await seen(2, 2), await seen(128, 128)], [0, 255]);
+});
+
+test('an edit that nobody could word is looked at all the same', async () => {
+  const { of, pictureReader } = seenBy(null, 'NO: the hat is missing.');
+  const specs = paints(repainted(await photo), repainted(await withHat));
+  const result = await run('edit_image', { instruction: 'ponle un gorro', imageUrl: await urlOf(photo) }, context({ pictureReader }));
+  assert.deepEqual([specs.length, of('look').length], [2, 2]);
+  assert.match(specs[1].prompt, /the hat is missing/);
+  assert.ok(near((await delivered(result)).at(450, 150), [31, 95, 208], 20), 'all of it as it was painted, with its light');
 });
 
 test('an edit that its provider refuses goes to the next model, also when only a part is taken', async () => {
@@ -375,8 +479,11 @@ test('a photo in another format goes on at its sides', async () => {
     const scene = await sharp(await clouds(3, width, height).png().toBuffer()).composite([{ input: person, left: Math.floor((width - 540) / 2), top: Math.floor((height - 560) / 2) }]).removeAlpha().png().toBuffer();
     return { ok: true, images: [{ b64: (await repainted(scene)).toString('base64') }], provider: 'test', model: spec.model, attempts: [] };
   };
-  const result = await run('edit_image', { instruction: 'ponla en horizontal', imageUrl: await urlOf(person) }, context({ userQuery: 'ponla en horizontal' }));
+  let looked = 0;
+  const pictureReader = async () => { looked += 1; return async () => null; };
+  const result = await run('edit_image', { instruction: 'ponla en horizontal', imageUrl: await urlOf(person) }, context({ userQuery: 'ponla en horizontal', pictureReader }));
   assert.equal(result.ok, true, result.error);
+  assert.equal(looked, 0, 'their picture keeps every pixel, and nobody else sees it');
   assert.ok(seen.maskBuffer);
   const [before, after] = [await pixels(person), await delivered(result)];
   assert.ok(after.width > after.height, `${after.width} × ${after.height}`);

@@ -358,10 +358,43 @@ async function deliverPicture(ctx, { buffer, format, name, metadata, card }) {
 }
 
 const { isImageAttachment, startsFromPicture } = require('./media-intent');
-const { pictureOrdinal } = require('../media/media-request');
-// Two attempts of the image engine (120 s each): when it gives up, the answer
-// goes on without the picture instead of ending with it.
+const { pictureOrdinal, pictureCount } = require('../media/media-request');
+// Two attempts of the image engine (120 s each). The loop ends the whole answer
+// when a call takes longer, so its pictures are ready, or given up, before.
 const PICTURE_TIMEOUT_MS = 250_000;
+const TO_SAVE_MS = 20_000;
+const TO_ANSWER_MS = 60_000;
+const callsOf = new WeakMap(); // the signal of a turn -> how many times it has asked for pictures
+/**
+ * The time of the `count` pictures of a call, and how much of it there is to look at them and paint one again. As much is left for the rest
+ * of the answer that they are in, and for each picture of the message that is still to come; when it does not say how many there are, more
+ * with each call.
+ */
+function clockOf(ctx, startedAt, count) {
+  const end = startedAt + PICTURE_TIMEOUT_MS - TO_SAVE_MS;
+  const stops = ctx.callSignal || ctx.signal;
+  const before = callsOf.get(ctx.signal) || 0;
+  if (ctx.signal) callsOf.set(ctx.signal, before + 1);
+  const asked = count > 1 ? null : pictureCount(String(ctx.userQuery || ''));
+  const parts = asked ? Math.max(2, asked - before + 1) : 2 + before;
+  const timeLeft = () => end - Date.now();
+  return {
+    timeLeft,
+    spare: () => Math.min(timeLeft(), ((ctx.endsAt || Infinity) - TO_ANSWER_MS - Date.now()) / parts),
+    /** One call of the image engine. Cut by the end of the time, its provider was late: nobody stopped it. */
+    paint: async (draw) => {
+      const result = await draw(require('../media/picture-harness').untilThen(end - Date.now(), stops));
+      return result?.code === 'ABORTED' && !stops?.aborted ? { ...result, code: 'E_PROVIDER', error: 'Image generation timeout' } : result;
+    },
+  };
+}
+/** Whoever sees the pictures before they are delivered: the model of the turn, or another one. Null when nobody can. */
+const whoSees = async (ctx) => { try { return await ctx.pictureReader?.() || null; } catch { return null; } };
+/** For the model, and through it the person: what is still not right in a picture that was delivered. What to do comes first: a long result is cut (react-agent.js). */
+function stillWrong(images, request) {
+  const { said } = require('../media/picture-harness').whatIsLeft(images, request);
+  return said ? { warning: `The picture was delivered. Do not draw it again unless the person asks: tell them in one sentence what whoever looked at it says. ${said}` } : {};
+}
 /** Pictures of earlier messages that this message is about, as the route found them. */
 const picturesInView = (ctx = {}) => (Array.isArray(ctx.chatPictureIds) ? ctx.chatPictureIds.map(String) : []);
 // Ids attached in THIS turn (the loop marks ids recovered from history).
@@ -397,7 +430,7 @@ const generateImage = {
       prompt: { type: 'string', description: 'The picture, in English, as the art director of a studio would brief it (80 to 200 words): the medium and what it is for; the subject with everything the person said (what, how many, where, colours, action); composition and angle; light; three to five colours; finish. Words that appear in it go in quotes, in the language of the person and well spelled, with their place and lettering. Never make up dates, prices, telephones, addresses or names, and do not praise («stunning», «8k»).' },
       style: { type: 'string', description: 'Optional style hint: "realistic", "vivid", "natural", "photographic", "digital-art", "anime", "oil-painting", "line-art". Default: "vivid".' },
       aspectRatio: { type: 'string', description: 'The canvas: a ratio («3:2», «4:5») that suits the picture, or the exact size in pixels («1280x720») of the place or piece the person names (a YouTube thumbnail, an Instagram story, an A4 sheet, the banner of any site). For several formats, one call for each.' },
-      quality: { type: 'string', enum: ['standard', 'hd'], description: 'Quality level. Default: "standard".' },
+      quality: { type: 'string', enum: ['standard', 'hd'], description: 'Omit it: pictures are painted in high quality. "standard" only when the person asks for a quick draft.' },
       model: { type: 'string', description: 'Image model id, only when the person names one (e.g. "gpt-image-2.6-sunburst", "fal-ai/flux/schnell"). Omit it otherwise.' },
       count: { type: 'integer', minimum: 1, maximum: 5, description: 'Optional number of image variants to generate (1..5). Defaults to the count stated in the prompt, or 1.' },
     },
@@ -475,6 +508,7 @@ const generateImage = {
       ? Math.min(5, Math.max(1, parsedCount))
       : directive.count;
     emitEvent(ctx, 'tool_call', { tool: 'generate_image', preview: prompt });
+    const clock = clockOf(ctx, Date.now(), count);
     // What they say of how they like their pictures is read while this one is drawn.
     const noted = learn({
       prisma: ctx.prisma, userId: ctx.userId, kind: 'images', asked: ctx.userQuery,
@@ -521,28 +555,36 @@ const generateImage = {
       emitEvent(ctx, 'tool_output', { tool: 'generate_image', preview: count > 1 ? `Generando ${count} imágenes…` : 'Generando imagen…', partial: true });
 
       const engine = getImageEngine();
-      const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => engine.generateImage({
-        prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
-        model: imageModel,
-        provider: ctx.imageProvider || undefined,
-        pinned,
-        aspectRatio,
-        canvas: sizeOf(format),
-        quality: ctx.imageQuality || quality,
-        n: count,
-        signal: ctx.callSignal || ctx.signal,
-      }));
+      const ask = await whoSees(ctx);
+      const request = ctx.userQuery || ctx.displayGoal || rawPrompt;
+      const clear = [ctx.userQuery, rawPrompt].some(require('../media/image-cutout').wantsNoBackground);
+      const result = await drawWithActiveModel(ctx, { model }, (imageModel, pinned) => {
+        const route = { model: imageModel, provider: ctx.imageProvider || undefined, pinned };
+        const spec = { ...route, aspectRatio, canvas: sizeOf(format), quality: ctx.imageQuality || quality };
+        return require('../media/picture-change').paintAnew({
+          prompt: [enhancedPrompt, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
+          count, request, piece: request === rawPrompt ? '' : String(rawPrompt), description: briefed ? prompt : '', colours: `${rawPrompt} ${ctx.userQuery || ''}`, ask, clear,
+          paint: (words, n) => clock.paint((signal) => engine.generateImage({ ...spec, prompt: words, n, signal })),
+          edit: engine.canEditImage?.(route) ? ({ canvas: view, ...part }) => clock.paint((signal) => engine.editImage({
+            ...spec, ...part, n: 1, signal, ...(view ? { canvas: view, aspectRatio: pictureFormats.nearestRatio(view) } : {}),
+          })) : null,
+          shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view,
+          finish: format && (async (one) => ({
+            ...one, finished: true, images: [{ ...one.images[0], b64: (await fitPicture(Buffer.from(one.images[0].b64, 'base64'), { ...format, exact: false })).toString('base64') }],
+          })),
+          timeLeft: clock.timeLeft, spare: clock.spare, signal: ctx.callSignal || ctx.signal,
+          onAgain: () => emitEvent(ctx, 'tool_output', { tool: 'generate_image', preview: 'Corrigiendo la imagen…', partial: true }),
+        });
+      });
 
       if (!result.ok || !result.images?.length) return pictureFailure(ctx, 'generate_image', result, ctx.imageModel || model);
-      const { withExactColours } = require('../media/picture-colors');
-      const painted = await withExactColours(result, `${rawPrompt} ${ctx.userQuery || ''}`, { signal: ctx.callSignal || ctx.signal });
 
       // Every image becomes its own downloadable artifact (back-compat: the
       // first artifact is also exposed at the top level).
       const artifacts = [];
       const documents = []; // «en PDF»: beside the picture that the chat shows
-      for (let index = 0; index < painted.images.length; index += 1) {
-        const buffer = Buffer.from(painted.images[index].b64, 'base64');
+      for (let index = 0; index < result.images.length; index += 1) {
+        const buffer = Buffer.from(result.images[index].b64, 'base64');
         // A flat-colour picture is a failed generation for the user →
         // «Fallos de respuesta» (only while a chat turn is tracked; bounded).
         // eslint-disable-next-line no-await-in-loop
@@ -555,6 +597,7 @@ const generateImage = {
           name: `image_${crypto.randomBytes(4).toString('hex')}${result.images.length > 1 ? `_${index + 1}` : ''}`,
           metadata: {
             model: result.model, provider: result.provider, aspectRatio, quality: ctx.imageQuality || quality,
+            ...(clear && !result.images[index].left?.some(({ kind }) => kind === 'background') ? { background: 'transparent' } : {}),
             ragArchetype: ragDirection.archetype || null,
             ragFacets: ragDirection.facets || [],
             continuityMode: ragDirection.continuityMode || 'none',
@@ -597,6 +640,7 @@ const generateImage = {
         requestedImages: count,
         deliveredImages: artifacts.length,
         images: artifacts,
+        ...stillWrong(result.images, request),
         ...(styleNoted ? { noted: `Kept in «${styleNoted.title}» (Ajustes → Skills), for every new picture: ${styleNoted.notes.join(' ')} Tell the person in one sentence.` } : {}),
       };
     } catch (err) {
@@ -777,27 +821,45 @@ const editImage = {
           signal: ctx.callSignal || ctx.signal,
         });
         ragEditMeta = lockedRag;
-        return engine.generateImage({
+        // It paints another one from words. «Más grande» cannot be told by looking at that one, nor is it to blame for not being the same.
+        return pictureChange.paintAnew({
+          ...checked, request: asked, colours: asked, count: count || 1,
           prompt: [lockedRag.prompt || cleanInstruction, canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n'),
-          model: imageModel,
-          provider: ctx.imageProvider || undefined,
-          pinned,
-          aspectRatio: effectiveRatio,
-          canvas: sizeOf(format),
-          quality: ctx.imageQuality || quality || 'hd',
-          n: count || 1,
-          signal: ctx.callSignal || ctx.signal,
+          paint: (words, n) => clock.paint((signal) => engine.generateImage({
+            prompt: words,
+            model: imageModel,
+            provider: ctx.imageProvider || undefined,
+            pinned,
+            aspectRatio: effectiveRatio,
+            canvas: sizeOf(format),
+            quality: ctx.imageQuality || quality || 'hd',
+            n,
+            signal,
+          })),
         });
       };
 
       // The words and the canvas are prepared once, whichever model edits.
       let prepared = false;
       const pictureChange = require('../media/picture-change');
-      const timeLeft = () => startedAt + PICTURE_TIMEOUT_MS - 20_000 - Date.now();
+      const clock = clockOf(ctx, startedAt, count);
       const asked = imageDirective.askedOf(cleanInstruction, target);
+      /** A picture as it is delivered: without a new format, an edit keeps the canvas of its picture. */
+      const asDelivered = async ({ b64, exact, finished }) => {
+        const raw = Buffer.from(b64, 'base64');
+        if (exact || finished) return raw;
+        if (canvas && (canvas.maskBuffer || !format)) return finishEditCanvas(raw, canvas, { signal: ctx.callSignal || ctx.signal });
+        return format || shape ? fitPicture(raw, { ...(format || shape), exact: false }) : raw;
+      };
+      const checked = {
+        timeLeft: clock.timeLeft, spare: clock.spare, signal: ctx.callSignal || ctx.signal,
+        finish: async (one) => ({ ...one, finished: true, images: [{ ...one.images[0], b64: (await asDelivered({ ...one, b64: one.images[0].b64 })).toString('base64') }] }),
+        onAgain: () => emitEvent(ctx, 'tool_output', { tool: 'edit_image', preview: 'Corrigiendo la imagen…', partial: true }),
+      };
       const prepare = async () => {
         prepared = true;
-        ask = reframe ? null : await Promise.resolve(ctx.pictureReader?.()).catch(() => null);
+        // Only another format: their picture keeps every pixel, and nobody else has to see it.
+        ask = reframe ? null : await whoSees(ctx);
         change = ask && await pictureChange.readChange({
           ask, request: asked, sources, sentIds: ctx.fileIds,
           sure: sources.length < 2 || Boolean(selection) || sources.canvasOrigin === 'history',
@@ -848,33 +910,31 @@ const editImage = {
         const route = { model: imageModel, provider: ctx.imageProvider || undefined, pinned };
         const material = await pictureChange.materialOf(change, sources, engine.mostPictures?.(route) || 8);
         const prompt = [editDirective.prompt, reshapes && canvasNotes(ctx, engine, format, imageModel, pinned)].filter(Boolean).join('\n\n');
+        const look = { ...checked, request: asked, prompt, shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view };
+        const from = ({ canvas: view, ...spec }) => clock.paint((signal) => engine.editImage({
+          ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || 'hd', signal,
+          canvas: view || (reframe ? { width: canvas.width, height: canvas.height } : size), aspectRatio: view ? pictureFormats.nearestRatio(view) : ratio,
+        }));
         if (canvas?.maskBuffer || change) {
-          const paintOne = () => pictureChange.paintChange({
-            canvas, change, ask, request: asked, prompt, material,
-            keepsShape: !reshapes, cutOut: Boolean(background), signal: ctx.callSignal || ctx.signal,
-            shapeFor: (view) => engine.paintedShape?.({ ...route, canvas: view }) || view,
-            timeLeft,
-            paint: ({ canvas: view, ...spec }) => engine.editImage({
-              ...spec, ...route, n: 1, background, quality: ctx.imageQuality || quality || undefined, timeoutMs: Math.max(10_000, Math.min(120_000, timeLeft())),
-              canvas: view || (reframe ? { width: canvas.width, height: canvas.height } : size), aspectRatio: view ? pictureFormats.nearestRatio(view) : ratio, signal: ctx.callSignal || ctx.signal,
-            }),
+          return pictureChange.paintChange({
+            ...look, canvas, change, ask, material, keepsShape: !reshapes, cutOut: Boolean(background), paint: from, count: Math.min(5, Math.max(1, count || 1)),
           });
-          const results = await Promise.all(Array.from({ length: Math.min(5, Math.max(1, count || 1)) }, paintOne));
-          const painted = results.filter((result) => result.ok && result.images?.length);
-          return painted.length ? { ...painted[0], images: painted.map(({ images, exact }) => ({ ...images[0], exact })) } : results[0];
         }
-        return engine.editImage({
-          prompt: [prompt, material.note].filter(Boolean).join('\n\n'),
-          imageBuffer: source.buffer,
-          mimeType: source.mimeType,
-          referenceImages: material.images,
-          ...route,
-          quality: ctx.imageQuality || quality || undefined,
-          background,
-          n: count || 1,
-          aspectRatio: ratio,
-          canvas: size,
-          signal: ctx.callSignal || ctx.signal,
+        return pictureChange.paintAnew({
+          ...look, ask: background ? null : ask, original: source.buffer, given: material.given, colours: asked, count: count || 1, edit: from,
+          paint: (words, n) => clock.paint((signal) => engine.editImage({
+            prompt: [words, material.note].filter(Boolean).join('\n\n'),
+            imageBuffer: source.buffer,
+            mimeType: source.mimeType,
+            referenceImages: material.images,
+            ...route,
+            quality: ctx.imageQuality || quality || 'hd',
+            background,
+            n,
+            aspectRatio: ratio,
+            canvas: size,
+            signal,
+          })),
         });
       };
       const converts = sources.length === 1 && !selection && pictureFormats.onlyConverts(ctx.userQuery || cleanInstruction, format, shape);
@@ -902,10 +962,7 @@ const editImage = {
       const artifacts = [];
       const documents = [];
       for (const image of result.images) {
-        const raw = Buffer.from(image.b64, 'base64');
-        // Without a new format, an edit keeps the canvas of its picture.
-        const buffer = image.exact ? raw : canvas && (canvas.maskBuffer || !format) ? await finishEditCanvas(raw, canvas, { signal: ctx.callSignal || ctx.signal })
-          : format || cutout || converts || !shape ? raw : await fitPicture(raw, { ...shape, exact: false });
+        const buffer = cutout || converts ? Buffer.from(image.b64, 'base64') : await asDelivered(image);
         const lineage = {
           parentFileId: source.fileId || null,
           version: (Number(source.metadata?.version) || 1) + 1,
@@ -965,6 +1022,7 @@ const editImage = {
         model: result.model,
         editTarget: editDirective.target,
         editSelection: editDirective.selection,
+        ...stillWrong(result.images, String(ctx.userQuery || cleanInstruction)),
       };
     } catch (err) {
       const msg = err?.message || String(err);
@@ -8987,4 +9045,4 @@ const __test_helpers = {
 // once, inside media/image-engine).
 require('../observability/generation-outcome').instrumentGenerationTools(VISUAL_MEDIA_TOOLS, { only: ['generate_video'] });
 
-module.exports = { VISUAL_MEDIA_TOOLS, planRefusal, __test_helpers };
+module.exports = { VISUAL_MEDIA_TOOLS, planRefusal, PICTURE_TIMEOUT_MS, __test_helpers };

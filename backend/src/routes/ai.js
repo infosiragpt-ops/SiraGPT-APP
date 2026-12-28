@@ -11939,7 +11939,7 @@ router.post(
       if (operation === 'generate' && (fileId || referenceFileIds?.length || editSelection || maskDataUrl)) {
         return res.status(400).json({ error: 'Para trabajar sobre una imagen existente, elige editar.', code: 'E_PARAMS' });
       }
-      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground } = require('../services/media/image-cutout');
+      const { backgroundIntent, requiresAlpha, cutoutEligible, cutoutBackground, wantsNoBackground } = require('../services/media/image-cutout');
       const backgroundRequest = backgroundIntent(prompt);
       if (operation === 'edit' && !editSelection && !maskDataUrl && requiresAlpha(backgroundRequest)) {
         background = 'transparent';
@@ -12186,7 +12186,12 @@ router.post(
       const { gather, usesOf } = require('../services/media/picture-material');
       const { inOrderSeen, nameOf } = require('../services/media/picture-change');
       const { writePicturePrompts } = require('../services/media/picture-prompt');
-      const { reviewPicture, usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
+      const { usuallyNext, usuallyNextOfSeveral } = require('../services/media/picture-review');
+      const { writeChecks } = require('../services/media/picture-checks');
+      const { paintUntilRight, inItsPlace, untilThen, whatIsLeft } = require('../services/media/picture-harness');
+      const { within } = require('../utils/within');
+      const exactEdit = require('../services/media/exact-edit');
+      const { keyFor, onKey } = require('../services/media/image-background-key');
       const { withExactColours } = require('../services/media/picture-colors');
       const { styleNote } = require('../services/style-notes');
       const rewords = Boolean(req.body.chatModel && operation !== 'reframe' && needsModel && !historyAnchorSource && backgroundRequest !== 'cutout');
@@ -12194,7 +12199,15 @@ router.post(
       const earlier = rewords
         ? await require('../services/media/chat-pictures').readChat(prisma, { userId, chatId, before: req.body.userMessageId, take: 8 })
         : [];
-      let ask = null;
+      const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
+      // Whoever sees the pictures, also the ones that the rules word: the model of the conversation, or another one when it does not see.
+      let eyes;
+      const whoSees = () => {
+        eyes ??= chosen.model ? Promise.resolve(pictureReader(req, { ...chosen, signal: requestAbortController.signal })).catch(() => null) : Promise.resolve(null);
+        return eyes;
+      };
+      // Whoever writes without seeing them, when it was the one that worded them.
+      let writes = null;
       let written = null;
       // What changes, or who stays: the rest of the picture keeps every pixel (exact-edit.js).
       let part = null;
@@ -12205,10 +12218,9 @@ router.post(
       let alike = false;
       const asks = require('../services/agents/image-directive').askedOf(prompt, typeof editTarget === 'string' ? editTarget : '');
       const wordThePicture = async () => {
-        const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
         const count = target.canvases.length > 1 ? 1 : imageCount;
         try {
-          ask = await pictureReader(req, { ...chosen, signal: requestAbortController.signal });
+          const ask = await whoSees();
           if (sourceImage) {
             const each = targets.length > 1;
             const change = ask && await writePictureInstruction({
@@ -12242,9 +12254,14 @@ router.post(
           }
           const writer = await pickedModelRuntime(req, chosen);
           const looks = material.length > 0 && Boolean(ask);
-          if (!writer && !looks) return;
+          if (!writer && !ask) return;
+          // When their model does not answer, the one that sees writes it: the
+          // rules know nothing of what is asked. Theirs may be that same one.
+          const theirsSees = writer && require('../services/ai/vision-runtime').modelSupportsVision(writer.provider, writer.model);
+          writes = async (question) => (writer && await require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }))
+            || (ask && !theirsSees && !requestAbortController.signal.aborted ? ask(question) : null);
           const directed = await writePicturePrompts({
-            ask: looks ? ask : (question) => require('../services/ai/short-answer').shortAnswer({ ...writer, ...question, signal: requestAbortController.signal }),
+            ask: looks ? ask : writes,
             material: looks ? material.map(({ buffer }) => buffer) : [],
             request: prompt,
             count,
@@ -12302,6 +12319,7 @@ router.post(
       // of each picture that changes, in each format.
       let jobs = [];
       let asked = 0;
+      let tellTime = () => {};
       const planJobs = () => {
         const count = target.canvases.length > 1 || targets.length > 1 ? 1 : imageCount;
         const ideas = pieces.length > 1 ? pieces : Array.from({ length: count }, () => pieces[0] || null);
@@ -12327,29 +12345,81 @@ router.post(
         size: job.canvas.size, format: labelFormat(job), title: titleOf(job), source: job.target.source, url: job.file?.url,
       }, userId);
       const timeLeft = () => __genStartedAt + PICTURE_DEADLINE_MS - 10_000 - Date.now();
-      const drawingTime = () => Math.min(imageProviderAttemptTimeoutMs(quality), timeLeft());
+      // Every attempt has the usual time: what cuts the last one is the end of ours, and the model is not to blame.
+      const drawingTime = () => imageProviderAttemptTimeoutMs(quality);
+      const drawingSignal = () => untilThen(timeLeft(), requestAbortController.signal);
       const inTurn = pictureSet.inTurns({ until: Date.now() + timeLeft(), signal: requestAbortController.signal });
 
-      // What is wrong in a picture is drawn once more, when the ones that are
-      // still waiting have time too. Whoever looks at it also foresees what
-      // they will ask of it next.
-      const drawChecked = async ({ draw, instruction, request, original = null, given = [], looks, whole = true }) => {
-        const startedAt = Date.now();
-        const attempt = async (words, again) => {
-          const result = await inTurn(() => draw(words, drawingTime(), again));
-          return whole ? withExactColours(result, instruction, { not: colours?.not, signal: requestAbortController.signal }) : result;
-        };
-        const result = await attempt(instruction);
-        if (!looks && !colours) return result;
-        const took = Date.now() - startedAt;
-        const { wrong, next } = await reviewPicture({ ask: looks ? ask : null, request, original, given, colours, result: Buffer.from(result.images[0].b64, 'base64') }).catch(() => ({}));
-        const rounds = 1 + Math.ceil(jobs.filter(({ made }) => !made).length / pictureSet.LANES);
-        if (!wrong || timeLeft() <= took * rounds) return { ...result, next };
-        console.log('[images] the picture is not what was asked for; drawing it once more');
-        const again = await attempt(`${instruction}\n\nA first attempt was not right: ${wrong} This time it has to be plain to see.`, true).catch(() => null);
-        return { ...(again || result), next };
+      const shapeFor = (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed });
+      // Without a new format, an edit keeps the canvas of its picture.
+      const keepsItsCanvas = ({ canvas, target: its }) => Boolean(its.editCanvas && (operation === 'reframe' || editSelection || maskDataUrl || !canvas.format));
+      const onItsCanvas = (painted, { target: its }) => finishEditCanvas(painted, its.editCanvas, { signal: requestAbortController.signal });
+      /** A picture as it is delivered: what is cut off or protected at the end is done before somebody looks at it. */
+      const asDelivered = async (job, result) => {
+        if (result.exact || result.finished) return result;
+        const painted = Buffer.from(result.images[0].b64, 'base64');
+        const finished = keepsItsCanvas(job);
+        const picture = finished ? await onItsCanvas(painted, job)
+          : await require('../services/media/picture-file').fitPicture(painted, { ...(job.canvas.format || IMAGE_ASPECT_RATIOS[job.canvas.aspectRatio] || job.canvas.size), exact: false });
+        return { ...result, finished, images: [{ ...result.images[0], b64: picture.toString('base64') }] };
+      };
+      /** What this one is, when they asked for several: a single one of them cannot be «3 imágenes de un gato». */
+      const shownIn = ({ piece, canvas }) => (piece && pieces.length > 1 ? [piece.name, piece.text].filter(Boolean).join(': ')
+        : target.canvases.length > 1 ? `the one for this canvas, ${pictureFormats.canvasName(canvas.format || canvas.size)}; the others are made apart`
+          : jobs.length > 1 && targets.length < 2 ? `a single picture; the other ${jobs.length - 1} are made apart` : '');
+      const inEveryFormat = 'what they show in every one of its formats; each format is made apart, and none of them is in the list';
+      /** «Un logo y una tarjeta»: the card is another piece of the same brand, and not the logo on another canvas. */
+      const isAnotherPiece = ({ canvas: { format }, target: { canvases: [first] } }) => Boolean(format?.redesign && format.name !== first.format?.name);
+      /** A new one with nothing behind it. «Uno sin fondo y otro con fondo blanco»: each one as it was described. */
+      const comesClear = ({ piece, target: { source } }) => operation === 'generate' && !source && wantsNoBackground(prompt)
+        && (pieces.length < 2 || (prompt.match(/fondo|background/gi) || []).length < 2 || wantsNoBackground([piece?.text, piece?.prompt].join('. ')));
+      /** What has to be seen in a picture is written once: the same design on another canvas, and the variants of a request, have to have the same. */
+      const checksOf = (job, { ask, ...asked }) => {
+        const { target: its, piece, canvas } = job;
+        const own = isAnotherPiece(job) ? canvas : piece;
+        const alsoOn = jobs.some((one) => one.target === its && one.piece === piece && one.canvas !== canvas && !isAnotherPiece(one));
+        its.checks ??= new Map();
+        if (!its.checks.has(own)) {
+          its.checks.set(own, writeChecks({
+            ...asked, ask: asked.original ? ask : writes || ask, description: piece?.prompt || written || '',
+            piece: own !== canvas && alsoOn && pieces.length < 2 ? inEveryFormat : shownIn(job),
+          }));
+        }
+        return its.checks.get(own);
+      };
+      // Every picture is looked at before the person sees it. What is wrong in it is
+      // put right, or painted again, when the ones that are still waiting have time
+      // too, and the best one is delivered. Whoever looks at it also foresees what
+      // they will ask of it next (picture-harness.js).
+      const drawChecked = async (job, { draw, instruction, original = null, given = [], looks = true, repairs = true, whole = true }) => {
+        const { signal } = requestAbortController;
+        // One that is painted from words, by a model that cannot change the picture that they speak of, is not to blame for not being the same.
+        const ask = looks && !historyAnchorSource ? await whoSees() : null;
+        const request = original ? asks : prompt;
+        const key = comesClear(job) ? keyFor(instruction) : null;
+        const inColours = (result) => (whole ? withExactColours(result, instruction, { not: colours?.not, signal }) : result);
+        const repair = inItsPlace({
+          shapeFor, signal, mayRepeat: () => timeLeft() > 2 * drawingTime(),
+          edit: ({ canvas: view, ...part }) => changePicture({
+            ...part, aspectRatio: view ? pictureFormats.nearestRatio(view) : job.canvas.aspectRatio, canvas: view || job.canvas.size, timeoutMs: drawingTime(),
+          }),
+        });
+        return paintUntilRight({
+          instruction: key ? onKey(instruction, key) : instruction, key, request, piece: shownIn(job), ask, original, given, colours, whole, timeLeft, signal,
+          checks: ask && checksOf(job, { ask, request, original, whole }),
+          paint: async (words, again) => inColours(await inTurn(() => draw(words, drawingTime(), again))),
+          repair: repairs && imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })
+            ? async (picture, part) => inColours(await inTurn(() => repair(picture, part))) : null,
+          finish: (result) => asDelivered(job, result),
+          // The ones that begin after this one wait for it even when their lane is already theirs.
+          turns: () => 1 + Math.ceil(jobs.filter(({ made, from }) => !made || from === job).length / pictureSet.LANES),
+          most: asTask && jobs.length === 1 ? 3 : 2,
+          keep: (result) => { job.best = result; },
+          onAgain: (rounds) => { job.again = rounds; tellTime(); },
+        });
       };
       const failed = (result, fallback) => {
+        if (result.code === 'ABORTED' && !requestAbortController.signal.aborted) return new Error('Image generation timeout');
         const err = new Error(result.error || fallback.message);
         err.code = result.code || fallback.code;
         err.attempts = result.attempts || [];
@@ -12358,7 +12428,7 @@ router.post(
 
       let ragMeta = null;
       const changePicture = async (spec) => {
-        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), pinned: imageModelNamed, quality, signal: requestAbortController.signal });
+        const result = await imageEngine.editImage({ ...spec, n: 1, model, provider: engineProviderForPick(), pinned: imageModelNamed, quality, signal: drawingSignal() });
         if (!result.ok || !result.images?.length) throw failed(result, { message: 'Image provider did not return any edited image data.', code: 'image_edit_failed' });
         return { ...result, provider: fromImageEngineProvider(result.provider, provider), model: result.model || model };
       };
@@ -12381,7 +12451,7 @@ router.post(
         const { canvas, piece } = job;
         const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
         const { images: [first, ...others], given, note, named } = await materialFor(job);
-        return drawChecked({
+        return drawChecked(job, {
           instruction: neutralizeNamedArtistImitation([
             piece?.prompt || written,
             piece ? ofSeveral() : inTheirWords(job.target),
@@ -12393,7 +12463,6 @@ router.post(
             prompt: `${named(instruction)}\n\n${note}`, imageBuffer: first.buffer, mimeType: first.mimeType, referenceImages: others, isNew: true,
             aspectRatio: canvas.aspectRatio, canvas: canvas.size, background, timeoutMs,
           }),
-          request: piece ? `${piece.name}: ${piece.text}` : prompt,
           given,
           looks: !background,
         });
@@ -12479,29 +12548,30 @@ router.post(
           referenceImages: gathered.images,
           maskBuffer: view.maskBuffer,
           aspectRatio: view.canvas ? pictureFormats.nearestRatio(view.canvas) : canvas.aspectRatio, background, canvas: view.canvas || canvas.size, timeoutMs,
+          touchesLittle: Boolean(changes && changes.only),
         });
         const { imageBuffer, maskBuffer, maskBounds } = its.editCanvas;
         // What the person marked is what changes; without a mark, what was said that changes when the rest has to stay.
         const changes = maskBuffer ? operation === 'edit' && maskBounds && { only: [maskBounds] }
           : instructed && operation === 'edit' && !canvas.reshapes && (piece?.part || part);
-        const exactEdit = require('../services/media/exact-edit');
-        const shapeFor = (view) => imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: view, pinned: imageModelNamed });
-        return drawChecked({
+        return drawChecked(job, {
           instruction: editPrompt,
           draw: (instruction, timeoutMs, again) => {
             const signal = requestAbortController.signal;
-            const paint = (view) => paintOn(view, instruction, Math.min(timeoutMs, timeLeft()));
+            const paint = (view) => paintOn(view, instruction, timeoutMs);
             const mayRepeat = () => timeLeft() > timeoutMs;
             if (operation === 'reframe') return paintSides({ canvas: its.editCanvas, shapeFor, paint, mayRepeat, signal });
             return changes ? exactEdit.editExactly({
-              picture: imageBuffer, part: changes, mask: maskBuffer, trust: again, mayRepeat: timeLeft() > 2 * timeoutMs, signal, shapeFor, paint,
+              picture: imageBuffer, part: changes, mask: maskBuffer, trust: again, inOnePiece: exactEdit.isWritten(instructed || asks), mayRepeat: timeLeft() > 2 * timeoutMs, signal, shapeFor, paint,
             }) : paintOn({ imageBuffer, maskBuffer }, instruction, timeoutMs);
           },
-          looks: Boolean(instructed && !its.editCanvas.maskBuffer && !background),
+          // Only another format: their picture keeps every pixel, and nobody else has to see it.
+          looks: !background && operation !== 'reframe',
+          // What the person marked, or their picture inside of its new sides, is not touched twice: it is painted again.
+          repairs: !maskBuffer && operation !== 'reframe',
           whole: !changes && operation !== 'reframe',
-          request: piece ? `${piece.name}: ${piece.text}` : asks,
           original: source.buffer,
-          given: its.given ? gathered.given : [],
+          given: gathered.given,
         });
       };
 
@@ -12509,7 +12579,7 @@ router.post(
       const paint = async (canvas, instruction, timeoutMs, seen = material) => {
         const spec = {
           prompt: instruction, aspectRatio: canvas.aspectRatio, canvas: canvas.size, quality, n: 1,
-          pinned: imageModelNamed, signal: requestAbortController.signal, timeoutMs,
+          pinned: imageModelNamed, signal: drawingSignal(), timeoutMs,
         };
         const [used, ...others] = seen;
         const result = used
@@ -12568,13 +12638,19 @@ router.post(
         } catch (_) { /* best-effort: keep the plain prompt */ }
         return ragMeta?.prompt || framedPrompt;
       };
-      const drawNew = async ({ canvas, piece, from }, first) => {
+      const drawNew = async (job, first) => {
+        const { canvas, piece, from } = job;
         const seen = first && { buffer: first.picture, mimeType: 'image/png' };
         if (seen && from.canvas !== canvas) {
           const { adaptationPrompt, companionPrompt } = require('../services/media/image-turn-intent');
-          const wording = canvas.format.redesign && canvas.format.name !== from.canvas.format.name ? companionPrompt : adaptationPrompt;
-          const adapted = await drawChecked({
-            instruction: wording(piece && pieces.length > 1 ? piece.text : prompt, canvas.format, safeArea(canvas)),
+          const isAnother = isAnotherPiece(job);
+          const adapted = await drawChecked(job, {
+            given: [{ buffer: seen.buffer, ...(isAnother ? {
+              what: 'Another piece of the same brand', point: `it is a finished ${canvas.format.name} of the same brand as the picture under «Another piece of the same brand»: the same logo or name, colours and lettering`,
+            } : {
+              what: 'The same design on another canvas', point: 'it is the design that is shown under «The same design on another canvas», arranged for this one: nothing of it is missing or cut off',
+            }) }],
+            instruction: (isAnother ? companionPrompt : adaptationPrompt)(piece && pieces.length > 1 ? piece.text : prompt, canvas.format, safeArea(canvas)),
             draw: (instruction, timeoutMs) => changePicture({
               prompt: instruction, imageBuffer: seen.buffer, mimeType: seen.mimeType, aspectRatio: canvas.aspectRatio, canvas: canvas.size, timeoutMs,
             }),
@@ -12585,7 +12661,7 @@ router.post(
         if (piece) {
           const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
           const several = pieces.length > 1;
-          return drawChecked({
+          return drawChecked(job, {
             instruction: neutralizeNamedArtistImitation([
               piece.prompt,
               several ? ofSeveral() : `What the person asked for, to be fulfilled and not written in the picture: «${prompt}».`,
@@ -12594,16 +12670,18 @@ router.post(
               material.length && `The ${likeFirst ? 'other ' : ''}supplied picture. ${fromBefore.note}`,
             ].filter(Boolean).join('\n\n')).prompt,
             draw: (instruction, timeoutMs) => paint(canvas, instruction, timeoutMs, likeFirst ? [seen, ...material] : material),
-            looks: Boolean(ask),
-            request: several ? `${piece.name}: ${piece.text}` : prompt,
-            given: material.map(({ buffer }) => ({ buffer, what: 'Material for it' })),
+            given: [
+              ...(likeFirst ? [{ buffer: seen.buffer, what: 'Another one of the same set', point: 'it looks like one more of the set of the picture under «Another one of the same set»: the same medium, line, palette and lettering' }] : []),
+              ...material.map(({ buffer, mimeType }) => ({ buffer, mimeType, what: 'Material for it' })),
+            ],
           });
         }
         canvas.instruction ??= wordedByRules(canvas);
         const instruction = await canvas.instruction;
-        return drawChecked({ instruction, draw: (words, timeoutMs) => paint(canvas, words, timeoutMs) });
+        return drawChecked(job, { instruction, draw: (words, timeoutMs) => paint(canvas, words, timeoutMs) });
       };
 
+      const theOne = ({ images, ...drawn }) => ({ ...drawn, b64: images[0].b64 });
       const drawJob = async (job) => {
         const { canvas, target: its } = job;
         const here = canvas.here === undefined ? await madeHere(canvas, its) : canvas.here;
@@ -12612,8 +12690,7 @@ router.post(
         const first = await job.from?.made?.catch(() => null);
         requestAbortController.signal.throwIfAborted();
         if (timeLeft() < 20_000) throw new Error('Image generation timeout');
-        const { images, ...drawn } = await (its.given?.base === 'new' ? drawTogether(job) : its.source ? drawChange(job) : drawNew(job, first));
-        const result = { ...drawn, b64: images[0].b64 };
+        const result = theOne(await (its.given?.base === 'new' ? drawTogether(job) : its.source ? drawChange(job) : drawNew(job, first)));
         // A blank picture is a failed generation for the user even though the
         // provider answered: «Fallos de respuesta» records it off the response
         // path (never delays or changes what the user receives).
@@ -12637,19 +12714,20 @@ router.post(
           title, pictureFormats.formatLabel(labelFormat(job)), pictureFormats.replacedFiles(prompt),
           fromBefore?.caption,
         ].filter(Boolean).join(' · ');
-        const shouldFinishCanvas = Boolean(
-          its.editCanvas && !processing && !result.exact && (operation === 'reframe' || editSelection || maskDataUrl || !format)
-        );
-        const picture = shouldFinishCanvas
-          ? await finishEditCanvas(Buffer.from(result.b64, 'base64'), its.editCanvas, { signal: requestAbortController.signal })
-          : Buffer.from(result.b64, 'base64');
+        const finishes = !processing && !result.exact && keepsItsCanvas(job);
+        const painted = Buffer.from(result.b64, 'base64');
+        const picture = finishes && !result.finished ? await onItsCanvas(painted, job) : painted;
         job.picture = job.leads || bound() ? picture : null;
         const { imageUrl, fileId: newFileId, width, height, documents: others = [], ...saved } = await saveBase64Image(picture.toString('base64'), userId, prompt, canvas.aspectRatio, {
-          preservePixels: Boolean(processing || result.exact) || shouldFinishCanvas, format, title,
+          preservePixels: Boolean(processing || result.exact) || finishes, format, title,
           types: bound() ? fileTypes.filter((type) => type !== 'pdf') : fileTypes,
           index: target.canvases.length > 1 ? 0 : jobs.indexOf(job),
         });
         documents.push(...others);
+        job.left = result.left;
+        const { fix } = whatIsLeft([job], prompt);
+        const isClear = Boolean(background) || (comesClear(job) && !job.left?.some(({ kind }) => kind === 'background'));
+        const next = result.next?.length ? result.next : usuallyNext(prompt, { of: its.source?.source, cutOut: isClear || processing === 'local-cutout' });
         job.file = {
           type: 'image',
           url: imageUrl,
@@ -12668,9 +12746,7 @@ router.post(
           operation, width, height,
           aspectRatio: canvas.aspectRatio,
           // A change of an animated GIF would leave one still picture of it.
-          ...(jobs.length === 1 && processing !== 'local-slides' ? {
-            next: result.next?.length ? result.next : usuallyNext(prompt, { of: its.source?.source, cutOut: Boolean(background) || processing === 'local-cutout' }),
-          } : {}),
+          ...(jobs.length === 1 && processing !== 'local-slides' ? { next: [fix, ...next].filter(Boolean).slice(0, 3) } : {}),
           substitutedFrom: result.substitutedFrom || null,
           ...(processing ? { processing } : {
             model: result.model || model,
@@ -12678,7 +12754,7 @@ router.post(
           }),
           quality,
           requestedQuality: quality,
-          ...(background ? { background } : {}),
+          ...(isClear ? { background: 'transparent' } : {}),
           ...(ragMeta?.archetype ? { ragArchetype: ragMeta.archetype } : {}),
           ...(Array.isArray(ragMeta?.facets) && ragMeta.facets.length ? { ragFacets: ragMeta.facets } : {}),
           ...(ragMeta?.continuityMode && ragMeta.continuityMode !== 'none' ? { continuityMode: ragMeta.continuityMode } : {}),
@@ -12698,16 +12774,21 @@ router.post(
         return job;
       };
 
+      const saveOnce = (job, result) => {
+        job.saving ??= saveJob(job, result).finally(() => { job.best = null; });
+        return job.saving;
+      };
+
       // An account without credit or a rejected key ends that model's turn, not
       // the person's: nobody chose it, so the next active one draws what is left.
       const drawAll = async (show) => {
         for (;;) {
           const left = jobs.filter((job) => !job.file);
           let refused = null;
-          for (const job of left) job.made = null;
+          for (const job of left) Object.assign(job, { made: null, saving: null, best: null, again: 0 });
           const ends = await pictureSet.inLanes([...left.filter(({ from }) => !from), ...left.filter(({ from }) => from)], async (job) => {
             if (refused) throw refused;
-            job.made = drawJob(job).then((result) => saveJob(job, result));
+            job.made = drawJob(job).then((result) => saveOnce(job, result));
             try { await job.made; } catch (error) {
               if (imageModels.cannotDraw(error)) refused = error;
               throw error;
@@ -12764,12 +12845,16 @@ router.post(
           return arrange();
         }
         planJobs();
-        const turns = pictureSet.turnsOf(jobs);
-        expect(likeThis, turns);
+        // One that is painted again takes the time of another one.
+        tellTime = () => {
+          const turns = pictureSet.turnsOf(jobs);
+          const done = pictureSet.turnsOf(jobs.filter(({ file }) => file));
+          if (done < turns) expect(likeThis, turns, done || undefined);
+        };
+        tellTime();
         const show = () => {
           report(jobs.map(frameOf));
-          const done = pictureSet.turnsOf(jobs.filter(({ file }) => file));
-          if (done && done < turns) expect(likeThis, turns, done);
+          if (jobs.some(({ file }) => file)) tellTime();
         };
         show();
         await drawAll(show);
@@ -12788,9 +12873,17 @@ router.post(
           partial: ready.length < jobs.length,
           tokens: 1000 * pictures.filter(({ processing }) => !processing).length,
           reply: pictures.length
-            ? pictureSet.whatIsMissing({ ready: ready.length, asked, names: jobs.filter((job) => !job.file).map(titleOf) }) || pictures[0].url
+            ? [
+              pictureSet.whatIsMissing({ ready: ready.length, asked, names: jobs.filter((job) => !job.file).map(titleOf) }),
+              whatIsLeft(ready.map((job) => ({ left: job.left, title: titleOf(job) })), prompt).said,
+            ].filter(Boolean).join(' ') || pictures[0].url
             : `Listo: ${sourceImages.length} imágenes en un PDF, una en cada página.`,
         };
+      };
+      /** What is ready when it is cut: also a picture that was painted and was still being put right, when it is saved in time. */
+      const whatThereIs = async (ms) => {
+        await within(ms, Promise.allSettled(jobs.map((job) => job.saving || (job.best && saveOnce(job, theOne(job.best))))));
+        return jobs.some((job) => job.file) ? delivery() : null;
       };
 
       const question = req.body.userText || prompt;
@@ -12821,7 +12914,7 @@ router.post(
             return delivery();
           },
           // Stopped or out of time: the pictures of the set that are ready are the person's.
-          kept: () => (jobs.some((job) => job.file) ? delivery() : null),
+          kept: whatThereIs,
           explain: (error) => {
             const { code, message } = failureOf(error);
             // A cause that was not recognized is the provider's own text: only for the log.
@@ -12893,7 +12986,8 @@ router.post(
         return;
       }
       await Promise.race([makePictures(), timeoutPromise])
-        .catch((error) => { if (stopped() || !delivery().files.length) throw error; })
+        // The page waits ten seconds more than this (see above).
+        .catch(async (error) => { if (stopped() || !(await whatThereIs(7000))?.files.length) throw error; })
         .finally(() => { clearTimeout(imageTimeoutTimer); });
 
       // Si el usuario canceló de verdad (abort explícito) no persistimos.

@@ -28,6 +28,9 @@ const REST_MS = 60 * 60_000;
 const threads = new Semaphore(2);
 // Close ups in a row that did not fit. After three, the whole picture is painted at once for a while: nobody pays for two.
 const closeUps = { missed: 0, restUntil: 0 };
+const closeUpsOfWords = { missed: 0, restUntil: 0 }; // small letters are the hardest ones, and say nothing of the rest
+/** What changes is something written: whoever says it puts it in quotes. */
+const isWritten = (instruction) => /"[^"]+"|“[^“”]+”|«[^«»]+»/.test(instruction);
 
 const open = (buffer) => sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'none' });
 
@@ -81,9 +84,9 @@ async function keptAt(mask, { width, height }) {
 
 /**
  * Takes from `painted` only what changed.
- * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], kept?: Uint8Array, grew?: boolean, trust?: boolean, cutAt?: object, signal?: AbortSignal }} edit
+ * @param {{ original: Picture, painted: Buffer, only?: Box[], stays?: Box[], kept?: Uint8Array, grew?: boolean, trust?: boolean, inOnePiece?: boolean, cutAt?: object, signal?: AbortSignal }} edit
  *   `kept`: what stays, said point by point (keptAt), when the person marked a zone or, with `grew`, when the picture has new sides.
- *   `trust`: what is in the zone is taken as it came, with whatever else changed. `cutAt`: where it is cut, from 0 to 1, on each side where the picture goes on.
+ *   `trust`: what is in the zone is taken as it came, with whatever else changed; `inOnePiece`, without the rest. `cutAt`: where it is cut, from 0 to 1, on each side where the picture goes on.
  * @returns {Promise<{ data: Uint8Array, width: number, height: number, taken: number, seam: number }|null>}  null when both do not fit
  */
 async function takeChange({ original, painted, signal, ...edit }) {
@@ -111,14 +114,15 @@ async function protect(changed, picture, mask) {
  *
  * @param {{ picture: Buffer, part: { only?: Box[], stays?: Box[] }, mask?: Buffer|null, shapeFor: (canvas: Size) => Size,
  *   paint: (view: { imageBuffer: Buffer, maskBuffer?: Buffer, canvas?: Size, note: string }) => Promise<{ images: Array<{ b64: string }> }>,
- *   trust?: boolean, mayRepeat?: boolean, signal?: AbortSignal }} edit
+ *   trust?: boolean, inOnePiece?: boolean, mayRepeat?: boolean, signal?: AbortSignal }} edit
  *   `mask`: the zone that the person marked, transparent; nothing outside of it changes, and `part.only` is the box around it.
  *   `part`: what changes, or who stays when the rest does; without boxes, it is found by comparing. `shapeFor`: the
  *   proportions that the model paints for a canvas. `paint`: draws the change on what it is given. `trust`: it is the
- *   second time that this is asked for. `mayRepeat`: there is time to paint the whole picture if the close up does not fit.
+ *   second time that this is asked for. `inOnePiece`: what changes is taken with all that is in its zone, as the letters of a word are.
+ *   `mayRepeat`: there is time to paint the whole picture if the close up does not fit.
  * @returns the result of `paint` with the exact picture in it, `exact: true`; as it was painted when it cannot be put on the other
  */
-async function editExactly({ picture, part, mask = null, shapeFor, paint, trust = false, mayRepeat = true, signal }) {
+async function editExactly({ picture, part, mask = null, shapeFor, paint, trust = false, inOnePiece = false, mayRepeat = true, signal }) {
   // Who was meant to stay may be what was not right («más pequeño», «de espaldas»): the second time it comes as it is painted.
   const possible = !(trust && part.stays) && (await open(picture).stats()).isOpaque;
   const whole = possible ? await pixelsOf(picture) : null;
@@ -146,7 +150,7 @@ async function editExactly({ picture, part, mask = null, shapeFor, paint, trust 
     }));
     const stays = part.stays && (part.stays.length ? part.stays : [{ x: 0, y: 0, width: 100, height: 100 }]);
     const changed = await takeChange({
-      original: { ...canvas, data: seen }, painted: Buffer.from(result.images[0].b64, 'base64'), trust, signal,
+      original: { ...canvas, data: seen }, painted: Buffer.from(result.images[0].b64, 'base64'), trust, inOnePiece, signal,
       ...(zone ? { kept: await keptAt(zone, canvas) } : stays ? { stays: boxes(stays) } : { only: part.only?.length ? boxes(part.only) : null }),
       // What is beyond those sides, also in the margins, does not go back to the picture.
       cutAt: {
@@ -169,15 +173,17 @@ async function editExactly({ picture, part, mask = null, shapeFor, paint, trust 
     return { ...result, exact: true, images: [{ ...result.images[0], b64: (mask ? await protect(changed, picture, mask) : changed).toString('base64') }] };
   };
 
-  const near = mayRepeat && !trust && Date.now() >= closeUps.restUntil ? closeUp(part.only, size) : null;
+  const past = inOnePiece ? closeUpsOfWords : closeUps;
+  // A second time it is seen whole, as nobody knows what was wrong with the place; the one that the person marked is right.
+  const near = mayRepeat && (!trust || mask) && Date.now() >= past.restUntil ? closeUp(part.only, size) : null;
   if (near) {
     const { result, changed } = await change(near, closeUpNote(near, size));
-    closeUps.missed = changed ? 0 : closeUps.missed + 1;
-    if (closeUps.missed >= 3) Object.assign(closeUps, { missed: 0, restUntil: Date.now() + REST_MS });
+    past.missed = changed ? 0 : past.missed + 1;
+    if (past.missed >= 3) Object.assign(past, { missed: 0, restUntil: Date.now() + REST_MS });
     if (changed) return deliver(result, image(whole).composite([{ input: await changed.png().toBuffer(), left: near.left, top: near.top }]));
   }
   const { result, changed } = await change({ left: 0, top: 0, ...size }, '');
   return changed ? deliver(result, changed) : result;
 }
 
-module.exports = { editExactly, takeChange, keptAt, pixelsOf, protect, closeUp, marginsFor, LEAST_PIXELS, _closeUps: closeUps };
+module.exports = { editExactly, isWritten, takeChange, keptAt, pixelsOf, protect, closeUp, marginsFor, LEAST_PIXELS, _closeUps: closeUps };

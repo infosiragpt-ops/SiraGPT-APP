@@ -5,8 +5,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { editExactly, closeUp, marginsFor, _closeUps } = require('../src/services/media/exact-edit');
-const { WIDTH, HEIGHT, HAT, LINES, CAT, svg, clouds, drawn, photo, withHat, repainted, pixels, near, same } = require('./helpers/repainted-picture');
+const { editExactly, isWritten, closeUp, marginsFor, _closeUps } = require('../src/services/media/exact-edit');
+const { WIDTH, HEIGHT, HAT, LINES, CAT, svg, clouds, drawn, photo, withHat, repainted, pixels, near, same, written } = require('./helpers/repainted-picture');
 
 const answer = async (picture) => ({ images: [{ b64: (await picture).toString('base64') }], model: 'painter' });
 const anySize = (canvas) => canvas;
@@ -80,6 +80,44 @@ test('asked for a second time, the zone is taken as it came', async () => {
   for (let x = 380; x < 540; x += 10) for (let y = 70; y < 200; y += 10) if (before.at(x, y).join() !== after.at(x, y).join()) moved += 1;
   assert.ok(moved > 120, `${moved} of 208 points come from the new picture`);
   assert.deepEqual(after.at(800, 600), before.at(800, 600));
+});
+
+/** How far a zone of two pictures is from being the same, in levels of 255. */
+async function apart(zone, ...pictures) {
+  const [a, b] = await Promise.all(pictures.map(async (picture) => pixels(await sharp(picture).extract(zone).png().toBuffer())));
+  return a.data.reduce((sum, v, i) => sum + Math.abs(v - b.data[i]), 0) / a.data.length;
+}
+
+test('a line that is written again has no strokes of the old one', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const line = { x: 90, y: 640, tall: 20 };
+  const reads = (word, more) => sharp(dark).composite([{ input: svg(written(word, { ...line, ...more })) }]).png().toBuffer();
+  const [picture, wanted] = [await reads('0312401230412034'), await reads('0312430124012034', { wide: 1.01 })];
+  const only = [{ x: 9, y: 87.7, width: 34.7, height: 4.9 }];
+  const zone = { left: 65, top: 491, width: 250, height: 27 };
+  const left = async (more) => {
+    const { result } = await edit({ picture, part: { only }, ...more, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+    assert.equal(result.exact, true);
+    const made = Buffer.from(result.images[0].b64, 'base64');
+    assert.deepEqual((await pixels(made)).at(800, 300), (await pixels(picture)).at(800, 300));
+    return apart(zone, made, wanted);
+  };
+  assert.ok(await left({ inOnePiece: true }) < 2);
+  assert.ok(await left({}) > 6, 'point by point, the letters that only moved a little are of both lines');
+  for (const words of ['Change the title to "Mistura 2027"', 'cambia «Mistrua» por «Mistura»', 'Write “Abierto” on the sign']) assert.equal(isWritten(words), true, words);
+  for (const words of ['Put a red hat on the cat', "Make the dog's collar 5\" wide"]) assert.equal(isWritten(words), false, words);
+});
+
+test('on a gradient in another light, a line lands where it was painted', async () => {
+  const [width, height] = [1200, 800];
+  const poster = (word, wide) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe9c7"/><stop offset="1" stop-color="#f6b26b"/></linearGradient></defs>
+    <rect width="100%" height="100%" fill="url(#g)"/>${written(word, { x: 160, y: 160, tall: 32, wide, ink: '#2b160c' })}</svg>`)).removeAlpha().png().toBuffer();
+  const [picture, wanted] = [await poster('0312401230412034', 1), await poster('0312430124012034', 1.01)];
+  const lighter = await sharp(await sharp(wanted).resize(width + 4, height + 3, { fit: 'fill' }).toBuffer()).extract({ left: 2, top: 2, width, height }).modulate({ brightness: 1.01 }).png().toBuffer();
+  const { result } = await edit({ picture, part: { only: [{ x: 11, y: 14, width: 43, height: 8 }] }, inOnePiece: true, paint: async () => answer(lighter) });
+  assert.equal(result.exact, true);
+  assert.ok(await apart({ left: 140, top: 110, width: 520, height: 68 }, Buffer.from(result.images[0].b64, 'base64'), wanted) < 8);
 });
 
 test('another background, and who was in front stays as they were', async () => {
@@ -175,11 +213,19 @@ test('what is painted beyond a close up, in its margins, does not come back cut'
 
 test('after three close ups that did not fit, the whole picture is painted at once for a while', async () => {
   const other = await clouds(1234, WIDTH, HEIGHT).png().toBuffer();
-  const ask = () => edit({ part: { only: HAT }, mayRepeat: true, paint: async (view) => answer(sharp(other).resize(view.canvas.width, view.canvas.height, { fit: 'fill' }).png().toBuffer()) });
+  const ask = (more) => edit({ part: { only: HAT }, mayRepeat: true, ...more, paint: async (view) => answer(sharp(other).resize(view.canvas.width, view.canvas.height, { fit: 'fill' }).png().toBuffer()) });
   Object.assign(_closeUps, { missed: 2, restUntil: 0 });
   assert.equal((await ask()).views.length, 2);
   assert.equal((await ask()).views.length, 1);
+  assert.equal((await ask({ inOnePiece: true })).views.length, 2, 'small letters are another thing, and are counted apart');
   Object.assign(_closeUps, { missed: 0, restUntil: 0 });
+});
+
+test('the zone that the person marked is seen close up the second time too', async () => {
+  const mask = await sharp({ create: { width: WIDTH, height: HEIGHT, channels: 4, background: '#ffffff' } })
+    .composite([{ input: { create: { width: 158, height: 123, channels: 4, background: '#000000' } }, left: 288, top: 45, blend: 'dest-out' }]).png().toBuffer();
+  const { views } = await edit({ part: { only: HAT }, mask, trust: true, mayRepeat: true, paint: async (view) => answer(view.imageBuffer) });
+  assert.match(views[0].note, /seen close up/);
 });
 
 test('a photo in black and white is one too', async () => {

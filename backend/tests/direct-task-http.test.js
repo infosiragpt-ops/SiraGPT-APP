@@ -42,6 +42,7 @@ require('../src/services/searchBrain/agenticBatch').runAgenticBatch = async func
 };
 const { generateHttpApp } = require('./helpers/generate-http-app');
 const { publicTaskMetadata } = require('../src/services/agents/task-presentation');
+const { whoSees } = require('./helpers/picture-questions');
 
 const SOLID = require('../src/services/media/glb').writeGlb([{ colour: '#C2410C', position: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), normal: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), uv: new Float32Array(6), index: new Uint32Array([0, 1, 2]) }]);
 const PAGE = `<!doctype html><html lang="es"><head><meta name="viewport" content="width=device-width"><title>Café</title><style>body{color:#111;background:#fff}@media(max-width:600px){main{padding:8px}}</style></head><body><header><nav><a href="#menu">Menú</a></nav></header><main><h1>Café Luna</h1><section id="menu"><h2>Menú</h2><p>${'Café de altura. '.repeat(60)}</p><button>Reservar</button></section></main><footer aria-label="Lugar">Lima</footer><script>document.querySelector('button').addEventListener('click', () => alert('Listo'))</script></body></html>`;
@@ -61,6 +62,8 @@ function modelsAsked(messages) {
   provider.questions.push(messages.map(({ content }) => (typeof content === 'string' ? content : content[0].text)).join('\n'));
   return { choices: [{ finish_reason: 'stop', message: { content: provider.models } }] };
 }
+/** What whoever words and looks at a picture says of it, for the tests that decide it (helpers/picture-questions.js). */
+const seen = async ([{ content: system }, { content: user }]) => ({ choices: [{ finish_reason: 'stop', message: { content: await provider.eyes({ system, user }) } }] });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(read, what) {
   for (let i = 0; i < 400; i += 1) {
@@ -84,6 +87,7 @@ before(async () => {
         return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
       }
       if (/how a real 3D model is made/.test(params.messages[0].content)) return modelsAsked(params.messages);
+      if (provider.eyes) return seen(params.messages);
       provider.asked.push(params);
       await new Promise((resolve, reject) => {
         provider.finish = resolve;
@@ -182,6 +186,7 @@ before(async () => {
   // The eyes lent to a model that does not see pictures.
   require('../src/services/agent-runner').buildVisionLadderClient = () => ({ chat: { completions: { create: async ({ messages }) => {
     if (/how a real 3D model is made/.test(messages[0].content)) return modelsAsked(messages);
+    if (provider.eyes) return seen(messages);
     provider.read.push(JSON.stringify(messages));
     return { choices: [{ message: { content: provider.read.length % 2 ? 'Turn the shoes into a 3D render.' : 'DONE' } }] };
   } } } });
@@ -517,6 +522,103 @@ test('image: every picture of a set is seen as soon as it is ready, and a Stop l
   assert.deepEqual(JSON.parse(later.files).map(({ url, index, count }) => [url, index, count]), [[ready.url, 1, 1]]);
   await until(() => charged.length, 'the usage');
   assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]], 'only what was drawn');
+});
+
+// The ball is not in the first one, wherever it is looked for.
+const withoutTheBall = (then = 'YES') => whoSees({
+  write: 'A photorealistic cat on a rug beside a red ball, in soft window light, with a calm wall behind it and shallow depth of field.', list: 'MUST a cat\nMUST a red ball',
+  look: (question, before) => (before && then === 'YES' ? '1: YES\n2: YES\n- que la pelota sea azul' : '1: YES\n2: no ball. NO: a red ball beside the cat [60,60,20,20] «falta la pelota»'),
+  closer: '1: there is none. NO',
+});
+const seesPictures = { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' };
+
+test('image: what is missing in it is put in its place before the person sees it, and the wait says so', async () => {
+  provider.eyes = withoutTheBall();
+  const { body } = await launch('image', seesPictures, 'un gato con una pelota roja');
+  await until(() => provider.each.length === 1, 'the engine at work');
+  const usual = (await task(body.taskId)).streamState.wait.expectedMs;
+  provider.each[0]();
+  await until(() => provider.each.length === 2, 'the ball being painted');
+  assert.match(provider.asked[1].prompt, /^The picture is finished except for this, and only this changes:\n.*a red ball beside the cat\./);
+  assert.equal((await task(body.taskId)).streamState.wait.expectedMs, 2 * usual);
+  provider.each[1]();
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  const later = await opened();
+  const [file, ...more] = JSON.parse(later.files);
+  assert.deepEqual([later.content, file.next, more.length], [file.url, ['Que la pelota sea azul'], 0]);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]], 'one picture is charged');
+});
+
+test('image: what is still wrong in the best one is told, and the first button puts it right', async () => {
+  Object.assign(provider, { eyes: withoutTheBall('NO'), instant: true });
+  const { body } = await launch('image', seesPictures, 'un gato con una pelota roja');
+  assert.equal((await ended(body.taskId)).status, 'completed');
+  const later = await opened();
+  assert.equal(later.content, 'Un detalle no quedó como pediste: falta la pelota. Pídemelo y lo corrijo.');
+  assert.deepEqual(JSON.parse(later.files)[0].next.slice(0, 1), ['Corrige esto: falta la pelota']);
+  assert.equal(provider.asked.length, 2);
+});
+
+test('image: a Stop while it is being put right leaves the one that there is', async () => {
+  provider.eyes = withoutTheBall();
+  const { body } = await launch('image', seesPictures, 'un gato con una pelota roja');
+  await until(() => provider.each.length === 1, 'the engine at work');
+  provider.each[0]();
+  await until(() => provider.each.length === 2, 'the ball being painted');
+  assert.equal((await stop(body.taskId)).ok, true);
+  await until(() => reply().metadata.status === 'cancelled', 'the closed answer');
+  const later = await opened();
+  assert.equal(later.content, 'Un detalle no quedó como pediste: falta la pelota. Pídemelo y lo corrijo.');
+  assert.equal(JSON.parse(later.files).length, 1);
+  await until(() => charged.length, 'the usage');
+  assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]]);
+});
+
+test('image: one that is slow to be saved does not take away the others when they press Stop', async () => {
+  const { body } = await launch('image', { imageCount: 3 }, 'tres gatos');
+  await until(() => provider.each.length === 3, 'the three at work');
+  provider.each[1]();
+  await until(async () => (await task(body.taskId)).streamState.pictures[1].url, 'the second one ready');
+  const { create } = h.prisma.file;
+  let free;
+  const slow = new Promise((resolve) => { free = resolve; });
+  let saving = false;
+  h.prisma.file.create = async (input) => { saving = true; await slow; return create(input); };
+  try {
+    provider.each[2]();
+    await until(() => saving, 'the third one being saved');
+    assert.equal((await stop(body.taskId)).ok, true);
+    await until(() => reply().metadata.status === 'cancelled', 'the closed answer');
+    const later = await opened();
+    assert.deepEqual([JSON.parse(later.files).length, later.content], [1, 'Salieron 1 de 3. Pídeme las que faltan y las dibujo.']);
+  } finally {
+    h.prisma.file.create = create;
+    free();
+  }
+});
+
+test('image: the one that is wrong is painted again only when the ones that wait for it have time too', async () => {
+  const now = Date.now;
+  let later = 0;
+  Date.now = () => now() + later;
+  try {
+    for (const [seconds, paintings] of [[60, 3], [200, 2]]) {
+      later = 0;
+      Object.assign(provider, { each: [], asked: [], eyes: whoSees({
+        write: 'A photorealistic cat on a rug beside a red ball, in soft window light, with a calm wall behind it and shallow depth of field.', list: 'MUST a red ball',
+        look: (question, before) => (before ? '1: YES\n2: YES' : '1: no ball. NO: a red ball [60,60,20,20] «falta la pelota»'), closer: '1: there is none. NO',
+      }) });
+      const { body } = await launch('image', seesPictures, 'un gato con una pelota roja, para historia de Instagram y para portada de Facebook');
+      for (let done = 0; done < paintings; done += 1) {
+        await until(() => provider.each.length > done, `painting ${done + 1} of ${paintings}, of ${seconds} s each`);
+        later += seconds * 1000;
+        provider.each[done]();
+      }
+      assert.equal((await ended(body.taskId)).status, 'completed');
+      assert.deepEqual([provider.each.length, JSON.parse((await opened()).files).length], [paintings, 2], `${seconds} s each`);
+    }
+  } finally { Date.now = now; }
 });
 
 test('3D model: it is drawn, built and kept in its chat, and what is asked next changes that same one', async () => {

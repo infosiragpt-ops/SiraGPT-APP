@@ -505,6 +505,9 @@ async function dispatchTool(registry, name, argsRaw, ctx, readSignal) {
 // RLCD: a media tool that produced (or failed to produce) the artifact is
 // the ground truth for the turn's media_intent decision.
 const MEDIA_TOOL_NAMES = new Set(['generate_image', 'edit_image', 'generate_video', 'generate_music', 'generate_speech']);
+// A picture is painted, looked at and put right in one call, while there is time for all that (agents/visual-media-tools.js).
+const PICTURE_TOOL_NAMES = new Set(['generate_image', 'edit_image']);
+const ONE_PAINTING_MS = 90_000;
 function recordMediaToolOutcome(name, result, ctx) {
   try {
     const toolName = String(name || '');
@@ -1417,6 +1420,7 @@ async function run(openai, opts) {
 
   for (let step = resumeStepOffset; !resumeBlocked && step < maxSteps; step++) {
     const stepStartedAt = Date.now();
+    let picturesMs = 0;
     let mayReusePrompt = null;
     if (typeof onBeforeStep === 'function') {
       let control = null;
@@ -2016,6 +2020,7 @@ async function run(openai, opts) {
           alternativeReads.clear();
         }
 
+        const dispatchedAt = Date.now();
         let dispatch = prefetched.has(call.id)
           ? prefetched.get(call.id)
           : isParallelSafeTool(toolName, registry)
@@ -2024,6 +2029,7 @@ async function run(openai, opts) {
         // A prefetched call that outlived the batch cap hands back its pending
         // promise — await it here, where the result is actually needed.
         if (dispatch && dispatch.__pending) dispatch = await dispatch.__pending;
+        if (PICTURE_TOOL_NAMES.has(toolName)) picturesMs += Date.now() - dispatchedAt;
 
         if (dispatch?.uncertain) {
           const reason = dispatch.uncertain;
@@ -2291,7 +2297,8 @@ async function run(openai, opts) {
       }
     }
 
-    stepDurations.push(Date.now() - stepStartedAt);
+    // The next step needs the time of painting one picture, at most: the rest was only taken because it was there.
+    stepDurations.push(Date.now() - stepStartedAt - Math.max(0, picturesMs - ONE_PAINTING_MS));
     if (finalized || verificationStopped) break;
   }
 

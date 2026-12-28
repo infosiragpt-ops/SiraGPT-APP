@@ -51,6 +51,8 @@ const RESHAPE = 'The picture keeps its canvas. Only when the request names a pla
 const PART = (together) => `When only a part of the picture ${together ? 'that is the BASE ' : ''}changes, start with a line that says where it will be seen: ONLY x,y,w,h, the box around it in percent of ${together ? 'that picture' : 'the first image'} from its top left corner, loose enough for all that appears, disappears or moves, with its shadow and its reflection. Several boxes are separated with |. When all of it changes except someone or something that stays as it is («cambia el fondo», «ponlo en la playa»), that line is KEEP x,y,w,h, with a box around each one that stays. A look, a style, the light or the quality of the whole picture, and a frame, a band or more scene around it, have no such line. The editing model may be shown only that part: name colours and shapes, never «like the one on the left».`;
 const PART_OF_EACH = 'When only a part of each picture changes, start with a line that says ONLY and nothing else; when all of it changes except who or what is in it, with a line that says KEEP. A look, a style, the light or the quality of the whole picture, and a frame or a band around it, have no such line.';
 const PART_RE = /^\W*(ONLY|KEEP)\b([\s\d.,;:|%x×()[\]=*-]*)$/;
+const IS_PART_RE = /^\W*(ONLY|KEEP)\b(.*)$/;
+const NAMED_BOX_RE = /^[\s:([*]*((?:\d+(?:\.\d+)?[\s,;:%)\]*]+){4})(.*)$/;
 const CANVAS_RE = /^\W*canvas\W*\s*(\d+(?:\.\d+)?)\s*(:|x|×)\s*(\d+(?:\.\d+)?)[^\n]*$/im;
 
 /**
@@ -73,11 +75,20 @@ function takeCanvas(reply) {
  * @returns {{ part: { only: Box[] }|{ stays: Box[] }|null, text: string }}  no box when it did not say which one
  */
 function takePart(reply) {
-  const line = reply.split('\n').find((said) => PART_RE.test(said));
-  if (!line) return { part: null, text: reply };
-  const [, word, numbers] = PART_RE.exec(line);
-  const boxes = readBoxes(numbers);
-  return { part: word === 'ONLY' ? { only: boxes } : { stays: boxes }, text: reply.replace(line, ' ') };
+  const lines = reply.split('\n');
+  const partOf = (word, numbers) => ({ [word === 'ONLY' ? 'only' : 'stays']: readBoxes(numbers) });
+  const line = lines.find((said) => PART_RE.test(said));
+  if (line) return { part: partOf(...PART_RE.exec(line).slice(1)), text: reply.replace(line, ' ') };
+  // «ONLY 40,8,22,22 the hat | 10,70,20,20 its shoes»: some say what is in each box, or go on with the instruction.
+  for (const named of lines) {
+    const [, word, rest = ''] = IS_PART_RE.exec(named) || [];
+    const boxes = word ? rest.split('|').map((box) => NAMED_BOX_RE.exec(box)) : [];
+    if (boxes.length && boxes.every(Boolean)) {
+      const others = reply.replace(named, ' ');
+      return { part: partOf(word, boxes.map(([, numbers]) => numbers).join('|')), text: others.trim() ? others : boxes.map(([, , words]) => words).join(' ') };
+    }
+  }
+  return { part: null, text: reply };
 }
 
 async function smallCopy(buffer, side = LONGEST_SIDE) {

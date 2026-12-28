@@ -64,6 +64,16 @@ function backgroundIntent(text) {
   return removal ? 'transparent-edit' : 'alpha';
 }
 
+// A new picture with nothing behind it. «Un pozo sin fondo» is a deep one, and «sin fondo blanco» has another.
+const BOTTOMLESS = '(?:pozo|abismo|precipicio|mar|oceano|lago|laguna|saco|bols[ao]|barril|agujero|hoyo|vaso|tazon|pit|well|hole)s?';
+const BARE = new RegExp([
+  `(?<!\\b${BOTTOMLESS} (?:que )?)\\b(?:sin|no (?:tenga|tengan|lleve|lleven|le pongas|pongas)) (?:el |ningun )?fondo\\b(?! (?:de|musical|marino|plano|liso|blanco|negro|gris|rojo|azul|verde|amarillo|claro|oscuro)\\b)`,
+  '\\bfondo (?:que )?(?:(?:sea|este|quede) )?(?:totalmente |completamente )?transparente\\b', '\\bcon transparencia\\b',
+  '\\b(?:png|logo|logotipo|isotipo|emblema|icono|sticker|pegatina|calcomania|imagen) (?:en png )?transparente\\b',
+  '\\b(?:transparent (?:background|png)|background (?:is |to be )?transparent|with no background|without (?:a |any |the )?background)\\b(?! (?:colou?r|music|noise|objects?|elements?|text|people)\\b)',
+].join('|'));
+const wantsNoBackground = (text) => BARE.test(normalize(unquoted(text)));
+
 function requiresAlpha(intent) {
   return intent === 'cutout' || intent === 'transparent-edit' || intent === 'alpha';
 }
@@ -184,4 +194,4 @@ async function cutoutBackground(input, { signal } = {}) {
   return null;
 }
 
-module.exports = { cutoutBackground, backgroundIntent, requiresAlpha, cutoutEligible };
+module.exports = { cutoutBackground, backgroundIntent, requiresAlpha, cutoutEligible, wantsNoBackground };

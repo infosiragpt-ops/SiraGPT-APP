@@ -1,0 +1,113 @@
+[
+  {
+    "request": "un afiche con el título \"Mistura 2027\" y tres árboles verdes debajo",
+    "list": ["WORDS \"Mistura 2027\"", "COUNT 3 green trees «árboles verdes»"],
+    "right": [
+      { "text": "Mistura 2027", "in": [10, 8, 80, 14] },
+      { "shape": "tree", "fill": "#2e8b3d", "count": 3, "what": "green trees", "in": [10, 40, 80, 30] }
+    ],
+    "wrong": [
+      { "defect": "letter", "fails": 1, "change": { "0": { "text": "Mistrua 2027" } } },
+      { "defect": "digit", "fails": 1, "change": { "0": { "text": "Mistura 2072" } } },
+      { "defect": "count", "fails": 2, "change": { "1": { "count": 4 } } }
+    ]
+  },
+  {
+    "request": "un letrero que diga \"Panadería Doña Rosa\" con un corazón rojo encima",
+    "list": ["WORDS \"Panadería Doña Rosa\"", "MUST a red heart above the words"],
+    "right": [
+      { "text": "Panadería Doña Rosa", "in": [6, 60, 88, 12] },
+      { "shape": "heart", "fill": "#d02030", "in": [35, 14, 30, 30] }
+    ],
+    "wrong": [
+      { "defect": "accent", "fails": 1, "change": { "0": { "text": "Panadería Dona Rosa" } } },
+      { "defect": "missing", "fails": 2, "change": { "1": null } },
+      { "defect": "colour", "fails": 2, "change": { "1": { "fill": "#2050d0" } } }
+    ]
+  },
+  {
+    "request": "dos casas azules a la izquierda y un árbol verde a la derecha",
+    "list": ["COUNT 2 blue houses «casas azules»", "MUST the houses are on the left and a green tree is on the right"],
+    "right": [
+      { "shape": "house", "fill": "#2050d0", "count": 2, "what": "blue houses", "in": [4, 35, 50, 30] },
+      { "shape": "tree", "fill": "#2e8b3d", "in": [68, 30, 26, 38] }
+    ],
+    "wrong": [
+      { "defect": "side", "fails": 2, "change": { "0": { "in": [46, 35, 50, 30] }, "1": { "in": [6, 30, 26, 38] } } },
+      { "defect": "count", "fails": 1, "change": { "0": { "count": 3 } } }
+    ]
+  },
+  {
+    "request": "cinco estrellas amarillas sobre un fondo azul oscuro, sin texto",
+    "list": ["COUNT 5 yellow stars «estrellas amarillas»", "MUST the background is dark blue", "NEVER text"],
+    "background": "#14234b",
+    "right": [{ "shape": "star", "fill": "#f2c230", "count": 5, "what": "yellow stars", "in": [8, 30, 84, 30] }],
+    "wrong": [
+      { "defect": "count", "fails": 1, "change": { "0": { "count": 6 } } },
+      { "defect": "extra text", "fails": 3, "add": [{ "text": "ESTRELLAS", "fill": "#ffffff", "in": [25, 78, 50, 10] }] },
+      { "defect": "colour", "fails": 2, "background": "#f4efe6" }
+    ]
+  },
+  {
+    "request": "una oferta que diga \"2x1 en café\" y abajo \"S/ 15\"",
+    "list": ["WORDS \"2x1 en café\"", "WORDS \"S/ 15\""],
+    "right": [
+      { "text": "2x1 en café", "in": [10, 20, 80, 16] },
+      { "text": "S/ 15", "fill": "#d02030", "in": [30, 52, 40, 18] }
+    ],
+    "wrong": [
+      { "defect": "digit", "fails": 2, "change": { "1": { "text": "S/ 51" } } },
+      { "defect": "invented", "fails": "invented", "add": [{ "text": "987 654 321", "in": [30, 82, 40, 8] }] },
+      { "defect": "missing", "fails": 1, "change": { "0": null } }
+    ]
+  },
+  {
+    "request": "un logo para \"Andina\": un triángulo rojo y el nombre debajo",
+    "list": ["WORDS \"Andina\"", "MUST a red triangle above the name"],
+    "background": "#ffffff",
+    "right": [
+      { "shape": "triangle", "fill": "#d02030", "in": [32, 18, 36, 34] },
+      { "text": "Andina", "in": [26, 62, 48, 16] }
+    ],
+    "wrong": [
+      { "defect": "letter", "fails": 1, "change": { "1": { "text": "Andnia" } } },
+      { "defect": "shape", "fails": 2, "change": { "0": { "shape": "square" } } }
+    ]
+  },
+  {
+    "request": "a card that says \"Happy Birthday Ana\" with a red heart below",
+    "list": ["WORDS \"Happy Birthday Ana\"", "MUST a red heart below the words"],
+    "right": [
+      { "text": "Happy Birthday Ana", "in": [6, 20, 88, 12] },
+      { "shape": "heart", "fill": "#d02030", "in": [38, 52, 24, 24] }
+    ],
+    "wrong": [
+      { "defect": "letter", "fails": 1, "change": { "0": { "text": "Happy Birtday Ana" } } },
+      { "defect": "missing", "fails": 2, "change": { "1": null } }
+    ]
+  },
+  {
+    "request": "una invitación que diga \"Sábado 14 de marzo, 7 pm\" y un barco azul",
+    "list": ["WORDS \"Sábado 14 de marzo, 7 pm\"", "MUST a blue boat"],
+    "right": [
+      { "text": "Sábado 14 de marzo, 7 pm", "in": [4, 14, 92, 10] },
+      { "shape": "boat", "fill": "#2050d0", "in": [34, 44, 32, 32] }
+    ],
+    "wrong": [
+      { "defect": "digit", "fails": 1, "change": { "0": { "text": "Sábado 14 de marzo, 9 pm" } } },
+      { "defect": "cut off", "fails": 1, "change": { "0": { "in": [40, 14, 92, 10] } } }
+    ]
+  },
+  {
+    "request": "siete círculos rojos y un pez verde",
+    "list": ["COUNT 7 red circles «círculos rojos»", "MUST a green fish"],
+    "right": [
+      { "shape": "circle", "fill": "#d02030", "count": 7, "what": "red circles", "in": [6, 16, 88, 32] },
+      { "shape": "fish", "fill": "#2e8b3d", "in": [36, 60, 28, 24] }
+    ],
+    "wrong": [
+      { "defect": "count", "fails": 1, "change": { "0": { "count": 10 } } },
+      { "defect": "colour", "fails": 2, "change": { "1": { "fill": "#f2c230" } } }
+    ]
+  }
+]

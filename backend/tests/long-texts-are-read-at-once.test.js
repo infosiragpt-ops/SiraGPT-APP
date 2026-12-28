@@ -26,6 +26,11 @@ const { chunkCode } = require('../src/services/code-chunker');
 const { parseStacktrace } = require('../src/services/agents/debug-agent');
 const { prepareDocumentTextForProfessionalSynthesis } = require('../src/services/message-attachments');
 const { sanitizeFinalAnswerDiagnostics } = require('../src/services/react-agent');
+const { readChecks } = require('../src/services/media/picture-checks');
+const { readLook } = require('../src/services/media/picture-review');
+const { readCopy, answersIn } = require('../src/services/media/picture-reading');
+const { wrongWords } = require('../src/services/media/picture-words');
+const { takePart } = require('../src/services/media/picture-instruction');
 const usage = require('../src/services/usage-service');
 const { encoding_for_model } = require('tiktoken');
 
@@ -196,4 +201,15 @@ test('the functions of a file are found however long their line is', async () =>
   const file = `${'carpeta/'.repeat(60)}ventas.js`;
   assert.deepEqual(parseStacktrace(`fallo en ${file}:12`), [{ file, line: 12 }]);
   await atOnce(() => parseStacktrace('a.'.repeat(60_000)));
+});
+
+test('what a model says of a picture is read at once, also when it repeats itself without end', async () => {
+  const checks = readChecks('MUST a cat\nCOUNT 3 llamas\nWORDS "Mistura 2027"');
+  for (const [starts, again] of [
+    ['', ' '], ['', 'MUST a\n'], ['WORDS ', '«a»'], ['1: ', '[1,2,3,4]'], ['1: a. NO: ', '['], ['', '1: '], ['', '<think>'],
+    ['READ 1,1,1,1: ', 'a '], ['READ ', '1.'], ['COUNT 1', ' 1'], ['ONLY ', '1,'], ['ONLY ', '1,2,3,4 a|'], ['ONLY', ' '], ['', '«'],
+  ]) {
+    const reply = starts + again.repeat(60_000 / again.length);
+    await atOnce(() => { readChecks(reply); readLook(reply, checks); readCopy(reply, [{ what: 'llamas' }]); answersIn(reply); takePart(reply); wrongWords(['Mistura 2027'], [{ text: reply }]); });
+  }
 });

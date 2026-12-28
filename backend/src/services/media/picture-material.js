@@ -36,7 +36,8 @@ When the person wants several results and each is a change of one picture, each 
 function readBoxes(line) {
   const groups = line.split('|').map((group) => (group.match(/\d+(?:\.\d+)?/g) || []).map(Number));
   const lists = groups.every((group) => group.length === 4) ? groups : [];
-  if (!lists.length && groups.flat().length % 4 === 0) for (let i = 0; i < groups.flat().length; i += 4) lists.push(groups.flat().slice(i, i + 4));
+  const all = groups.flat();
+  if (!lists.length && all.length % 4 === 0) for (let i = 0; i < all.length; i += 4) lists.push(all.slice(i, i + 4));
   const scale = lists.flat().some((value) => value > 100) ? 10 : 1;
   return lists.map((list) => {
     let [x, y, width, height] = list.map((value) => value / scale);

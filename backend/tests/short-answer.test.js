@@ -2,7 +2,8 @@
 
 const { test, beforeEach, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { shortAnswer, leastEffort, pictureReaderOf, _resting } = require('../src/services/ai/short-answer');
+const { shortAnswer, leastEffort, pictureReaderOf, visionReader, _resting } = require('../src/services/ai/short-answer');
+const { createVisionClient, resetVisionDemotions } = require('../src/services/agent-runner/multimodal/vision-ladder');
 
 beforeEach(() => _resting.clear());
 // The deadline alone does not keep a process alive.
@@ -30,7 +31,8 @@ test('one short call to the picked model, without reasoning', async () => {
 
 test('each provider gets its own way to say «do not think»', () => {
   assert.deepEqual(leastEffort('OpenAI', 'gpt-6-luna'), { reasoning_effort: 'none' });
-  assert.deepEqual(leastEffort('DeepSeek', 'deepseek-v4-flash'), { thinking: { type: 'disabled' } });
+  // Also the one that sees pictures, whatever its name: with its thoughts there was no room for the answer.
+  for (const model of ['deepseek-v4-flash', 'deepseek-flash']) assert.deepEqual(leastEffort('DeepSeek', model), { thinking: { type: 'disabled' } });
   assert.deepEqual(leastEffort('Groq', 'llama-3.3-70b-versatile'), {});
 });
 
@@ -48,6 +50,15 @@ test('a model that fails or is late rests for ten minutes; the rule answers mean
   const slow = client((_payload, { signal }) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }));
   assert.equal(await ask(slow, { timeoutMs: 20, model: 'gpt-6-slow' }), null);
   assert.equal(_resting.has('OpenAI:gpt-6-slow'), true);
+});
+
+test('a late look at a finished picture does not leave the message without who words it', async () => {
+  const slow = client((_payload, { signal }) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(signal.reason)); }));
+  const pictures = [{ type: 'text', text: 'u' }];
+  assert.equal(await ask(slow, { user: pictures, rests: 'review', timeoutMs: 20 }), null);
+  assert.equal(await ask(client(says('YES')), { user: pictures, rests: 'review' }), null, 'nobody else waits for it to look');
+  assert.equal(await ask(client(says('The cat wears a hat.')), { user: pictures }), 'The cat wears a hat.');
+  assert.equal(await ask(client(says('EDIT'))), 'EDIT');
 });
 
 test('a message that the person stopped says nothing about the model', async () => {
@@ -79,6 +90,40 @@ test('a model that is late with a picture still answers words', async () => {
   const words = client(says('TEXT'));
   assert.equal(await ask(words), 'TEXT');
   assert.deepEqual(Array.isArray(slow.calls[0].payload.messages[1].content), true);
+});
+
+test('whoever sees for the others does not think either, and one that does not answer leaves its place to the next', async (t) => {
+  resetVisionDemotions();
+  const [eyes, hawk] = [{ provider: 'DeepSeek', model: 'deepseek-flash' }, { provider: 'xAI', model: 'grok-4.6' }];
+  const limits = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => { limits.push(ms); return ms === 15_000 ? AbortSignal.abort(new Error('late')) : new AbortController().signal; });
+  const looks = async (first, timeoutMs = 20_000) => {
+    const asked = [];
+    const createClient = ({ model }) => ({ chat: { completions: { create: async (payload, options) => {
+      asked.push([model, payload.thinking?.type, payload.max_tokens]);
+      return model === 'deepseek-flash' ? first(payload, options) : says('YES')();
+    } } } });
+    const ask = visionReader(new AbortController().signal, createVisionClient([eyes, hawk], { createClient }));
+    const answers = [];
+    for (let i = 0; i < 2; i += 1) answers.push(await ask({ system: 's', user: [{ type: 'text', text: 'u' }], timeoutMs, maxTokens: 3000 }));
+    return { answers, asked: asked.map(([model]) => model).join(' '), first: asked[0] };
+  };
+  assert.deepEqual(await looks(says('NO')), { answers: ['NO', 'NO'], asked: 'deepseek-flash deepseek-flash', first: ['deepseek-flash', 'disabled', 3000] });
+  for (const nothing of [says('  '), async () => { throw Object.assign(new Error('Insufficient Balance'), { status: 402 }); }]) {
+    const { answers, asked } = await looks(nothing);
+    assert.deepEqual([answers, asked], [['YES', 'YES'], 'deepseek-flash grok-4.6 grok-4.6'], 'and it is not asked again about the same picture');
+  }
+  // One that is late leaves time for the next while a picture is drawn; nobody waits that long for a word.
+  const late = async (_payload, { signal }) => { signal.throwIfAborted(); throw new Error('asked without a limit of its own'); };
+  limits.length = 0;
+  assert.deepEqual((await looks(late, 15_000)).answers, ['YES', 'YES']);
+  assert.deepEqual(limits, [22_500, 15_000, 22_500, 15_000]);
+  limits.length = 0;
+  await looks(says('NO'), 6000);
+  assert.deepEqual(limits, [6000, 6000]);
+  // One that does not know the order not to think is asked without it.
+  const strict = await looks(async (payload) => { if (payload.thinking) throw Object.assign(new Error('Unknown parameter: thinking'), { status: 400 }); return says('NO')(); });
+  assert.deepEqual(strict.answers, ['NO', 'NO']);
 });
 
 test('the model of the turn looks at the pictures when it sees; one that only reads text does not', async () => {

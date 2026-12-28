@@ -3363,6 +3363,44 @@ hay que hacerle caso». Todo está en `backend/src/services/media/picture-colors
 - Tests: `backend/tests/picture-colors.test.js`, casos en `image-generation-workflow`, `chat-picture-tools`,
   `picture-{instruction,prompt,review}`, `chat-earlier-picture-http` y `tests/components/message-markdown-render.test.tsx`.
 
+## Cada imagen se revisa y se corrige antes de entregarla (added 2026-12-28)
+
+Pedido: «mejora la generación de imágenes a nivel muy muy avanzado». Antes alguien miraba la imagen una vez y en conjunto, y si
+se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas las vías.
+- **Lista** (`media/picture-checks.js`): mientras se pinta, el modelo elegido escribe qué tiene que verse, un hecho por línea
+  (`MUST`, `COUNT 3 …`, `WORDS "…"`, `NEVER`). Es la misma para todos los intentos, formatos y variantes.
+- **Mirar** (`media/picture-review.js`): quien sabe qué se pidió responde punto por punto; a la vez se copian los textos y se
+  cuentan las cosas sin saber qué se pidió (`picture-reading.js`), y cada texto se deletrea otra vez, recortado y solo
+  (`picture-words.js`): «Mistrua» no es «Mistura». Una duda se mira de cerca antes de pagar otra pintura. Los píxeles dicen si
+  salió vacía, con franjas o igual que la original (`picture-measures.js`). Un cambio de formato solo no lo mira nadie: la
+  imagen de la persona conserva cada píxel.
+- **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
+  eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
+  tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).
+- **Corregir** (`media/picture-harness.js` `paintUntilRight`): lo que está mal en una parte se corrige en su sitio, sobre la propia
+  imagen (`exact-edit.js`); lo demás se pinta otra vez, diciendo qué falló. Una línea de texto se toma entera (`inOnePiece`): letra
+  por letra quedarían trazos de la vieja. Se entrega la mejor, que no siempre es la última. Lo que siga mal se le dice a la
+  persona, solo si se vio dos veces, y «Corrige esto: …» es su primer pedido siguiente.
+- **Costo**: la persona paga una imagen. Son dos intentos; un tercero solo en una tarea de una sola imagen y por algo que
+  cualquiera comprueba (una letra, un número, algo que ella dio). Tras diez seguidos que no mejoran nada, una hora sin repetir.
+  Quien mira tarde o no responde nunca detiene la entrega, y sin nadie que vea se pinta una vez, como antes. En una serie, y dentro
+  de una respuesta del chat (`clockOf` en `visual-media-tools.js`), se corrige solo si queda tiempo para lo que falta.
+- **El pedido llega entero**: si el modelo elegido no contesta, redacta la imagen el que las ve, no las reglas. Un pueblo, un lugar,
+  una época o un movimiento no son un artista (`image-rag-director.js` `isPlaceOrTime`): «al estilo de Cusco» llega al modelo; un
+  artista por su nombre sigue sin imitarse (AGENTS.md §10.3; `NAMES`: los que terminan como un pueblo, «Mondrian»). Una palabra de
+  paso no decide el tipo de imagen (`image-rag-corpus.js` `isAbout`: «3 gatos negros» salía como maqueta 3D); un estilo nombrado, sí.
+- **Motor** (`image-engine.js`): cuando cambia solo una parte va con `complexity: 'low'` (`touchesLittle`; lo recomienda OpenAI), y una
+  respuesta lenta aparta a la versión nueva 10 minutos, no una hora. Dentro de una respuesta del chat se pinta en calidad alta.
+- **Sin fondo**: «un logo sin fondo» se pinta sobre un color que no está en él, que se quita aquí (`image-background-key.js`
+  `onKey` / `takeOff`): transparencia real con cualquier modelo. «Un pozo sin fondo» sí tiene el suyo (`wantsNoBackground`).
+- **Dónde**: `/generate-image` (`drawChecked`), `generate_image` y `edit_image` del chat (`picture-change.js` `paintAnew` y
+  `paintChange`) y las publicaciones sociales. Una vía nueva que pinte pasa por `paintUntilRight`.
+- **Medir**: `node backend/scripts/run-picture-eval.js --model=<modelo>` dice cuántos defectos conocidos encuentra un modelo real y
+  cuántas imágenes buenas da por malas. `tests/picture-eval.test.js` simula el ciclo entero; sus tasas de error son inventadas.
+- Tests: `backend/tests/picture-{harness,review,checks,reading,words,measures,eval,without-background}.test.js`,
+  `social-company-picture`, casos en `image-generation-workflow`, `direct-task-http`, `chat-picture-tools`, `short-answer`,
+  `image-engine-versions` e `image-rag-director`.
+
 ## Mi estilo: skills que se guardan solas (added 2026-12-26)
 
 Pedido de Luis: «guardar memoria… por si el usuario ya tiene un estilo», «skills para todo tipo de tareas… que se vayan
