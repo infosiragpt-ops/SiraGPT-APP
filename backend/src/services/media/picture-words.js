@@ -198,6 +198,8 @@ function isLike(word, other) {
 }
 // «No fumar» without its «no» says the contrary.
 const isTelling = (word) => word.length >= LEAST_LONG || hasNumber(word) || word === 'no';
+/** Whether a word says of what a number is: not a «de», nor the «soles» of a price. */
+const isName = ({ word }) => isTelling(word) && !hasNumber(word) && !isOfNumber(word);
 const lettersOf = (word) => [...new Set(toneless(word))].sort().join('');
 /**
  * «Yolita» for «Yolyta», «Lius» for «Luis», or a telephone with two digits the wrong way round: whoever wrote it slipped. Of «7 pm» and «8 pm»
@@ -413,7 +415,6 @@ function oneInPlace(wanted, read) {
   const isLikeIt = (other) => other.kind === one.kind && shapeOf(other.word) === shapeOf(one.word) && !wanted.some((its) => isSame(its, other));
   if (off.length !== 1 || !isLikeIt(found) || read.filter(isLikeIt).length > 1) return [];
   // It is after the name of what it is of. In «CEVICHE / JALEA S/ 40», where nobody asked for the jalea, the 40 is not of the ceviche.
-  const isName = ({ word }) => isTelling(word) && !hasNumber(word) && !isOfNumber(word);
   const name = wanted.slice(0, wanted.indexOf(one)).findLast(isName);
   const [, there] = pairs.find(([its, other]) => its === name && isSame(its, other)) || [];
   const isBeside = there && !read.slice(read.indexOf(there) + 1, read.indexOf(found)).some((other) => isName(other) && !wanted.some((its) => isSame(its, other)));
@@ -585,7 +586,6 @@ function changesIn(changes, copied, theirs) {
       return { wrong: [{ word: wanted.length < words.length ? asItIs(wanted) : text, read: asItIs(there) }], lines: itsLines(there), isAsItWas: true, isLeftOut: !goes.length };
     };
     const areNumbers = goes.length > 0 && goes.every(({ word }) => hasNumber(word));
-    const isName = ({ word }) => isTelling(word) && !hasNumber(word) && !isOfNumber(word);
     const saysMore = (there, one) => wordsOfLine(there.at).some((its) => its.word !== one.word && isName(its) && words.some((other) => other.word === its.word));
     // «Pollo a la brasa S/ 70» instead of «S/ 65»: the dish was there before, and it only says which one it is.
     const isBeside = (one) => areNumbers && stays.some((other) => isSame(one, other) && (!hasNumber(one.word) || (saysMore(other, one) && goes.every((gone) => isOther(gone, one)))));
@@ -713,7 +713,7 @@ function wrongWords(text, copied, others = []) {
     && (!pending.has(one.word) || its.some((word) => isTelling(word) && one.line.has(word))));
   // The 8 of «Sábados 8 am a 1 pm» is not the one of «Domingos a 1 pm»: each one that is there is of another text, which is whole and has nothing of this
   // one, or is in the place of another number. «Sábados y domingos», above the same hours, has it, and so does a text that the list says twice.
-  const namesOf = (some) => tellsOf(some).filter(({ word }) => !hasNumber(word)).map(({ word }) => word);
+  const namesOf = (some) => some.filter(isName).map(({ word }) => word);
   const names = namesOf(words);
   const isOfAnother = ([it]) => {
     if (inPlace.has(it)) return true;
