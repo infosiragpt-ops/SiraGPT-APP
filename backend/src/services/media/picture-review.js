@@ -19,7 +19,7 @@ const { detectImageType } = require('../agents/image-directive');
 const { readFormat, readFileTypes } = require('./picture-format');
 const { check: coloursIn } = require('./picture-colors');
 const { inWords, asPainted, REVIEW } = require('./picture-checks');
-const { copyOf, readTexts, numbersNobodyGave, detailOf, answersIn, NO_ORDERS, COPIED_SIDE } = require('./picture-reading');
+const { copyOf, readTexts, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE } = require('./picture-reading');
 const { spelled, wordsOf, wrongWords, linesOf, quotedIn } = require('./picture-words');
 const { readBoxes } = require('./picture-material');
 const { flat, plainFor } = require('./image-background-key');
@@ -51,6 +51,7 @@ If it was not fulfilled, wholly or in part, answer NO: followed by one sentence 
   : `Answer YES if it can be delivered: what they asked for is there (what, how many, where, its colours), its words are spelled right and can be read, and nothing is broken, such as a hand with six fingers, a melted face, garbled letters or something important cut off. Matters of taste do not count, nor does what the request does not mention.
 Otherwise answer NO: followed by one sentence in English that says what is wrong and how it has to look.`);
 
+const IN_QUARTERS = 'That same image in four parts, seen close up: top left, top right, bottom left and bottom right. They are cut on purpose. Look there at its hands, its faces and its words, and say where something is in percent of the whole image:';
 const GIVEN = 'The images after that came with the request, each one under what it is.';
 const GIVEN_AS_A_WHOLE = 'Each thing that they show has to be in it and be recognisably the same, not another of its kind: one that is missing, or that is something else, is a NO.';
 
@@ -426,7 +427,9 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   const words = checks.flatMap(({ kind, text }) => (kind === 'words' ? [text] : []));
   const design = words.length > 0;
   const copies = things.length > 0 || design || checks.some(({ kind, text }) => kind === 'never' && ABOUT_WORDS_RE.test(text));
-  const pictures = await Promise.all([before, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
+  // A change is compared whole with what it changes.
+  const [quarters, ...pictures] = await Promise.all([changes ? [] : quartersOf(result).catch(() => []), ...[before, result].filter(Boolean).map((buffer) => smallCopy(buffer))]);
+  if (quarters.length) pictures.push({ type: 'text', text: IN_QUARTERS }, ...quarters);
   for (const { buffer, what } of material) pictures.push({ type: 'text', text: `${what || 'Material for it'}:` }, await smallCopy(buffer, 512));
   const quietly = (asked) => Promise.resolve(asked).catch(() => null);
   const [reply, copy] = await Promise.all([

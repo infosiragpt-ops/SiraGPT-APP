@@ -11,12 +11,14 @@
  */
 
 const { smallCopy, withoutThoughts } = require('./picture-instruction');
+const { shapeOf } = require('./picture-file');
 const { readBoxes, takeFrom } = require('./picture-material');
 const { REVIEW } = require('./picture-checks');
 const { wrongWords, wordsOf, linesOf } = require('./picture-words');
 
 const COPIED_SIDE = 1536; // the small print of a poster is lost in a smaller copy
 const DETAIL_SIDE = 1024;
+const SEEN_IN_QUARTERS = 1400; // a smaller one is already seen as it is
 const MOST_TEXTS = 6;
 const COPY_MS = 30_000;
 const SPELL_MS = 20_000;
@@ -46,6 +48,12 @@ function looser({ x, y, width, height }) {
 }
 /** A detail of the picture, close up. */
 const detailOf = async (picture, box) => shown(await takeFrom({ buffer: picture }, looser(box), DETAIL_SIDE));
+/** A large picture in four parts, each with a little of the others: a small copy of all of it blurs a hand, or the faces of a group. */
+async function quartersOf(picture) {
+  const { width, height } = await shapeOf(picture) || {};
+  if (!(Math.max(width, height) >= SEEN_IN_QUARTERS)) return [];
+  return Promise.all([[0, 0], [45, 0], [0, 45], [45, 45]].map(async ([x, y]) => shown(await takeFrom({ buffer: picture }, { x, y, width: 55, height: 55 }, DETAIL_SIDE))));
+}
 
 /** The answer of each number, in the lines of a reply. */
 const answersIn = (reply) => new Map(withoutThoughts(reply).split('\n').flatMap((line) => {
@@ -186,4 +194,4 @@ function numbersNobodyGave(read, known) {
   return read.filter(({ text }) => (text.replace(/(\d)[.,:]0{1,2}(?!\d)/g, '$1').match(/\d{2,}/g) || []).some((number) => !all.includes(number) && !hours.includes(Number(number))));
 }
 
-module.exports = { copyOf, readCopy, readTexts, numbersNobodyGave, detailOf, answersIn, NO_ORDERS, COPIED_SIDE };
+module.exports = { copyOf, readCopy, readTexts, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE };

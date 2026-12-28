@@ -3114,7 +3114,7 @@ las instrucciones nada más podamos generar imágenes muy buenas».
   (`onlyConverts`) se hace aquí, sin modelo ni cobro.
 - **Dirección de arte** (`media/picture-prompt.js`): el modelo que eligió la persona escribe el encargo como lo haría un
   estudio (tema, luz, cámara, materiales, textos), con la conversación y el documento de los que habla. Varias imágenes son
-  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`reviewPicture`)
+  varias ideas. Si nadie dijo el formato, lo elige él (`CANVAS w:h`). Antes de entregar mira el resultado (`lookAtPicture`)
   y dibuja otra vez lo que salió mal, si queda tiempo. Sin respuesta, lo redactan las reglas de siempre.
 - **En el chat**: la tarjeta de carga ya tiene la forma y el nombre de cada formato, y la imagen ocupa ese mismo lugar.
 - Tests: `backend/tests/{picture-format,picture-file,picture-prompt,image-engine-shapes}.test.js`, casos en
@@ -3365,15 +3365,16 @@ hay que hacerle caso». Todo está en `backend/src/services/media/picture-colors
 
 ## Cada imagen se revisa y se corrige antes de entregarla (added 2026-12-28)
 
-Pedido: «mejora la generación de imágenes a nivel muy muy avanzado». Antes alguien miraba la imagen una vez y en conjunto, y si
-se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas las vías.
+Pedido: «mejora la generación de imágenes a nivel muy muy avanzado». Antes alguien miraba la imagen en conjunto, con un solo sí o
+no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las vías.
 - **Lista** (`media/picture-checks.js`): mientras se pinta, el modelo elegido escribe qué tiene que verse, un hecho por línea
   (`MUST`, `COUNT 3 …`, `WORDS "…"`, `NEVER`). Es la misma para todos los intentos, formatos y variantes.
 - **Mirar** (`media/picture-review.js`): quien sabe qué se pidió responde punto por punto; a la vez se copian los textos y se
   cuentan las cosas sin saber qué se pidió (`picture-reading.js`), y cada texto se deletrea otra vez, recortado y solo
-  (`picture-words.js`): «Mistrua» no es «Mistura». Una duda se mira de cerca antes de pagar otra pintura. Los píxeles dicen si
-  salió vacía, con franjas o igual que la original (`picture-measures.js`). Un cambio de formato solo no lo mira nadie: la
-  imagen de la persona conserva cada píxel.
+  (`picture-words.js`): «Mistrua» no es «Mistura». Una de 1400 px o más se ve también en cuatro partes, donde una mano o un rostro
+  no se emborronan (`quartersOf`), y una duda se mira de cerca antes de pagar otra pintura. Los píxeles dicen si salió vacía, con
+  franjas o igual que la original (`picture-measures.js`). Un cambio de formato solo no lo mira nadie: la imagen de la persona
+  conserva cada píxel.
 - **Lo suyo está bien** (`asTheyHaveIt`): si quien escribe la lista copia mal un nombre de su volante, manda el volante, y antes de
   cambiar una letra se deletrea en el suyo (`keepTheirLetters`); lo que dice su logo no es un dato inventado, y «quita el texto
   «OFERTA»» deja el nombre del negocio. Un texto que solo ve quien lo buscaba se mira otra vez, y un precio sin cambiar («S/ 25»)

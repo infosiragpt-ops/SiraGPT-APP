@@ -208,6 +208,19 @@ test('what is wrong in a text beside its letters is looked at again: another sig
   assert.deepEqual((await read('Menú', null, 'NO')).faults.map(({ said }) => said), ['falta «25» en «Menú S/ 25»']);
 });
 
+test('a large picture is also seen in four parts, where its hands and faces are not blurred; a change is compared whole', async () => {
+  const [large, small] = [await picture(2000, 1000), await picture(1200, 600)];
+  const list = 'MUST eleven players';
+  const { asked: [{ question, words }] } = await look('1: YES', { result: large, list });
+  assert.deepEqual(await sizes(question), Array.from({ length: 5 }, () => [1024, 512]));
+  assert.match(words, /in four parts, seen close up[^\n]+in percent of the whole image/);
+  for (const [options, count] of [[{ result: large, original: large }, 2], [{ result: small }, 1]]) {
+    const { asked: [seen] } = await look('1: YES', { ...options, list });
+    assert.equal(picturesIn(seen.question).length, count);
+    assert.doesNotMatch(seen.words, /in four parts/);
+  }
+});
+
 test('what came with the request is looked for beside the picture, and what spoils it close up', async () => {
   const logo = { buffer: await picture(300, 100, '#E4002B'), what: 'the logo' };
   const says = {
