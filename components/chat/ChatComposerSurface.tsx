@@ -47,6 +47,7 @@ export function ChatComposerSurface({
   toolbar,
   footer = null,
   dictation = null,
+  voiceMode = null,
   agentToggle = null,
   layout = "row",
   expanded = false,
@@ -62,10 +63,13 @@ export function ChatComposerSurface({
   footer?: React.ReactNode
   /** While it is dictated, in place of the box and its buttons: nothing there can send. */
   dictation?: React.ReactNode
+  /** While hands-free voice conversation is active, replaces the box and toolbar in place. */
+  voiceMode?: React.ReactNode
   agentToggle?: React.ReactNode
   layout?: "row" | "stacked"
   expanded?: boolean
 }) {
+  const activeVoiceDock = dictation || voiceMode
   return (
     <div className="relative">
       {overlay}
@@ -85,8 +89,8 @@ export function ChatComposerSurface({
           {contextTray}
         </div>
         <TooltipProvider>
-          {dictation}
-          <div className="composer-input-row" hidden={Boolean(dictation)}>
+          {activeVoiceDock}
+          <div className="composer-input-row" hidden={Boolean(activeVoiceDock)}>
             <div className="composer-leading-controls">
               {leading}
             </div>
@@ -144,8 +148,7 @@ export function ChatComposerPrimaryAction({
   const canSend = requiresPromptBeforePrimarySend ? hasText : (hasText || hasAttachment)
 
   // The primary disc is always Send. Dictation stays on the dedicated mic
-  // button and voice mode lives in the "+" menu, so the bar never shows two
-  // adjacent speech affordances that behave the same way.
+  // button and hands-free voice mode has its own dedicated waveform trigger.
   if (!isStopButtonVisible) {
     const label = holdLabel || (canSend
       ? "Enviar (⏎)"

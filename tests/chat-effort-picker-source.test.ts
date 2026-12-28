@@ -8,7 +8,7 @@ const read = (...parts: string[]) => fs.readFileSync(path.join(process.cwd(), ..
 const chatInterface = read("components", "chat-interface-enhanced.tsx")
 const effortLib = read("lib", "chat", "composer-effort.ts")
 const submenu = read("components", "chat", "composer-effort-submenu.tsx")
-const fastToggle = read("components", "chat", "composer-fast-mode-toggle.tsx")
+const voiceModeToggle = read("components", "chat", "composer-voice-mode-toggle.tsx")
 const globals = read("app", "globals.css")
 const orchestrator = read("backend", "src", "services", "reasoning-orchestrator.js")
 
@@ -73,11 +73,12 @@ describe("composer effort (foot of the model menu) source contract", () => {
     )
   })
 
-  it("leaves the lightning as a plain fast-mode switch", () => {
-    assert.match(chatInterface, /\{!isMediaToolActive && <ComposerFastModeToggle \/>\}/)
-    assert.match(fastToggle, /aria-pressed=\{fast\}/)
-    assert.match(fastToggle, /writeComposerFastMode\(!fast, user\?\.id\)/)
-    assert.doesNotMatch(fastToggle, /Popover/, "one click toggles; no popover")
+  it("uses the compact toolbar slot to open hands-free voice mode", () => {
+    assert.match(chatInterface, /\{!isMediaToolActive && \(\s*<ComposerVoiceModeButton/)
+    assert.match(voiceModeToggle, /aria-label=\{label\}/)
+    assert.match(voiceModeToggle, /Usar el modo de voz/)
+    assert.match(voiceModeToggle, /<AudioLines/)
+    assert.doesNotMatch(voiceModeToggle, /Popover/, "one click starts voice mode; no popover")
   })
 
   it("keeps the effort choice flowing to the generate payload and migrates old values", () => {

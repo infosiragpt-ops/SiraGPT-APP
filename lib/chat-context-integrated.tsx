@@ -725,9 +725,11 @@ interface AddMessageOptions extends TurnChoices {
   /** UI-only IDs for the pair already displayed by this composer. */
   optimisticTurn?: OptimisticTurn
   requestEnvelope?: PendingAIRequestEnvelope
+  /** Notified once with the final assistant reply text (used by hands-free voice mode). */
+  onAssistantText?: (text: string) => void
 }
 interface NewChatOptions extends Pick<AddMessageOptions, "answerOnly" | "accessRevision" | "codingWorkspace" | "workspaceMode" | "idempotencyKey" | "fromComposerQueue" |
-  "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills"> {
+  "pinnedAppIds" | "imageModel" | "imageProvider" | "imageQuality" | "webSearchMode" | "pictureIntent" | "skills" | "onAssistantText"> {
   skipInitialProcessing?: boolean
   /** Background creation must not navigate away from a different chat. */
   shouldSelect?: () => boolean
@@ -1920,6 +1922,24 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           let receivedHistory = false
           let awaitingAgent = false
           let failedAgent = false
+          let reportedAssistantText = false
+          const reportAssistantText = (value?: string | null) => {
+            if (reportedAssistantText || !options?.onAssistantText) return
+            const clean = typeof value === 'string' ? value.trim() : ''
+            if (!clean) return
+            reportedAssistantText = true
+            options.onAssistantText(clean)
+          }
+          const latestRecoveredAssistantText = (chat: any): string | null => {
+            const list = Array.isArray(chat?.messages) ? chat.messages : []
+            for (let i = list.length - 1; i >= 0; i -= 1) {
+              const row = list[i]
+              if (row?.role === 'ASSISTANT' && typeof row.content === 'string' && row.content.trim()) {
+                return row.content
+              }
+            }
+            return null
+          }
           const recoverPersistedTurnNow = async (recoverOptions?: PersistedTurnRead) => {
             const cancelled = () => staleProbe(recoverOptions?.signal) || controller.signal.aborted || traceSession.aborted ||
               currentUserIdRef.current !== owner || pendingStopsRef.current.has(activeChat.id);
@@ -1935,6 +1955,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             const commit = () => {
               if (cancelled()) return false;
               receivedHistory = true
+              reportAssistantText(latestRecoveredAssistantText(recovered.chat))
               setCurrentChat((prev) => {
                 if (!prev || prev.id !== activeChat.id) return prev;
                 return mergeChatPreservingUserMessages(recovered.chat, prev);
@@ -2028,6 +2049,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               // chat is fully readable when the user re-opens it.
               const finalPartial = bg.get(activeChat.id)?.partialContent;
               if (finalPartial) {
+                if (!isUserStopped() && !streamFailed) {
+                  reportAssistantText(finalPartial);
+                }
                 setChats((prev) =>
                   prev.filter((c) => c && c.id).map((c) => {
                     if (c.id !== activeChat.id) return c;
@@ -2269,6 +2293,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
           });
           if (recovered?.chat) {
+            if (!userStopped) {
+              const recoveredText = Array.isArray(recovered.chat.messages)
+                ? [...recovered.chat.messages].reverse().find((row: any) => row?.role === 'ASSISTANT' && typeof row?.content === 'string' && row.content.trim())?.content
+                : null
+              if (recoveredText) options?.onAssistantText?.(recoveredText)
+            }
             setCurrentChat((prev) => {
               if (!prev || prev.id !== activeChat.id) return prev;
               return mergeChatPreservingUserMessages(recovered.chat, prev);
@@ -2311,6 +2341,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             isCancelled: () => controller.signal.aborted || pendingStopsRef.current.has(activeChat.id),
           });
           if (recovered?.chat) {
+            const recoveredText = Array.isArray(recovered.chat.messages)
+              ? [...recovered.chat.messages].reverse().find((row: any) => row?.role === 'ASSISTANT' && typeof row?.content === 'string' && row.content.trim())?.content
+              : null
+            if (recoveredText) options?.onAssistantText?.(recoveredText)
             setCurrentChat((prev) => {
               if (!prev || prev.id !== activeChat.id) return prev;
               return mergeChatPreservingUserMessages(recovered.chat, prev);
@@ -2717,7 +2751,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               break;
             default: {
               const delivered = await addMessage(initialContent, initialFiles, newChat, false, options?.initialIntent, {
-                answerOnly: options?.answerOnly, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
+                answerOnly: options?.answerOnly, onAssistantText: options?.onAssistantText, accessRevision: options?.accessRevision, workspaceMode: options?.workspaceMode,
                 codingWorkspace: options?.codingWorkspace, pinnedAppIds: options?.pinnedAppIds, idempotencyKey: options?.idempotencyKey,
                 fromComposerQueue: options?.fromComposerQueue, pictureIntent: options?.pictureIntent, imageModel: options?.imageModel, imageProvider: options?.imageProvider,
                 imageQuality: options?.imageQuality, webSearchMode: options?.webSearchMode, skills: options?.skills,

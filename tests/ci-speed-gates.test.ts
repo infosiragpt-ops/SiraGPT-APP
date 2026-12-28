@@ -38,6 +38,7 @@ const CRITICAL_SPECS = [
   "e2e/chat-model-3d.spec.ts",
   "e2e/chat-navigation.spec.ts",
   "e2e/chat-dictation.spec.ts",
+  "e2e/chat-voice-mode.spec.ts",
   "e2e/document-creation-cloud.spec.ts",
   "e2e/chat-articles-in-chat.spec.ts",
 ]

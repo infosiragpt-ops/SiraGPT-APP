@@ -11,8 +11,8 @@ const composerSurfacePath = path.join(process.cwd(), "components", "chat", "Chat
 const composerSurface = fs.readFileSync(composerSurfacePath, "utf8")
 const composerLayoutPath = path.join(process.cwd(), "lib", "composer-layout.ts")
 const composerLayout = fs.readFileSync(composerLayoutPath, "utf8")
-const fastTogglePath = path.join(process.cwd(), "components", "chat", "composer-fast-mode-toggle.tsx")
-const fastToggle = fs.readFileSync(fastTogglePath, "utf8")
+const voiceModeTogglePath = path.join(process.cwd(), "components", "chat", "composer-voice-mode-toggle.tsx")
+const voiceModeToggle = fs.readFileSync(voiceModeTogglePath, "utf8")
 const contextMenuPath = path.join(process.cwd(), "components", "chat", "composer-context-menu.tsx")
 const contextMenu = fs.readFileSync(contextMenuPath, "utf8")
 const permissionMenuPath = path.join(process.cwd(), "components", "chat", "composer-permission-menu.tsx")
@@ -254,11 +254,11 @@ describe("professional chat composer surface source contract", () => {
       )
     }
     assert.match(
-      fastToggle,
-      /className=\{cn\("composer-effort-chip composer-fast-toggle", fast && "is-on"\)\}/,
-      "the lightning keeps the toolbar chip geometry and order slot",
+      voiceModeToggle,
+      /className=\{cn\("composer-effort-chip composer-voice-mode-toggle", active && "is-on"\)\}/,
+      "the voice mode trigger keeps the toolbar chip geometry and order slot",
     )
-    assert.doesNotMatch(fastToggle, /PopoverTrigger/, "the lightning is a one-click switch, not a popover")
+    assert.doesNotMatch(voiceModeToggle, /PopoverTrigger/, "voice mode starts directly on click, not a popover")
     assert.equal(
       (contextMenu.match(/<PopoverTrigger asChild>/g) || []).length,
       1,
@@ -268,15 +268,15 @@ describe("professional chat composer surface source contract", () => {
     assert.match(contextMenu, /data-testid="composer-context-menu"/)
     assert.match(contextMenu, /role="progressbar"/)
     assert.doesNotMatch(
-      fastToggle,
+      voiceModeToggle,
       /composer-context-trigger|composer-effort-ring/,
-      "the fast-mode switch must not reclaim the context trigger",
+      "the voice mode trigger must not reclaim the context trigger",
     )
     assert.match(chatInterface, /composer-dictation-button/)
     assert.match(
       chatInterface,
-      /<ComposerContextMenu[\s\S]{0,260}\{renderComposerModelControls\(\)\}[\s\S]{0,260}<ComposerFastModeToggle \/>\}\s*\{renderDictationButton\(\)\}\s*<ChatComposerPrimaryAction/,
-      "context, model, fast mode, microphone and primary action must keep the approved order",
+      /<ComposerContextMenu[\s\S]{0,260}\{renderComposerModelControls\(\)\}[\s\S]{0,260}<ComposerVoiceModeButton[\s\S]{0,260}\}\s*\{renderDictationButton\(\)\}\s*<ChatComposerPrimaryAction/,
+      "context, model, voice mode, microphone and primary action must keep the approved order",
     )
     assert.doesNotMatch(
       chatInterface,
@@ -376,8 +376,8 @@ describe("professional chat composer surface source contract", () => {
     )
     assert.match(
       globals,
-      /\.composer-fast-toggle\.is-on svg\s*\{\s*color: hsl\(var\(--foreground\)\);/,
-      "an active fast mode lights the bolt in ink (black & white interface)",
+      /\.composer-voice-mode-toggle\.is-on svg\s*\{\s*color: hsl\(var\(--foreground\)\);/,
+      "an active voice mode lights the waveform in ink (black & white interface)",
     )
     assert.match(
       globals,

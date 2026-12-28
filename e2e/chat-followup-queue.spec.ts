@@ -124,50 +124,43 @@ for (const mode of ["agent", "text"] as const) {
   })
 }
 
-for (const changed of ["permission", "fast mode"] as const) {
-  test("stale " + changed + " requires review even after restoring the previous selection", async ({ page }) => {
-    const state = await setup(page, "text")
-    const composer = await open(page)
-    const input = composer.locator("textarea")
-    const change = async (id: string) => {
-      await page.getByTestId("composer-permission-chip").click()
-      await page.locator('[data-permission-level="' + id + '"]').click()
-      await expect(page.getByTestId("composer-permission-chip")).toHaveAttribute("data-level", id)
-    }
-    const next = "Resume los cambios del segundo trimestre."
-    const queued = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) || "[]"), queueKey)
-    try {
-      await change("read")
-      await input.fill("Explícame en una frase qué es una tendencia.")
-      await input.press("Enter")
-      await expect.poll(() => state.calls.length).toBe(1)
-      expect(state.calls[0].body).toMatchObject({ permission: "read", disableAgentic: true })
-      await input.fill(next)
-      await composer.locator("button.composer-send-button").click()
-      await expect(bubble(page, next)).toBeVisible()
-      await expect.poll(async () => (await queued()).length).toBe(1)
-      if (changed === "permission") {
-        await change("full")
-        await change("read")
-      } else {
-        await page.getByTestId("composer-fast-toggle").click()
-        await page.getByTestId("composer-fast-toggle").click()
-      }
-      state.releaseFirst()
-      await expect.poll(async () => {
-        const pending = await queued()
-        return state.calls.length > 1 ? "dispatched" : pending[0]?.paused ? "paused" : "pending"
-      }).toBe("paused")
-      await expect(page.getByText("1 tarea en pausa")).toBeVisible()
-      await page.getByRole("button", { name: "Revisar pendiente" }).click()
-      await expect(input).toHaveValue(next)
-      expect(state.calls).toHaveLength(1)
-      await expect.poll(async () => (await queued()).length).toBe(0)
-    } finally {
-      state.releaseFirst()
-    }
-  })
-}
+test("stale permission requires review even after restoring the previous selection", async ({ page }) => {
+  const state = await setup(page, "text")
+  const composer = await open(page)
+  const input = composer.locator("textarea")
+  const change = async (id: string) => {
+    await page.getByTestId("composer-permission-chip").click()
+    await page.locator('[data-permission-level="' + id + '"]').click()
+    await expect(page.getByTestId("composer-permission-chip")).toHaveAttribute("data-level", id)
+  }
+  const next = "Resume los cambios del segundo trimestre."
+  const queued = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) || "[]"), queueKey)
+  try {
+    await change("read")
+    await input.fill("Explícame en una frase qué es una tendencia.")
+    await input.press("Enter")
+    await expect.poll(() => state.calls.length).toBe(1)
+    expect(state.calls[0].body).toMatchObject({ permission: "read", disableAgentic: true })
+    await input.fill(next)
+    await composer.locator("button.composer-send-button").click()
+    await expect(bubble(page, next)).toBeVisible()
+    await expect.poll(async () => (await queued()).length).toBe(1)
+    await change("full")
+    await change("read")
+    state.releaseFirst()
+    await expect.poll(async () => {
+      const pending = await queued()
+      return state.calls.length > 1 ? "dispatched" : pending[0]?.paused ? "paused" : "pending"
+    }).toBe("paused")
+    await expect(page.getByText("1 tarea en pausa")).toBeVisible()
+    await page.getByRole("button", { name: "Revisar pendiente" }).click()
+    await expect(input).toHaveValue(next)
+    expect(state.calls).toHaveLength(1)
+    await expect.poll(async () => (await queued()).length).toBe(0)
+  } finally {
+    state.releaseFirst()
+  }
+})
 
 test("a dropped socket before the first task frame recovers the disk result without another POST", async ({ page }) => {
   const child = fork(resolve("backend/tests/helpers/workspace-launch.cjs"), [], { env: { NODE_ENV: "test" }, execArgv: ["--require", resolve("scripts/workspace-qa/loopback.cjs")] })

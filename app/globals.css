@@ -6517,14 +6517,14 @@ footer {
 .composer-permission-chip.is-full {
   color: #dc2626;
 }
-.composer-fast-toggle.is-on {
+.composer-voice-mode-toggle.is-on {
   color: hsl(0 0% 46%);
   background: hsl(var(--foreground) / 0.07);
 }
-.composer-fast-toggle.is-on svg {
+.composer-voice-mode-toggle.is-on svg {
   color: hsl(var(--foreground));
 }
-.dark .composer-fast-toggle.is-on {
+.dark .composer-voice-mode-toggle.is-on {
   background: hsl(0 0% 100% / 0.1);
 }
 .composer-context-trigger {
@@ -7213,7 +7213,7 @@ button.anti-bribery-context-chip:not(:disabled):active {
   background: hsl(0 0% 100% / 0.08);
 }
 .dark .composer-input-row .composer-model-inline .chat-model-trigger,
-.dark .composer-fast-toggle.is-on,
+.dark .composer-voice-mode-toggle.is-on,
 .dark .composer-dictation-button:not([aria-pressed="true"]) {
   color: hsl(0 0% 72%) !important;
 }
@@ -7232,7 +7232,7 @@ button.anti-bribery-context-chip:not(:disabled):active {
 .dark .composer-permission-chip.is-full {
   color: #f87171;
 }
-.dark .composer-fast-toggle.is-on svg {
+.dark .composer-voice-mode-toggle.is-on svg {
   color: hsl(var(--foreground));
 }
 

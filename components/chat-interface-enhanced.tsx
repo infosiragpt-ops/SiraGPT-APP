@@ -94,8 +94,10 @@ import {
 } from "@/lib/computer-navigate"
 import { browserUrlFromPrompt } from "@/lib/computer-navigate-client"
 import { DictationPanel } from "@/components/chat/dictation-panel"
+import { VoiceModePanel } from "@/components/chat/voice-mode-panel"
 import { spaced } from "@/lib/chat/dictation"
 import { hasMouse, useDictation } from "@/lib/chat/use-dictation"
+import { useVoiceConversation } from "@/lib/chat/use-voice-conversation"
 import { motion, AnimatePresence } from "framer-motion"
 import { dedupeMessages, mergeChatPreservingUserMessages } from "@/lib/message-preservation"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -189,7 +191,7 @@ import {
 } from "@/components/chat/ChatComposerSurface"
 import { ComposerContextMenu } from "@/components/chat/composer-context-menu"
 import { ComposerEffortSubmenu } from "@/components/chat/composer-effort-submenu"
-import { ComposerFastModeToggle } from "@/components/chat/composer-fast-mode-toggle"
+import { ComposerVoiceModeButton } from "@/components/chat/composer-voice-mode-toggle"
 import { modelSupportsComposerEffort } from "@/lib/chat/composer-effort"
 import { getModelTagline } from "@/lib/chat/model-tagline"
 import { ComposerPermissionMenu } from "@/components/chat/composer-permission-menu"
@@ -7843,6 +7845,71 @@ But first, you need to connect your Spotify account securely using the button be
     insertTextAtCaret(spaced(before, text, after), { focus: false })
   })
 
+  // Hands-free conversational voice mode: each spoken turn runs in this chat
+  // with the selected model and its reply is spoken aloud automatically.
+  const sendVoiceTurn = React.useCallback(async (text: string, signal: AbortSignal): Promise<string | null> => {
+    const prompt = text.trim();
+    if (!prompt || signal.aborted || !user) return null;
+    let replyText: string | null = null;
+    const onAssistantText = (content: string) => {
+      if (content.trim()) replyText = content;
+    };
+    const idempotencyKey = `voice-send-${safeUUID()}`;
+    const turnRevision = composerRevision(queueOwnerId);
+    const pins = appPins.pinnedAppIds;
+    const voiceWebSearch = isWebSearchActive ? { webSearchMode: "dedicated" as const } : {};
+    const pickedSkills = composerSkills.selectedNames;
+    const voiceSkillSettings = pickedSkills.length ? { skills: pickedSkills } : {};
+    if (pickedSkills.length) composerSkills.consume();
+    const onAbort = () => stopActiveGeneration();
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const activeChat = currentChatRef.current;
+      if (!activeChat) {
+        await createNewChat("text", prompt, [], {
+          initialIntent: "text",
+          accessRevision: turnRevision,
+          workspaceMode: workspaceChoice || undefined,
+          pinnedAppIds: pins,
+          idempotencyKey,
+          onAssistantText,
+          ...voiceWebSearch,
+          ...voiceSkillSettings,
+        });
+      } else {
+        await addMessage(prompt, [], activeChat, false, "text", {
+          accessRevision: turnRevision,
+          workspaceMode: workspaceChoice || undefined,
+          pinnedAppIds: pins,
+          idempotencyKey,
+          onAssistantText,
+          ...voiceWebSearch,
+          ...voiceSkillSettings,
+        });
+      }
+      return signal.aborted ? null : replyText;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }, [user, queueOwnerId, appPins.pinnedAppIds, isWebSearchActive, composerSkills, workspaceChoice, createNewChat, addMessage, stopActiveGeneration]);
+
+  const {
+    session: voiceMode,
+    starting: isVoiceModeStarting,
+    start: startVoiceModeSession,
+    stop: stopVoiceMode,
+  } = useVoiceConversation(textareaRef, sendVoiceTurn, stopActiveGeneration);
+
+  const startVoiceMode = React.useCallback(async () => {
+    if (dictation) cancelDictation();
+    await startVoiceModeSession();
+  }, [dictation, cancelDictation, startVoiceModeSession]);
+
+  const handleStartDictation = React.useCallback(async () => {
+    if (voiceMode) stopVoiceMode(false);
+    await startDictation();
+  }, [voiceMode, stopVoiceMode, startDictation]);
+
   // Composer model selector (Claude-style), rendered inline in the right action
   // cluster next to the mic.
   const renderComposerModelControls = () => {
@@ -7871,7 +7938,7 @@ But first, you need to connect your Spotify account securely using the button be
           type="button"
           variant="ghost"
           size="icon"
-          onClick={() => void startDictation()}
+          onClick={() => void handleStartDictation()}
           aria-label="Dictar al chat"
           aria-busy={isDictationStarting}
           className={cn(
@@ -7896,6 +7963,7 @@ But first, you need to connect your Spotify account securely using the button be
       layout="stacked"
       expanded={composerExpanded}
       dictation={dictation && <DictationPanel dictation={dictation} {...dictationPlace()} onCancel={cancelDictation} />}
+      voiceMode={voiceMode && <VoiceModePanel session={voiceMode} onClose={() => stopVoiceMode(true)} />}
       overlayVisible={pasteCapture.overlayVisible}
       overlay={pasteCapture.Overlay}
       slashMenu={
@@ -8151,9 +8219,18 @@ But first, you need to connect your Spotify account securely using the button be
             />
           )}
           {renderComposerModelControls()}
-          {/* Effort lives at the foot of the model menu; the lightning is the
-              fast-mode switch only (no reasoning control on generation turns). */}
-          {!isMediaToolActive && <ComposerFastModeToggle />}
+          {/* Effort lives at the foot of the model menu; this compact slot
+              opens hands-free conversational voice mode in the current chat. */}
+          {!isMediaToolActive && (
+            <ComposerVoiceModeButton
+              active={Boolean(voiceMode)}
+              starting={isVoiceModeStarting}
+              onToggle={() => {
+                if (voiceMode) stopVoiceMode(true)
+                else void startVoiceMode()
+              }}
+            />
+          )}
           {renderDictationButton()}
           <ChatComposerPrimaryAction
             input={input}
@@ -8220,6 +8297,9 @@ But first, you need to connect your Spotify account securely using the button be
   // Replace the commented useEffect and add a new one for chat switching
   React.useEffect(() => {
     if (prevChatIdRef.current && prevChatIdRef.current !== currentChat?.id) {
+      if (!prevChatIdRef.current.startsWith("temp-chat-")) {
+        stopVoiceMode(false);
+      }
       // Reset generation modes when switching chats, except while a request
       // is actively using the current composer mode.
       if (isGeneratingVoiceRef.current) {
@@ -8242,7 +8322,7 @@ But first, you need to connect your Spotify account securely using the button be
       clearReasoning();
     }
     prevChatIdRef.current = currentChat?.id;
-  }, [currentChat?.id, clearReasoning, closeAllToolsAndConnectors, setChatType]); // Only trigger when chat ID changes
+  }, [currentChat?.id, clearReasoning, closeAllToolsAndConnectors, setChatType, stopVoiceMode]); // Only trigger when chat ID changes
 
 
   React.useEffect(() => {
@@ -13257,7 +13337,7 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
     if (visit === null || visit?.aborted) return
     const editor = textareaRef.current
     if (!editor || editor.disabled || editor.readOnly || editor.value || input || inputRef.current ||
-        attachedFiles().length || dictation ||
+        attachedFiles().length || dictation || voiceMode ||
         codingView || codingQuote.quote || replyImageTarget || studio || chatDecisionRequest || sourcesSwitch.current.blocked ||
         activeComposerTools() || chatType !== "text" || isWorkModeActive || selectedMentionIds.length ||
         composerSkills.selectedNames.length || appPins.pinnedAppIds.length || isSendingForCurrentChat ||
