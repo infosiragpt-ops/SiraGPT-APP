@@ -3374,16 +3374,18 @@ se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas 
   (`picture-words.js`): «Mistrua» no es «Mistura». Una duda se mira de cerca antes de pagar otra pintura. Los píxeles dicen si
   salió vacía, con franjas o igual que la original (`picture-measures.js`). Un cambio de formato solo no lo mira nadie: la
   imagen de la persona conserva cada píxel.
-- **Lo suyo está bien** (`asTheyHaveIt`): si quien escribe la lista copia mal un nombre de su volante, manda el volante; lo que
-  dice su logo no es un dato inventado, y «quita el texto «OFERTA»» deja el nombre del negocio. Un texto que solo ve quien lo
-  buscaba se mira otra vez, y un precio sin cambiar («S/ 25») se corrige en su sitio (`otherNumber`).
+- **Lo suyo está bien** (`asTheyHaveIt`): si quien escribe la lista copia mal un nombre de su volante, manda el volante, y antes de
+  cambiar una letra se deletrea en el suyo (`keepTheirLetters`); lo que dice su logo no es un dato inventado, y «quita el texto
+  «OFERTA»» deja el nombre del negocio. Un texto que solo ve quien lo buscaba se mira otra vez, y un precio sin cambiar («S/ 25»)
+  se corrige en su sitio (`otherNumber`).
 - **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
   eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).
 - **Corregir** (`media/picture-harness.js` `paintUntilRight`): lo que está mal en una parte se corrige en su sitio, sobre la propia
-  imagen (`exact-edit.js`); lo demás se pinta otra vez, diciendo qué falló. Una línea de texto se toma entera (`inOnePiece`): letra
-  por letra quedarían trazos de la vieja. Se entrega la mejor, que no siempre es la última. Lo que siga mal se le dice a la
-  persona, solo si se vio dos veces, y «Corrige esto: …» es su primer pedido siguiente.
+  imagen (`exact-edit.js`); lo demás se pinta otra vez, diciendo qué falló. Una línea de texto se toma entera y solo ella (`inOnePiece`,
+  `lineIn` en el worker): letra por letra quedarían trazos de la vieja, y un rostro o un renglón vecinos saldrían mitad y mitad.
+  Se entrega la mejor, que no siempre es la última. Lo que siga mal se le dice a la persona, solo si se vio dos veces, y «Corrige
+  esto: …» es su primer pedido siguiente.
 - **Costo**: la persona paga una imagen. Son dos intentos; un tercero solo en una tarea de una sola imagen y por algo que
   cualquiera comprueba (una letra, un número, algo que ella dio). Tras diez seguidos que no mejoran nada, una hora sin repetir.
   Quien mira tarde o no responde nunca detiene la entrega, y sin nadie que vea se pinta una vez, como antes. En una serie, y dentro
@@ -3399,8 +3401,9 @@ se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas 
 - **Sin fondo** (`image-background-key.js`): «un logo sin fondo» se pinta sobre un color que no está en él ni se nombra (`keyFor`; un
   código como «#E6007E» también cuenta) y ese color se quita aquí (`takeOff`), con el borde limpio: transparencia real con cualquier
   modelo. De «un logo sin fondo y una tarjeta», solo el logo (`image-cutout.js` `isWithoutBackground`). «Un gato sin fondo sentado»
-  no tiene; «un pozo sin fondo» y «sin fondo recargado», sí (`ANOTHER`). Lo que se le pida después («ahora en azul») la conserva: se cambia sobre ese color (`putOnKey`), salvo que el pedido le
-  ponga un fondo o la lleve a otro sitio («ponlo en una taza»; `getsBackground`).
+  no tiene; «un pozo sin fondo» y «sin fondo recargado», sí (`ANOTHER`). Lo que se le pida después («ahora en azul») la conserva: se
+  cambia sobre ese color (`putOnKey`), salvo que el pedido le ponga un fondo o la lleve a otro sitio («ponlo en una taza»;
+  `getsBackground`).
 - **Dónde**: `/generate-image` (`drawChecked`), `generate_image` y `edit_image` del chat (`picture-change.js` `paintAnew` y
   `paintChange`) y las publicaciones sociales. Una vía nueva que pinte pasa por `paintUntilRight`.
 - **Medir**: `node backend/scripts/run-picture-eval.js --model=<modelo>` dice cuántos defectos conocidos encuentra un modelo real y

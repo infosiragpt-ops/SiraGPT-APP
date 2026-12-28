@@ -602,7 +602,7 @@ test('what is written in a picture names nobody to imitate, and is written lette
   const { quotedIn } = require('../src/services/media/picture-words');
   for (const [words, asked = words] of [
     ['Ceviche al estilo de Doña Rosa', 'ceviche al estilo de  Doña Rosa'], ['Pollo a la brasa estilo Don Lucho', 'pollo a la brasa estilo Don Lucho'], ['Escrito e ilustrado por Camila Rojas', 'escrito e ilustrado por Camila Rojas'],
-    ['Ilustrado por Camila Rojas'], ['Wedding photographed by Laura Diaz'],
+    ['Ilustrado por Camila Rojas'], ['ilustrado por Camila Rojas'], ['fotografiado por Laura Díaz'], ['Wedding photographed by Laura Diaz'],
   ]) {
     const described = `A menu on dark wood. The title reads "${words}" in cream letters.`;
     const all = `${described} In the person's own words: «una carta que diga ${asked}».`;

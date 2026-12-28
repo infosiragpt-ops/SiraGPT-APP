@@ -45,6 +45,9 @@ function bandsOf({ data, width, height }, across = false) {
   const [first, last] = [reach(0, 1), reach(long - 1, -1)];
   if (Math.min(first, last) < Math.max(2, long * LEAST_BAND) || Math.max(first, last) > 2 * Math.min(first, last) || first + last >= long * 0.8) return null;
   if (far(data, at(0, 0), at(long - 1, 0)) > EVEN) return null;
+  // It goes down both sides too: a frame, however thin.
+  const isSide = (along) => { for (let line = 0; line < long; line += 1) if (far(data, at(line, along), at(0, 0)) > EVEN) return false; return true; };
+  if (isSide(0) && isSide(wide - 1)) return null;
   // One line further in, for the edge that shrinking the picture mixes.
   const fills = (line) => { let other = 0; for (let along = 0; along < wide; along += 1) if (far(data, at(line, along), at(0, 0)) > OTHER) other += 1; return other > wide * 0.9; };
   const inside = [first + 1, first + 2, long - last - 2, long - last - 3].filter((line) => line > first && line < long - last);

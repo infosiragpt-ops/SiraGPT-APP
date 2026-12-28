@@ -22,8 +22,8 @@ test('the bands of a film are told from the margins of a design', async () => {
   const film = await sharp({ create: { width: 640, height: 640, channels: 3, background: '#000' } }).composite([{ input: scene, left: 0, top: 100 }]).png().toBuffer();
   assert.match((await factsOf(film)).join(), /plain bands at the top and the bottom, 3\d % of it/);
   assert.match((await factsOf(sharp(film).rotate(90).png().toBuffer())).join(), /plain bands at the left and the right/);
-  const poster = await sharp({ create: { width: 640, height: 640, channels: 3, background: '#fff' } }).composite([{ input: await clouds(3, 440, 440).png().toBuffer(), left: 100, top: 100 }]).png().toBuffer();
-  assert.deepEqual(await factsOf(poster), [], 'they go all around it');
+  const poster = (margin) => clouds(3, 640 - 2 * margin, 640 - 2 * margin).extend({ top: margin, bottom: margin, left: margin, right: margin, background: '#fff' }).png().toBuffer();
+  for (const margin of [100, 22]) assert.deepEqual(await factsOf(poster(margin)), [], `they go all around it: ${margin}`); // eslint-disable-line no-await-in-loop
   for (const picture of [photo, withHat]) assert.deepEqual(await factsOf(picture), []);
 });
 

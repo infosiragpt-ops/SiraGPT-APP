@@ -108,6 +108,48 @@ test('a line that is written again has no strokes of the old one', async () => {
   for (const words of ['Put a red hat on the cat', "Make the dog's collar 5\" wide"]) assert.equal(isWritten(words), false, words);
 });
 
+test('of a loose zone, only the line that is written again: the photo around it stays, and so does the small print that it cuts', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const reads = (word, price, more) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 630, tall: 24, ...more }) + written('01234012340123', { x: 92, y: 654 + price, tall: 11 })) }]).png().toBuffer();
+  const [picture, wanted] = [await reads('0312401230412', 0), await reads('0312430124012', 1.5, { wide: 1.01 })];
+  // From well above the title down to the first rows of the small print.
+  const { result } = await edit({ picture, part: { only: [{ x: 9, y: 78, width: 34, height: 14.2 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  assert.ok(await apart({ left: 65, top: 483, width: 245, height: 24 }, made, wanted) < 3, 'the title');
+  assert.equal(await apart({ left: 65, top: 440, width: 245, height: 28 }, made, picture), 0, 'the photo above it');
+  assert.ok(await apart({ left: 65, top: 513, width: 140, height: 12 }, made, picture) < 0.5, 'the small print');
+});
+
+test('a small line right below the title and longer than it comes from one of the two, never half and half', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const reads = (word, wide) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 630, tall: 24 }) + written('01234'.repeat(11), { x: 92, y: 650, tall: 11, wide })) }]).png().toBuffer();
+  // Whoever painted left a little more room between its letters: at the end of the line they are half a letter away.
+  const [picture, wanted] = [await reads('0312401230412', 1), await reads('0312430124012', 1.02)];
+  const { result } = await edit({ picture, part: { only: [{ x: 9, y: 78, width: 34, height: 15.5 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  // Below the title, and well out of its zone.
+  const isNew = await Promise.all([140, 200, 260, 330, 400, 480].map(async (left) => await apart({ left, top: 508, width: 50, height: 15 }, made, picture) > 6));
+  assert.equal(new Set(isNew).size, 1, `new: ${isNew}`);
+  assert.ok(await apart({ left: 65, top: 483, width: 245, height: 24 }, made, picture) > 15, 'the title is another one');
+});
+
+test('a face right beside the title stays as it was, although it was drawn again a little different', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const face = (moved) => `<g transform="translate(${461 + moved} 392)"><ellipse rx="62" ry="84" fill="#d9a07c"/><path d="M-62 -30 Q0 -120 62 -30 L62 -60 Q0 -140 -62 -60 Z" fill="#3a2214"/>
+    ${[-24, 24].map((x) => `<ellipse cx="${x}" cy="${-14 + moved}" rx="11" ry="7" fill="#fff"/><circle cx="${x + moved}" cy="${-14 + moved}" r="5" fill="#241208"/>`).join('')}
+    <path d="M-22 ${44 + moved} Q0 ${58 + 3 * moved} 22 ${44 + moved}" stroke="#8f2f2f" stroke-width="6" fill="none"/></g>`;
+  const reads = (word, moved) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 400, tall: 24 }) + face(moved)) }]).png().toBuffer();
+  const [picture, wanted] = [await reads('0312401230412', 0), await reads('0312430124012', 3)];
+  // A box with room around the title, that ends in the middle of an eye.
+  const { result } = await edit({ picture, part: { only: [{ x: 8, y: 51.7, width: 40.5, height: 7.4 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  assert.ok(await apart({ left: 325, top: 248, width: 90, height: 130 }, made, picture) < 0.3, 'the face');
+  assert.ok(await apart({ left: 68, top: 298, width: 238, height: 26 }, made, picture) > 15, 'the title is another one');
+});
+
 test('on a gradient in another light, a line lands where it was painted', async () => {
   const [width, height] = [1200, 800];
   const poster = (word, wide) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">

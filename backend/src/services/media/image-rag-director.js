@@ -248,7 +248,8 @@ function isAllowedStylePhrase(candidate) {
   return false;
 }
 
-// «"al estilo de Frida Kahlo"» is still an order to imitate; «Ilustrado por Ana Ruiz», with its capital letter, is a line of a cover.
+// «"al estilo de Frida Kahlo"» is still an order to imitate, and «ilustrado por Ana Ruiz», the credit of a cover.
+const AN_ORDER_RE = /^(?:(?:al|en\s+el|in\s+the)\s+)?(?:estilo|style|inspirad)/;
 const BEGINS_WITH_A_STYLE_RE = /^(?:(?:al|en\s+el|in\s+the)\s+)?(?:estilo|style|pintad|ilustrad|fotografiad|dibujad|inspirad|art\s+by|artwork|painted|illustrated|photographed|drawn|styled)/i;
 
 const LONGEST_LETTERING = 160;
@@ -269,7 +270,7 @@ function neutralizeNamedArtistImitation(prompt, written = []) {
 
   const kept = [];
   const names = (words) => ARTIST_ATTRIBUTION_PATTERNS.some(({ re }) => words.search(re) >= 0);
-  let out = written.filter((words) => words.length <= LONGEST_LETTERING && names(words) && !(BEGINS_WITH_A_STYLE_RE.test(words) && /^\p{Ll}/u.test(words)))
+  let out = written.filter((words) => words.length <= LONGEST_LETTERING && names(words) && !AN_ORDER_RE.test(words))
     .sort((one, other) => other.length - one.length)
     .reduce((text, words) => text.replace(anyWay(words, BEGINS_WITH_A_STYLE_RE.test(words) ? 'g' : 'gi'), (found) => `\u0000${kept.push(found) - 1}\u0000`), source);
   const matchedNames = [];
