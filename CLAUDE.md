@@ -3384,9 +3384,11 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).
 - **Corregir** (`media/picture-harness.js` `paintUntilRight`): lo que está mal en una parte se corrige en su sitio, sobre la propia
   imagen (`exact-edit.js`); lo demás se pinta otra vez, diciendo qué falló. Una línea de texto se toma entera y solo ella (`inOnePiece`,
-  `lineIn` en el worker): letra por letra quedarían trazos de la vieja, y un rostro o un renglón vecinos saldrían mitad y mitad.
-  Se entrega la mejor, que no siempre es la última. Lo que siga mal se le dice a la persona, solo si se vio dos veces, y «Corrige
-  esto: …» es su primer pedido siguiente.
+  `lineIn` en el worker): letra por letra quedarían trazos de la vieja, y un rostro o un renglón vecinos saldrían mitad y mitad. Es la
+  más cercana que se escribió de nuevo (`aboutIn`), porque quien mira puede equivocarse por un renglón. Una cosa no tiene renglones:
+  se toma todo lo que cambió en ella (`isThing` en cada caja; si nadie lo sabe, el motor lo nota porque quedaría a medias). El borde
+  que el modelo no llegó a pintar se queda como estaba (`paintedAt`). Se entrega la mejor, que no siempre es la última. Lo que siga
+  mal se le dice a la persona, solo si se vio dos veces, y «Corrige esto: …» es su primer pedido siguiente.
 - **Costo**: la persona paga una imagen. Son dos intentos; un tercero solo en una tarea de una sola imagen y por algo que
   cualquiera comprueba (una letra, un número, algo que ella dio). Tras diez seguidos que no mejoran nada, una hora sin repetir.
   Quien mira tarde o no responde nunca detiene la entrega, y sin nadie que vea se pinta una vez, como antes. En una serie, y dentro

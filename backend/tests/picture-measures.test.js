@@ -27,6 +27,14 @@ test('the bands of a film are told from the margins of a design', async () => {
   for (const picture of [photo, withHat]) assert.deepEqual(await factsOf(picture), []);
 });
 
+test('the bands that their picture already had are not something that came out wrong', async () => {
+  const film = (seed, bars) => clouds(seed, 640, 640 - 2 * bars).extend({ top: bars, bottom: bars, background: '#000' }).png().toBuffer();
+  const [had, made] = [await film(3, 90), await film(4, 88)];
+  assert.deepEqual(await factsOf(made, { had }), [], 'a frame of a film, with a hat put on somebody');
+  assert.match((await factsOf(made, { had: await clouds(3, 640, 640).png().toBuffer() })).join(), /plain bands at the top and the bottom/, 'theirs had none');
+  assert.match((await factsOf(sharp(made).rotate(90).png().toBuffer(), { had })).join(), /plain bands at the left and the right/, 'nor at those sides');
+});
+
 test('a painted checkerboard is not transparency, and a chessboard is not a painted background', async () => {
   assert.match((await factsOf(drawn(`${SQUARES}<circle cx="320" cy="320" r="150" fill="#c02020"/>`))).join(), /painted checkerboard/);
   assert.deepEqual(await factsOf(drawn(SQUARES.replace(/#ccc/g, '#111'))), []);

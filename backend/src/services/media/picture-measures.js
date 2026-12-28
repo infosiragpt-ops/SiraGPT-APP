@@ -127,16 +127,19 @@ async function newShare(original, result) {
 
 /**
  * @param {Buffer} result
- * @param {{ original?: Buffer|null, cutOut?: boolean }} [made]  `original`: the picture that it was made from, when all of it had to change.
- *   `cutOut`: what is behind it is one flat colour that is taken off
+ * @param {{ original?: Buffer|null, had?: Buffer|null, cutOut?: boolean }} [made]  `original`: the picture that it was made from, when all of it had
+ *   to change; `had`, also when only a part of it did. `cutOut`: what is behind it is one flat colour that is taken off
  * @returns {Promise<{ blank: boolean, facts: string[] }>}
  *   `facts`: what was measured, in words for whoever looks at it. `blank`: there is nothing in it.
  */
-async function measurePicture(result, { original = null, cutOut = false } = {}) {
+async function measurePicture(result, { original = null, had = null, cutOut = false } = {}) {
   const [{ channels }, small] = await Promise.all([open(result).removeAlpha().stats(), smallPixels(result)]);
   // No image model paints one so small that its copy is not smaller.
   if (channels.every(({ stdev }) => stdev < FLAT)) return { blank: Math.max(small.width, small.height) === SIDE, facts: ['the whole picture is one flat colour'] };
-  const bands = !cutOut && (bandsOf(small) || bandsOf(small, true));
+  const found = cutOut ? [] : [false, true].map((across) => ({ across, bands: bandsOf(small, across) })).filter(({ bands }) => bands);
+  // The frame of a film that they sent has its own.
+  const before = had && found.length ? await smallPixels(had) : null;
+  const { bands } = found.find(({ across }) => !before || !bandsOf(before, across)) || {};
   const [squares, isNew] = await Promise.all([!cutOut && paintedSquares(result), original && newShare(original, result)]);
   return {
     blank: false,

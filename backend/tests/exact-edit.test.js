@@ -135,6 +135,122 @@ test('a small line right below the title and longer than it comes from one of th
   assert.ok(await apart({ left: 65, top: 483, width: 245, height: 24 }, made, picture) > 15, 'the title is another one');
 });
 
+test('a line is put right although whoever looked said it lower, over another one that only moved', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const reads = (word, moved) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 630, tall: 24 }) + written('01234'.repeat(8), { x: 92, y: 656 + moved, tall: 11 })) }]).png().toBuffer();
+  const [picture, wanted] = [await reads('0312401230412', 0), await reads('0312430124012', 1.5)];
+  for (const lower of [0.8, 1.2]) { // of its height
+    const { result } = await edit({ picture, part: { only: [{ x: 8, y: (604 + 26 * lower) / 7, width: 38, height: 4 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) }); // eslint-disable-line no-await-in-loop
+    assert.equal(result.exact, true);
+    const made = Buffer.from(result.images[0].b64, 'base64');
+    const [old, right] = await Promise.all([picture, wanted].map((other) => apart({ left: 65, top: 483, width: 245, height: 24 }, made, other))); // eslint-disable-line no-await-in-loop
+    assert.ok(old > 12 && right < old / 2, `${lower} lower: ${old.toFixed(1)} from the wrong title, ${right.toFixed(1)} from the right one`);
+  }
+});
+
+test('what was missing comes wherever it is, and the small line below the one that is put right is not broken', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const reads = (word, { moved = 0, wide = 1, date = '' } = {}) => sharp(dark).composite([{
+    input: svg(written(word, { x: 90, y: 330, tall: 24, wide }) + written('01234'.repeat(8), { x: 92, y: 354 + moved, tall: 11, wide }) + (date && written(date, { x: 420, y: 640, tall: 20 }))),
+  }]).png().toBuffer();
+  const [picture, wanted] = [await reads('0312401230412'), await reads('0312430124012', { moved: 2, wide: 1.02, date: '4321043210' })];
+  const { result, views } = await edit({ picture, part: { only: [{ x: 8, y: 41.4, width: 38, height: 8 }] }, elsewhere: true, inOnePiece: true, mayRepeat: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.deepEqual([result.exact, views.length, views[0].note], [true, 1, ''], 'it is seen whole');
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  const [title, small, date] = [{ left: 65, top: 243, width: 260, height: 23 }, { left: 65, top: 274, width: 350, height: 12 }, { left: 332, top: 494, width: 220, height: 20 }];
+  for (const [zone, name] of [[title, 'the title'], [date, 'the date']]) {
+    const [old, right] = [await apart(zone, made, picture), await apart(zone, made, wanted)]; // eslint-disable-line no-await-in-loop
+    assert.ok(old > 12 && right < old / 2, `${name}: ${old.toFixed(1)} from the old one, ${right.toFixed(1)} from the right one`);
+  }
+  assert.ok(await apart(small, made, picture) < 0.5, 'the small line keeps its letters');
+});
+
+/** The box of a title as the loop gives it, with its room, or said some lines lower. */
+const boxOf = (lower = 0) => ({ x: 6, y: (606 + 24 * lower) / 7 - 2, width: 38, height: 24 / 7 + 4 });
+/** Puts a title right on a dark photo, and says how far each of the two lines ends from the picture before and from the wanted one. */
+async function titleAndSmall({ before, wanted, only }) {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const [picture, right] = await Promise.all([before, wanted].map((inside) => sharp(dark).composite([{ input: svg(inside) }]).png().toBuffer()));
+  const { result } = await edit({ picture, part: { only: [only] }, inOnePiece: true, paint: async () => answer(repainted(right, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  const from = (zone) => Promise.all([picture, right].map((other) => apart(zone, made, other)));
+  return { title: await from({ left: 69, top: 474, width: 230, height: 32 }), small: await from({ left: 70, top: 510, width: 317, height: 12 }) };
+}
+const small = (down = 0, aside = 0) => written('01234'.repeat(8), { x: 92 + aside, y: 650 + down, tall: 11 });
+
+test('in a picture full of hard edges that moved a little, a line is still taken whole', async () => {
+  const tiles = (moved) => Array.from({ length: 15 * 9 }, (_, i) => [i % 15, Math.floor(i / 15)]).filter(([x, y]) => (x + y) % 2)
+    .map(([x, y]) => `<rect x="${x * 60 + (y % 2 ? moved : -moved)}" y="${y * 60 + (x % 2 ? moved : -moved)}" width="60" height="60" fill="#e8e4da"/>`).join('');
+  // Much taller than the line, which they join with what is above and below it.
+  const bars = (moved) => Array.from({ length: 23 * 3 }, (_, i) => [i % 23, Math.floor(i / 23)])
+    .map(([x, y]) => `<rect x="${20 + x * 36 + (x % 2 ? moved : -moved)}" y="${182 + y * 176 + (y % 2 ? moved : -moved)}" width="18" height="150" fill="#e8e4da"/>`).join('');
+  for (const edges of [tiles, bars]) {
+    const reads = (word, moved) => edges(moved) + written(word, { x: 90, y: 630, tall: 24, ink: '#777' });
+    const { title: [old, right] } = await titleAndSmall({ before: reads('0312401230412', 0), wanted: reads('0312430124012', 1.5), only: boxOf() }); // eslint-disable-line no-await-in-loop
+    assert.ok(right < old / 5, `${old.toFixed(1)} from the wrong title, ${right.toFixed(1)} from the right one`);
+  }
+});
+
+test('the line below only moved, and keeps its letters although the zone reaches them', async () => {
+  for (const [moved, to] of [[1.2, 91.6], [0.9, 92]]) {
+    const { title: [old, right], small: [apartFromBefore] } = await titleAndSmall({ // eslint-disable-line no-await-in-loop
+      before: written('0312401230412', { x: 90, y: 630, tall: 24 }) + small(), wanted: written('0312430124012', { x: 90, y: 630, tall: 24 }) + small(moved), only: { ...boxOf(), height: to - boxOf().y },
+    });
+    assert.ok(old > 12 && right < old / 2, `the title: ${old.toFixed(1)} from the wrong one, ${right.toFixed(1)} from the right one`);
+    assert.ok(apartFromBefore < 1, `the small line: ${apartFromBefore.toFixed(1)}`);
+  }
+});
+
+test('an accent that was missing brings its whole line, also when whoever looked said it a line lower', async () => {
+  const word = (more, accent = '') => written('0312401230412', { x: 90, y: 630, tall: 24, ...more }) + accent;
+  for (const lower of [0, 1]) {
+    const { title: [old, right] } = await titleAndSmall({ // eslint-disable-line no-await-in-loop
+      before: word() + small(6), wanted: word({ x: 91.5, y: 631, wide: 1.004 }, '<path d="M221 600 l7 -6" stroke="#fff" stroke-width="3.6"/>') + small(7.2, 1.2), only: boxOf(lower),
+    });
+    assert.ok(old > 12 && right < old / 4, `${lower} lower: ${old.toFixed(1)} from the line without it, ${right.toFixed(1)} from the right one`);
+  }
+});
+
+/** Blades of grass, always the same ones, each of them where it was or a little to one side, with something on it. */
+function field(moved, more = '') {
+  let state = 11;
+  const next = () => { state = (state * 48271) % 2147483647; return state / 2147483647; };
+  const grass = Array.from({ length: 1500 }, () => {
+    const [x, y, lean, light, aside, up] = [900 * next(), 700 * next(), 14 * next() - 7, next(), next() - 0.5, next() - 0.5];
+    return `<path d="M${x + moved * aside} ${y + moved * up} l${lean} -26" stroke="rgb(${60 + 60 * light},${100 + 90 * light},${40 + 40 * light})" stroke-width="3"/>`;
+  }).join('');
+  return sharp(svg(`<rect width="900" height="700" fill="#5c8a3c"/>${grass}${more}`)).removeAlpha().png().toBuffer();
+}
+
+test('grass that is drawn again a little different does not come with the shade that is put on it', async () => {
+  const [picture, wanted] = await Promise.all([field(0), field(12, '<ellipse cx="640" cy="470" rx="130" ry="90" fill="#10240c" fill-opacity="0.3"/>')]);
+  const { result } = await edit({ picture, part: { only: [{ x: 54, y: 52, width: 34, height: 31 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { x: 3, y: -2 })) });
+  assert.equal(result.exact, true);
+  const [before, after] = await Promise.all([picture, Buffer.from(result.images[0].b64, 'base64')].map(pixels));
+  let [shaded, out] = [0, 0];
+  for (let i = 0; i < before.data.length; i += 3) {
+    if (before.data[i] === after.data[i] && before.data[i + 1] === after.data[i + 1] && before.data[i + 2] === after.data[i + 2]) continue;
+    const [x, y] = [((i / 3) % WIDTH) * (900 / WIDTH), Math.floor(i / 3 / WIDTH) * (900 / WIDTH)];
+    if (Math.hypot((x - 640) / 155, (y - 470) / 115) < 1) shaded += 1; else out += 1;
+  }
+  const part = (many) => many / (WIDTH * HEIGHT);
+  assert.ok(part(shaded) > 0.055 && part(out) < 0.005, `${part(shaded)} of the picture is the shade, and ${part(out)} is something else`);
+});
+
+test('a thing that changes a little comes alone, without another one below or above it that changed much', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  for (const [y, tall] of [[325, 90], [70, 105]]) {
+    const reads = (cushion, lamp) => sharp(dark).composite([{ input: svg(`<rect x="110" y="200" width="210" height="90" fill="${cushion}"/><rect x="120" y="${y}" width="190" height="${tall}" fill="${lamp}"/>`) }]).png().toBuffer();
+    const [picture, wanted] = [await reads('#8a3030', '#c09040'), await reads('#8a4438', '#4090c0')]; // eslint-disable-line no-await-in-loop
+    const { result } = await edit({ picture, part: { only: [{ x: 8, y: 26, width: 32, height: 18 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) }); // eslint-disable-line no-await-in-loop
+    assert.equal(result.exact, true, `the other one at ${y}`);
+    const made = await pixels(Buffer.from(result.images[0].b64, 'base64')); // eslint-disable-line no-await-in-loop
+    assert.ok(near(made.at(215, 245), [138, 68, 56], 6), `the cushion is as they asked for it: ${made.at(215, 245)}`);
+    assert.deepEqual(made.at(215, y + tall / 2), [192, 144, 64], 'and the lamp as it was');
+  }
+});
+
 test('a face right beside the title stays as it was, although it was drawn again a little different', async () => {
   const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
   const face = (moved) => `<g transform="translate(${461 + moved} 392)"><ellipse rx="62" ry="84" fill="#d9a07c"/><path d="M-62 -30 Q0 -120 62 -30 L62 -60 Q0 -140 -62 -60 Z" fill="#3a2214"/>
@@ -148,6 +264,52 @@ test('a face right beside the title stays as it was, although it was drawn again
   const made = Buffer.from(result.images[0].b64, 'base64');
   assert.ok(await apart({ left: 325, top: 248, width: 90, height: 130 }, made, picture) < 0.3, 'the face');
   assert.ok(await apart({ left: 68, top: 298, width: 238, height: 26 }, made, picture) > 15, 'the title is another one');
+});
+
+test('a side that the repaint left out by a few points stays as it was, and by many it is not taken for exact', async () => {
+  const ball = (colour) => `<circle cx="800" cy="300" r="42" fill="${colour}"/>`;
+  const [picture, green] = await Promise.all([field(0, ball('#c02020')), field(0, ball('#2040c0'))]);
+  // It came moved to the right: what the picture has at that side was never painted.
+  const short = (by) => sharp(green).extract({ left: 0, top: 0, width: WIDTH - by, height: HEIGHT }).toBuffer().then((part) => sharp(part).extend({ left: by, extendWith: 'copy' }).png().toBuffer());
+  const marked = await sharp({ create: { width: WIDTH, height: HEIGHT, channels: 4, background: '#ffffff' } })
+    .composite([{ input: { create: { width: 124, height: 124, channels: 4, background: '#ffffff' } }, left: 596, top: 178, blend: 'dest-out' }]).png().toBuffer();
+  // A zone that reaches that side, around the ball.
+  const part = { only: [{ x: 83, y: 32, width: 17, height: 22, isThing: true }] };
+  const before = await pixels(picture);
+  for (const more of [{}, { mask: marked }]) {
+    const { result } = await edit({ picture, part, inOnePiece: !more.mask, ...more, paint: async () => answer(short(9)) }); // eslint-disable-line no-await-in-loop
+    assert.equal(result.exact, true);
+    const after = await pixels(Buffer.from(result.images[0].b64, 'base64')); // eslint-disable-line no-await-in-loop
+    assert.ok(near(after.at(800, 300), [32, 64, 192], 14), `the ball is blue: ${after.at(800, 300)}`);
+    let repeated = 0;
+    for (let y = 230; y < 370; y += 2) for (const x of [891, 894, 897]) if (before.at(x, y).join() !== after.at(x, y).join()) repeated += 1;
+    assert.equal(repeated, 0, `${more.mask ? 'marked' : 'said'}: points beside that side that are not the ones of the picture`);
+  }
+  // Another one, that lost there more than a few points of a narrow zone: the new ball would come cut, beside what is left of the old one.
+  const cut = await sharp(await drawn(LINES + CAT + '<circle cx="872" cy="90" r="24" fill="#20a040"/>')).extract({ left: 0, top: 0, width: WIDTH - 26, height: HEIGHT }).toBuffer();
+  const { result } = await edit({
+    picture: await drawn(LINES + CAT + '<circle cx="872" cy="90" r="24" fill="#c02020"/>'), part: { only: [{ x: 93, y: 7, width: 7, height: 12, isThing: true }] }, inOnePiece: true,
+    paint: async () => answer(sharp(cut).extend({ left: 26, extendWith: 'copy' }).png().toBuffer()),
+  });
+  assert.equal(result.exact, undefined);
+});
+
+test('a thing is taken whole, and not as the letters of a line, also when nobody said that it is one', async () => {
+  // A brush that stood there, and now lies: it is as long and as low as a line, and where both touch it goes on into something taller.
+  const brush = (x, y, turn) => `<g transform="translate(${x} ${y}) rotate(${turn})"><rect x="-150" y="-5" width="300" height="10" fill="#9098a8"/><rect x="-60" y="-14" width="120" height="28" rx="10" fill="#e87ab0"/></g>`;
+  const dark = await sharp(await photo).linear(0.5, 0).png().toBuffer();
+  const reads = (...place) => sharp(dark).composite([{ input: svg(brush(...place)) }]).png().toBuffer();
+  const wanted = await reads(320, 400, 0);
+  for (const place of [[250, 240, 80], [220, 260, 60]]) {
+    const picture = await reads(...place); // eslint-disable-line no-await-in-loop
+    for (const known of [{ isThing: true }, {}]) {
+      const { result } = await edit({ picture, part: { only: [{ x: 16.5, y: 52, width: 38, height: 10.5, ...known }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) }); // eslint-disable-line no-await-in-loop
+      assert.equal(result.exact, true);
+      const [made, right] = await Promise.all([Buffer.from(result.images[0].b64, 'base64'), wanted].map(pixels)); // eslint-disable-line no-await-in-loop
+      const missing = Array.from({ length: 30 }, (_, i) => 175 + 10 * i).filter((x) => !near(made.at(x, 400), right.at(x, 400), 16));
+      assert.deepEqual(missing, [], `from ${place}, ${known.isThing ? 'known' : 'not known'}: it is not there at`);
+    }
+  }
 });
 
 test('on a gradient in another light, a line lands where it was painted', async () => {

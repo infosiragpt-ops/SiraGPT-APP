@@ -85,6 +85,7 @@ const EXCEPT_RE = /\b(?:any other|other than|else|except|besides|beyond|apart|as
 // «the word OFERTA»: who wrote it left the quotes out.
 const CAPITALS_RE = /(?<!\p{L})\p{Lu}[\p{Lu}\p{N}]{2,}(?:\s+[\p{Lu}\p{N}]{2,})*(?!\p{L})/u;
 const ABOUT_WORDS_RE = /\b(?:texts?|words?|letter(?:s|ing)?|writing|captions?|textos?|letras?|palabras?)\b/i;
+const isAboutWords = (said) => ABOUT_WORDS_RE.test(said);
 // Whoever has nothing to say of what spoils a picture still writes the line: «BROKEN: None visible», «BROKEN: Nothing spoils it at first
 // sight», «BROKEN: the image has no visible flaws», «BROKEN: none «ninguno»».
 const FLAWS = '(?:flaws?|defects?|issues?|problems?|errors?|artifacts?|defectos?|errores|problemas?|fall[ao]s?)';
@@ -288,7 +289,7 @@ function findingsOf({ list, look, copy, known, material, language }) {
   /** The ones that it must not have. Of «the text "OFERTA"», only that one: the name of the shop stays in their flyer. */
   const unwanted = (never) => {
     const quoted = quotedIn(never);
-    const named = quoted.length ? quoted : (CAPITALS_RE.exec(never) || []).filter((text) => !ABOUT_WORDS_RE.test(text));
+    const named = quoted.length ? quoted : (CAPITALS_RE.exec(never) || []).filter((text) => !isAboutWords(text));
     const isNamed = (line) => named.some((text) => linesOf(text, [line]).length);
     return named.length ? strange.filter((line) => isNamed(line) !== EXCEPT_RE.test(never)) : strange;
   };
@@ -318,7 +319,7 @@ function findingsOf({ list, look, copy, known, material, language }) {
     if (check.kind === 'count' && there !== undefined) {
       const off = Math.abs(there - check.count);
       if (no || (off && !(check.count > HARD_TO_COUNT && off === 1))) add(index, 'count', { ...asTold, ...(off && countFault(check, there, language)), sure: no && off > 0 });
-    } else if (check.kind === 'never' && !no && ABOUT_WORDS_RE.test(check.text) && unwanted(check.text).length) {
+    } else if (check.kind === 'never' && !no && isAboutWords(check.text) && unwanted(check.text).length) {
       const [{ text, box }] = unwanted(check.text);
       const shown = `«${text.slice(0, LONGEST)}»`;
       add(index, 'never', {
@@ -426,7 +427,7 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   const things = checks.filter(({ kind }) => kind === 'count');
   const words = checks.flatMap(({ kind, text }) => (kind === 'words' ? [text] : []));
   const design = words.length > 0;
-  const copies = things.length > 0 || design || checks.some(({ kind, text }) => kind === 'never' && ABOUT_WORDS_RE.test(text));
+  const copies = things.length > 0 || design || checks.some(({ kind, text }) => kind === 'never' && isAboutWords(text));
   // A change is compared whole with what it changes.
   const [quarters, ...pictures] = await Promise.all([changes ? [] : quartersOf(result).catch(() => []), ...[before, result].filter(Boolean).map((buffer) => smallCopy(buffer))]);
   if (quarters.length) pictures.push({ type: 'text', text: IN_QUARTERS }, ...quarters);
@@ -533,4 +534,4 @@ function usuallyNext(request, { of = '', cutOut = false } = {}) {
     .slice(0, MOST);
 }
 
-module.exports = { lookAtPicture, readLook, languageOf, usuallyNext, usuallyNextOfSeveral };
+module.exports = { lookAtPicture, readLook, languageOf, isAboutWords, usuallyNext, usuallyNextOfSeveral };

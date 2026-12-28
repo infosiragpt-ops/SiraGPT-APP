@@ -17,7 +17,7 @@ const { writeChecks, asPainted } = require('./picture-checks');
 const { quotedIn } = require('./picture-words');
 const { editExactly } = require('./exact-edit');
 const { measurePicture } = require('./picture-measures');
-const { lookAtPicture, languageOf } = require('./picture-review');
+const { lookAtPicture, languageOf, isAboutWords } = require('./picture-review');
 const { flat, takeOff, onItsKey } = require('./image-background-key');
 const { within } = require('../../utils/within');
 
@@ -27,6 +27,7 @@ const MOST_AT_ONCE = 4; // things that are put right together: with more, it is 
 const LARGEST_REPAIR = 0.5; // of the picture
 const ROOM = 2; // around what is wrong, in percent
 const EMPTY = 100; // what a picture with nothing in it lacks
+const WRITTEN = new Set(['words', 'invented']); // what is wrong is in the letters
 // What can be put right without knowing where it is: what is not there, or one too many. Anything else without a place is about all of the picture.
 const isSomewhere = ({ kind, absent }) => kind === 'count' || Boolean(absent);
 const ONE_MORE = 1; // or one fewer: with more, whoever paints has to place them all again
@@ -48,11 +49,14 @@ const inARow = { inVain: 0, restUntil: 0 };
 
 const lacks = ({ blank, faults }) => faults.reduce((all, { weight }) => all + weight, blank ? EMPTY : 0);
 
-/** Where something is, with some room around it. The end of a line moves with any of its letters, and one that is cut is left half old and half new. */
-const withRoom = ({ x, y, width, height }, kind) => {
+/** Where what is wrong is, with some room around it. The end of a line moves with any of its letters, and one that is cut is left half old and half new. */
+const placeOf = ({ box: { x, y, width, height }, kind, wrong }) => {
   const across = kind === 'words' ? Math.max(2 * ROOM, width * 0.1) : ROOM;
   const [left, top] = [Math.max(0, x - across), Math.max(0, y - ROOM)];
-  return { x: left, y: top, width: Math.min(100, x + width + across) - left, height: Math.min(100, y + height + ROOM) - top };
+  const place = { x: left, y: top, width: Math.min(100, x + width + across) - left, height: Math.min(100, y + height + ROOM) - top };
+  // Of «the text on her shirt is cut» nobody knows here whether it is a thing or a line: the engine finds out.
+  const isWritten = WRITTEN.has(kind);
+  return isWritten || !isAboutWords(wrong) ? { ...place, isThing: !isWritten } : place;
 };
 
 /** How much of a picture some boxes cover together, from 0 to 1. */
@@ -100,7 +104,7 @@ function isPartOfIt(faults, { changes = false } = {}) {
  *   shapeFor: (canvas: object) => object, mayRepeat: () => boolean, signal?: AbortSignal }} by  as in editExactly. `edit`: one picture made from another
  */
 const inItsPlace = ({ edit, shapeFor, mayRepeat, signal }) => (picture, { words, boxes, elsewhere, material }) => editExactly({
-  picture, part: { only: boxes }, inOnePiece: true, trust: elsewhere && boxes.length > 0, shapeFor, mayRepeat: mayRepeat(), signal,
+  picture, part: { only: boxes }, inOnePiece: true, elsewhere: elsewhere && boxes.length > 0, shapeFor, mayRepeat: mayRepeat(), signal,
   paint: ({ imageBuffer, canvas, note }) => edit({
     prompt: [note, words].filter(Boolean).join('\n\n'), imageBuffer, mimeType: 'image/png', touchesLittle: true,
     referenceImages: material.map(({ buffer, mimeType = 'image/png' }) => ({ buffer, mimeType })), ...(canvas ? { canvas } : {}),
@@ -159,7 +163,7 @@ async function paintUntilRight({
     if (!told.length) keep(result);
     // The ones that are still waiting are painted, and looked at, before this one is looked at any longer.
     const spare = timeLeft() - LOOK_MS - (turns() - 1) * (Date.now() - startedAt + LOOK_MS);
-    const { blank, facts } = await measurePicture(painted, { original: whole && !result.exact ? await before() : null, cutOut: Boolean(key) }).catch(() => ({ blank: false, facts: [] }));
+    const { blank, facts } = await measurePicture(painted, { original: whole && !result.exact ? await before() : null, had: original, cutOut: Boolean(key) }).catch(() => ({ blank: false, facts: [] }));
     const { seen, faults, next } = await lookAtPicture({
       ask: spare > 0 ? eyes : null, request, piece, result: picture, original, given, colours, checks: (spare > 0 && await inTime(list)) || [], known: `${request}\n${instruction}`, measured: facts, clear: key && Boolean(off?.clear), closer: spare > LOOK_MS,
     }).catch(() => ({ seen: false, faults: [], next: [] }));
@@ -181,7 +185,7 @@ async function paintUntilRight({
     const wrong = blank ? [{ kind: 'empty', wrong: 'it came out empty' }] : faults;
     const inPlace = Boolean(repair) && !blank && !inVain && isPartOfIt(faults, { changes: Boolean(original) });
     const material = faults.flatMap((fault) => fault.given || []);
-    const boxes = faults.flatMap(({ box, kind }) => (box ? [withRoom(box, kind)] : []));
+    const boxes = faults.flatMap((fault) => (fault.box ? [placeOf(fault)] : []));
     console.log(`[images] the picture is not what was asked for (${wrong.map(({ kind }) => kind).join(', ')}); ${inPlace ? 'putting it right' : 'drawing it once more'}`);
     onAgain(told.length);
     let failed = false;

@@ -64,7 +64,8 @@ test('what is wrong in a part of it is put right there, all of it at once and no
   const { what, faults, next } = await run(its);
   assert.deepEqual([its.how(), what, faults], ['paint repair', RIGHT, []]);
   const [, { words, boxes }] = its.calls;
-  assert.deepEqual(boxes, [{ x: 4, y: 8, width: 72, height: 16 }, { x: 58, y: 58, width: 34, height: 34 }], 'with some room around, and more at the ends of a line');
+  const [title, dog] = [{ x: 4, y: 8, width: 72, height: 16, isThing: false }, { x: 58, y: 58, width: 34, height: 34, isThing: true }];
+  assert.deepEqual(boxes, [title, dog], 'with some room around, and more at the ends of a line');
   assert.match(words, /^The picture is finished except for these things, and only they change:\n1\. the words "Mistura 2027" are misspelled: "MISTRUA" has to be exactly "Mistura" \(M-i-s-t-u-r-a\)\.\n2\. .*a brown dog beside the stall\./);
   assert.match(words, /Everything else stays exactly as it is/);
   assert.deepEqual(next, ['Pon MISTURA 2027 más grande'], 'of the one that is delivered');
