@@ -268,6 +268,7 @@ const path = require('path');
 // // const openai = new OpenAI({
 // //   apiKey: process.env.OPENAI_API_KEY
 // // });
+const voiceCalls = require('../services/voice-call');
 const MINI_SHORT_CHITCHAT_SYSTEM =
   'Eres SiraGPT Mini. Responde saludos de forma breve y natural, en el mismo idioma del usuario. No razones en voz alta. No uses herramientas.';
 
@@ -2675,6 +2676,8 @@ router.post(
     // Client IANA time zone (lib/api.ts sends Intl's): «mañana a las 9» in the
     // automations tool means 09:00 where the user is. Validated downstream.
     body('timeZone').optional({ nullable: true }).isString().isLength({ max: 64 }),
+    // A phrase of a voice call: direct lane, answer written for the ear.
+    body('voiceCall').optional().isBoolean({ strict: true }),
   ],
   authenticateToken,
   requireScope('ai:generate'),
@@ -2905,6 +2908,7 @@ router.post(
       req._answersTheChat = !explicitExcerpt && req.body.enableWebGrounding !== true
         && await chatThread.answersTheChat(prisma, { userId: req.user?.id, chatId, prompt, again: regenerate === true });
       applyTrivialTurnGuards(req, prompt);
+      const voiceCall = voiceCalls.applyVoiceCall(req);
       const honoredPick = honorPickerModel(model, { provider });
       const pickerModel = honoredPick.model || String(model || '').trim();
       const pickerDisplayName = lookupPickerDisplayName(pickerModel);
@@ -2984,7 +2988,7 @@ router.post(
       // Use the router's decision (including attachments and modes), not a
       // second text-only greeting check. Avoid recalls and extraction work
       // for acknowledgements while retaining their ordinary chat history.
-      if (userId && !__publicWebReadonly && !excerptReview && !req._trivialTurn) {
+      if (userId && !__publicWebReadonly && !excerptReview && (!req._trivialTurn || voiceCall)) {
         __memoryLease = memoryErasure.begin(userId);
       }
       const canPersist = isAuth && !!chatId;
@@ -4766,7 +4770,7 @@ router.post(
       // ─── Request brief ─────────────────────────────────────────────
       try {
         const requestBrief = require('../services/request-brief');
-        if (requestBrief.isEnabled()) {
+        if (requestBrief.isEnabled() && !voiceCall) {
           const __briefStartedAt = Date.now();
           let __priorArtifact = null;
           if (userId && canPersist && chatId && !__publicWebReadonly && requestBrief.needsPriorArtifactLookup(prompt)) {
@@ -4842,7 +4846,7 @@ router.post(
         // Preserve an explicit reader request. A command for the current
         // browser tab is not a public search query.
         && (explicitWebRead || !browserPolicy.interactiveBrowserRequest(prompt))
-        && (__publicWebReadonly || explicitWebRead || req.body.disableAgentic !== true);
+        && (__publicWebReadonly || explicitWebRead || voiceCall || req.body.disableAgentic !== true);
       const _webGroundingPrompt = __publicWebReadonly
         ? __publicWebQuery
         : readerOnly ? requestedReaderPrompt : prompt;
@@ -4857,7 +4861,7 @@ router.post(
       const _webSearchPlanned = mayUseTheWeb() && webSearchPlanned(_webGroundingPrompt, _webSearchOptions);
       // «¿y en Lima?» is searched with what the chat says, and «hazlo más
       // corto» is not. It is read while the rest of the turn gets ready.
-      const _searchReading = _webSearchPlanned && !_webSearchOptions.directUrlGrounding && userId && _webSearchOptions.chatId && !req._trivialTurn
+      const _searchReading = _webSearchPlanned && !_webSearchOptions.directUrlGrounding && userId && _webSearchOptions.chatId && (!req._trivialTurn || voiceCall)
         ? require('../services/web/search-in-chat').searchInChat({
           prisma, userId, chatId, prompt,
           again: regenerate === true,
@@ -6824,6 +6828,21 @@ router.post(
         });
       }
 
+      // A call is heard, not read: its prompt is short and written for the ear.
+      // A custom GPT or a project keeps its own instructions before it.
+      if (voiceCall) {
+        const own = customGpt || project ? systemInstruction.content : '';
+        const spoken = voiceCalls.buildVoiceCallSystem({
+          name: userProfile?.name,
+          instructions: own ? '' : userProfile?.customInstructions,
+          timeZone: req.body.timeZone,
+          context: own ? [] : [memoryBlock, orchMemoryBlock, activeMemoryBlock, webSearchBlock],
+        });
+        systemInstruction.content = own ? `${own}\n\n${spoken}` : spoken;
+        systemBlocks.length = 0;
+        systemBlocks.push({ kind: 'voice-call', text: systemInstruction.content, cacheable: false });
+      }
+
       const __cacheableBlockCount = systemBlocks.filter((b) => b.cacheable).length;
       generateLog.info('prompt.built', {
         language: promptBundle.language,
@@ -8697,7 +8716,7 @@ router.post(
                     : ''),
               }),
               answersTheChat: req._answersTheChat === true,
-              maxOutputTokens: req._trivialTurn
+              maxOutputTokens: voiceCall ? voiceCalls.VOICE_CALL_MAX_TOKENS : req._trivialTurn
                 ? Math.min(256, actualMaxOutputTokens || 256)
                 : actualMaxOutputTokens,
               thinkingLevel: req._thinkingLevel || undefined,

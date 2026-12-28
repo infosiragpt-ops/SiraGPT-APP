@@ -55,10 +55,10 @@ describe("composer controls stay monochrome and legible in dark mode", () => {
     assert.doesNotMatch(css, /\.composer-stop-button \{[^}]*#dc2626/)
   })
 
-  it("fast-mode on state is a neutral wash with an ink bolt", () => {
-    assert.match(css, /\.composer-fast-toggle\.is-on \{\s*color: hsl\(0 0% 46%\);\s*background: hsl\(var\(--foreground\) \/ 0\.07\);/)
-    assert.match(css, /\.dark \.composer-fast-toggle\.is-on \{\s*background: hsl\(0 0% 100% \/ 0\.1\);/)
-    assert.match(css, /\.dark \.composer-fast-toggle\.is-on svg \{\s*color: hsl\(var\(--foreground\)\);/)
+  it("the voice call is as neutral as the other controls, and as legible in dark mode", () => {
+    assert.match(css, /\.composer-effort-chip \{\s*display: inline-flex;[^}]*color: hsl\(0 0% 36%\);/)
+    assert.match(css, /\.dark \.composer-voice-call,[^{]*\{\s*color: hsl\(0 0% 72%\) !important;/)
+    assert.doesNotMatch(css, /\.composer-fast-toggle/, "fast mode is a row of the model menu")
   })
 
   it("permission rows and toolbar chips use theme-aware hover backgrounds", () => {

@@ -1,8 +1,11 @@
 import type { Chat, useChat } from "@/lib/chat-context-integrated"
 import type { PreparedReadingQuestion } from "./reader-excerpts"
+import type { TurnChoices } from "./turn-request"
 
 type SendOptions = Pick<ReturnType<typeof useChat>, "createNewChat" | "addMessage"> & {
-  request: PreparedReadingQuestion
+  request: Pick<PreparedReadingQuestion, "question" | "prompt">
+  /** How it is answered, when it is not about passages of a reading. */
+  choices?: TurnChoices
   owner: string
   chat: Chat | null
   selectedChatId: () => string | null
@@ -23,6 +26,7 @@ type SendOptions = Pick<ReturnType<typeof useChat>, "createNewChat" | "addMessag
 export async function sendReadingQuestion({
   request, owner, chat, selectedChatId, key, revision, sending, unboundChatId, canSend,
   createNewChat, addMessage, beginCreation, onSelect,
+  choices = { answerOnly: true, readingExcerpts: true, workspaceMode: "chat" },
 }: SendOptions): Promise<"sent" | "failed" | "cancelled"> {
   const original = chat?.id ?? null
   const latch = original ?? unboundChatId
@@ -54,8 +58,7 @@ export async function sendReadingQuestion({
     if (!canSend() || (target.userId && target.userId !== owner) || !target.id ||
         (selected !== original && (!acquired || selected !== acquired))) return "cancelled"
     const ok = await addMessage(request.prompt, [], target, false, "text", {
-      answerOnly: true, readingExcerpts: true, workspaceMode: "chat",
-      idempotencyKey: key, accessRevision: revision,
+      ...choices, idempotencyKey: key, accessRevision: revision,
     })
     return ok ? "sent" : "failed"
   } finally {
