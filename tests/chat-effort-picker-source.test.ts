@@ -51,7 +51,7 @@ describe("composer effort (foot of the model menu) source contract", () => {
   it("renders the effort row at the foot of the model menu, not on the toolbar", () => {
     assert.match(
       chatInterface,
-      /<div className="model-picker-footer">\s*<ComposerEffortSubmenu\s+selectedEffort=\{selectedEffort\}\s+setSelectedEffort=\{setSelectedEffort\}/,
+      /<div className="model-picker-footer">\s*\{modelSupportsComposerEffort\(selectedModelData\) \? \(\s*<ComposerEffortSubmenu\s+selectedEffort=\{selectedEffort\}\s+setSelectedEffort=\{setSelectedEffort\}/,
     )
     assert.match(chatInterface, /modelSupportsComposerEffort\(selectedModelData\)/, "decision/media models hide the row")
     assert.doesNotMatch(chatInterface, /<ComposerEffortMenu/, "the old toolbar slider popover is gone")
@@ -73,11 +73,12 @@ describe("composer effort (foot of the model menu) source contract", () => {
     )
   })
 
-  it("leaves the lightning as a plain fast-mode switch", () => {
-    assert.match(chatInterface, /\{!isMediaToolActive && <ComposerFastModeToggle \/>\}/)
-    assert.match(fastToggle, /aria-pressed=\{fast\}/)
+  it("keeps the fast mode as a switch of the same menu, said on its button", () => {
+    assert.match(chatInterface, /<ComposerFastModeToggle \/>\s*<\/div>\s*\) : null\}\s*<\/DropdownMenuContent>/, "models without effort keep it")
+    assert.match(chatInterface, /chat-model-label[\s\S]{0,300}<ComposerFastModeSign \/>/)
+    assert.match(fastToggle, /role="menuitemcheckbox"\s+aria-checked=\{fast\}/)
     assert.match(fastToggle, /writeComposerFastMode\(!fast, user\?\.id\)/)
-    assert.doesNotMatch(fastToggle, /Popover/, "one click toggles; no popover")
+    assert.match(fastToggle, /event\.preventDefault\(\); toggle\(\)/, "the menu stays open to show the new state")
   })
 
   it("keeps the effort choice flowing to the generate payload and migrates old values", () => {

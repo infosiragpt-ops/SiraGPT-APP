@@ -150,8 +150,10 @@ for (const changed of ["permission", "fast mode"] as const) {
         await change("full")
         await change("read")
       } else {
+        await composer.locator(".chat-model-trigger").click()
         await page.getByTestId("composer-fast-toggle").click()
         await page.getByTestId("composer-fast-toggle").click()
+        await page.keyboard.press("Escape")
       }
       state.releaseFirst()
       await expect.poll(async () => {

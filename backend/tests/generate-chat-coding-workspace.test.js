@@ -182,6 +182,7 @@ async function fixture(testContext, options = {}) {
     ...require('../src/services/ai/turn-stop-relay'),
     ...require('../src/services/memory/automatic'),
     memoryErasure: require('../src/services/memory/erasure'),
+    voiceCalls: require('../src/services/voice-call'),
     streamResume: { generateStreamId: () => 'resume-first' },
     encodeStreamResumeCursor: () => null,
     langPolicy: { resolveResponseLanguage: async () => ({ language: 'es' }) },
@@ -759,6 +760,31 @@ test('explicit chat and public search never prepare a project, even on a coding-
     assert.equal(harness.projects.length, 0);
     assert.equal(harness.calls.includes('create-project'), false);
   }
+});
+
+test('a phrase of a voice call is answered at once, for the ear, whatever it asks for', async (t) => {
+  const harness = await fixture(t, { stopAfterReady: false, existingProject: { id: 'project-first', name: 'Tienda', status: 'ready' } });
+  const response = await harness.request({ voiceCall: true, workspaceMode: 'chat', timeZone: 'America/Lima' });
+  assert.equal(response.status, 200, response.text);
+  assert.equal(harness.agenticRuns.length, 0);
+  assert.equal(harness.artifactRuns.length, 0);
+  assert.equal(harness.plainRuns.length, 1);
+  const [run] = harness.plainRuns;
+  assert.equal(run.maxOutputTokens, require('../src/services/voice-call').VOICE_CALL_MAX_TOKENS);
+  assert.equal(run.thinkingLevel, 'disabled');
+  assert.equal(run.systemBlocks.length, 1);
+  assert.match(run.systemBlocks[0].text, /estás en una llamada de voz/);
+  assert.equal(run.messages[0].content, run.systemBlocks[0].text);
+  assert.equal(run.messages.at(-1).content, 'Créame una web de ventas de bicicletas con frontend y backend');
+  assert.equal(harness.persistedTurns.length, 1, 'the exchange stays in the chat');
+  assert.equal((await harness.request({ voiceCall: 'yes' })).status, 400);
+});
+
+test('a custom GPT keeps its instructions in a voice call', async (t) => {
+  const harness = await fixture(t, { stopAfterReady: false, customGpt: { id: 'gpt-1', name: 'Tutor', instructions: 'Eres un tutor de inglés.', capabilities: {} } });
+  await harness.request({ voiceCall: true, workspaceMode: 'chat', prompt: '¿Cómo se dice mesa?' });
+  assert.equal(harness.plainRuns.length, 1);
+  assert.match(harness.plainRuns[0].systemBlocks[0].text, /estás en una llamada de voz/);
 });
 
 test('a mode is a preference and cannot bypass project authorization or open a project on a greeting', async (t) => {

@@ -4643,3 +4643,27 @@ Pedido de Luis: «la mejora de las imágenes del harness de generación de imág
   a la versión nueva 10 minutos, no una hora.
 - Tests: casos en `picture-review`, `short-answer`, `image-engine-versions`, `image-rag-director`, `chat-picture-tools` e
   `image-generation-workflow`.
+
+## Llamada por voz en el chat (added 2026-12-27)
+
+Pedido de Luis: «El botón de modo rápido quería que fuese Iniciar Llamada por Voz así como en Claude, que funcione». El rayo
+de la barra es ahora «Iniciar llamada por voz». El modo rápido sigue: es una fila al pie del menú de modelos, junto a
+«Esfuerzo», y el botón del modelo lleva un rayo mientras está activo (`components/chat/composer-fast-mode-toggle.tsx`).
+- **Una llamada es el chat, hablado** (`lib/chat/voice-call.ts`, clase `VoiceCall`): cada frase es un mensaje normal y cada
+  respuesta una respuesta normal (`sendReadingQuestion` con `voiceCall: true`), así que al colgar todo queda escrito. No hay
+  otro historial ni otro modelo. El borrador del cuadro no se toca.
+- **Oído** (`voice-call-ear.ts`): lleva el tiempo por el sonido que llega, no por un reloj. A los 450 ms de silencio empieza a
+  leer la frase; a los 700 la envía si lo leído es una oración entera, y a los 1 200 en todo caso. Si la persona sigue, es la
+  misma frase. Lee por la ruta del dictado (`POST /api/elevenlabs/speech-to-text`), en WAV mono de 16 kHz.
+- **Turno** (`backend/src/services/voice-call.js`): `applyVoiceCall` lo pone en el carril directo, sin herramientas ni
+  razonamiento, con un prompt corto escrito para el oído. La memoria y la búsqueda web automática siguen. Con archivos, citas
+  o un proyecto de código la marca se ignora. Un GPT propio o un proyecto conserva sus instrucciones.
+- **Voz** (`voice-call-voice.ts`, `POST /api/voice/call/speech`): dice cada oración mientras el resto se escribe, con la voz
+  neural gratuita que ya usa el chat. Tras dos fallos seguidos habla el navegador. Nunca elige una voz de pago ni guarda o
+  registra el texto.
+- **Interrumpir**: hablar encima la calla; si fue un ruido, o su propio eco (`isEcho`), sigue desde la misma palabra. En un
+  equipo que devuelve el eco, o con la voz del navegador, se interrumpe con el botón.
+- **Fin**: colgar, otro chat, el micrófono desconectado, 5 minutos de silencio o tres fallos seguidos. El micrófono se cierra
+  siempre. Todo el sonido se crea dentro del toque, porque el iPhone no deja sonar nada que nadie tocó.
+- Tests: `backend/tests/voice-call.test.js`, casos en `generate-chat-coding-workspace`, `tests/lib/voice-call.test.ts`,
+  `tests/lib/voice-call-text.test.ts` y `e2e/chat-voice-call.spec.ts`.

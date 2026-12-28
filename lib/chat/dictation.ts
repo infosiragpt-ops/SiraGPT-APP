@@ -245,7 +245,7 @@ export function spaced(before: string, text: string, after: string) {
 /** Why the microphone did not start, in the words of the person. */
 export function whyNoMicrophone(error: unknown) {
   const name = (error as Error | undefined)?.name
-  if (name === "NotAllowedError" || name === "SecurityError") return "El micrófono está bloqueado. Permítelo en tu navegador y vuelve a tocar el micrófono."
+  if (name === "NotAllowedError" || name === "SecurityError") return "El micrófono está bloqueado. Permítelo en tu navegador y vuelve a intentarlo."
   if (name === "NotFoundError") return "No encontré un micrófono. Conéctalo y vuelve a intentarlo."
   if (name === "NotReadableError" || name === "AbortError") return "Otra aplicación está usando el micrófono. Ciérrala y vuelve a intentarlo."
   return "Este navegador no puede grabar tu voz. Prueba con Chrome, Safari o Edge actualizados."

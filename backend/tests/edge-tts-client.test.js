@@ -133,3 +133,34 @@ test('chunkText splits long narration without dropping the tail', () => {
   assert.match(chunks.join(' '), /fin/);
   assert.ok(chunks.every((c) => c.length <= 80));
 });
+
+test('a refused or interrupted handshake is only an error of that voice, never of the server', async (t) => {
+  // The real `ws`: closing it before it connects emits an 'error' later, and
+  // an 'error' that nobody hears ends the whole process.
+  const http = require('node:http');
+  const RealWebSocket = require('ws');
+  let answer = true;
+  const server = http.createServer();
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => {});
+    if (answer) socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { _internal.resetTestSeams(); server.closeAllConnections?.(); server.close(); });
+  const lost = [];
+  const onLost = (error) => lost.push(error);
+  process.on('uncaughtException', onLost);
+  t.after(() => process.off('uncaughtException', onLost));
+  _internal.setWebSocketFactory(() => class extends RealWebSocket {
+    constructor(_url, options) { super(`ws://127.0.0.1:${server.address().port}`, options); }
+  });
+
+  await assert.rejects(synthesizeEdgeSpeech('Hola'), /HTTP 403/);
+  answer = false;
+  const quit = new AbortController();
+  const pending = synthesizeEdgeSpeech('Hola', { signal: quit.signal });
+  setTimeout(() => quit.abort(), 30);
+  await assert.rejects(pending, { code: 'ABORT_ERR' });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(lost, []);
+});
