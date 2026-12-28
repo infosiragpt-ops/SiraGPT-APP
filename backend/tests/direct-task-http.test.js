@@ -65,8 +65,8 @@ function modelsAsked(messages) {
 /** What whoever words and looks at a picture says of it, for the tests that decide it (helpers/picture-questions.js). */
 const seen = async ([{ content: system }, { content: user }]) => ({ choices: [{ finish_reason: 'stop', message: { content: await provider.eyes({ system, user }) } }] });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(read, what) {
-  for (let i = 0; i < 400; i += 1) {
+async function until(read, what, tries = 400) {
+  for (let i = 0; i < tries; i += 1) {
     const value = await read();
     if (value) return value;
     await wait(10);
@@ -589,13 +589,28 @@ test('image: one that is slow to be saved does not take away the others when the
     provider.each[2]();
     await until(() => saving, 'the third one being saved');
     assert.equal((await stop(body.taskId)).ok, true);
-    await until(() => reply().metadata.status === 'cancelled', 'the closed answer');
+    await until(() => reply().metadata.status === 'cancelled', 'the closed answer', 900);
     const later = await opened();
     assert.deepEqual([JSON.parse(later.files).length, later.content], [1, 'Salieron 1 de 3. Pídeme las que faltan y las dibujo.']);
   } finally {
     h.prisma.file.create = create;
     free();
   }
+});
+
+test('image: one that is painted and takes a few seconds to be written, as in 4K, is not lost with a Stop', async () => {
+  provider.eyes = withoutTheBall();
+  const { create } = h.prisma.file;
+  h.prisma.file.create = async (input) => { await wait(2300); return create(input); };
+  try {
+    const { body } = await launch('image', seesPictures, 'un gato con una pelota roja');
+    await until(() => provider.each.length === 1, 'the engine at work');
+    provider.each[0]();
+    await until(() => provider.each.length === 2, 'the ball being painted');
+    assert.equal((await stop(body.taskId)).ok, true);
+    await until(() => reply().metadata.status === 'cancelled', 'the closed answer', 900);
+    assert.equal(JSON.parse((await opened()).files).length, 1);
+  } finally { h.prisma.file.create = create; }
 });
 
 test('image: the one that is wrong is painted again only when the ones that wait for it have time too', async () => {

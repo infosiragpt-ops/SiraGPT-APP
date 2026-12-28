@@ -13,7 +13,8 @@
  * is only for what is plainly wrong, and a third one for what is certain.
  */
 
-const { writeChecks } = require('./picture-checks');
+const { writeChecks, asPainted } = require('./picture-checks');
+const { quotedIn } = require('./picture-words');
 const { editExactly } = require('./exact-edit');
 const { measurePicture } = require('./picture-measures');
 const { lookAtPicture, languageOf } = require('./picture-review');
@@ -66,10 +67,9 @@ function coveredBy(boxes) {
 }
 
 const sentence = (words) => (/[.!?]$/.test(words) ? words : `${words}.`);
-/** What was wrong, in the words of whoever looked: no more an order to imitate an artist than the ones of the person. */
+/** What was wrong, in the words of whoever looked: no more an order to imitate an artist than the ones of the person. What is in quotes is written in it. */
 function listed(faults) {
-  const { neutralizeNamedArtistImitation } = require('./image-rag-director');
-  const said = faults.map(({ wrong }) => sentence(neutralizeNamedArtistImitation(wrong).prompt));
+  const said = faults.map(({ wrong }) => sentence(asPainted(wrong, quotedIn(wrong))));
   return said.length > 1 ? said.map((words, index) => `${index + 1}. ${words}`).join('\n') : said[0];
 }
 
@@ -234,7 +234,9 @@ const together = (parts, and) => [parts.slice(0, -1).join('; '), parts.at(-1)].f
  */
 function whatIsLeft(pictures, request) {
   const english = languageOf(request) === 'en';
-  const told = pictures.flatMap(({ left = [], title = '' }) => left.filter(({ said, sure }) => said && sure).map(({ said, order }) => ({ said: plain(said), order, title })));
+  const all = pictures.flatMap(({ left = [], title = '' }) => left.filter(({ said, sure }) => said && sure).map(({ said, order }) => ({ said: plain(said), order, title })));
+  // The same thing in three variants is said once.
+  const told = [...new Map(all.map((one) => [`${one.said} ${one.title}`, one])).values()];
   if (!told.length) return { said: '', fix: null };
   const parts = told.slice(0, MOST_TOLD).map(({ said, title }) => (title ? `${said} (${title})` : said));
   const [{ said, order }] = told;

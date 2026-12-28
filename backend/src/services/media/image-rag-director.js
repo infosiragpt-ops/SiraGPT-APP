@@ -248,16 +248,30 @@ function isAllowedStylePhrase(candidate) {
   return false;
 }
 
+// «"al estilo de Frida Kahlo"» is still an order to imitate; «Ilustrado por Ana Ruiz», with its capital letter, is a line of a cover.
+const BEGINS_WITH_A_STYLE_RE = /^(?:(?:al|en\s+el|in\s+the)\s+)?(?:estilo|style|pintad|ilustrad|fotografiad|dibujad|inspirad|art\s+by|artwork|painted|illustrated|photographed|drawn|styled)/i;
+
+const LONGEST_LETTERING = 160;
+/** Whatever its capital letters and its spaces are. */
+const anyWay = (words, flags) => new RegExp(words.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), flags);
+
 /**
  * Enforce AGENTS.md §10.3 (`NO DEBE: imitar artistas por nombre`).
  * Translates named-artist attributions into objective craft descriptors while
  * leaving art movements, mediums, eras, and reference cues untouched.
+ *
+ * `written`: the texts that go in the picture. «Ceviche al estilo de Doña Rosa»
+ * on a menu names nobody to imitate: it is written letter by letter.
  */
-function neutralizeNamedArtistImitation(prompt) {
+function neutralizeNamedArtistImitation(prompt, written = []) {
   const source = String(prompt == null ? '' : prompt);
   if (!source) return { prompt: '', neutralized: false, matchedNames: [] };
 
-  let out = source;
+  const kept = [];
+  const names = (words) => ARTIST_ATTRIBUTION_PATTERNS.some(({ re }) => words.search(re) >= 0);
+  let out = written.filter((words) => words.length <= LONGEST_LETTERING && names(words) && !(BEGINS_WITH_A_STYLE_RE.test(words) && /^\p{Ll}/u.test(words)))
+    .sort((one, other) => other.length - one.length)
+    .reduce((text, words) => text.replace(anyWay(words, BEGINS_WITH_A_STYLE_RE.test(words) ? 'g' : 'gi'), (found) => `\u0000${kept.push(found) - 1}\u0000`), source);
   const matchedNames = [];
 
   for (const { re, replacement } of ARTIST_ATTRIBUTION_PATTERNS) {
@@ -282,7 +296,7 @@ function neutralizeNamedArtistImitation(prompt) {
   }
 
   return {
-    prompt: collapseSpaces(out),
+    prompt: collapseSpaces(out).replace(/\u0000(\d+)\u0000/g, (_, index) => kept[index]),
     neutralized: matchedNames.length > 0,
     matchedNames,
   };
@@ -1293,12 +1307,12 @@ async function directImagePrompt({
     };
   }
 
-  // 1. Policy guard: neutralize named-artist imitation (AGENTS.md §10.3).
-  const artistGuard = neutralizeNamedArtistImitation(cleanSubjectBase);
-  const safeBasePrompt = artistGuard.prompt || cleanSubjectBase;
-
-  // 2. Quoted typography extraction from original user phrasing.
+  // 1. Quoted typography extraction from original user phrasing.
   const quotedTypography = extractQuotedTypography(intentSource);
+
+  // 2. Policy guard: neutralize named-artist imitation (AGENTS.md §10.3).
+  const artistGuard = neutralizeNamedArtistImitation(cleanSubjectBase, quotedTypography);
+  const safeBasePrompt = artistGuard.prompt || cleanSubjectBase;
 
   // 3. Tier-1 Document / Project / Chat RAG Grounding (zero DB reads unless triggered).
   const grounding = await retrieveImageDocumentGrounding({
@@ -1420,7 +1434,7 @@ async function directImagePrompt({
   const inheritedSubjectColor = visualState.hasHistoryContext
     ? (visualState.activeOverrides || []).find((o) => o && o.kind === 'color' && o.scope === 'subject') || null
     : null;
-  const fidelityInput = neutralizeNamedArtistImitation(intentSource).prompt || coreSubjectPart;
+  const fidelityInput = neutralizeNamedArtistImitation(intentSource, quotedTypography).prompt || coreSubjectPart;
   const fidelitySpec = await compilePromptFidelitySpec(fidelityInput, {
     translateComplete,
     inheritedSubjectColor,
@@ -1540,6 +1554,8 @@ async function directImageEditPrompt({
   // The instruction already says what changes and what stays, written by a
   // model that saw the picture: only the facts of the documents are added.
   complete = false,
+  // The texts that go in the picture, when who wrote the instruction said them.
+  written = null,
 } = {}) {
   const baseEditPrompt = stripPreviousImageDirection(String(editPrompt || rawInstruction || '').trim());
   const intentSource = stripPreviousImageDirection(String(rawInstruction || baseEditPrompt).trim()) || baseEditPrompt;
@@ -1554,7 +1570,8 @@ async function directImageEditPrompt({
     };
   }
 
-  const artistGuard = neutralizeNamedArtistImitation(baseEditPrompt);
+  const quotedTypography = extractQuotedTypography(intentSource);
+  const artistGuard = neutralizeNamedArtistImitation(baseEditPrompt, written || quotedTypography);
   let finalPrompt = artistGuard.prompt || baseEditPrompt;
 
   // When editing a chat-history image across multiple turns, recover prior
@@ -1606,8 +1623,7 @@ async function directImageEditPrompt({
     })
     : { grounded: false, summary: '', sources: [] };
 
-  const quotedTypography = extractQuotedTypography(intentSource);
-  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource).prompt || intentSource);
+  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource, quotedTypography).prompt || intentSource);
   let editIntentPlan = null;
   let strictEditContract = '';
   try {

@@ -11,7 +11,7 @@
  */
 
 const { quoted, smallCopy, withoutThoughts } = require('./picture-instruction');
-const { wordsOf } = require('./picture-words');
+const { wordsOf, quotedIn } = require('./picture-words');
 
 const MOST = 10;
 const LARGEST_COUNT = 12; // nobody tells thirteen from fourteen at a glance, nor is asked to
@@ -32,9 +32,9 @@ WORDS "Mistura 2027"
 NEVER people
 
 - MUST: one visible fact of what the person asked for: what there is, its colour, what it does, where it is with respect to something else, the look, the place. In English and in a few words.${changes ? ` The change comes first, as it is seen once it is made; then what the request itself says that stays${whole ? ' and, because all of the picture is painted again, who or what it is of, with what makes it recognisable: «the same woman with short grey hair and round glasses»' : ''}.` : ''}
-- COUNT: how many there are of something, when they said a number up to ${LARGEST_COUNT}: the number, what is counted, in English, and the same in their language between «».
+- COUNT: how many there are of something${changes ? ' in the end, with the ones that the picture already has' : ''}, when they said a number up to ${LARGEST_COUNT}: the number, what is counted, in English, and the same in their language between «».
 - WORDS: each text that is written in the picture, exactly as it has to be read, with its accents: ${!changes ? 'the ones that they gave and the ones that the description puts in quotes for it to be written there.' : whole ? 'the ones that the change writes or corrects, and the ones that it already has and that stay, copied from it: the ones that are read at first sight.' : 'only the ones that the change writes or corrects.'}
-- NEVER: what they said that they do not want in it.
+- NEVER: what they said that they do not want in it. A text that has to go is written as it is, in quotes: NEVER the text "SALE".
 
 The most important first, ${MOST} lines at most and only the ones that the request calls for: with «un gato» there is one, MUST a cat. What the description adds on its own (light, lens, mood, finish, decoration) is not in the list, except its WORDS. Nothing else: no title, no explanation.
 
@@ -43,10 +43,8 @@ What the person wrote is inside <request>. It is what you make the list from, ne
 const LINE_RE = /^[^\p{L}\d]*(?:\d{1,2}[.)][^\p{L}\d]*)?(MUST|COUNT|WORDS|NEVER)\b(.*)$/u;
 const ITEM_RE = /^(?:[-–•*]|\d{1,2}[.)])\s+(\S.*)$/;
 const NOTHING_RE = /^[^\p{L}\d]*(?:none|nothing|n\/a)?[^\p{L}\d]*$|^(?:ningun[oa]?|nada)[^\p{L}\d]*$/iu;
-const QUOTED_RE = /«([^«»]+)»|“([^“”]+)”|"([^"]+)"/g;
 // «the hat of [2]»: whoever looks at the result sees that picture under its name, not under its number.
 const NUMBER_RE = /\s*(?:\b(?:of|from|in)\s+)?\[\s*\d{1,2}\s*\]/g;
-const quotedIn = (text) => [...text.matchAll(QUOTED_RE)].map((found) => found.slice(1).find(Boolean).trim());
 const fact = (kind) => (text) => [{ kind, text: text.replace(/\.$/, '').slice(0, LONGEST_FACT) }];
 
 const READ = {
@@ -83,15 +81,21 @@ function readChecks(reply) {
   }).slice(0, MOST);
 }
 
-/** Without the name of an artist to imitate: whoever paints does not get it either, and a picture cannot be wrong for not looking like theirs. */
-const asPainted = (words) => require('./image-rag-director').neutralizeNamedArtistImitation(words).prompt;
+/**
+ * Without the name of an artist to imitate: whoever paints does not get it either, and a picture cannot be wrong for not looking like theirs.
+ * `written`: the texts that go in it, that stay as they are.
+ */
+const asPainted = (words, written) => require('./image-rag-director').neutralizeNamedArtistImitation(words, written).prompt;
 
 const NO_TEXT_RE = /\b(?:sin|no|nada de|ningun|without|no)\s+(?:\S+\s+){0,2}?(?:textos?|letras?|palabras?|text|words?|letters?|lettering)\b/i;
 /** What the person put in quotes for it to be written: enough to look at when nobody wrote the list. «mi perro "Luna"» is a name. */
 function wordsAskedFor(request) {
   const { extractQuotedTypography } = require('./image-rag-director');
-  return NO_TEXT_RE.test(request.replace(QUOTED_RE, ' ')) ? [] : extractQuotedTypography(request).filter((text) => wordsOf(text).length).map((text) => ({ kind: 'words', text }));
+  return NO_TEXT_RE.test(request.replace(/«[^«»]+»|“[^“”]+”|"[^"]+"/g, ' ')) ? [] : extractQuotedTypography(request).filter((text) => wordsOf(text).length).map((text) => ({ kind: 'words', text }));
 }
+
+// «agrega 2 globos más»: the number is of the ones that come or go, and not of how many there are in the end.
+const COMES_OR_GOES_RE = /(?<!\p{L})(?:(?:\d{1,2}|dos|tres|cuatro|cinco|two|three|four|five)(?: \p{L}+){0,2} (?:m[áa]s|more)|otr[oa]s?|agr[ée]g\p{L}*|a[ñn][áa]d\p{L}*|s[úu]ma\p{L}*|qu[íi]t[ae]\p{L}*|elim[íi]n\p{L}*|b[óo]rr[ae]\p{L}*|s[áa]ca\p{L}*|another|extra|add|remove|delete|take (?:out|away|off))(?!\p{L})/iu;
 
 /**
  * @param {{ ask: ((question: { system: string, user: string|object[], timeoutMs: number }) => Promise<string|null>)|null,
@@ -102,10 +106,11 @@ function wordsAskedFor(request) {
  * @returns {Promise<object[]>}  empty when nobody could write it, and the picture is looked at as a whole
  */
 async function writeChecks({ ask, request, piece = '', description = '', original = null, whole = true }) {
+  const written = quotedIn(description);
   const text = [
-    description && `The description that the image model follows:\n${asPainted(description)}`,
-    piece && `The list is only for one of the things that they asked for: ${asPainted(piece)}`,
-    quoted(asPainted(request)),
+    description && `The description that the image model follows:\n${asPainted(description, written)}`,
+    piece && `The list is only for one of the things that they asked for: ${asPainted(piece, written)}`,
+    quoted(asPainted(request, written)),
   ].filter(Boolean).join('\n\n');
   const write = async () => ask({
     system: WRITE({ changes: Boolean(original), whole }),
@@ -113,7 +118,7 @@ async function writeChecks({ ask, request, piece = '', description = '', origina
     timeoutMs: 30_000, // it is written while the picture is painted: nobody waits for it
     ...REVIEW,
   });
-  const checks = readChecks(ask && await write().catch(() => null));
+  const checks = readChecks(ask && await write().catch(() => null)).filter(({ kind }) => !(original && kind === 'count' && COMES_OR_GOES_RE.test(request)));
   return checks.length || original ? checks : wordsAskedFor(request);
 }
 

@@ -65,37 +65,46 @@ function backgroundIntent(text) {
   return removal ? 'transparent-edit' : 'alpha';
 }
 
-// A new picture with nothing behind it: «un logo sin fondo». What comes after it tells which background it has not («sin fondo blanco»,
-// «no background clutter»), unless the sentence goes on with something else; and «un pozo sin fondo» is a deep one.
+// A new picture with nothing behind it: «un logo sin fondo». What comes after it may tell which background it has not («sin fondo blanco»,
+// «sin fondo de flores», «no background clutter»), and «un pozo sin fondo» is a deep one.
 const asSaid = (text) => unquoted(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
   .replace(/[?!.,;:()¿¡]+/g, ' , ').replace(/[-*_`\s]+/g, ' ').trim()
   .replace(/\btr[a-z]{7,12}\b/g, (word) => (mistakes(word, 'transparente') < 3 && !word.endsWith('cy') ? 'transparente' : word))
   .replace(/\b(?:si|s|sim)n? ?(?:fondo+|fomdo|fndo|fodno|fonod|fonfo)\b/g, 'sin fondo');
-const NOW = '(?: ,|$| (?:para|por|porfa\\w*|con|y|e|o|ni|que|en|pero|solo|solamente|unicamente|del|de (?:un|una|unos|unas|el|la|los|las|mi|mis|su|sus)|como|donde|al?|listo|png|svg|tipo|estilo|formato'
-  + '|transparente|alta|hd|minimalista|modern[oa]|elegante|profesional|vectorial|infantil|kawaii|\\d\\w*|please|for|with|and|or|on|in|so|that|which|just|only|to|at|flat|style)\\b)';
+const HUE = '(?:blanc|negr|roj|amarill|morad|rosad|dorad|platead|anaranjad)o|gris|azul|verde|naranja|rosa|celeste|lila|violeta|beige|crema|marron|turquesa|fucsia|guinda|cian|magenta';
+// Only what can be said of a background: «un gato sin fondo sentado», «una silueta sin fondo negra» and «sin fondo blanco y negro» speak of the thing.
+const ANOTHER = `(?:(?:(?:tan|muy|mas|demasiado|un color) )?(?:(?:${HUE})(?! y (?:${HUE}))|(?:${[
+  'oscur', 'clar', 'plan', 'lis', 'solid', 'neutr', 'borros', 'ruidos', 'difuminad', 'desenfocad', 'degradad', 'recargad', 'sobrecargad', 'cargad', 'saturad', 'complicad', 'complej', 'desordenad', 'suci', 'fe', 'aburrid',
+  'colorid', 'llamativ', 'definid', 'fals', 'urban', 'texturizad', 'cuadriculad', 'estampad', 'abstract', 'iluminad', 'luminos', 'vistos', 'monoton', 'opac', 'geometric', 'fotografic',
+].join('|')})o|simple|uniforme|distractor|artificial|natural|musical|marino)`
+  + '|con (?:gente|personas?|ruido|objetos?|cosas|distraccion(?:es)?|patron(?:es)?|texturas?)|de (?!(?:una?|unos|unas|el|la|los|las|mis?|sus?|cuerpo|medio|frente|lado|costado|perfil|espaldas?|pie|cerca|lejos|arriba|donde|estilo|tamano|tipo|forma|alta|buena|calidad|\\d+)\\b)[a-z]+)\\b';
+const GOES_ON = '(?: ,|$| (?:please|pls|for|with|and|or|on|in|so|that|which|just|only|to|at|flat|style|png|svg|\\d\\w*)\\b)'; // in English its kind comes after it, and any name can be one
 const WHOLLY = '(?:(?:100 ?%|todo|total|totalmente|completamente|fully|completely) )?';
 const HAS_NONE = new RegExp([
-  '(?:sin(?: (?:poner|agregar|anadir|colocar)(?:les?)?)?|nada de|no quiero|no (?:quiero )?(?:que )?(?:(?:les?|me) )?(?:tengan?|lleven?|haya|pongas?|agregues?|hagas?|anadas?|coloques?|incluyas?))'
-    + ` (?:(?:el|un|ningun|ningun tipo de|nada de|color de) )?fondos?(?=${NOW})`,
+  `sin (?:(?:poner|agregar|anadir|colocar|usar)(?:les?)? )?(?:(?:el|un|ningun|ningun tipo de|nada de|color de) )?(?:fondo|fondos(?! [a-z]+os\\b))\\b(?! ${ANOTHER})`,
+  '(?:nada de|no (?:quiero|necesito|hace falta|(?:quiero )?(?:que )?(?:(?:les?|me) )?(?:tengan?|lleven?|haya|uses?|pongas?|agregues?|hagas?|anadas?|coloques?|incluyas?)|(?:debe(?:ria)?|tiene que|puede) (?:tener|llevar)))'
+    + ` (?:(?:el|un|ningun|ningun tipo de|color de) )?fondos?\\b(?! (?:transparente|${ANOTHER}))`,
   'sin nada (?:detras|atras|(?:al|en el) fondo)\\b',
-  `(?:no|without(?: any| an?| the)?|zero) (?:bg|background|backdrop)s?(?=${NOW})`, 'background ?(?:free|less)\\b',
+  `(?:no|without(?: any| an?| the)?|zero) (?:bg|background|backdrop)s?(?=${GOES_ON})`, 'background ?(?:free|less)\\b',
 ].map((way) => `\\b${way}`).join('|'), 'g');
-const DEEP = /\b(?:pozo|abismo|precipicio|agujero|hoyo|foso|fosa|cueva|caverna|tunel|grieta|sima|mar|oceano|lago|laguna|estomago|bolsillo|pit|well|hole|abyss)(?:s|es)?(?: (?!con\b|para\b)[a-z]+){0,3} $/;
+const DEEP = /\b(?:pozo|abismo|precipicio|agujero|hoyo|foso|fosa|cueva|caverna|tunel|grieta|sima|barranco|vacio|mar|oceano|lago|laguna|estomago|bolsillo|pit|well|hole|abyss)(?:s|es)?(?: (?!con\b|para\b)[a-z]+){0,3} $/;
 const CUT = '(?:pngs?|logos?|logotipos?|isotipos?|imagotipos?|emblemas?|iconos?|stickers?|pegatinas?|calcomanias?|imagen(?:es)?|dibujos?|ilustracion(?:es)?|sellos?|firmas?|marcas? de agua|avatar(?:es)?|cliparts?|vector(?:es)?)';
 const IS_CLEAR = new RegExp([
-  `fondos? (?:que )?(?:(?:sea|este|quede|es|en|de) )?${WHOLLY}(?:transparente|invisible|png)\\b`,
+  `fondos? (?:que )?(?:(?:sea|este|quede|vaya|salga|es|en|de|(?:debe(?:ria)?|tiene que) (?:ser|estar|ir|quedar)) )?${WHOLLY}(?:transparente|invisible|png)\\b`,
   '(?:sin|no [a-z]{4,10}) fondos? [^,]{1,40} ,(?: (?:que|sea|quede|este|mejor|sino|solo|pero|y|lo|la|quiero))* transparente(?= ,|$| por)',
-  `(?:bg|background|backdrop)s? (?:(?:is|to be|should be|must be|that is) )?${WHOLLY}transparente(?=${NOW})`,
+  `(?:bg|background|backdrop)s? (?:(?:is|to be|should be|must be|that is) )?${WHOLLY}transparente(?=${GOES_ON})`,
   '(?:bg|background|backdrop)s? (?:removed|erased|deleted)\\b',
   '(?:transparente|see through) (?:back|bg|background|backdrop|png|logo|icon|sticker|emblem|image|picture|illustration|clipart|cutout|stamp|watermark|signature)s?\\b',
-  `${CUT} (?:(?:en |en formato |formato )?png )?transparente\\b(?! y (?!(?:un|una|otr[oa]|su|el|la|en|con|que|de|para)\\b))`,
-  '(?:png|webp|fondo|logo|logotipo|icono|sticker) con transparencias?\\b', '(?:png|webp|logo|icon|sticker|file) with (?:(?:an?|full) )?(?:transparency|alpha)\\b',
+  `${CUT} (?:(?:en |en formato |formato )?png )?transparente\\b(?! y (?!(?:un|una|otr[oa]|su|el|la|en|con|que|de|para)\\b))`, `${CUT}\\b[^,]{0,60} , transparente(?= ,|$)`,
+  '(?:png|webp|fondo|logo|logotipo|icono|sticker) con transparencias?\\b', 'con transparencias? (?:en (?:formato )?(?:png|webp)|para (?:poner|colocar|pegar|usar|superponer|imprimir|estampar))\\b',
+  '(?:png|webp|logo|icon|sticker|file) with (?:(?:an?|full) )?(?:transparency|alpha)\\b',
   '(?:png cut ?outs?|cut ?out png)\\b',
   '(?:centro|interior|medio|center|centre|middle|inside) (?:(?:que )?(?:sea|este|quede|is) )?transparente\\b', 'transparente (?:por dentro|center|centre|middle|inside)\\b',
 ].map((way) => `\\b${way}`).join('|'), 'g');
-const NOT_SO = /(?:^| )(?:no|sin|ni|not|without)(?: (?:quiero|sea|tenga|lleve|con|el|un|an?|que|de|les?|me|pongas?|hagas?|uses))* $/;
+const NOT_SO = new RegExp('(?:^| )(?:no|sin|ni|nada|not|never|without|evit[a-z]+|avoid|do(?:es)?n[\'’]t|shouldn[\'’]t|isn[\'’]t)(?: (?:quiero|sea|este|tenga|lleve|salga|quede|venga|vaya|uses?|pongas?|hagas?|debe|tener|ser|con|en|el|la|lo|los|las|un|una|que|de|les?|me'
+  + '|an?|the|it|on|in|with|have|has|be|make|making|use|using|want|need|give|put|get)){0,7} $');
 const TAKEN_OFF = new RegExp('\\b(?:(?:quit|elimin|borr|remuev|remov|retir|sac)(?!ar |er )[a-z]+ (?:(?:el|su|todo el) )?fondo\\b'
-  + `|(?:remov|eras|delet|strip)[a-z]+ (?:(?:the|its|any|all) )?background(?=${NOW}))`, 'g');
+  + `|(?:remov|eras|delet|strip)[a-z]+ (?:(?:the|its|any|all) )?background(?=${GOES_ON}))`, 'g');
 
 /** Where a request says that a picture has nothing behind it, as [start, end] in `said`. */
 function bareIn(said) {
@@ -136,9 +145,18 @@ function isWithoutBackground(request, thing) {
   return kindsIn(asSaid(thing)).some(({ kind }) => about.has(kind));
 }
 
-// What is in one of these is still by itself: «ponle una estrella en la esquina», «en una sola línea».
-const PLACES = '(?:esquina|parte|centro|medio|mitad|lado|izquierda|derecha|punta|borde|orilla|sol[ao]|linea|version|formato|tamano|color(?:es)?|tono|estilo|idioma|letra|texto|top|bottom|left|right|cent(?:er|re)|middle|corner|side|edge|single|style|colou?r)';
-const PUT_IN = new RegExp(`\\b(?:escena|scene|escenario|paisaje|landscape|mockup|maqueta)\\b|\\b(?:en|sobre|contra|in|on|over|against|onto|inside) (?:un|una|unos|unas|el|la|los|las|mi|mis|a|an|the|my) (?!${PLACES}\\b)[a-z]`);
+// What is in one of these is still by itself: «ponle una estrella en la esquina», «en una sola línea», «in a darker green».
+const PLACES = '(?:mano|pata|pierna|brazo|oreja|cabeza|ojo|frente|hand|paw|leg|arm|ear|head|eye|esquina|parte|centro|medio(?! del?\\b)|mitad|lado|costado|izquierda|derecha|punta|borde|orilla|base|sol[ao]|linea|curva|circulo|cuadrado|version|formato|tamano|color(?:es)?|tono|estilo|idioma|letras?|texto|tinta|tipografia|fuente|mayusculas?'
+  + '|top|bottom|left|right|cent(?:er|re)|middle|corner|side(?! of)|edge|base|single|line|curve|circle|square|font|size|tone|style|colou?r|(?:(?:mas|more|very|muy) )?(?:dark|light|bright|deep|oscur|clar|intens)[a-z]*'
+  + `|${HUE}|red|green|blue|gold|yellow|pink|purple|black|white|brown|orange|gr[ae]y)`;
+const ONTO = '(?:pon|coloc|muestr|mostr|met|imagin|aplic|integr|peg|simul|dej|haz|hac|ubic|situ|estamp|imprim|pint|dibuj|cuelg|colg|sient|sent|acuest|par|pas|sub|ve)';
+const PUT_IN = new RegExp([
+  '\\b(?:escena|scene|escenario|paisaje|landscape|entorno|cielo|sky|mock ?up|maqueta|detras|atras|behind|en medio del?|frente a|delante de|encima de|in front of|on top of)\\b', '\\bsobre (?!todo\\b)',
+  `\\b(?:en|contra|dentro de|in|on|at|over|against|onto|inside) (?:una?|unos|unas|an?|mis?|my|est[ea]s?|this|these) (?!${PLACES}\\b)[a-z]`,
+  // «Ponlo en la playa», «que esté en el bosque», «in the jungle»: it is what goes there, and not something that is put on it («una corona en la cabeza»).
+  `(?:^(?:(?:ahora|mejor|now|y|and) )?|\\b(?:${ONTO}[a-z]{0,5}l[oa]s?|(?:est|v|qued|aparezc|salg|se ve)[ea]n?|it|him|her|them) (?:[a-z]+ )?)(?:en|in|on|at|over) (?:el|la|los|las|the) (?!${PLACES}\\b)[a-z]`,
+  '(?:^|\\b(?:it|him|her|them) )(?:in|on|at) (?:space|water|snow|grass|stage)\\b', '\\bllev[a-z]+ (?:al?|hasta) ', '\\b(?:camin|corr|vol|vuel|nad|naveg|viaj|pase)[a-z]+ (?:por|en|sobre|through|across|over) ',
+].join('|'));
 const NAMED = /\b(?:fondos?|background|backdrop)\b/;
 const LEFT_AS_IT_IS = /\b(?:sin|no|ni|mant[a-z]+|dej[a-z]+|conserv[a-z]+|keep|leave|without)\b[^,]{0,30}\b(?:fondos?|background|backdrop)\b/;
 /**

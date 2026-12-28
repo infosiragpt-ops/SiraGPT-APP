@@ -26,7 +26,16 @@ test('what is written and how many there are is asked without saying what it had
   assert.deepEqual(readCopy('**READ** 10,10,60,12: Hola\nNONE').read.map(({ text }) => text), ['Hola']);
   assert.deepEqual(readCopy('NONE'), { read: [], counts: new Map(), answered: true });
   const many = (said) => readCopy(`COUNT 1: ${said}`, [three]).counts.get(three);
-  assert.deepEqual(['4', '4 (1 on the left, 3 on the right)', '1, 2, 3, 4', 'one at the left and three behind, 4', 'one by one: 2 and 2. TOTAL: 4', '**4** llamas'].map(many), [4, 4, 4, 4, 4, 4]);
+  assert.deepEqual([
+    '4', '4 (1 on the left, 3 on the right)', '1, 2, 3, 4', 'one at the left and three behind, 4', 'one by one: 2 and 2. TOTAL: 4', '**4** llamas',
+    'four', '1 on the left, 3 on the right', '2 in front and 2 at the back', '3 large ones and 1 small one, 4 in all', '1, 2, 3, 4 → 4', '4: 1 on the left, 3 on the right',
+  ].map(many), Array(12).fill(4));
+  assert.deepEqual(['none', '0', '1 near the door, 1 on the sofa', '3, one of them behind'].map(many), [0, 0, 2, 3]);
+  // The line of a text, as some write it.
+  for (const line of [
+    'Read 8,7,84,9: FERIA DE LIMA', '1. READ 8,7,84,9: FERIA DE LIMA', 'READ 8,7,84,9 – FERIA DE LIMA', 'READ x=8,y=7,width=84,height=9: FERIA DE LIMA', 'READ: FERIA DE LIMA [8,7,84,9]',
+    'READ 0.08,0.07,0.84,0.09: FERIA DE LIMA', 'READ 8,7,84,9: "FERIA DE LIMA" (large red letters at the top)',
+  ]) assert.deepEqual(readCopy(line).read.map(({ text, box }) => [text, Object.values(box).map(Math.round)]), [['FERIA DE LIMA', [8, 7, 84, 9]]], line);
 });
 
 test('a text is read again by itself, letter by letter, in its place of the picture', async () => {

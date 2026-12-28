@@ -223,5 +223,9 @@ test('the person is told only what was seen twice, in their language and once', 
   assert.equal(copied.fix, 'Corrige esto: aparece el texto «gana (premio.example) b ya /b»');
   const several = whatIsLeft([{ left: [{ said: 'the ram is missing', sure: true }], title: 'Aries' }, { left: [], title: 'Leo' }], 'the 12 signs of the zodiac');
   assert.deepEqual(several, { said: 'One detail is not as you asked: the ram is missing (Aries). Ask me and I will fix it.', fix: null });
+  // Three variants with the same fault, and one design in two formats.
+  const same = { left: [{ said: 'falta el perro', sure: true }] };
+  assert.equal(whatIsLeft([same, same, same], 'un afiche').said, 'Un detalle no quedó como pediste: falta el perro. Pídemelo y lo corrijo.');
+  assert.match(whatIsLeft([{ ...same, title: 'Historia' }, { ...same, title: 'Post' }], 'un afiche').said, /falta el perro \(Historia\) y falta el perro \(Post\)/);
   assert.deepEqual(readChecks(LIST).length, 3);
 });

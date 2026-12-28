@@ -32,10 +32,15 @@ test('it is read in the words of the request, and a bottomless pit has its backg
     // As people write it.
     'un logo simple sinfondo', 'logo para mi negocio sim fondo', 'un gato en png trasparente', 'logo with no bg', 'un sticker de un perro sin nada detrás', 'quiero un logo de una llama, quítale el fondo',
     'un logo sin fondo blanco, transparente', 'a dog sticker, background removed',
+    // It goes on with how the thing is.
+    'crea un gato sin fondo sentado', 'una mariposa azul sin fondo volando', 'una silueta de llama sin fondo negra', 'un robot sin fondo de cuerpo entero', 'un logo de un león sin fondo ni sombras', 'una hamburguesa sin fondo realista',
+    'un tatuaje de rosa sin fondo blanco y negro', 'un pollito sin fondo con gorro de chef', 'el sticker no debe tener fondo', 'una fresa, el fondo debe ser transparente', 'png of a dragon, transparent', 'un marco dorado con transparencia en png',
   ]) assert.equal(wantsNoBackground(words), true, words);
   for (const words of [
     'dibuja un pozo sin fondo', 'un pozo que no tenga fondo', 'una foto del abismo sin fondo del mar', 'un gato sin fondo blanco', 'un logo que no tenga fondo blanco', 'una botella de vidrio transparente', 'un afiche de la pollada con fondo azul',
     'un letrero que diga "sin fondo"', 'isolated on a plain white background, no background objects', 'un logo para mi cafetería', '', undefined,
+    'una foto de comida sin fondo de cocina', 'un post sin fondo recargado', 'un retrato sin fondo tan oscuro', 'una foto en el parque sin fondo con gente', 'un diseño sin fondos aburridos', 'a street portrait without background crowds',
+    'nada de fondo transparente, ponle un bosque', 'un auto, que no salga con fondo transparente', "don't use a transparent background, a cup of coffee", 'the logo should not have a transparent background', 'un hombre cayendo a un vacío sin fondo',
     'una cueva oscura sin fondo', 'a crystal ball, transparent glass, on a table', 'un paisaje sin fondo musical', 'no background clutter, a clean studio', 'un vaso transparente con jugo', 'no quiero que sea transparente',
   ]) assert.equal(wantsNoBackground(words), false, String(words));
 });

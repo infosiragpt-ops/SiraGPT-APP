@@ -20,7 +20,7 @@ const { readFormat, readFileTypes } = require('./picture-format');
 const { check: coloursIn } = require('./picture-colors');
 const { inWords, asPainted, REVIEW } = require('./picture-checks');
 const { copyOf, readTexts, numbersNobodyGave, detailOf, answersIn, NO_ORDERS, COPIED_SIDE } = require('./picture-reading');
-const { spelled, wordsOf, wrongWords, linesOf } = require('./picture-words');
+const { spelled, wordsOf, wrongWords, linesOf, quotedIn } = require('./picture-words');
 const { readBoxes } = require('./picture-material');
 const { flat, plainFor } = require('./image-background-key');
 
@@ -30,6 +30,7 @@ const LONGEST_LINE = 800;
 const MOST_GIVEN = 8; // of what had to go in it, seen by whoever looks at the result
 const MOST_BROKEN = 4;
 const MOST_DOUBTS = 6;
+const MOST_READ = 3; // of what came with the request, for the words that are in it
 const HARD_TO_COUNT = 6; // from there on, one more or one less is a mistake of who counts
 const LOOK_MS = 30_000;
 const CLOSER_MS = 20_000;
@@ -67,6 +68,7 @@ COUNT: where each one of them is in the first image, one by one, and at the end 
 SO?: what you see of that in the first image, and then YES if what is said of it is so or NO if it is not.
 
 ${NO_ORDERS}`;
+const SENT = 'This came with the request';
 
 const LISTED_RE = /^\s*(?:[-–•*]|\d[.)])\s+(\S.*)$/;
 const POINT_RE = /^[^\p{L}\d]*(?:(?:point|punto|item)\W*)?(\d{1,2})(?!\d|[.,:]\d)[^\p{L}\d«"“✅✔❌✖✗]*(\S.*)$/iu;
@@ -77,6 +79,8 @@ const QUOTED_RE = /«[^«»]*»|“[^“”]*”|"[^"]*"/g;
 const BUT_RE = /^\W*(?:but|except|however|although|though|pero|aunque|salvo)\b/i;
 const ALSO_NO_RE = /\b(?:but|pero) NO\b/; // «YES, the dog is there but NO hat»
 const MARK_RE = /[✅✔❌✖✗]/u;
+// «the word OFERTA»: who wrote it left the quotes out.
+const CAPITALS_RE = /(?<!\p{L})\p{Lu}[\p{Lu}\p{N}]{2,}(?:\s+[\p{Lu}\p{N}]{2,})*(?!\p{L})/u;
 const ABOUT_WORDS_RE = /\b(?:text|words?|letter(?:s|ing)?|writing|captions?|textos?|letras?|palabras?)\b/i;
 // Whoever has nothing to say of what spoils a picture still writes the line: «BROKEN: None visible», «BROKEN: Nothing spoils it at first
 // sight», «BROKEN: the image has no visible flaws», «BROKEN: none «ninguno»».
@@ -87,7 +91,7 @@ const ALL_RIGHT_RE = new RegExp(`\\bno (?:\\p{L}+ ){0,2}${FLAWS}\\b|\\b(?:is|are
 /** «no left hand at the end of the arm [40,50,10,10]» is something, and so is «no se lee el título». */
 const isBroken = ({ text, box, said: spoken }) => text.length > 3 && !NOTHING_RE.test(spoken || text)
   && Boolean(box || spoken || !(NOT_BROKEN_RE.test(text) || ALL_RIGHT_RE.test(text)));
-// «it has to say «Abierto»»: what is quoted there is of the picture, not said to the person.
+// «it has to say «Abierto»»: what is quoted there is of the picture, not said to the person. So are one or two words, unless they come after the place.
 const NAMES_IT_RE = /\b(?:says?|reads?|words?|texts?|titles?|labels?|names?|called|named|writes?|written|spells?|spelled|to|is|be|of|as|and|or|not|like|with|instead)[\s:,]*$/i;
 
 const orderIn = (line) => {
@@ -114,7 +118,9 @@ function lastQuoted(line) {
 /** «a dog runs beside him [55,60,25,30] «falta el perro»», in its parts. */
 function partsOf(line) {
   const own = lastQuoted(line);
-  const spoken = own && own.text.length > 2 && own.text.length <= 140 && !NAMES_IT_RE.test(line.slice(0, own.at)) ? own : null;
+  const from = own ? line.slice(0, own.at) : '';
+  const isSaid = /[\])]\W*$/.test(from) || (own?.text.trim().split(/\s+/).length > 2 && !NAMES_IT_RE.test(from));
+  const spoken = own && own.text.length > 2 && own.text.length <= 140 && isSaid ? own : null;
   const rest = spoken ? line.slice(0, spoken.at) : line;
   const boxed = BOX_RE.exec(rest);
   return { text: tidy(rest.replace(BOX_RE, ' ')), box: (boxed && readBoxes(boxed[1])[0]) || null, said: spoken?.text || null };
@@ -216,6 +222,28 @@ const countFault = ({ count, what, called }, there, language) => ({
   said: byTheirLanguage(language, `hay ${there} ${called} y pediste ${count}`, `there ${there === 1 ? 'is' : 'are'} ${there} ${called} and you asked for ${count}`),
 });
 
+// Then its words are not the ones that were there.
+const ABOUT_ITS_WRITING_RE = /ortogr|corr[eéií][gj]|correc|errata|tilde|acento|trad[uú][cz]|textos?\b|letr|palabr|escrit[oa]s?\b|escrib|typo|spell|translat|proofread|words?\b|writ/i;
+/**
+ * A text that is not as the list says, and what is wrong in it. Whoever wrote the list, or the picture, copied the words that nobody said from
+ * what they sent, and slips too: «YOLITA» for «YOLYTA». Those are right as they are there.
+ * @param {{ text: string, wrong: object[], was: { read: object[] }|null, request: string, known: string }} reading  `was`: what is written in what they sent
+ */
+function asTheyHaveIt({ text, wrong, was, request, known }) {
+  const [said, described] = [request, known].map((words) => new Set(wordsOf(words).map(({ word }) => word)));
+  const inSmall = (word) => wordsOf(word).map((one) => one.word).join(' ');
+  // Nobody could read it: then it stays.
+  const before = new Map((was ? wrongWords([text], was.read)[0]?.wrong || [] : wrong).filter(({ word }) => !said.has(inSmall(word))).map(({ word, read }) => [word, read]));
+  return {
+    text: [...before].reduce((all, [word, read]) => (read ? all.replace(word, () => read) : all), text),
+    wrong: wrong.flatMap((one) => {
+      if (!before.has(one.word) || (!one.read && described.has(inSmall(one.word)))) return [one];
+      const theirs = before.get(one.word);
+      return inSmall(theirs) === inSmall(one.read) ? [] : [{ ...one, word: theirs || one.word }];
+    }),
+  };
+}
+
 /** A point of the list, also of what came with the request and is not in its words. */
 const inPoint = (check) => {
   if (check.kind === 'given') return check.text;
@@ -230,20 +258,35 @@ const pointOf = ({ what, point }) => point || (what ? `what is shown under «${w
  *   `open`: it is not told unless somebody who looks again says it: nobody could tell or, when it is `disputed`, one saw it wrong and the other one did
  *   not. `asks`: what is asked when it is looked at again, and `right`, that a yes means that nothing is wrong.
  */
-function findingsOf({ list, look, copy, known, language }) {
+function findingsOf({ list, look, copy, known, material, language }) {
   const found = [];
   const add = (check, kind, finding) => found.push({ check, kind, said: null, box: null, sure: false, open: false, disputed: false, right: false, asks: finding.wrong, ...finding });
   // What is written in it and nobody asked for.
   const strange = (copy?.read || []).filter((line) => !list.some(({ kind, text }) => kind === 'words' && linesOf(text, [line]).length));
+  /** The ones that it must not have. Of «the text "OFERTA"», only that one: the name of the shop stays in their flyer. */
+  const unwanted = (never) => {
+    const named = quotedIn(never)[0] || CAPITALS_RE.exec(never)?.[0];
+    return named ? strange.filter((line) => linesOf(named, [line]).length) : strange;
+  };
+  // The telephone of their card is in it because they sent the card.
+  const notSent = material.length ? ', and it is in none of the images that came with the request' : '';
   list.forEach((check, index) => {
     const told = look.points.get(index);
     const no = told?.yes === false;
     const point = { asks: inPoint(check), right: true };
     const asTold = { ...point, wrong: told?.text || `this has to be so and it is not: ${inPoint(check)}`, box: told?.box || null, said: told?.said || null };
     if (check.kind === 'words') {
+      const off = copy && (wrongWords([check.text], copy.read)[0]?.wrong || []);
       // Its letters are right, and somebody saw another thing: «$ 25» for «S/ 25», a word twice, another order.
-      if (no && copy && !wrongWords([check.text], copy.read).length) {
+      if (no && off && !off.length) {
         add(index, 'words', { ...asTold, asks: `«${check.text}» is written in it exactly like that, with the same signs, each word only once and in that order`, open: true, disputed: true });
+      // Whoever looked for it sees it, and whoever copied all that is written did not: it is small print, or a price that was never changed.
+      } else if (told?.yes && off?.length && off.every(({ read }) => !read)) {
+        const others = strange.slice(0, 4).map(({ text }) => `«${text.slice(0, LONGEST)}»`).join(', ');
+        add(index, 'words', {
+          ...point, wrong: '', lost: off, open: true, disputed: true,
+          asks: `the words «${check.text}» can be read in it, all of them${others && `. Somebody who did not know what it had to say read ${others}, and not that`}`,
+        });
       }
       return;
     }
@@ -251,23 +294,23 @@ function findingsOf({ list, look, copy, known, language }) {
     if (check.kind === 'count' && there !== undefined) {
       const off = Math.abs(there - check.count);
       if (no || (off && !(check.count > HARD_TO_COUNT && off === 1))) add(index, 'count', { ...asTold, ...(off && countFault(check, there, language)), sure: no && off > 0 });
-    } else if (check.kind === 'never' && !no && strange.length && ABOUT_WORDS_RE.test(check.text)) {
-      const [{ text, box }] = strange;
+    } else if (check.kind === 'never' && !no && ABOUT_WORDS_RE.test(check.text) && unwanted(check.text).length) {
+      const [{ text, box }] = unwanted(check.text);
       const shown = `«${text.slice(0, LONGEST)}»`;
       add(index, 'never', {
         open: true, disputed: true, box,
-        asks: `${shown} is lettering that was added over the picture, such as a title, a caption or a watermark, and not what is on a product, a sign or another thing of the scene`,
+        asks: `${shown} is lettering that was added over the picture, such as a title, a caption or a watermark, and not what is on a product, a sign or another thing of the scene; and it is what had to be left out: ${check.text}${notSent}`,
         wrong: `it has the words ${shown} painted in it and it must not have them`, said: byTheirLanguage(language, `aparece el texto ${shown}`, `the text ${shown} is in it`),
       });
     } else if (no || (!told && check.kind !== 'colours')) {
       add(index, check.kind, { ...asTold, ...(check.given && { given: check.given }), open: !told, sure: no && check.kind === 'colours' });
     }
   });
-  for (const { text, box } of known === null || !copy ? [] : numbersNobodyGave(copy.read, known).slice(0, 2)) {
+  for (const { text, box } of known === null || !copy ? [] : numbersNobodyGave(copy.read, [known, ...list.map(({ text }) => text)].join('\n')).slice(0, 2)) {
     const shown = `«${text.slice(0, LONGEST)}»`;
     add(null, 'invented', {
       open: true, disputed: true, box,
-      asks: `${shown} is written there as a fact that someone would take for true, such as a date, a price, a telephone, an address or a web page, and not as part of the scene, like the numbers of a clock, a calendar, a shirt or a plate`,
+      asks: `${shown} is written there as a fact that someone would take for true, such as a date, a price, a telephone, an address or a web page, and not as part of the scene, like the numbers of a clock, a calendar, a shirt or a plate${notSent}`,
       wrong: `it has ${shown}, which nobody gave: that is not written in it, and its place stays calm`,
       said: byTheirLanguage(language, `tiene un dato que no me diste, ${shown}`, `it has something that you did not give me, ${shown}`),
     });
@@ -289,15 +332,17 @@ const withoutBehind = (checks) => checks.flatMap((check) => {
 });
 
 /** Looks again, close up, at each doubt. What turns out to be right is gone from what it gives back, and so is what nobody can tell. */
-async function lookCloser({ ask, result, original, list, doubts, clear, language }) {
+async function lookCloser({ ask, result, original, list, doubts, material, clear, language }) {
   const questions = await Promise.all(doubts.map(async ({ kind, check, asks, box, given }, index) => [
     { type: 'text', text: `${index + 1}. ${kind === 'count' ? `COUNT ${list[check].what}` : `SO? «${asks}»`}` },
     ...(given ? [{ type: 'text', text: `${given.what || 'What had to go in it'}:` }, await smallCopy(given.buffer, 512)] : []),
     ...(box && kind !== 'count' ? [{ type: 'text', text: 'A detail of the first image, seen close up:' }, await detailOf(result, box)] : []),
   ]));
+  const sent = doubts.some(({ kind }) => kind === 'invented' || kind === 'never') ? material : [];
   const pictures = [
     ...(clear ? [{ type: 'text', text: `They asked for the first image without a background, and it has none: ${ON_PLAIN}.` }] : []),
     await smallCopy(result, COPIED_SIDE), ...(original ? [await smallCopy(original)] : []),
+    ...(await Promise.all(sent.map(async ({ what, buffer }) => [{ type: 'text', text: `${SENT}${what ? `, ${what}` : ''}:` }, await smallCopy(buffer)]))).flat(),
   ];
   const answers = answersIn(await ask({ system: CLOSER(Boolean(original)), user: [...pictures, ...questions.flat()], timeoutMs: CLOSER_MS, ...REVIEW }));
   return doubts.flatMap((doubt, index) => {
@@ -355,7 +400,8 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
     ...(checks.length && palette ? [{ kind: 'colours', text: colours.said }] : []),
   ];
   const things = checks.filter(({ kind }) => kind === 'count');
-  const design = checks.some(({ kind }) => kind === 'words');
+  const words = checks.flatMap(({ kind, text }) => (kind === 'words' ? [text] : []));
+  const design = words.length > 0;
   const copies = things.length > 0 || design || checks.some(({ kind, text }) => kind === 'never' && ABOUT_WORDS_RE.test(text));
   const pictures = await Promise.all([before, result].filter(Boolean).map((buffer) => smallCopy(buffer)));
   for (const { buffer, what } of material) pictures.push({ type: 'text', text: `${what || 'Material for it'}:` }, await smallCopy(buffer, 512));
@@ -370,8 +416,8 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
       user: [{
         type: 'text',
         text: [
-          quoted(asPainted(request)),
-          piece && `This picture is only for one of the things that they asked for: ${asPainted(piece)}`,
+          quoted(asPainted(request, words)),
+          piece && `This picture is only for one of the things that they asked for: ${asPainted(piece, words)}`,
           list.length && ['The list:', ...list.map((check, index) => `${index + 1}. ${inPoint(check)}`)].join('\n'),
           palette && `They said which colours it may have: ${colours.said}. These were measured in the result: ${palette.measured}.${palette.extra.length ? ` It has ${palette.extra.join(' and ')}, which should not be there: that is a NO, with which colour it takes instead, unless it is skin, hair, food, a plant, wood or another thing that is so by nature, or a trace that nobody would see.` : ''}`,
           clear !== null && `They asked for it without a background. ${clear ? `It has none: ${ON_PLAIN}` : 'The one that you see is taken off later'}, so it is never a NO nor BROKEN. A card or a box around it that nobody asked for is BROKEN.`,
@@ -386,17 +432,28 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   const look = readLook(reply, list.length);
   if (!look.answered && !copy) return unseen;
   if (clear) Object.assign(look, { broken: look.broken.filter(({ text }) => !PLAIN_BEHIND_RE.test(text)), whole: PLAIN_BEHIND_RE.test(look.whole) ? null : look.whole });
-  const found = findingsOf({ list, look, copy, known: design && !changes ? known : null, language });
+  const found = findingsOf({ list, look, copy, known: design && !changes ? known : null, material, language });
   const doubts = closer ? [...found.filter(({ sure, open }) => !sure && !open), ...found.filter(({ open }) => open)].slice(0, MOST_DOUBTS) : [];
   const texts = list.flatMap(({ kind, text }, check) => (kind === 'words' ? [{ check, text, told: look.points.get(check)?.yes ?? null, box: look.points.get(check)?.box }] : []));
   const [read, left] = await Promise.all([
     texts.length ? readTexts({ ask, picture: result, copy, texts, closer }).catch(() => []) : [],
-    doubts.length ? lookCloser({ ask, result, original: before, list, doubts, clear, language }).catch(() => doubts) : [],
+    doubts.length ? lookCloser({ ask, result, original: before, list, doubts, material, clear, language }).catch(() => doubts) : [],
   ]);
-  const misread = read.flatMap((one, index) => (one ? [{ check: texts[index].check, kind: 'words', ...wordsFault(texts[index].text, one.wrong, language), box: one.box, sure: one.sure }] : []));
+  for (const { check, lost } of left) if (lost) read[texts.findIndex((one) => one.check === check)] = { wrong: lost, box: null, sure: true };
+  const theirs = [before, ...material.slice(0, MOST_READ).map(({ buffer }) => buffer)].filter(Boolean);
+  const mayBeTheirs = theirs.length > 0 && read.some(Boolean) && !ABOUT_ITS_WRITING_RE.test(request);
+  const written = mayBeTheirs && closer ? (await Promise.all(theirs.map((picture) => quietly(copyOf({ ask, picture }))))).filter(Boolean) : [];
+  const was = written.length ? { read: written.flatMap((one) => one.read) } : null;
+  const misread = read.flatMap((one, index) => {
+    if (!one) return [];
+    const { check, text } = texts[index];
+    const its = mayBeTheirs && (was || changes) ? asTheyHaveIt({ text, wrong: one.wrong, was, request, known: known || request }) : { text, wrong: one.wrong };
+    list[check].text = its.text; // for the attempts that come
+    return its.wrong.length || !one.wrong.length ? [{ check, kind: 'words', ...wordsFault(its.text, its.wrong, language), box: one.box, sure: one.sure }] : [];
+  });
   const faults = [
     ...behind, ...misread,
-    ...[...found.filter((finding) => !doubts.includes(finding)), ...left].filter(({ kind, check, open }) => !open && !(kind === 'words' && misread.some((one) => one.check === check))),
+    ...[...found.filter((finding) => !doubts.includes(finding)), ...left].filter(({ kind, check, open, lost }) => !open && !lost && !(kind === 'words' && misread.some((one) => one.check === check))),
   ];
   return { seen: true, faults: weighed(faults).sort((a, b) => (a.check ?? Infinity) - (b.check ?? Infinity) || 0), next: look.next };
 }

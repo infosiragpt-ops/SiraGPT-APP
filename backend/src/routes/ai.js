@@ -12463,6 +12463,7 @@ router.post(
       const drawTogether = async (job) => {
         const { canvas, piece } = job;
         const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
+        const { quotedIn } = require('../services/media/picture-words');
         const { images: [first, ...others], given, note, named } = await materialFor(job);
         return drawChecked(job, {
           instruction: neutralizeNamedArtistImitation([
@@ -12471,7 +12472,7 @@ router.post(
             fromBefore?.note,
             [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
             background && 'Leave the background fully transparent: only what was asked for, with nothing behind it.',
-          ].filter(Boolean).join('\n\n')).prompt,
+          ].filter(Boolean).join('\n\n'), quotedIn(piece?.prompt || written)).prompt,
           draw: (instruction, timeoutMs) => changePicture({
             prompt: `${named(instruction)}\n\n${note}`, imageBuffer: first.buffer, mimeType: first.mimeType, referenceImages: others, isNew: true,
             aspectRatio: canvas.aspectRatio, canvas: canvas.size, background, timeoutMs,
@@ -12553,6 +12554,7 @@ router.post(
               hasSelection: Boolean(editSelection),
               isReplyToImage,
               complete: Boolean(instructed),
+              written: instructed ? require('../services/media/picture-words').quotedIn(instructed) : null,
             });
             if (ragEdit && ragEdit.prompt) editPrompt = ragEdit.prompt;
             ragMeta = ragEdit || null;
@@ -12679,6 +12681,7 @@ router.post(
         const likeFirst = seen && from.canvas === canvas;
         if (piece) {
           const { neutralizeNamedArtistImitation } = require('../services/media/image-rag-director');
+          const { quotedIn } = require('../services/media/picture-words');
           const several = pieces.length > 1;
           return drawChecked(job, {
             instruction: neutralizeNamedArtistImitation([
@@ -12687,7 +12690,7 @@ router.post(
               [`Canvas: ${pictureFormats.canvasName(canvas.format || canvas.size)}.`, canvas.format?.note, safeArea(canvas), fileNote].filter(Boolean).join(' '),
               likeFirst && pictureSet.LIKE_THE_FIRST,
               material.length && `The ${likeFirst ? 'other ' : ''}supplied picture. ${fromBefore.note}`,
-            ].filter(Boolean).join('\n\n')).prompt,
+            ].filter(Boolean).join('\n\n'), quotedIn(piece.prompt)).prompt,
             draw: (instruction, timeoutMs) => paint(canvas, instruction, timeoutMs, likeFirst ? [seen, ...material] : material),
             given: [
               ...(likeFirst ? [{ buffer: seen.buffer, what: 'Another one of the same set', point: 'it looks like one more of the set of the picture under «Another one of the same set»: the same medium, line, palette and lettering' }] : []),

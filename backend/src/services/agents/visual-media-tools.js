@@ -532,7 +532,7 @@ const generateImage = {
       const styleDesc = styleHints[style] || 'Vivid colors, striking composition.';
       const baseStyledPrompt = `${styleDesc} ${prompt}`;
       const { directImagePrompt, neutralizeNamedArtistImitation } = require('../media/image-rag-director');
-      const ragDirection = briefed ? { prompt: neutralizeNamedArtistImitation(prompt).prompt } : await directImagePrompt({
+      const ragDirection = briefed ? { prompt: neutralizeNamedArtistImitation(prompt, require('../media/picture-words').quotedIn(prompt)).prompt } : await directImagePrompt({
         prompt: baseStyledPrompt,
         rawUserPrompt: `${ctx.userQuery || ''} ${rawPrompt}`.trim(),
         style,
@@ -899,6 +899,7 @@ const editImage = {
             fileMetadata: ctx.fileMetadata,
             ragHits: ctx.ragHits,
             complete: Boolean(change),
+            written: change ? require('../media/picture-words').quotedIn(change.instruction) : null,
           });
           if (ragEdit.prompt) editDirective.prompt = ragEdit.prompt;
           ragEditMeta = ragEdit;

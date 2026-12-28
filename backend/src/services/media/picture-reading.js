@@ -53,14 +53,25 @@ const answersIn = (reply) => new Map(withoutThoughts(reply).split('\n').flatMap(
   return number ? [[number - 1, rest]] : [];
 }));
 
-/** «4 (1 on the left, 3 on the right)», «1, 2, 3, 4» and «1 on the left, 3 on the right: 4» are four. */
-function manyIn(said) {
-  const numbersIn = (text) => (text.match(/\d+/g) || []).map(Number);
-  const aside = numbersIn(said.replace(/\([^()]*\)/g, ' '));
-  const numbers = aside.length ? aside : numbersIn(said);
-  const last = numbers.at(-1);
-  const counted = numbers.every((number, index) => number === index + 1) || numbers.slice(0, -1).reduce((sum, number) => sum + number, 0) === last;
-  return Number(/\bTOTAL\W+(\d{1,3})\b/i.exec(said)?.[1] ?? (counted || !/^\W*\d/.test(said) ? last : numbers[0]));
+const NUMBERS = ['none', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+const NUMBERS_RE = new RegExp(`\\b(?:${NUMBERS.join('|')})\\b`, 'gi');
+const TOTAL_RE = /\bTOTAL\W+(\d{1,3})\b|(\d{1,3}) (?:in all|in total|altogether|overall)\b|[→=:]\s*(\d{1,3})\W*$/i;
+const sum = (numbers) => numbers.reduce((all, number) => all + number, 0);
+/** «4 (1 on the left, 3 on the right)», «1, 2, 3, 4», «1 on the left, 3 on the right» and «four» are four. */
+function manyIn(words) {
+  const said = /\d/.test(words) ? words : words.replace(NUMBERS_RE, (word) => NUMBERS.indexOf(word.toLowerCase()));
+  const total = TOTAL_RE.exec(said)?.slice(1).find(Boolean);
+  if (total) return Number(total);
+  const aside = said.replace(/\([^()]*\)/g, ' ');
+  const told = /\d/.test(aside) ? aside : said;
+  const numbers = (told.match(/\d+/g) || []).map(Number);
+  const [first, last] = [numbers[0], numbers.at(-1)];
+  if (numbers.every((number, index) => number === index + 1) || !/^\W*\d/.test(told)) return last;
+  // Where they are, and how many in each place: unless one of them is what the others add up to.
+  const parts = told.split(/[,;]|\band\b/);
+  const inPlaces = parts.length > 1 && parts.length === numbers.length && parts.every((part) => /^\W*\d+\s+\p{L}/u.test(part));
+  if (inPlaces && !(parts.length > 2 && [first, last].some((one) => 2 * one === sum(numbers)))) return sum(numbers);
+  return 2 * last === sum(numbers) ? last : first;
 }
 
 /** The reply of whoever copied and counted. `things`: what they were asked to count, in order. */
@@ -69,10 +80,15 @@ function readCopy(reply, things = []) {
   const counts = new Map();
   let nothing = false;
   for (const raw of withoutThoughts(reply).split('\n')) {
-    const line = raw.slice(0, LONGEST_LINE).replace(/[*`]/g, '');
-    const [, numbers, words] = /^\W*READ\b([\s\d.,;%[\]()-]*):?\s*(\S.*)$/.exec(line) || [];
-    const [, number, rest] = /^\W*COUNT\s*(\d{1,2})\b(.*)$/.exec(line) || [];
-    if (words && wordsOf(words).length) read.push({ text: words.replace(/^["«“]|["»”]\s*$/g, ''), box: readBoxes(numbers)[0] || null });
+    const line = raw.slice(0, LONGEST_LINE).replace(/[*`]/g, '').replace(/^\W*\d{1,2}[.)]\s+(?=(?:READ|COUNT)\b)/i, '');
+    const [, numbers, words] = /^\W*READ\b((?:[\s\d.,;%[\]()-]|\b(?:x|y|w|h|width|height)\s*[=:])*):?[\s–—]*(\S.*)$/i.exec(line) || [];
+    const [, number, rest] = /^\W*COUNT\s*(\d{1,2})\b(.*)$/i.exec(line) || [];
+    if (words && wordsOf(words).length) {
+      // Some say where it is after the words, or what it looks like: «"FERIA" (large red letters)».
+      const [, first, place] = (!/\d/.test(numbers) && /^(\S.*?)\s*\[([\d.,\s%]+)\]\W*$/.exec(words)) || [null, words, numbers];
+      const [, inside] = /^["«“]([^"«»“”]+)["»”]\s*\([^()]*\)\W*$/.exec(first) || [];
+      read.push({ text: inside || first.replace(/^["«“]|["»”]\s*$/g, ''), box: readBoxes(place)[0] || null });
+    }
     const many = number && manyIn(rest);
     if (many >= 0 && things[number - 1]) counts.set(things[number - 1], many);
     nothing ||= /^\W*NONE\b/.test(line);
@@ -111,8 +127,8 @@ const dotted = (word) => [...word].join('·');
 async function readTexts({ ask, picture, copy, texts, closer = true }) {
   const readings = texts.map(({ text, told, box }) => {
     const copied = copy && (wrongWords([text], copy.read)[0]?.wrong || []);
-    const there = copy ? around(linesOf(text, copy.read).flatMap((line) => line.box || [])) || box || null : box || null;
-    return { text, told, copied, box: there };
+    const there = copy && (around(linesOf(text, copy.read).flatMap((line) => line.box || [])) || copied.find((one) => one.box)?.box);
+    return { text, told, copied, box: there || box || null };
   });
   const cut = closer ? readings.filter(({ box }) => box).slice(0, MOST_TEXTS) : [];
   if (cut.length) {

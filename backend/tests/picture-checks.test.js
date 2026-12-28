@@ -52,6 +52,20 @@ test('an artist that is named is not on the list: whoever paints does not get th
   assert.doesNotMatch(question.user, /Kahlo/);
 });
 
+test('the texts that go in it stay as they are, and how many come or go is not how many there are in the end', async () => {
+  let question;
+  const ask = async (asked) => { question = asked; return 'MUST two more balloons\nCOUNT 2 balloons «globos»'; };
+  await writeChecks({ ask, request: 'una carta que diga Ceviche al estilo de Doña Rosa', description: 'A menu that reads "Ceviche al estilo de Doña Rosa".' });
+  assert.equal(question.user.match(/Ceviche al estilo de Doña Rosa/g).length, 2);
+  const original = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#335577' } }).png().toBuffer();
+  const kinds = async (request, more = { original }) => (await writeChecks({ ask, request, ...more })).map(({ kind }) => kind).join(' ');
+  // With the three that it had, there are five.
+  for (const request of ['agrega 2 globos', 'ponle 2 globos más', 'quita 2 globos', 'add 2 balloons', 'dos globos rojos más']) assert.equal(await kinds(request), 'must', request); // eslint-disable-line no-await-in-loop
+  for (const request of ['hazla más grande y con 2 globos', 'que tenga 2 globos']) assert.equal(await kinds(request), 'must count', request); // eslint-disable-line no-await-in-loop
+  assert.match(question.system, /how many there are of something in the end, with the ones that the picture already has/);
+  assert.equal(await kinds('un parque con 2 globos y otros juegos', {}), 'must count', 'a new one has none before');
+});
+
 test('whoever writes the list knows the request, this one of several and the picture that changes, and no more', async () => {
   let question;
   const ask = async (asked) => { question = asked; return 'MUST the ram of Aries'; };

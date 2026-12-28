@@ -32,13 +32,14 @@ USE 5 x,y,w,h: the straw hat, for what another picture gives, in a few words, wi
 In the instruction name each thing with the number of its picture in brackets, «the straw hat of [5]», and say where it goes and how large it is there. It can be as long as it takes to place everything. People stay who they are: the face, hair, skin, build and age of each one exactly as in their picture, once each. In a photo everything has the light, the scale, the perspective and the shadows of one single shot.
 When the person wants several results and each is a change of one picture, each piece of the SET starts with the number of its picture in brackets, followed, when only a part of that one changes, by ONLY and its box: «2. Con gorro | [4] ONLY 38,2,20,15 The same cat, now with…».`;
 
-/** The boxes that a line of numbers says, in percent. Some models count up to a thousand, or say the opposite corner. */
+/** The boxes that a line of numbers says, in percent. Some models count up to a thousand or up to one, or say the opposite corner. */
 function readBoxes(line) {
   const groups = line.split('|').map((group) => (group.match(/\d+(?:\.\d+)?/g) || []).map(Number));
   const lists = groups.every((group) => group.length === 4) ? groups : [];
   const all = groups.flat();
   if (!lists.length && all.length % 4 === 0) for (let i = 0; i < all.length; i += 4) lists.push(all.slice(i, i + 4));
-  const scale = lists.flat().some((value) => value > 100) ? 10 : 1;
+  const largest = Math.max(...lists.flat());
+  const scale = largest > 100 ? 10 : largest <= 1 ? 0.01 : 1;
   return lists.map((list) => {
     let [x, y, width, height] = list.map((value) => value / scale);
     if ((x + width > 102 || y + height > 102) && width > x && height > y) [width, height] = [width - x, height - y];

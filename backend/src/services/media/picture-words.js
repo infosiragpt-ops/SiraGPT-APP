@@ -75,6 +75,15 @@ function isLike(word, other) {
   return Math.abs(word.length - other.length) <= most && mistakes(word, other) <= most;
 }
 
+const withoutNumbers = (word) => word.replace(/\d+(?:[.,:]\d+)*/g, '#');
+/** «S/ 25» where «S/ 30» had to be: another number, in the only line that has the rest of the text. */
+function otherNumber(word, words, strangers) {
+  if (!/\d/.test(word)) return null;
+  const rest = words.filter((one) => one !== word);
+  const same = strangers.filter((one) => withoutNumbers(one.word) === withoutNumbers(word) && (rest.length ? rest.every((other) => one.line.has(other)) : /\p{L}/u.test(word)));
+  return same.length === 1 ? same[0] : null;
+}
+
 /**
  * The words that are not in a picture as they had to be.
  *
@@ -87,7 +96,14 @@ function wrongWords(wanted, copied) {
   const texts = wanted.map((text) => ({ text, words: wordsOf(text) })).filter(({ words }) => words.length);
   const all = lettered(texts.flatMap(({ words }) => words));
   const marked = !texts.some(({ text }) => text.includes(UNSURE)); // «@pasteles_lucia» has its own
-  const read = copied.flatMap(({ text, box = null }) => wordsOf(text).map((one) => ({ ...one, word: asWanted(one, all), box, unsure: marked && one.raw.includes(UNSURE) })));
+  const read = copied.flatMap(({ text, box = null }) => {
+    const line = new Set();
+    return wordsOf(text).map((one) => {
+      const word = asWanted(one, all);
+      line.add(word);
+      return { ...one, word, box, line, unsure: marked && one.raw.includes(UNSURE) };
+    });
+  });
   const whole = strung(read.map(({ word }) => word));
   const strangers = read.filter(({ word }) => !all.words.has(word));
   return texts.flatMap(({ text, words }) => {
@@ -97,7 +113,7 @@ function wrongWords(wanted, copied) {
       if (comesIn([word], whole)) return [];
       const near = strangers
         .filter((one) => isLike(word, one.word))
-        .sort((a, b) => mistakes(word, a.word) - mistakes(word, b.word))[0];
+        .sort((a, b) => mistakes(word, a.word) - mistakes(word, b.word))[0] || otherNumber(word, wantedWords, strangers);
       // Nobody could tell: it is not a mistake.
       if (near?.unsure || (!near && word.length < LEAST_LONG && !/\p{N}/u.test(word))) return [];
       return [{ word: raw, read: near?.raw || null, box: near?.box || null }];
@@ -126,7 +142,11 @@ const linesOf = (text, copied) => {
     .map(({ line }) => line);
 };
 
+const QUOTED_RE = /«([^«»]+)»|“([^“”]+)”|"([^"]+)"/g;
+/** The texts between quotes: in the words of whoever describes a picture, the ones that are written in it. */
+const quotedIn = (text) => [...String(text || '').matchAll(QUOTED_RE)].map((found) => found.slice(1).find(Boolean).trim());
+
 /** «M-i-s-t-u-r-a»: an image model that got a word wrong gets it right when it is spelled. */
 const spelled = (word) => [...String(word)].join('-');
 
-module.exports = { wrongWords, wordsOf, linesOf, mistakes, spelled, UNSURE };
+module.exports = { wrongWords, wordsOf, linesOf, quotedIn, mistakes, spelled, UNSURE };

@@ -597,6 +597,28 @@ test('the style of a people, a place or a time reaches the model; the name of an
   }
 });
 
+// «Ceviche al estilo de Doña Rosa» came out of a menu as «Ceviche con dirección artística autoral original…».
+test('what is written in a picture names nobody to imitate, and is written letter by letter', () => {
+  const { quotedIn } = require('../src/services/media/picture-words');
+  for (const [words, asked = words] of [
+    ['Ceviche al estilo de Doña Rosa', 'ceviche al estilo de  Doña Rosa'], ['Pollo a la brasa estilo Don Lucho', 'pollo a la brasa estilo Don Lucho'], ['Escrito e ilustrado por Camila Rojas', 'escrito e ilustrado por Camila Rojas'],
+    ['Ilustrado por Camila Rojas'], ['Wedding photographed by Laura Diaz'],
+  ]) {
+    const described = `A menu on dark wood. The title reads "${words}" in cream letters.`;
+    const all = `${described} In the person's own words: «una carta que diga ${asked}».`;
+    const { prompt, neutralized } = neutralizeNamedArtistImitation(all, quotedIn(described));
+    assert.deepEqual([prompt, neutralized], [all, false], words);
+  }
+  // The artist is not named for being between quotes, nor for having a picture of their own.
+  for (const [prompt, written] of [
+    ['A portrait "al estilo de Frida Kahlo" with flowers', ['al estilo de Frida Kahlo']], ['A poster that reads "Frida Kahlo", painted in the style of Frida Kahlo', ['Frida Kahlo']],
+    ['A menu with "Ceviche al estilo de Doña Rosa", al estilo de Frida Kahlo', ['Ceviche al estilo de Doña Rosa']],
+  ]) {
+    const made = neutralizeNamedArtistImitation(prompt, written).prompt;
+    assert.doesNotMatch(made, /(?:estilo de|style of) Frida/, made);
+  }
+});
+
 test('a word in passing does not decide how a picture is made', () => {
   const { searchVisualDirectionCorpus } = require('../src/services/media/image-rag-corpus');
   const kindOf = (request) => searchVisualDirectionCorpus(request).primary.id;

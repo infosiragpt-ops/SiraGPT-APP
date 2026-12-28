@@ -1431,6 +1431,24 @@ test('when the model of the chat does not answer, the one that sees writes the p
   }
 });
 
+// The guard against imitating artists changed the words of a menu, and whoever checked it got them changed too.
+test('the words of a menu reach who paints and who looks letter by letter, in a new one and in one that changes', async () => {
+  const words = 'Ceviche al estilo de Doña Rosa';
+  const reader = () => whoSees({ write: `${BRIEF} Above it hangs a wooden sign that reads "${words}" in cream letters.`, list: `WORDS "${words}"`, look: '1: YES', copy: `READ 10,10,60,12: ${words}`, spell: `1: ${words.split(' ').map((word) => [...word].join('·')).join('  ')}` });
+  for (const [options, body] of [[{ source: false }, { operation: 'generate' }], [{}, { operation: 'edit' }]]) {
+    const eyes = reader();
+    const { request, calls } = await harness({ ...options, reader: eyes }); // eslint-disable-line no-await-in-loop
+    const res = await request({ prompt: `ponle un letrero que diga ${words}, al estilo de Frida Kahlo`, ...body, ...chatModel }); // eslint-disable-line no-await-in-loop
+    assert.ok(!res.body.error, res.body.error);
+    const painted = [...calls.generate, ...calls.edit];
+    assert.equal(painted.length, 1);
+    for (const text of [painted[0].prompt, ...eyes.asked.filter(({ kind }) => ['list', 'look'].includes(kind)).map((one) => one.words)]) {
+      assert.ok(text.includes(words), text.slice(0, 300));
+      assert.doesNotMatch(text, /Kahlo/);
+    }
+  }
+});
+
 test('a new picture is looked at before it is delivered, and drawn again when a word is wrong', async () => {
   const { reader, asked } = sees('NO: the word «Cafetería» is misspelled.');
   const { request, calls } = await harness({ source: false, writer: writes().writer, reader });

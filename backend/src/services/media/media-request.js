@@ -298,6 +298,12 @@ const FIRST_PICTURE_RE = new RegExp(`(?:\\b${COUNTED}(?:de )?)?${NOUN}`);
 // Each slide of a carousel and each page of a comic is a picture.
 const PIECE_BY_PIECE_RE = new RegExp(`\\b(?:carrusel|carousel|comic|historieta)\\b.{0,40}? (?:de|en|con|of|with) ()(${COUNT}) (?:laminas|slides|imagenes|fotos|publicaciones|posts|paginas|images|photos|pages)\\b`);
 
+// One picture, and how many there are of something in it: «una infografía con 8 iconos», «a sheet with 9 stickers».
+const HAS_THEM_RE = new RegExp(`\\b(?:una?|an?|el|la|the|mi|my) (?:[a-z]+ ){0,2}?(?:${[
+  'infografia', 'infographic', 'lamina', 'hoja', 'sheet', 'menu', 'portada', 'cover', 'tarjeta', 'card', 'postal', 'postcard', 'invitacion', 'invitation', 'folleto', 'brochure', 'calendario', 'calendar',
+  'cartilla', 'plantilla', 'template', 'tablero', 'board', 'moodboard', 'diagrama', 'diagram', 'mapa', 'map', 'etiqueta', 'label', 'pizarra', 'cuadro',
+].join('|')})\\b.{0,60}? (?:con|with) $`);
+
 /**
  * How many pictures the message asks for («tres imágenes», «un par de logos»),
  * or null. «Una foto de varias personas» and «ponle dos pájaros» count what is
@@ -305,7 +311,9 @@ const PIECE_BY_PIECE_RE = new RegExp(`\\b(?:carrusel|carousel|comic|historieta)\
  */
 function pictureCount(text) {
   const words = clausesOf(fold(text)).join(' ');
-  const [, given, count] = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words) || FIRST_PICTURE_RE.exec(marked(words, PICTURES)) || [];
+  const shown = marked(words, PICTURES);
+  const first = FIRST_PICTURE_RE.exec(shown);
+  const [, given, count] = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words) || (first && !HAS_THEM_RE.test(shown.slice(0, first.index)) && first) || [];
   const pictures = given ? 0 : COUNTS[count] || Number(count);
   return pictures > 1 ? pictures : null;
 }

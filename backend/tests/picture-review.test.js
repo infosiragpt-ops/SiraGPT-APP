@@ -119,6 +119,67 @@ test('a text where there had to be none, and a telephone that nobody gave', asyn
   assert.deepEqual((await flyer('1: YES', { original: await picture() })).told, [], 'it was already in the one that they sent');
 });
 
+test('of a text that had to go, only that one: the name of the shop stays in their flyer', async () => {
+  const flyer = (list, copy, closer = '1: YES') => look({ look: '1: YES\n2: YES', copy, closer }, { request: 'quita el texto «OFERTA»', original: null, list });
+  const rest = 'READ 10,10,60,12: Pollería Lucho\nREAD 10,30,60,8: 1/4 de pollo S/ 18';
+  for (const never of ['NEVER the text "OFERTA"', 'NEVER the word OFERTA']) {
+    assert.deepEqual((await flyer(`MUST a flyer\n${never}`, rest)).told, [], never); // eslint-disable-line no-await-in-loop
+    const { faults, asked } = await flyer(`MUST a flyer\n${never}`, `${rest}\nREAD 60,70,30,10: ¡OFERTA!`); // eslint-disable-line no-await-in-loop
+    assert.deepEqual(faults.map(({ said, box }) => [said, box.x]), [['aparece el texto «¡OFERTA!»', 60]]);
+    assert.match(asked.at(-1).words, /it is what had to be left out: the (?:text|word) "?OFERTA/);
+  }
+});
+
+test('what their own logo says was given, and so was what the list has', async () => {
+  const says = { look: '1: YES\n2: YES\n3: YES', copy: 'READ 10,10,60,12: GRAN INAUGURACIÓN\nREAD 40,30,20,6: DESDE 1985', spell: `1: ${dotted('GRAN INAUGURACIÓN')}` };
+  const logo = await picture(300, 300, '#aa8833');
+  const poster = (closer, more = {}) => look({ ...says, closer }, { list: 'MUST a poster\nWORDS "Gran inauguración"', known: 'crea un afiche con mi logo que diga gran inauguración', given: [{ buffer: logo, what: 'the logo' }], ...more });
+  const { told, asked } = await poster('1: it is in their logo. NO');
+  assert.deepEqual(told, []);
+  const { words, question } = asked.find(({ kind }) => kind === 'closer');
+  assert.match(words, /This came with the request, the logo:\n[\s\S]*«DESDE 1985» is written there as a fact[^\n]*, and it is in none of the images that came with the request»/);
+  assert.equal(picturesIn(question).length, 3, 'the poster, the logo and the detail');
+  assert.deepEqual((await poster('1: a year at the top. YES')).faults.map(({ said }) => said), ['tiene un dato que no me diste, «DESDE 1985»']);
+  // A price of the chat, that only the list says.
+  const priced = await poster('1: YES', { list: 'MUST a poster\nWORDS "Gran inauguración"\nWORDS "Desde 1985"', given: [] });
+  assert.ok(!priced.told.some((one) => one.startsWith('invented')));
+});
+
+test('the words of their flyer stay as it has them, whatever whoever wrote the list copied', async () => {
+  const original = await picture(1600, 800, '#cc3333');
+  /** `there`: what the result says, and `was`, what the flyer that they sent does. */
+  const retro = ({ there, was = 'BODEGA YOLYTA', wanted = 'Bodega Yolita', request = 'hazlo en estilo retro', known = null, checks = readChecks(`MUST a retro flyer\nWORDS "${wanted}"`) }) => look({
+    look: '1: YES\n2: NO', copy: async (question) => `READ 10,10,60,12: ${(await sizes(question))[0][0] > 1000 ? was : there}`, spell: `1: ${dotted(there)}`,
+  }, { request, known, original, checks });
+  const said = async (more) => (await retro(more)).faults.map((fault) => fault.said);
+  assert.deepEqual(await said({ there: 'BODEGA YOLYTA' }), []);
+  // One that whoever painted got wrong is, and it is told as their flyer has it.
+  const checks = readChecks('MUST a retro flyer\nWORDS "Bodega Yolita"');
+  assert.deepEqual(await said({ there: 'BODEGA YOLTA', checks }), ['dice «YOLTA» en vez de «YOLYTA»']);
+  assert.equal(checks[1].text, 'Bodega YOLYTA', 'also for the attempts that come');
+  // What they said is what they said, and what the change writes is what it writes.
+  assert.deepEqual(await said({ there: 'BODEGA YOLYTA', request: 'en estilo retro, y es Yolita' }), ['dice «YOLYTA» en vez de «Yolita»']);
+  assert.deepEqual(await said({ there: 'BODEGA YOLYTA', request: 'corrige la ortografía' }), ['dice «YOLYTA» en vez de «Yolita»']);
+  assert.deepEqual(await said({ there: 'GRAN REMTE', was: 'BODEGA YOLYTA', wanted: 'Gran remate', request: 'ponle un título llamativo', known: 'It reads "Gran remate".' }), ['dice «REMTE» en vez de «remate»']);
+  assert.deepEqual(await said({ there: 'BODEGA YOLYTA', wanted: 'Abierto todos los días' }), [], 'nobody has it: whoever wrote the list made it up');
+});
+
+test('a text that only who looked for it sees is looked at again, and a price that was never changed is told', async () => {
+  const menu = (closer, { list = 'MUST a menu\nWORDS "Delivery gratis"', request = 'ponle que hay delivery gratis', spell, ...more } = {}) => look({
+    look: '1: YES\n2: it says so. YES', copy: 'READ 10,10,60,12: CEVICHE\nREAD 10,40,30,8: S/ 25', closer, spell,
+  }, { list, request, ...more });
+  const lost = await menu('1: there is only the name and the price. NO');
+  assert.deepEqual(lost.faults.map(({ kind, check, said, sure, absent }) => [kind, check, said, sure, absent]), [['words', 1, 'falta el texto «Delivery gratis»', true, true]]);
+  assert.match(lost.asked.find(({ kind }) => kind === 'closer').words, /SO\? «the words «Delivery gratis» can be read in it, all of them\. Somebody who did not know what it had to say read «CEVICHE», «S\/ 25», and not that»/);
+  for (const closer of ['1: in small print at the foot. YES', null]) assert.deepEqual((await menu(closer)).told, []); // eslint-disable-line no-await-in-loop
+  // Nobody asked for it, and their picture did not have it: whoever wrote the list made it up.
+  const made = await menu('1: it is nowhere. NO', { list: 'MUST a menu\nWORDS "Abierto todos los días"', request: 'hazlo más elegante', original: await picture() });
+  assert.deepEqual(made.told, []);
+
+  const price = await menu(null, { list: 'MUST a menu\nWORDS "S/ 30"', request: 'cambia el precio a S/ 30', spell: `1: ${dotted('S/ 25')}`, original: await picture() });
+  assert.deepEqual(price.faults.map(({ said, sure, box }) => [said, sure, box.y]), [['dice «25» en vez de «30»', true, 40]]);
+});
+
 test('what is wrong in a text beside its letters is looked at again: another sign, a word twice, another order', async () => {
   const read = (words, closer, told = 'NO: the sign is of dollars and it has to be S/ «dice $ y no S/»') => look({
     look: `1: YES\n2: ${told}`, copy: `READ 10,10,60,12: ${words}`, spell: `1: ${dotted(words)}`, closer,

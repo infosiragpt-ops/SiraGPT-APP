@@ -3374,6 +3374,9 @@ se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas 
   (`picture-words.js`): «Mistrua» no es «Mistura». Una duda se mira de cerca antes de pagar otra pintura. Los píxeles dicen si
   salió vacía, con franjas o igual que la original (`picture-measures.js`). Un cambio de formato solo no lo mira nadie: la
   imagen de la persona conserva cada píxel.
+- **Lo suyo está bien** (`asTheyHaveIt`): si quien escribe la lista copia mal un nombre de su volante, manda el volante; lo que
+  dice su logo no es un dato inventado, y «quita el texto «OFERTA»» deja el nombre del negocio. Un texto que solo ve quien lo
+  buscaba se mira otra vez, y un precio sin cambiar («S/ 25») se corrige en su sitio (`otherNumber`).
 - **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
   eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).
@@ -3388,14 +3391,15 @@ se pintaba otra, nadie la miraba. Ahora hay un ciclo cerrado, el mismo en todas 
   con imágenes dura más (`pictureRuntimeMs` en `react-agent.js`), también si el mensaje no parecía pedirlas («sí, hazlas»).
 - **El pedido llega entero**: si el modelo elegido no contesta, redacta la imagen el que las ve, no las reglas. Un pueblo, un lugar,
   una época o un movimiento no son un artista (`image-rag-director.js` `isPlaceOrTime`): «al estilo de Cusco» llega al modelo; un
-  artista por su nombre sigue sin imitarse (AGENTS.md §10.3; `NAMES`: los que terminan como un pueblo, «Mondrian»). Una palabra de
+  artista por su nombre sigue sin imitarse (AGENTS.md §10.3; `NAMES`: los que terminan como un pueblo, «Mondrian»). Lo que va
+  escrito en la imagen («Ceviche al estilo de Doña Rosa») se pinta letra por letra (`written`, `quotedIn`). Una palabra de
   paso no decide el tipo de imagen (`image-rag-corpus.js` `isAbout`: «3 gatos negros» salía como maqueta 3D); un estilo nombrado, sí.
 - **Motor** (`image-engine.js`): cuando cambia solo una parte va con `complexity: 'low'` (`touchesLittle`; lo recomienda OpenAI), y una
   respuesta lenta aparta a la versión nueva 10 minutos, no una hora. Dentro de una respuesta del chat se pinta en calidad alta.
 - **Sin fondo** (`image-background-key.js`): «un logo sin fondo» se pinta sobre un color que no está en él ni se nombra (`keyFor`; un
   código como «#E6007E» también cuenta) y ese color se quita aquí (`takeOff`), con el borde limpio: transparencia real con cualquier
-  modelo. De «un logo sin fondo y una tarjeta», solo el logo (`image-cutout.js` `isWithoutBackground`); un pozo sin fondo tiene el
-  suyo. Lo que se le pida después («ahora en azul») la conserva: se cambia sobre ese color (`putOnKey`), salvo que el pedido le
+  modelo. De «un logo sin fondo y una tarjeta», solo el logo (`image-cutout.js` `isWithoutBackground`). «Un gato sin fondo sentado»
+  no tiene; «un pozo sin fondo» y «sin fondo recargado», sí (`ANOTHER`). Lo que se le pida después («ahora en azul») la conserva: se cambia sobre ese color (`putOnKey`), salvo que el pedido le
   ponga un fondo o la lleve a otro sitio («ponlo en una taza»; `getsBackground`).
 - **Dónde**: `/generate-image` (`drawChecked`), `generate_image` y `edit_image` del chat (`picture-change.js` `paintAnew` y
   `paintChange`) y las publicaciones sociales. Una vía nueva que pinte pasa por `paintUntilRight`.

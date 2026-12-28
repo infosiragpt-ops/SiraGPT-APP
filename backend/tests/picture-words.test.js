@@ -17,6 +17,9 @@ test('a letter that is other, missing, left over or the wrong way round is told 
   assert.deepEqual([wrong('Feliz lunes', 'Feilz lunes'), wrong('Feliz lunes', 'FEILZ LUNES')], [['Feliz→Feilz'], ['Feliz→FEILZ']], 'an i is not an l');
   assert.deepEqual(wrong('Gran Remate Hoy', 'GRAN HOY'), ['Remate→null'], 'a word that is nowhere');
   assert.deepEqual(wrong('14 de marzo, 7 pm', '14 de marzo'), ['7→null'], 'a number, however short');
+  // Another number, in the only line that has the rest of it.
+  assert.deepEqual([wrong('S/ 30', 'CEVICHE', 'S/ 25'), wrong('30% de descuento', '15% DE DESCUENTO'), wrong('Sábado 14 de mayo', 'SÁBADO 21 DE MAYO')], [['30→25'], ['30%→15%'], ['14→21']]);
+  assert.deepEqual([wrong('S/ 30', 'Ceviche S/ 25', 'Causa S/ 18'), wrong('S/ 30', 'Mesa 12'), wrong('30', '25')], [['30→null'], ['30→null'], ['30→null']]);
   // Each one writes these signs in its own way.
   for (const [wanted, read] of [
     ['Horario 9:00–18:00', 'HORARIO 9:00 - 18:00'], ['Promo 2x1', 'PROMO 2×1'], ['1° de Mayo', '1º de Mayo'], ['Nº 5', 'No. 5'], ['120 m²', '120 m2'], ['Tel. 987-654-321', 'Tel. 987 654 321'],
