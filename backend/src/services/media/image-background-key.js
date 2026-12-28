@@ -54,7 +54,7 @@ function timesIn(words) {
 const keyFor = (words) => leastOf(KEYS, timesIn(words));
 
 /** What is told to who paints a new picture with nothing behind it. */
-const onKey = (prompt, key) => `${prompt}\n\nThe picture is delivered with nothing behind it, cut out along its edges. For that, paint it whole and by itself, with a margin on every side, on a perfectly flat, uniform ${key.name} background (${key.hex}) that fills every background pixel, including the holes inside it. Wherever the words above say transparent, white or without a background, it is that ${key.name}, and never a checkerboard. No shadow, gradient, texture, reflection or glow on the background, and no ${key.name} in the picture itself. Keep the edges clean.`;
+const onKey = (prompt, key) => `${prompt}\n\nThe picture is delivered with nothing behind it, cut out along its edges. For that, paint it whole and by itself, with a margin on every side, on a perfectly flat, uniform ${key.name} background (${key.hex}) that fills every background pixel, including the holes inside it. Wherever the words above say transparent, white or without a background, it is that ${key.name}, and never a checkerboard. No shadow, gradient, texture, reflection or glow on the background, and no ${key.name} in the picture itself: glass, water and whatever shines look as they do on plain white. Keep the edges clean.`;
 
 /** What is told to who changes a picture that is on its key. */
 const onItsKey = (prompt, key) => `${prompt}\n\nWhat is behind the picture is not a part of it: one flat, uniform ${key.name} (${key.hex}) that is taken off later. It stays exactly that color from edge to edge, in every hole and also where something is gone, with no gradient, texture, glow or shadow that was not asked for, and no ${key.name} goes in what changes.`;
@@ -65,7 +65,7 @@ function keyedPrompt(prompt, key) {
 
 const CLEAR = 60; // as far from it as what was painted of it gets
 const REACH = 3; // points from its edge that may be mixed with it
-const SHADOW = 0.4; // of it in a point, for a shadow or a glow on it: they go further than an edge
+const THROUGH = 0.4; // of it in a point with nothing else but gray: glass, a window, a shadow or a glow on it
 const FITS = 28; // how far a mixed point is from the line between the two colors
 const AROUND = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
 
@@ -75,11 +75,30 @@ function readerOf(data, key, painted) {
   const [h, hh, l, ll] = [high[0], high.at(-1), low[0], low.at(-1)];
   const whole = Math.min(painted[h], painted[hh]) - Math.max(painted[l], painted[ll]);
   const [one, other] = high.length > 1 ? high : low;
+  const tone = painted[one] - painted[other];
+  /** Below 0 for a color that is its opposite. */
+  const over = (i) => (Math.min(data[i + h], data[i + hh]) - Math.max(data[i + l], data[i + ll])) / whole;
   return {
-    share: (i) => Math.max(0, Math.min(1, (Math.min(data[i + h], data[i + hh]) - Math.max(data[i + l], data[i + ll])) / whole)),
-    /** Whether it is the key with some gray, black or white in it, and no other color. */
-    isShade: (i, share) => Math.abs(data[i + one] - data[i + other] - share * (painted[one] - painted[other])) < 26,
+    over,
+    share: (i) => Math.max(0, Math.min(1, over(i))),
+    /** Whether it is the key with some gray, black or white in it, and no other color. The more of it, the more the tint of a glass moves it. */
+    isShade: (i, share) => Math.abs(data[i + one] - data[i + other] - share * tone) < Math.max(26, 10 + 40 * share),
   };
+}
+
+/** The colors that there are most of in the points that have nothing of the key, at most 32. */
+function mainColors(data, what) {
+  const bins = new Float64Array(4 * 4096);
+  let all = 0;
+  for (let p = 0, step = Math.ceil(what.length / 500_000) | 1; p < what.length; p += step) {
+    if (what[p]) continue;
+    const i = 4 * p;
+    const bin = 4 * (((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4));
+    all += 1;
+    bins[bin] += 1; bins[bin + 1] += data[i]; bins[bin + 2] += data[i + 1]; bins[bin + 3] += data[i + 2];
+  }
+  return Array.from({ length: 4096 }, (_, bin) => bins.subarray(4 * bin, 4 * bin + 4)).filter(([many]) => many > all / 500)
+    .sort(([one], [other]) => other - one).slice(0, 32).map(([many, r, g, b]) => [r / many, g / many, b / many]);
 }
 
 /**
@@ -97,49 +116,62 @@ async function removeKeyBackground(buffer, key) {
   if (border.length < (width + height) * 0.5) throw new Error('El modelo no devolvió un fondo uniforme que se pueda quitar.');
   const median = (channel) => { const values = border.map((i) => data[i + channel]).sort((a, b) => a - b); return values[values.length >> 1]; };
   const painted = [median(0), median(1), median(2)];
-  const { share, isShade } = readerOf(data, key, painted);
+  const { over, share, isShade } = readerOf(data, key, painted);
   const size = width * height;
   const [red, green, blue] = painted;
 
-  // 1: nothing. 2: a shadow or a glow on it. 3: next to one of them, or up to REACH points away.
+  // 1: nothing. 2: the key seen through something, or something light or dark over it. 3: next to one of them, or up to REACH points away.
   const what = new Uint8Array(size);
   let cleared = 0;
   for (let p = 0, i = 0; p < size; p += 1, i += 4) {
-    if (p % 1_048_576 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
+    if (p % 524_288 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
     const [r, g, b] = [data[i] - red, data[i + 1] - green, data[i + 2] - blue];
-    if (r * r + g * g + b * b <= CLEAR * CLEAR) { what[p] = 1; cleared += 1; }
+    if (r * r + g * g + b * b <= CLEAR * CLEAR) { what[p] = 1; cleared += 1; continue; }
+    const some = over(i);
+    if (some >= THROUGH && isShade(i, some)) what[p] = 2;
   }
   if (cleared >= size * 0.995) throw new Error('El modelo no conservó el contenido de la imagen.');
 
-  /** Adds to `list` the points around one that are still nothing of that, as `mark` says that they are. */
-  const reach = (p, list, mark) => {
+  const mixed = [];
+  /** Adds the points around one that are still nothing of that. */
+  const reach = (p) => {
     const x = p % width;
     for (let y = p >= width ? p - x - width : p - x; y <= p - x + width && y < size; y += width) {
-      for (let u = x && x - 1; u <= x + 1 && u < width; u += 1) if (!what[y + u] && (what[y + u] = mark(y + u))) list.push(y + u);
+      for (let u = x && x - 1; u <= x + 1 && u < width; u += 1) if (!what[y + u]) { what[y + u] = 3; mixed.push(y + u); }
     }
   };
-  const next = () => 3;
-  const isShadow = (p) => { const part = share(4 * p); return part >= SHADOW && isShade(4 * p, part) ? 2 : 0; };
-  const shadows = [];
-  const edges = [];
   for (let p = 0; p < size; p += 1) {
     if (p % 262_144 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
     // Most of the points have the same all around them.
-    if (what[p] === 1 && (!what[p + 1] || !what[p - 1] || !what[p + width] || !what[p - width] || !what[p - width - 1] || !what[p - width + 1] || !what[p + width - 1] || !what[p + width + 1])) edges.push(p);
+    if ((what[p] === 1 || what[p] === 2) && (!what[p + 1] || !what[p - 1] || !what[p + width] || !what[p - width] || !what[p - width - 1] || !what[p - width + 1] || !what[p + width - 1] || !what[p + width + 1])) reach(p);
   }
-  for (const p of edges) reach(p, shadows, isShadow);
-  for (let at = 0; at < shadows.length; at += 1) {
-    if (at % 65_536 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
-    reach(shadows[at], shadows, isShadow);
-  }
-  const mixed = [];
-  for (const p of edges) reach(p, mixed, next);
-  for (const p of shadows) reach(p, mixed, next);
   const first = mixed.length;
   for (let far = 1, from = 0; far < REACH; far += 1) {
     const to = mixed.length;
-    for (; from < to; from += 1) reach(mixed[from], mixed, next);
+    for (; from < to; from += 1) reach(mixed[from]);
   }
+
+  const colors = mainColors(data, what);
+  /** How much of the key is in a point of a hair or of a thin letter, that is mixed with it all along: what is left is a color of the picture, or gray. */
+  const keyIn = (i, isNext) => {
+    const [r, g, b] = [data[i] - red, data[i + 1] - green, data[i + 2] - blue];
+    let [least, there] = [18 * 18, 1];
+    for (const [cr, cg, cb] of colors) {
+      const [s, t, w] = [cr - red, cg - green, cb - blue];
+      const part = (r * s + g * t + b * w) / (s * s + t * t + w * w);
+      const off = (r - part * s) ** 2 + (g - part * t) ** 2 + (b - part * w) ** 2;
+      // Less than half of a color is not told from another one.
+      if (off < least && part < 1.05) { least = off; there = part > 0.55 ? part : 1; }
+    }
+    if (there < 1) return 1 - there;
+    const some = share(i);
+    return some > 0.08 && (isNext || isShade(i, some)) ? some : 0;
+  };
+  /** Writes in `into` the color that a point has without the key, when only `part` of it is something else. */
+  const leave = (i, part, into, to) => {
+    for (let c = 0; c < 3; c += 1) into[to + c] = Math.max(0, Math.min(255, Math.round((data[i + c] - painted[c] * (1 - part)) / Math.max(part, 0.01))));
+    into[to + 3] = Math.round(data[i + 3] * part);
+  };
 
   // Each one is some of the subject next to it and some of the key: the color of the subject, and as much of it as there is.
   const as = new Uint8Array(4 * mixed.length);
@@ -149,13 +181,15 @@ async function removeKeyBackground(buffer, key) {
     const i = 4 * p;
     const [r, g, b] = [data[i] - red, data[i + 1] - green, data[i + 2] - blue];
     const x = p % width;
-    let best = -1;
+    let from = i;
     let part = 1;
     let furthest = 0;
+    let isThin = true;
     for (let way = 0; way < 8; way += 1) {
       const [dx, dy] = AROUND[way];
       for (let step = 1, u = x + dx, q = p + dx + dy * width; step <= REACH + 1 && u >= 0 && u < width && q >= 0 && q < size; step += 1, u += dx, q += dx + dy * width) {
         if (what[q] === 1 || what[q] === 2) break;
+        if (!what[q]) isThin = false;
         const j = 4 * q;
         const s = data[j] - red;
         const t = data[j + 1] - green;
@@ -164,27 +198,26 @@ async function removeKeyBackground(buffer, key) {
         if (long <= furthest) continue;
         const some = Math.max(0, Math.min(1, (r * s + g * t + b * w) / long));
         const off = (r - some * s) ** 2 + (g - some * t) ** 2 + (b - some * w) ** 2;
-        if (off <= FITS * FITS) { best = j; part = some; furthest = long; }
+        if (off <= FITS * FITS) { from = j; part = some; furthest = long; }
       }
     }
-    const from = best >= 0 && part < 0.97 ? best : i;
-    // The middle of a thin line has some of the key too.
-    const some = share(from);
-    const isMixed = some > 0.08 && (best < 0 ? at < first : what[from >> 2] === 3 && isShade(from, some));
-    leave(from, isMixed ? some : 0, from === i ? 1 : part, as, 4 * at);
+    const isAlone = from === i;
+    // One that has no more of the key than the other only has another color of its own: the fur of a cat, the skin of a face.
+    if (!isAlone) part = Math.max(part, Math.min(1, (1 - over(i)) / (1 - over(from))));
+    if (part >= 0.97) { from = i; part = 1; }
+    if (isThin) part *= 1 - keyIn(from, isAlone);
+    else if (isAlone && at < first && share(i) > 0.08) part *= 1 - share(i);
+    leave(i, part, as, 4 * at);
+    // There is too little of it here to know its color.
+    if (part < 0.4 && from !== i) for (let c = 0; c < 3; c += 1) as[4 * at + c] = data[from + c];
   }
-  /** Writes `part` of a point, without the `some` of the key that is in it. */
-  function leave(from, some, part, into, at) {
-    for (let c = 0; c < 3; c += 1) into[at + c] = Math.max(0, Math.min(255, Math.round((data[from + c] - painted[c] * some) / Math.max(1 - some, 0.01))));
-    into[at + 3] = Math.round(data[from + 3] * (1 - some) * part);
-  }
-  for (const p of shadows) leave(4 * p, share(4 * p), 1, data, 4 * p);
-  for (let at = 0; at < mixed.length; at += 1) for (let c = 0; c < 4; c += 1) data[4 * mixed[at] + c] = as[4 * at + c];
-  // White, for a program that does not know that there is nothing.
   for (let p = 0, i = 0; p < size; p += 1, i += 4) {
-    if (p % 1_048_576 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
-    if (what[p] === 1) { data[i] = 255; data[i + 1] = 255; data[i + 2] = 255; data[i + 3] = 0; }
+    if (p % 524_288 === 0) await yieldTurn(); // eslint-disable-line no-await-in-loop
+    if (what[p] === 2) leave(i, 1 - share(i), data, i);
+    // White, for a program that does not know that there is nothing.
+    else if (what[p] === 1) { data[i] = 255; data[i + 1] = 255; data[i + 2] = 255; data[i + 3] = 0; }
   }
+  for (let at = 0; at < mixed.length; at += 1) for (let c = 0; c < 4; c += 1) data[4 * mixed[at] + c] = as[4 * at + c];
   return sharp(data, { raw: { width, height, channels: 4 } }).png().toBuffer();
 }
 
@@ -210,21 +243,33 @@ async function withNewSides(buffer, { width, height, exact }) {
 }
 const flat = (buffer, color) => sharp(buffer, { limitInputPixels: LARGEST }).flatten({ background: color }).png().toBuffer();
 
-/** What there is of a background in a picture: `edge`, of its border; `haze`, of its points, half there; `left`, like the key; and `solid`, all that is there. */
+/** What there is of a background in a picture: `edge`, of its border; `haze`, of its points, half there and not inside of anything, as a glass is; `left`, like the key; and `solid`, all that is there. */
 async function remainsOf(buffer, key = null) {
   const { data, info: { width, height } } = await sharp(buffer, { limitInputPixels: LARGEST, failOn: 'none' }).resize(256, 256, { fit: 'inside', kernel: 'nearest', withoutEnlargement: true })
     .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   const { share, isShade } = key ? readerOf(data, key, key.rgb) : { share: () => 0 };
   let [haze, left, edge, solid] = [0, 0, 0, 0];
-  for (let i = 0; i < data.length; i += 4) {
-    const [x, y, alpha] = [(i / 4) % width, Math.floor(i / 4 / width), data[i + 3]];
-    if (alpha > 12 && alpha < 243) haze += 1;
-    if (alpha <= 127) continue;
+  const all = width * height;
+  const seen = new Uint8Array(all);
+  const outside = [];
+  const go = (p) => { if (!seen[p] && data[4 * p + 3] < 243) { seen[p] = 1; outside.push(p); } };
+  for (let p = 0; p < all; p += 1) {
+    const [x, y, i] = [p % width, Math.floor(p / width), 4 * p];
+    const isEdge = !x || !y || x === width - 1 || y === height - 1;
+    if (isEdge) go(p);
+    if (isEdge && data[i + 3] > 12) edge += 1;
+    if (data[i + 3] <= 127) continue;
     solid += 1;
     if (share(i) > 0.5 && isShade(i, share(i))) left += 1;
-    if (!x || !y || x === width - 1 || y === height - 1) edge += 1;
   }
-  const all = width * height;
+  for (let at = 0; at < outside.length; at += 1) {
+    const p = outside[at];
+    if (data[4 * p + 3] > 12) haze += 1;
+    if (p % width) go(p - 1);
+    if (p % width < width - 1) go(p + 1);
+    if (p >= width) go(p - width);
+    if (p < all - width) go(p + width);
+  }
   return { left: left / all, haze: haze / all, solid: solid / all, edge: edge / (2 * (width + height)) };
 }
 

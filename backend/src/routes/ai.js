@@ -12704,7 +12704,7 @@ router.post(
       const drawJob = async (job) => {
         const { canvas, target: its } = job;
         const here = canvas.here === undefined ? await madeHere(canvas, its) : canvas.here;
-        if (here) return { b64: here.buffer.toString('base64'), processing: here.processing, isClear: here.isClear };
+        if (here) return { b64: here.buffer.toString('base64'), isClear: here.isClear, processing: here.processing };
         if (refusal) throw Object.assign(new Error(refusal.error), { code: refusal.code });
         const first = await job.from?.made?.catch(() => null);
         requestAbortController.signal.throwIfAborted();

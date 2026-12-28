@@ -98,6 +98,43 @@ test('its edge has the colour of the subject and none of the one behind; a shado
   assert.deepEqual(await at(picture, 200, 90), [232, 85, 200, 255], 'a pink dot inside of it stays');
 });
 
+/** How far a picture is from the one that it had to be, seen on white and on black: the mean of the points where `which` says so. */
+async function farFrom(truth, picture, which) {
+  const [was, is] = await Promise.all([truth, picture].map((buffer) => sharp(buffer).ensureAlpha().raw().toBuffer()));
+  let [sum, all] = [0, 0];
+  for (let i = 0; i < was.length; i += 4) {
+    if (!which(was[i + 3], (i / 4) % SIDE, Math.floor(i / 4 / SIDE))) continue;
+    all += 1;
+    sum += Math.max(...[0, 255].flatMap((behind) => [0, 1, 2].map((c) => Math.abs((was[i + c] * was[i + 3] + behind * (255 - was[i + 3])) - (is[i + c] * is[i + 3] + behind * (255 - is[i + 3]))) / 255)));
+  }
+  return sum / all;
+}
+
+test('hair of any colour has none of the one behind, a photo keeps its points up to the edge, and glass lets what is behind be seen', async () => {
+  const key = keyFor('a cat');
+  const soft = (buffer) => sharp(buffer).blur(0.8).png().toBuffer();
+  const strands = Array.from({ length: 70 }, (_, one) => { const turn = (one / 70) * 2 * Math.PI; return `M${200 + 78 * Math.cos(turn)} ${200 + 78 * Math.sin(turn)} L${200 + 170 * Math.cos(turn + 0.2)} ${200 + 170 * Math.sin(turn + 0.2)}`; }).join(' ');
+  for (const colour of ['#3b2314', '#e0b15e', '#c4622d']) {
+    const head = `<circle cx="200" cy="200" r="80" fill="${colour}"/><path d="${strands}" stroke="${colour}" stroke-width="1.6"/>`;
+    const { picture } = await takeOff(await soft(await draw(flat(key.hex), head)), key); // eslint-disable-line no-await-in-loop
+    const far = await farFrom(await soft(await draw('', head)), picture, (alpha) => alpha > 60 && alpha < 250); // eslint-disable-line no-await-in-loop
+    assert.ok(far < 14, `${colour}: ${far}`);
+  }
+
+  // Every point of a photo is another colour: that is not some of what is behind.
+  let seed = 7;
+  const some = (from, to) => { seed = (seed * 16807) % 2147483647; return from + (seed % (to - from)); };
+  const grain = Buffer.from(Array.from({ length: SIDE * SIDE }, () => { const light = some(-22, 22); return [150 + light, 104 + light, 72 + light]; }).flat());
+  const photo = await sharp(grain, { raw: { width: SIDE, height: SIDE, channels: 3 } }).composite([{ input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${SIDE}" height="${SIDE}"><rect x="60" y="60" width="280" height="280"/></svg>`), blend: 'dest-in' }]).png().toBuffer();
+  const { picture: cut } = await takeOff(await sharp(photo).flatten({ background: key.hex }).png().toBuffer(), key);
+  assert.ok(await farFrom(photo, cut, () => true) < 0.5);
+
+  const glass = (behind) => draw(behind, '<path d="M130 70 H270 L250 330 H150 Z" fill="#cfe4f2" fill-opacity=".4" stroke="#3c5870" stroke-width="10"/>');
+  const { picture: cup, clear } = await takeOff(await glass(flat(key.hex)), key);
+  assert.equal(clear, true); // it is inside of something
+  assert.ok(await farFrom(await glass(''), cup, (alpha, x, y) => x > 170 && x < 230 && y > 100 && y < 300) < 16);
+});
+
 test('what a painter leaves of its background is known, and what could be taken off is', async () => {
   const key = keyFor('a ring');
   for (const [name, behind] of [
