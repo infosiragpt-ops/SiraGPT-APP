@@ -19,8 +19,8 @@ const { detectImageType } = require('../agents/image-directive');
 const { readFormat, readFileTypes } = require('./picture-format');
 const { check: coloursIn } = require('./picture-colors');
 const { inWords, asPainted, REVIEW } = require('./picture-checks');
-const { copyOf, readTexts, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE } = require('./picture-reading');
-const { spelled, wordsOf, wrongWords, linesOf, saysANumber, quotedIn, toneless, isSlipOf, mistakes } = require('./picture-words');
+const { copyOf, readTexts, changeIn, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE, MOST_SENT } = require('./picture-reading');
+const { spelled, wordsOf, wrongWords, linesOf, placesIn, isFigure, saysANumber, quotedIn, toneless, isSlipOf, mistakes } = require('./picture-words');
 const { readBoxes } = require('./picture-material');
 const { flat, plainFor } = require('./image-background-key');
 
@@ -30,7 +30,7 @@ const LONGEST_LINE = 800;
 const MOST_GIVEN = 8; // of what had to go in it, seen by whoever looks at the result
 const MOST_BROKEN = 4;
 const MOST_DOUBTS = 6;
-const MOST_READ = 3; // of what came with the request, for the words that are in it
+const MOST_MADE = 2; // lines with a number that nobody gave
 const HARD_TO_COUNT = 6; // from there on, one more or one less is a mistake of who counts
 const LOOK_MS = 30_000;
 const CLOSER_MS = 20_000;
@@ -246,53 +246,77 @@ const countFault = ({ count, what, called }, there, language) => ({
   said: byTheirLanguage(language, `hay ${there} ${called} y pediste ${count}`, `there ${there === 1 ? 'is' : 'are'} ${there} ${called} and you asked for ${count}`),
 });
 
-// Then its words are not the ones that were there. «Mantén los textos», «corrige los colores» and «con acentos dorados» ask for no other letters.
+// Then its words are not the ones that were there. «Mantén los textos», «corrige la hora» and «con acentos dorados» ask for no other letters.
 const ABOUT_ITS_WRITING_RE = new RegExp([
   'ortogr|errata|tilde|acentos?(?!\\p{L}|\\s+\\p{L}{2,})|typo|spell|proofread|trad[uú][cz]|translat',
-  '(?:corr[eéií][gj]|correc)(?!.{0,30}(?:colou?r|luz|luces|light|tono|brillo|contraste|perspectiv))',
+  '(?:corr[eéií][gj]|correc)\\p{L}{0,12}(?!\\p{L}|\\s+esto:)(?=\\P{L}*$|.{0,40}(?:text|palabra|letr|word|error|falt|escri|redac|gram[aá]t|puntuaci))',
   '(?<!\\p{L})(?:en|al|in|into|to) (?:ingl[eé]s|espa[nñ]ol|castellano|franc[eé]s|portugu[eé]s|italiano?|alem[aá]n|quechua|chino|japon[eé]s|coreano'
     + '|english|spanish|french|portuguese|german|chinese|japanese|korean)(?!\\p{L})',
 ].join('|'), 'iu');
+/** Whether only the accents of a word are others there. */
+const isAccent = ({ word, read }) => Boolean(read) && toneless(inSmall(word)) === toneless(inSmall(read));
 /**
  * Which words are the ones that they asked for, and not some that somebody copied from what they sent. They said it, or it is described together with
  * the one that was there: «replace "8:00 PM" with "7:00 PM"». An accent is asked for by whoever writes it: «mi panaderia» does not ask for the one that
  * their sign, «Panaderia El Sol», does not have.
  * @param {string[]} texts  the ones that have to be in the picture: «Av. Tupac Amaru 210» is not asked for because another one says «Túpac»
- * @returns {{ isAsked: (wrong: { word: string, read: string|null }) => boolean, isDescribed: (word: string) => boolean, isMadeUp: (word: string, own: string) => boolean }}
- *   `isMadeUp`: nobody said that word instead of theirs, so whoever wrote it down slipped
+ * @returns {{ isAsked: (wrong: { word: string, read: string|null }) => boolean, isDescribed: (word: string) => boolean, isMadeUp: (word: string, own: string) => boolean,
+ *   isAsDescribed: (wrong: { word: string, read: string|null }) => boolean }}
+ *   `isMadeUp`: nobody said that word instead of theirs, so whoever wrote it down slipped. `isAsDescribed`: it has the accents that whoever painted it was told
  */
 function askedIn(request, instruction, texts) {
   // Whoever paints is also told the request, in their own words: that copy says nothing new.
-  const [isSaid, isTold, isListed] = [request, request ? instruction.replaceAll(request, ' ') : instruction, texts.join('\n')].map((text) => {
+  const own = request ? instruction.replaceAll(request, ' ') : instruction;
+  const [isSaid, isTold, isListed] = [request, own, texts.join('\n')].map((text) => {
     const words = wordsOf(text).map(({ word }) => word);
     const [exact, plain] = [new Set(words), new Set(words.map(toneless))];
     return (said, withAccents = false) => wordsOf(said).every(({ word }) => (withAccents ? exact.has(word) : plain.has(toneless(word))));
   });
   const isDescribed = (said) => isSaid(said) || isTold(said);
-  const isAccent = ({ word, read }) => toneless(inSmall(word)) === toneless(inSmall(read));
+  // «Cambia la hora de mi cevicheria» says it in passing, and their sign may say «CEBICHERÍA»: what is asked for is also in what whoever paints is told.
+  const isMeant = (said, withAccents = false) => isSaid(said, withAccents) && (!quotedIn(own).length || isTold(said, withAccents));
   const isAsked = (one) => {
-    if (one.read && isAccent(one)) return isSaid(one.word, true) || (isTold(one.word, true) && isTold(one.read, true) && !isListed(one.read, true));
-    return isSaid(one.word) || (Boolean(one.read) && isDescribed(one.word) && isDescribed(one.read));
+    const { word, read } = one;
+    if (isAccent(one)) return isMeant(word, true) || (isTold(word, true) && isTold(read, true) && !isListed(read, true));
+    if (!read) return isSaid(word);
+    const isSlip = !/\d/.test(word) && isSlipOf(inSmall(word), inSmall(read));
+    // «El apellido es Quispe, no Quipse» says both.
+    return isSlip ? isMeant(word) || (isSaid(word) && isSaid(read)) || (isTold(word) && isDescribed(read)) : isSaid(word) || (isDescribed(word) && isDescribed(read));
   };
+  // «gran inauguracion», typed in a hurry, is painted as «Gran inauguración».
+  const isAsDescribed = (one) => isAccent(one) && isTold(one.read, true) && !isTold(one.word, true) && !(isSaid(one.word, true) && toneless(one.word) !== one.word);
   // A number may be worked out from another one that they said: «sube los precios 10 %».
   const isMadeUp = (word, own) => !isDescribed(word) && (!/\d/.test(word) || isDescribed(own) || !saysANumber(`${request}\n${instruction}`));
-  return { isAsked, isDescribed, isMadeUp };
+  return { isAsked, isDescribed, isMadeUp, isAsDescribed };
+}
+
+/**
+ * Whether what is wrong in a text is what it had to change in the one whose place it takes. Of «Bodega Yolita, 7 pm» instead of «Bodega Yolyta, 8 pm»,
+ * only the hour is: whoever copied the name slipped. And an accent is only when the other one does not have it.
+ * @returns {(wrong: { word: string, read: string|null }) => boolean}
+ */
+function newIn(text, was) {
+  const [now, before] = [text, was].map((one) => wordsOf(one).map(({ word }) => word));
+  const other = now.filter((word) => !before.includes(word));
+  const plain = other.filter((word) => /\d/.test(word) || !before.some((one) => isSlipOf(word, one)));
+  const its = new Set(plain.length ? plain : other);
+  return (one) => (!isAccent(one) || before.includes(inSmall(one.read))) && wordsOf(one.word).some(({ word }) => its.has(word));
 }
 
 /**
  * A text that is not as the list says, and what is wrong in it. Whoever wrote the list, or the picture, copied the words that nobody asked for
  * from what they sent, and slips too: «YOLITA» for «YOLYTA», «John» for «JHON». Those are right as they are there.
- * @param {{ text: string, wrong: object[], was: { read: object[] }|null, isAsked: Function, isDescribed: Function, isMadeUp: Function }} reading  `was`: what is written in what they sent
+ * @param {{ text: string, wrong: object[], sent: { read: object[] }|null, isAsked: Function, isDescribed: Function, isMadeUp: Function }} reading  `sent`: what is written in what they sent
  */
-function asTheyHaveIt({ text, wrong, was, isAsked, isDescribed, isMadeUp }) {
+function asTheyHaveIt({ text, wrong, sent, isAsked, isDescribed, isMadeUp }) {
   // Nobody could read it: then it stays.
-  const theirs = new Map((was ? wrongWords(text, was.read) : wrong).filter((one) => !isAsked(one)).map(({ word, read }) => [word, read]));
+  const theirs = new Map((sent ? wrongWords(text, sent.read) : wrong).filter((one) => !isAsked(one)).map(({ word, read }) => [word, read]));
   // «PANADERIA» is no mistake, capitals may go without their accents, and it is how theirs has it.
-  const lettered = new Map((was?.read || []).flatMap((line) => wordsOf(line.text)).map(({ raw, word }) => [toneless(word), raw]));
-  // Another hour, or another name, that somebody said is no slip: it may be what the change writes, in other words than theirs.
+  const lettered = new Map((sent?.read || []).flatMap((line) => wordsOf(line.text)).map(({ raw, word }) => [toneless(word), raw]));
+  // Another hour, another price or another name that somebody said is no slip: it may be what the change writes, in other words than theirs.
   const right = (word) => {
     const own = theirs.get(word);
-    if (own) return isMadeUp(word, own) || isSlipOf(inSmall(word), inSmall(own)) ? own : word;
+    if (own) return isMadeUp(word, own) || (isSlipOf(inSmall(word), inSmall(own)) && !(/\d/.test(word) && isDescribed(word))) ? own : word;
     const same = lettered.get(toneless(inSmall(word)));
     return same && inSmall(same) !== inSmall(word) && !isAsked({ word, read: same }) ? same : word;
   };
@@ -308,10 +332,10 @@ function asTheyHaveIt({ text, wrong, was, isAsked, isDescribed, isMadeUp }) {
 /**
  * Before the letters of their own picture are changed, the text is looked for there as it is read now, cut out and spelt: whoever copies all
  * of it slips like whoever wrote the list («Yolita», that everyone expects). What is written there like that is not wrong.
- * @param {{ ask: Function, picture: Buffer, copy: { read: object[] }, texts: Array<{ text: string, wrong: object[] }>, isAsked: Function }} reading  `wrong` loses what is theirs
+ * @param {{ ask: Function, picture: Buffer, copy: { read: object[] }, texts: Array<{ text: string, wrong: object[], isAsked: Function }> }} reading  `wrong` loses what is theirs
  */
-async function keepTheirLetters({ ask, picture, copy, texts, isAsked }) {
-  const changed = texts.filter(({ wrong }) => wrong.some((one) => one.read && !isAsked(one)));
+async function keepTheirLetters({ ask, picture, copy, texts }) {
+  const changed = texts.filter(({ wrong, isAsked }) => wrong.some((one) => one.read && !isAsked(one)));
   if (!changed.length) return;
   const asRead = changed.map(({ text, wrong }) => ({ text: wrong.reduce((all, { word, read }) => (read ? all.replace(word, () => read) : all), text), told: null }));
   const found = await readTexts({ ask, picture, copy, texts: asRead }).catch(() => []);
@@ -357,13 +381,14 @@ function findingsOf({ list, look, copy, said, material, language }) {
       const anyWay = /\d/.test(check.text) ? ` (${ANY_WAY})` : '';
       // Its letters are right, and somebody saw another thing: «$ 25» for «S/ 25», a word twice, another order.
       if (no && off && !off.length) {
-        add(index, 'words', { ...asTold, asks: `«${check.text}» is written in it exactly like that, with the same signs, each word only once and in that order${anyWay}`, open: true, disputed: true });
+        const instead = check.was ? `, and «${check.was}» is no longer in its place nor beside it` : '';
+        add(index, 'words', { ...asTold, asks: `«${check.text}» is written in it exactly like that, with the same signs, each word only once and in that order${anyWay}${instead}`, open: true, disputed: true });
       // Whoever looked for it sees it, and whoever copied all that is written did not: it is small print, or a price that was never changed.
       } else if (told?.yes && off?.length && off.every(({ read }) => !read)) {
         const others = strange.slice(0, 4).map(({ text }) => `«${text.slice(0, LONGEST)}»`).join(', ');
         add(index, 'words', {
           ...point, wrong: '', lost: off, open: true, disputed: true,
-          asks: `the words «${check.text}» can be read in it, all of them${anyWay}${others && `. Somebody who did not know what it had to say read ${others}, and not that`}`,
+          asks: `the words «${check.text}» can be read in it, all of them${anyWay}${check.was ? `, in the place of «${check.was}»` : ''}${others && `. Somebody who did not know what it had to say read ${others}, and not that`}`,
         });
       }
       return;
@@ -384,7 +409,7 @@ function findingsOf({ list, look, copy, said, material, language }) {
       add(index, check.kind, { ...asTold, ...(check.given && { given: check.given }), open: !told, sure: no && check.kind === 'colours' });
     }
   });
-  for (const { text, box } of said === null || !copy ? [] : numbersNobodyGave(copy.read, said).slice(0, 2)) {
+  for (const { text, box } of said === null || !copy ? [] : numbersNobodyGave(copy.read, said, MOST_MADE)) {
     const shown = `«${text.slice(0, LONGEST)}»`;
     add(null, 'invented', {
       open: true, disputed: true, box, text,
@@ -515,31 +540,47 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   const everything = [request, instruction, ...list.map(({ text }) => text)].join('\n');
   const found = findingsOf({ list, look, copy, said: design && !changes && instruction !== null ? everything : null, material, language });
   const doubts = closer ? [...found.filter(({ sure, open }) => !sure && !open), ...found.filter(({ open }) => open)].slice(0, MOST_DOUBTS) : [];
-  const texts = list.flatMap(({ kind, text }, check) => (kind === 'words' ? [{ check, text, told: look.points.get(check)?.yes ?? null, box: look.points.get(check)?.box }] : []));
+  const texts = list.flatMap(({ kind, text, was }, check) => (kind === 'words' ? [{ check, text, was, told: look.points.get(check)?.yes ?? null, box: look.points.get(check)?.box }] : []));
   const [read, left] = await Promise.all([
     texts.length ? readTexts({ ask, picture: result, copy, texts, closer }).catch(() => []) : [],
     doubts.length ? lookCloser({ ask, result, original: before, list, doubts, material, clear, language }).catch(() => doubts) : [],
   ]);
   for (const { check, lost } of left) if (lost) read[texts.findIndex((one) => one.check === check)] = { wrong: lost, box: null, sure: true };
+  const theirs = [before, ...material.slice(0, MOST_SENT).map(({ buffer }) => buffer)].filter(Boolean);
+  // Of a change, the list says which texts take the place of another one, and the rest stay, also when it is the spelling that is put right.
+  const [isWriting, saysWhich] = [ABOUT_ITS_WRITING_RE.test(request), texts.some(({ was }) => was)];
+  const mayBeTheirs = ({ was }) => theirs.length > 0 && (!isWriting || (saysWhich && !was));
+  // A price by itself may be there, too small for whoever copied it, with the old one in another dish.
+  const seemsUnmade = ({ text, was }) => Boolean(was && copy) && !isFigure(text) && !placesIn(text, copy.read).length && placesIn(was, copy.read).length > 0;
   // What is written in what they sent, said by somebody who knows nothing: before something of theirs is taken for wrong, or for made up.
-  const theirs = [before, ...material.slice(0, MOST_READ).map(({ buffer }) => buffer)].filter(Boolean);
-  const mayBeTheirs = theirs.length > 0 && read.some(Boolean) && !ABOUT_ITS_WRITING_RE.test(request);
-  const reads = closer && (mayBeTheirs || (material.length > 0 && left.some(({ kind }) => kind === 'invented')));
-  const written = reads ? (await Promise.all(theirs.map((picture) => quietly(copyOf({ ask, picture }))))).filter(Boolean) : [];
-  const was = written.length ? { read: written.flatMap((one) => one.read) } : null;
-  const { isAsked, isDescribed, isMadeUp } = askedIn(request, instruction || '', words);
-  const asTheirs = read.map((one, index) => one && (mayBeTheirs && (was || changes)
-    ? asTheyHaveIt({ text: texts[index].text, wrong: one.wrong, was, isAsked, isDescribed, isMadeUp }) : { text: texts[index].text, wrong: one.wrong }));
-  if (changes && mayBeTheirs && was) await keepTheirLetters({ ask, picture: before, copy: was, texts: asTheirs.filter(Boolean), isAsked });
-  const misread = read.flatMap((one, index) => {
+  const reads = closer && (texts.some((one, index) => (read[index] ? one.was || mayBeTheirs(one) : seemsUnmade(one))) || (material.length > 0 && left.some(({ kind }) => kind === 'invented')));
+  const written = reads ? await Promise.all(theirs.map((picture) => quietly(copyOf({ ask, picture })))) : [];
+  const sent = written.some(Boolean) ? { read: written.flatMap((one) => one?.read || []) } : null;
+  if (changes && written[0]) {
+    texts.forEach((one, index) => {
+      const its = one.was && copy && (read[index] || seemsUnmade(one)) && changeIn(one, words, copy, written[0]);
+      if (its) read[index] = { ...its, sure: its.isAsItWas || Boolean(read[index]?.sure) };
+    });
+  }
+  const { isAsked, isDescribed, isMadeUp, isAsDescribed } = askedIn(request, instruction || '', words);
+  const asTheirs = texts.map((one, index) => {
+    if (!read[index]) return null;
+    const { text, was } = one;
+    const { wrong } = read[index];
+    const isNew = was ? newIn(text, was) : () => false;
+    const its = { isAsked: (off) => isNew(off) || isAsked(off), mayBeTheirs: mayBeTheirs(one) };
+    return { ...its, ...(its.mayBeTheirs && (sent || changes) ? asTheyHaveIt({ text, wrong, sent, isAsked: its.isAsked, isDescribed, isMadeUp }) : { text, wrong }) };
+  });
+  if (changes && sent) await keepTheirLetters({ ask, picture: before, copy: sent, texts: asTheirs.filter((one) => one?.mayBeTheirs) });
+  const misread = asTheirs.flatMap((one, index) => {
     if (!one) return [];
-    const { check } = texts[index];
-    const { text, wrong } = asTheirs[index];
-    list[check].text = text; // for the attempts that come
-    return wrong.length || !one.wrong.length ? [{ check, kind: 'words', ...wordsFault(text, wrong, language), box: one.box, sure: one.sure }] : [];
+    const [{ check }, { box, sure, wrong: off }] = [texts[index], read[index]];
+    const wrong = isWriting ? one.wrong : one.wrong.filter((its) => one.isAsked(its) || !isAsDescribed(its));
+    list[check].text = one.text; // for the attempts that come
+    return wrong.length || !off.length ? [{ check, kind: 'words', ...wordsFault(one.text, wrong, language), box, sure }] : [];
   });
   // A number that is in what they sent was not made up, nor was one that is only written wrong: that has its own order, and this one would take the text off.
-  const accounted = [everything, ...(was ? was.read.map(({ text }) => text) : []), ...asTheirs.flatMap((one) => (one ? one.wrong.map(({ read: there }) => there || '') : []))].join('\n');
+  const accounted = [everything, ...(sent ? sent.read.map(({ text }) => text) : []), ...asTheirs.flatMap((one) => (one ? one.wrong.map(({ read: there }) => there || '') : []))].join('\n');
   const isAccounted = ({ kind, text }) => kind === 'invented' && !numbersNobodyGave([{ text }], accounted).length;
   const faults = [
     ...behind, ...misread,

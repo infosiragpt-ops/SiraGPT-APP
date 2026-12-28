@@ -29,7 +29,7 @@ const { sanitizeFinalAnswerDiagnostics } = require('../src/services/react-agent'
 const { readChecks } = require('../src/services/media/picture-checks');
 const { readLook } = require('../src/services/media/picture-review');
 const { readCopy, answersIn } = require('../src/services/media/picture-reading');
-const { wrongWords, wordsOf, asSaid, quotedIn } = require('../src/services/media/picture-words');
+const { wrongWords, wordsOf, quotedIn } = require('../src/services/media/picture-words');
 const { directImagePrompt } = require('../src/services/media/image-rag-director');
 const { takePart } = require('../src/services/media/picture-instruction');
 const usage = require('../src/services/usage-service');
@@ -210,9 +210,9 @@ test('a request for a picture is directed at once, however long it is', async ()
     const request = asked(again, 100_000);
     await atOnce(() => directImagePrompt({ prompt: request, rawUserPrompt: request, aspectRatio: '1:1', quality: '2K', model: 'gpt-image-2', count: 1 }), 2000);
   }
-  for (const again of ['a-', '«a» ', 'a, ', ',', ';:', '1,', '0', 's/', '7pm ', ' ']) {
+  for (const again of ['a-', '«a» ', 'a, ', ',', ';:', '1,', '0', 's/', '7pm ', ' ', '1 ', '987 654 ', '1/', '14 | ', 'S/ 9', '12:00 m. ', 'HORA: ']) {
     const request = asked(again, 200_000);
-    await atOnce(() => { wordsOf(request); asSaid(request); quotedIn(request); });
+    await atOnce(() => { wordsOf(request); quotedIn(request); });
   }
 });
 
@@ -220,6 +220,7 @@ test('what a model says of a picture is read at once, also when it repeats itsel
   const checks = readChecks('MUST a cat\nCOUNT 3 llamas\nWORDS "Mistura 2027"');
   for (const [starts, again] of [
     ['', ' '], ['', 'MUST a\n'], ['WORDS ', '«a»'], ['1: ', '[1,2,3,4]'], ['1: a. NO: ', '['], ['', '1: '], ['', '<think>'],
+    ['WORDS "a"', ' instead of "b"'], ['WORDS "a"', ' instead of'], ['WORDS ', 'becomes "a" '], ['WORDS a ', 'instead of '],
     ['READ 1,1,1,1: ', 'a '], ['READ ', '1.'], ['COUNT 1', ' 1'], ['ONLY ', '1,'], ['ONLY ', '1,2,3,4 a|'], ['ONLY', ' '], ['', '«'],
   ]) {
     const reply = starts + again.repeat(60_000 / again.length);

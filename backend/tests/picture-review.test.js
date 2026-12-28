@@ -255,6 +255,70 @@ test('a change that was asked for is never put back as it was in their flyer', a
   assert.deepEqual(await change({ ...hour, request: 'que sea a las siete de la noche', described: 'The hour is now "7:00 PM".', there: ['HORA: 8:00 PM', 'HORA: 1:00 PM', 'HORA: 7:00 PM'] }), ['7:00 PM', '', 'dice «1:00» en vez de «7:00»', '']);
 });
 
+/** What is told of a flyer with several lines after a change: `theirs` and `there` are the lines that it had and that it has; `list`, only the ones that somebody looks for. */
+async function changed({ theirs, there, list, request, instruction = '', closer = '1: YES\n2: YES' }) {
+  const lines = async (question) => ((await reds(question)) ? theirs : there);
+  const copied = (all) => all.map((text, index) => `READ 10,${10 + index * 15},60,10: ${text}`).join('\n');
+  const checks = readChecks(`MUST the change\n${list}`);
+  const { faults } = await look({
+    // Whoever looks for them sees all of them right.
+    look: checks.map((_, index) => `${index + 1}: YES`).join('\n'), copy: async (question) => copied(await lines(question)), closer,
+  }, { request, instruction, original: await picture(1600, 800, '#cc3333'), checks });
+  return { told: faults.map(({ said }) => said), boxes: faults.map(({ box }) => box && box.y) };
+}
+
+test('a change that nobody made is told, however it was asked for', async () => {
+  const party = ['CUMPLEAÑOS DE LUCÍA', 'SÁBADO 14 DE MARZO', 'HORA: 8:00 PM'];
+  const hour = { theirs: party, list: 'WORDS "7:00 PM" instead of "8:00 PM"', instruction: 'The hour is now "7:00 PM".' };
+  for (const request of ['cambia la hora a las siete', 'que sea una hora antes', 'corrige la hora, es a las siete', 'Corrige esto: la hora']) {
+    assert.deepEqual(await changed({ ...hour, request, there: party }), { told: ['dice «8:00» en vez de «7:00»'], boxes: [40] }, request); // eslint-disable-line no-await-in-loop
+    assert.deepEqual((await changed({ ...hour, request, there: [...party.slice(0, 2), 'HORA: 7:00 PM'] })).told, [], request); // eslint-disable-line no-await-in-loop
+  }
+  assert.deepEqual((await changed({ ...hour, request: 'cambia la hora a las siete', there: [...party.slice(0, 2), 'HORA: 1:00 PM'] })).told, ['dice «1:00» en vez de «7:00»']);
+  // Another name, that has nothing of the old one, and a price that nobody said.
+  const shop = await changed({ theirs: ['BODEGA YOLYTA', 'JR. CUSCO 145'], there: ['BODEGA YOLYTA', 'JR. CUSCO 145'], list: 'WORDS "Doña Rosita" instead of "Yolyta"', request: 'cámbiale el nombre, ahora es de mi mamá', instruction: 'The name is now "Doña Rosita".' });
+  assert.deepEqual([shop.told, shop.boxes], [['dice «YOLYTA» en vez de «Doña Rosita»'], [10]]);
+  assert.deepEqual((await changed({ theirs: ['CEVICHE S/ 25'], there: ['CEVICHE S/ 25'], list: 'WORDS "Ceviche S/ 50" instead of "Ceviche S/ 25"', request: 'ponlo al doble', instruction: 'It costs "S/ 50".' })).told, ['dice «S/ 25» en vez de «S/ 50»']);
+});
+
+test('the price that changes is the one of its dish, and the others stay as they were', async () => {
+  const menu = ['CEVICHE S/ 25', 'JALEA S/ 32', 'CHAUFA S/ 25', 'LOMO S/ 36'];
+  const price = (there, list = 'WORDS "Ceviche S/ 35" instead of "Ceviche S/ 25"', more = {}) => changed({ ...more, theirs: menu, there, list, request: 'el ceviche ahora cuesta 35', instruction: 'The ceviche now says "S/ 35".' });
+  assert.deepEqual((await price(['CEVICHE S/ 35', ...menu.slice(1)])).told, []);
+  assert.deepEqual([(await price(menu)).told, (await price(menu)).boxes], [['dice «S/ 25» en vez de «S/ 35»'], [10]]);
+  const slip = await price(['CEVICHE S/ 38', ...menu.slice(1)]);
+  assert.deepEqual([slip.told, slip.boxes], [['dice «S/ 38» en vez de «S/ 35»'], [10]], 'and not the 36 of the lomo, that is more like it');
+  // The list says only the price.
+  const bare = 'WORDS "S/ 35" instead of "S/ 25"';
+  assert.deepEqual((await price(['CEVICHE S/ 35', ...menu.slice(1)], bare)).told, []);
+  const unmade = await price(menu, bare, { closer: '1: there is no 35. NO' });
+  assert.deepEqual([unmade.told, unmade.boxes], [['dice «S/ 25» en vez de «S/ 35»'], [null]], 'nobody can tell which of the two had to change');
+  assert.deepEqual((await price(['CEVICHE S/ 38', ...menu.slice(1)], bare, { closer: '1: it says 38. NO' })).told, ['dice «S/ 38» en vez de «S/ 35»']);
+  // One that nobody asked to be changed is as it was, also when whoever wrote the list slipped.
+  assert.deepEqual((await price(['CEVICHE S/ 35', ...menu.slice(1)], 'WORDS "Ceviche S/ 35" instead of "Ceviche S/ 25"\nWORDS "Lomo S/ 38"')).told, []);
+});
+
+test('what they say in passing asks for no other letters, and what they correct does', async () => {
+  const sign = (more) => changed({ theirs: ['CEBICHERIA EL MUELLE', 'HORA: 8:00 PM'], there: ['CEBICHERIA EL MUELLE', 'HORA: 7:00 PM'], list: 'WORDS "Cevichería El Muelle"\nWORDS "7:00 PM" instead of "8:00 PM"', ...more });
+  const kept = await sign({ request: 'cambia la hora de mi cevicheria a las 7', instruction: 'Replace "8:00 PM" with "7:00 PM".' });
+  assert.deepEqual(kept.told, []);
+  assert.deepEqual((await sign({ request: 'ponle Cevichería con v y la hora a las 7', instruction: 'It reads "Cevichería El Muelle" and "7:00 PM".' })).told, ['dice «CEBICHERIA» en vez de «Cevichería»']);
+  // They say both, the one that it is and the one that it was.
+  const card = { theirs: ['JUAN QUIPSE', 'ABOGADO'], list: 'WORDS "Juan Quispe" instead of "Juan Quipse"', request: 'el apellido es Quispe, no Quipse', instruction: 'Put the surname right.' };
+  assert.deepEqual((await changed({ ...card, there: ['JUAN QUIPSE', 'ABOGADO'] })).told, ['dice «QUIPSE» en vez de «Quispe»']);
+  assert.deepEqual((await changed({ ...card, there: ['JUAN QUISPE', 'ABOGADO'] })).told, []);
+  // Only the texts that take the place of another one are the ones whose spelling is put right.
+  const spelling = { theirs: ['GRAN INAGURACION', 'BARBERÍA JHON'], request: 'corrige la ortografía', instruction: 'Put the spelling right.', list: 'WORDS "Gran inauguración" instead of "Gran inaguracion"\nWORDS "Barbería John"' };
+  assert.deepEqual((await changed({ ...spelling, there: ['GRAN INAUGURACIÓN', 'BARBERÍA JHON'] })).told, []);
+  assert.deepEqual((await changed({ ...spelling, there: spelling.theirs })).told, ['dice «INAGURACION» en vez de «inauguración»']);
+});
+
+test('an accent is as whoever described the picture wrote it, when they typed without them', async () => {
+  const poster = async (there, request) => (await look({ look: '1: YES\n2: YES', copy: `READ 10,10,60,12: ${there}`, spell: `1: ${dotted(there)}` }, { list: 'MUST a poster\nWORDS "gran inauguracion"', request, instruction: `${request}\n\nThe title reads "Gran inauguración".` })).told.length;
+  assert.equal(await poster('Gran inauguración', 'un afiche que diga gran inauguracion'), 0);
+  assert.equal(await poster('Gran inaugúración', 'un afiche que diga gran inauguracion'), 1);
+});
+
 test('a text that only who looked for it sees is looked at again, and a price that was never changed is told', async () => {
   const menu = (closer, { list = 'MUST a menu\nWORDS "Delivery gratis"', request = 'ponle que hay delivery gratis', spell, ...more } = {}) => look({
     look: '1: YES\n2: it says so. YES', copy: 'READ 10,10,60,12: CEVICHE\nREAD 10,40,30,8: S/ 25', closer, spell,
@@ -275,9 +339,11 @@ test('what is wrong in a text beside its letters is looked at again: another sig
   const read = (words, closer, told = 'NO: the sign is of dollars and it has to be S/ «dice $ y no S/»') => look({
     look: `1: YES\n2: ${told}`, copy: `READ 10,10,60,12: ${words}`, spell: `1: ${dotted(words)}`, closer,
   }, { list: 'MUST a menu\nWORDS "Menú S/ 25"' });
-  const dollars = await read('Menú $ 25', '1: it says $ 25. NO');
-  assert.deepEqual(dollars.faults.map(({ kind, check, said, sure }) => [kind, check, said, sure]), [['words', 1, 'dice $ y no S/', true]]);
-  assert.match(dollars.asked.find(({ kind }) => kind === 'closer').words, /SO\? ««Menú S\/ 25» is written in it exactly like that, with the same signs/);
+  const twice = await read('Menú Menú S/ 25', '1: Menú is there twice. NO', 'NO: the word is there twice and it has to be once «dice «Menú» dos veces»');
+  assert.deepEqual(twice.faults.map(({ kind, check, said, sure }) => [kind, check, said, sure]), [['words', 1, 'dice «Menú» dos veces', true]]);
+  assert.match(twice.asked.find(({ kind }) => kind === 'closer').words, /SO\? ««Menú S\/ 25» is written in it exactly like that, with the same signs/);
+  // Dollars are not soles, whatever the number: nobody has to look again.
+  assert.deepEqual((await read('Menú $ 25', null, 'YES')).faults.map(({ said, sure }) => [said, sure]), [['dice «$ 25» en vez de «S/ 25»', true]]);
   assert.deepEqual((await read('Menú S/ 25', '1: it is there. YES')).told, [], 'who read it right twice is right');
   assert.deepEqual((await read('Menú S/ 25', null)).told, []);
   // One that is misspelled is told once, whatever else was seen in it.

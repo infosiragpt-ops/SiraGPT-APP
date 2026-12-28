@@ -25,6 +25,31 @@ test('the list is read in the ways in which a model writes it', () => {
   ]) assert.deepEqual(brief(readChecks(reply)), expected, reply);
 });
 
+test('a text that takes the place of another one says which, in the ways in which a model writes it', () => {
+  const texts = (reply) => readChecks(reply).map(({ text, was }) => (was ? `${was} > ${text}` : text));
+  for (const reply of [
+    'WORDS "7:00 PM" instead of "8:00 PM"', 'WORDS "7:00 PM" (instead of "8:00 PM")', 'WORDS "7:00 PM", in the place of "8:00 PM"', 'WORDS "7:00 PM" en lugar de «8:00 PM»', 'WORDS 7:00 PM instead of 8:00 PM',
+    'WORDS "7:00 PM" (was "8:00 PM")', 'WORDS "8:00 PM" → "7:00 PM"', 'WORDS "8:00 PM" becomes "7:00 PM"', 'WORDS "8:00 PM" replaced with "7:00 PM"', 'WORDS:\n- "7:00 PM" instead of "8:00 PM"',
+  ]) assert.deepEqual(texts(reply), ['8:00 PM > 7:00 PM'], reply);
+  assert.deepEqual(texts('WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25" and "Hoy"\nWORDS "Gran venta" at the top, where it was, and "Solo por hoy"'), ['Ceviche S/ 25 > Ceviche S/ 30', 'Hoy', 'Gran venta', 'Solo por hoy']);
+  // It says nothing, or it is part of the text.
+  assert.deepEqual(texts('WORDS "Mistura" instead of "Mistura"\nWORDS "2027" instead of ""\nWORDS Érase una vez, once there was a cat'), ['Mistura', '2027', 'Érase una vez, once there was a cat']);
+});
+
+test('a price that had to go is seen in the one that takes its place: another dish may cost the same', async () => {
+  const original = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#335577' } }).png().toBuffer();
+  let question;
+  const list = async (reply, more = { original }) => brief(await writeChecks({ ask: async (asked) => { question = asked; return reply; }, request: 'cambia el precio', ...more }));
+  assert.deepEqual(await list('WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25"\nNEVER the text "S/ 25"'), ['words Ceviche S/ 30']);
+  assert.match(question.system, /WORDS "Mistura 2027" instead of "Mistura 2026"[\s\S]*says which one, as the picture has it now[\s\S]*has to go, and that no other takes the place of/);
+  assert.deepEqual(await list('WORDS "S/ 30"\nNEVER the text "S/ 25"'), ['words S/ 30']);
+  // Another price, a name, and a design where nothing was before.
+  assert.deepEqual(await list('WORDS "Jalea S/ 40" instead of "Jalea S/ 35"\nNEVER the text "S/ 25"'), ['words Jalea S/ 40', 'never the text "S/ 25"']);
+  assert.deepEqual(await list('WORDS "Doña Rosita" instead of "Yolyta"\nNEVER the text "Yolyta"'), ['words Doña Rosita', 'never the text "Yolyta"']);
+  assert.deepEqual(await list('WORDS "S/ 30"\nNEVER the text "S/ 25"', {}), ['words S/ 30', 'never the text "S/ 25"']);
+  assert.doesNotMatch(question.system, /instead of/);
+});
+
 test('nothing that the list does not say has to be in the picture', () => {
   // Each of these would write words in a picture that nobody asked for.
   assert.deepEqual(brief(readChecks('WORDS\nMUST a brown dog')), ['must a brown dog']);
@@ -82,4 +107,5 @@ test('whoever writes the list knows the request, this one of several and the pic
 test('each point is said so that it can be told by itself', () => {
   const [must, count, words, never] = readChecks('MUST a red door\nCOUNT 3 llamas «llamas»\nWORDS "Hola"\nNEVER people').map(inWords);
   assert.deepEqual([must, count, words, never], ['a red door', 'llamas: 3, no more and no fewer', 'the words «Hola» are written in it and can be read', 'there is none of this in it: people']);
+  assert.equal(inWords(readChecks('WORDS "7 pm" instead of "8 pm"')[0]), 'the words «7 pm» are written in it, in the place of «8 pm», and can be read');
 });

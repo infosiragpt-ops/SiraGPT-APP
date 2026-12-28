@@ -220,6 +220,28 @@ test('what can be put right in its place, and what has to be painted again', () 
     [[{ kind: 'broken', check: null, box: { x: 0, y: 0, width: 90, height: 80 } }], false, false],
     [Array.from({ length: 5 }, () => ({ kind: 'must', check: 1, box })), false, false],
   ]) assert.equal(isPartOfIt(faults, { changes }), expected, JSON.stringify(faults[0]));
+  // A change of one part that was not made is asked for again with all that was said of it: by itself, the new name goes beside the old one.
+  const absent = [{ kind: 'words', check: 1, box: null, absent: true }];
+  assert.deepEqual([{ changes: true, whole: false }, { changes: true, whole: true }, { changes: false, whole: false }].map((how) => isPartOfIt(absent, how)), [false, true, true]);
+  assert.equal(isPartOfIt([{ kind: 'words', check: 1, box }], { changes: true, whole: false }), true, 'its place is known');
+});
+
+test('the telephone that somebody copied from their card is read there again while it is being painted', async () => {
+  const card = { buffer: await sharp({ create: { width: 300, height: 200, channels: 3, background: '#ffffff' } }).png().toBuffer(), what: 'their card' };
+  const its = world([RIGHT, RIGHT]);
+  /** What is written in what is shown: the card, that is white, has the right one, and so does the second attempt. */
+  const telephone = async ({ user }) => {
+    const { image_url: { url } } = user.find(({ type }) => type === 'image_url');
+    const [, green] = await sharp(Buffer.from(url.split(',')[1], 'base64')).resize(1, 1).removeAlpha().raw().toBuffer();
+    return green > 250 || its.calls.length > 1 ? '987 654 321' : '987 654 312';
+  };
+  const ask = whoSees({
+    list: 'MUST a poster\nWORDS "987 654 312"', look: '1: YES\n2: YES\n3: YES', closer: '1: YES',
+    copy: async (question) => `READ 10,10,60,12: ${await telephone(question)}`, spell: async (question) => `1: ${dotted(await telephone(question))}`,
+  });
+  const { faults } = await run(its, { ask, given: [card], request: 'un afiche con los datos de mi tarjeta', instruction: 'A poster with the telephone "987 654 312".' });
+  assert.deepEqual([its.how(), faults], ['paint repair', []]);
+  assert.match(its.calls[1].words, /"987 654 312" has to be exactly "987 654 321"/);
 });
 
 test('the order of an artist by name is not repeated in what is put right', async () => {

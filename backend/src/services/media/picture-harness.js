@@ -17,6 +17,7 @@ const { writeChecks, asPainted } = require('./picture-checks');
 const { quotedIn } = require('./picture-words');
 const { editExactly } = require('./exact-edit');
 const { measurePicture } = require('./picture-measures');
+const { asTheirsSay } = require('./picture-reading');
 const { lookAtPicture, languageOf, isAboutWords } = require('./picture-review');
 const { flat, takeOff, onItsKey } = require('./image-background-key');
 const { within } = require('../../utils/within');
@@ -29,7 +30,8 @@ const ROOM = 2; // around what is wrong, in percent
 const EMPTY = 100; // what a picture with nothing in it lacks
 const WRITTEN = new Set(['words', 'invented']); // what is wrong is in the letters
 // What can be put right without knowing where it is: what is not there, or one too many. Anything else without a place is about all of the picture.
-const isSomewhere = ({ kind, absent }) => kind === 'count' || Boolean(absent);
+// The text that a change of one part had to write is asked for with all that was said of it: by itself, a new name goes beside the one that had to go.
+const isSomewhere = ({ kind, absent }, ofOnePart) => kind === 'count' || (Boolean(absent) && !ofOnePart);
 const ONE_MORE = 1; // or one fewer: with more, whoever paints has to place them all again
 // What anyone can check, seen twice: a letter, a number, something that they gave and is not there.
 const CERTAIN = new Set(['words', 'count', 'given', 'invented']);
@@ -92,9 +94,9 @@ The images after the first one show what has to be in it: ${material.map(({ what
 const againWords = (instruction, faults) => `${instruction}\n\nA first attempt was not right: ${listed(faults)} This time it has to be plain to see.`;
 
 /** Whether what is wrong can be put right over the picture, without losing the rest of it. */
-function isPartOfIt(faults, { changes = false } = {}) {
+function isPartOfIt(faults, { changes = false, whole = true } = {}) {
   return faults.length <= MOST_AT_ONCE && coveredBy(faults.flatMap(({ box }) => box || [])) <= LARGEST_REPAIR
-    && faults.every((fault) => (fault.box || isSomewhere(fault)) && Math.abs(fault.off || 0) <= ONE_MORE)
+    && faults.every((fault) => (fault.box || isSomewhere(fault, changes && !whole)) && Math.abs(fault.off || 0) <= ONE_MORE)
     // What comes first on the list of a change is the change itself: it is asked for again, over the original.
     && !(changes && faults.some(({ check, kind }) => check === 0 && kind === 'must'));
 }
@@ -145,7 +147,8 @@ async function paintUntilRight({
   const inTime = (work) => within(Math.max(1, timeLeft()), work);
   const eyes = ask && ((question) => inTime(ask(question)));
   // It is written while the first one is painted: nobody waits for it.
-  const list = Promise.resolve(!ask ? [] : checks ?? writeChecks({ ask, request, piece, original, whole })).catch(() => []);
+  const list = Promise.resolve(!ask ? [] : checks ?? writeChecks({ ask, request, piece, original, whole }))
+    .then((its) => asTheirsSay({ ask: eyes, checks: its, sent: given, request })).catch(() => []);
   const told = [];
   let mayRepeat = true;
   let onKey = null;
@@ -187,7 +190,7 @@ async function paintUntilRight({
     && timeLeft() > best.took * turns() && Date.now() >= inARow.restUntil) {
     const { faults, blank, painted, result } = best;
     const wrong = blank ? [{ kind: 'empty', wrong: 'it came out empty' }] : faults;
-    const inPlace = Boolean(repair) && !blank && !inVain && isPartOfIt(faults, { changes: Boolean(original) });
+    const inPlace = Boolean(repair) && !blank && !inVain && isPartOfIt(faults, { changes: Boolean(original), whole });
     const material = faults.flatMap((fault) => fault.given || []);
     const boxes = faults.flatMap((fault) => (fault.box ? [placeOf(fault)] : []));
     console.log(`[images] the picture is not what was asked for (${wrong.map(({ kind }) => kind).join(', ')}); ${inPlace ? 'putting it right' : 'drawing it once more'}`);

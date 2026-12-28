@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { wrongWords, wordsOf, linesOf, mistakes, spelled } = require('../src/services/media/picture-words');
+const { wrongWords, wordsOf, linesOf, placesIn, isFigure, mistakes, spelled } = require('../src/services/media/picture-words');
 
 /** «Mistura→MISTRUA»: what was wanted and what was read, for each word that is not right. */
 const wrong = (wanted, ...lines) => [].concat(wanted)
@@ -37,7 +37,7 @@ test('an hour, a price and a date are the same however they are written', () => 
     ['S/ 25', 'S/ 25.00'], ['S/25', 's/. 25'], ['25 soles', 'S/ 25.00'], ['$1200', '$ 1,200.00'], ['S/ 1,200.50', 'S/ 1.200,50'], ['5 de marzo', '05 DE MARZO'], ['05/03/2027', '5/3/2027'],
   ]) assert.deepEqual(wrong(wanted, 'GRAN PARRILLADA', ...lines), [], `${wanted} / ${lines.join(' / ')}`);
   for (const [wanted, line, ...expected] of [
-    ['7 pm', '7:30 PM', '7→7:30'], ['7 pm', '7 AM', 'pm→AM'], ['S/ 25', 'S/ 28.00', 'S/ 25→S/ 28.00'], ['S/ 25', 'S/ 250', 'S/ 25→S/ 250'], ['S/ 25.50', 'S/ 25', 'S/ 25.50→S/ 25'], ['$1,200', '$ 1,300', '$1,200→$ 1,300'],
+    ['7 pm', '7:30 PM', '7→7:30'], ['7 pm', '7 AM', '7 pm→7 AM'], ['S/ 25', 'S/ 28.00', 'S/ 25→S/ 28.00'], ['S/ 25', 'S/ 250', 'S/ 25→S/ 250'], ['S/ 25.50', 'S/ 25', 'S/ 25.50→S/ 25'], ['$1,200', '$ 1,300', '$1,200→$ 1,300'],
     ['17:00', '6:00 PM', '17:00→6:00'], ['S/ 17', 'S/ 5', 'S/ 17→S/ 5'], ['25 soles', '25 SLOES', 'soles→SLOES'], ['Noche de talentos, 14 de mayo', 'DE TALENTOS 14 DE MAYO', 'Noche→null'],
   ]) assert.deepEqual(wrong(wanted, line), expected, `${wanted} / ${line}`);
 });
@@ -64,7 +64,7 @@ test('a number is the one of a text only when it is the same thing: an hour, a d
     [['Sábado 7 de marzo', '7:00 pm'], ['SÁBADO 7 DE MARZO', '1:00 PM'], '7:00→1:00'], [['Más de 20 años contigo', 'Ceviche S/ 20.00'], ['MÁS DE 20 AÑOS CONTIGO', 'CEVICHE S/ 26.00'], 'S/ 20.00→S/ 26.00'],
     ['S/ 3', ['VIERNES 03 DE MAYO | S/ 5'], 'S/ 3→S/ 5'], [['S/. 51', '55% de descuento'], ['S/. 51', '51%', 'DE DESCUENTO'], '55%→51%'], ['7 pm', ['SÁBADO 7 DE MARZO'], '7→null'],
     // Twelve more is the same hour, not the same day nor as long.
-    [['Sábado 20 de febrero', '8:00 pm'], ['SÁBADO 26 DE FEBRERO - 8:00 PM'], '20→26'], ['Atención 24 horas', ['ATENCIÓN 12 HORAS'], '24→12'], ['12:30 am', ['12:30 PM'], 'am→PM'],
+    [['Sábado 20 de febrero', '8:00 pm'], ['SÁBADO 26 DE FEBRERO - 8:00 PM'], '20→26'], ['Atención 24 horas', ['ATENCIÓN 12 HORAS'], '24→12'], ['12:30 am', ['12:30 PM'], '12:30 am→12:30 PM'],
     ['8 am - 7 pm', ['8 AM - 8 PM'], '7→8'], ['11 am - 11 pm', ['11 AM - 91 PM'], '11→91'], ['7 am - 7 pm', ['7AM-1PM'], '7→1'], ['6:00 pm', ['A LAS 5 DE LA TARDE'], '6:00→5'],
   ]) assert.deepEqual(wrong(wanted, ...lines), expected, `${wanted} / ${lines.join(' / ')}`);
   for (const [wanted, ...lines] of [
@@ -72,9 +72,46 @@ test('a number is the one of a text only when it is the same thing: an hour, a d
     ['Entrada S/ 20', 'ENTRADA', 'S/', '20'], ['S/ 1200', 'S/ 1 200.00'], ['20 % de descuento', '20', '%', 'DE DESCUENTO'], ['14/03/2027', '14.03.27'],
     ['Pedidos 987654321', 'PEDIDOS: 987-654-321'], ['Pedidos 987 654 321', 'PEDIDOS 2027 987 654 321'], [['Mesa 4', '4 pm'], 'MESA 4', 'PUERTAS: 4:00 PM'],
     ['a las 6 de la tarde', '6:00 PM'], ['Sábado 14, 7 pm', 'SÁBADO 14 A LAS 19:00'],
+    ['14/03/2027', '14 | 03 | 2027'], ['14-03-2027', '14/3/27'], ['Menú S/ 9.90', 'MENÚ S/ 9⁹⁰'], ['5 de setiembre', '5 DE SEPTIEMBRE'], ['www.cafeaurora.pe', 'CAFEAURORA.PE'], ['1ro de mayo', '1° DE MAYO'],
+    ['7:30 pm', '19h30'], ['19h', '7 PM'], ['8 am - 3 pm, 15% de descuento', '08:00 - 15:00', '15% DE DESCUENTO'], ['½ pollo', '1/2 POLLO'], ['March 14', 'MARCH 14TH'], ['N.º 1 en ventas', 'Nº1 EN VENTAS'], ['Abierto 24/7', 'ABIERTO 24 / 7'], ['12 500 soles', 'S/ 12,500'],
   ]) assert.deepEqual(wrong(wanted, ...lines), [], `${wanted} / ${lines.join(' / ')}`);
   // A telephone is told whole, whichever its groups are.
   assert.deepEqual(wrong('Pedidos: 987 654 321', 'PEDIDOS: 987-654-327'), ['987 654 321→987-654-327']);
+});
+
+test('a label is not of the number before it, and an icon may say it', () => {
+  const event = ['Fecha: 14/03/2027', 'Hora: 7:00 pm', 'Entrada: S/ 20'];
+  assert.deepEqual(wrong(event, 'FECHA: 14/03/2027', 'HORA: 7:00 PM', 'ENTRADA: S/ 20'), []);
+  assert.deepEqual(wrong(['Entrada: S/ 20', 'Hora: 7 pm'], 'ENTRADA: S/ 28', 'HORA: 7 PM'), ['S/ 20→S/ 28'], 'it is told with what is written there');
+  assert.deepEqual(wrong([...event, 'WhatsApp 987 654 321'], '14/03/2027', '7:00 PM', 'S/ 20', '987 654 321'), [], 'a calendar, a clock and a telephone say the rest');
+  assert.deepEqual([wrong('No fumar', 'FUMAR'), wrong('Lugar: Club Lima', 'LUGAR: CLUB')], [['No→null'], ['Lima→null']]);
+});
+
+test('a number is of what it goes with, in one line, in two or in a row of them', () => {
+  for (const [wanted, lines, ...expected] of [
+    [['Adultos S/ 20', 'Niños S/ 10'], ['ADULTOS   NIÑOS', 'S/ 20   S/ 10']], [['Ceremonia 4:00 pm', 'Recepción 6:00 pm'], ['CEREMONIA   RECEPCIÓN', '4:00 PM   6:00 PM']],
+    [['Adultos 150', 'Niños 200', 'Bebés 100', 'Reservas 987 654 321'], ['ADULTOS NIÑOS BEBÉS', '150 200 100', 'RESERVAS 987 654 321']],
+    [['Masaje 60 min S/ 70', 'Masaje 90 min S/ 95', 'Limpieza facial S/ 60'], ['MASAJE 60 MIN', 'S/ 70', 'MASAJE 90 MIN   LIMPIEZA FACIAL', 'S/ 95   S/ 60']],
+    ['Lunes a viernes 9:00 am - 6:00 pm', ['LUNES A VIERNES', '9:00 AM - 8:00 PM'], '6:00→8:00'], ['Ceviche mixto S/ 40', ['CEVICHE SIMPLE S/ 45', 'CEVICHE MIXTO S/ 35'], 'S/ 40→S/ 35'],
+    [['Pizza mediana S/ 28', 'Pizza familiar S/ 42'], ['PIZZA MEDIANA S/ 42', 'PIZZA FAMILIAR S/ 28'], 'S/ 28→S/ 42', 'S/ 42→S/ 28'], ['Sábado 14 de marzo', ['DOMINGO 14 DE MARZO'], 'Sábado→DOMINGO'],
+  ]) assert.deepEqual(wrong(wanted, ...lines), expected, `${wanted} / ${lines.join(' / ')}`);
+});
+
+test('a telephone is in one piece, also when a digit of it is lost', () => {
+  for (const written of ['987 654 21', '987 65 321', '98 654 321']) assert.deepEqual(wrong('Delivery 987 654 321', `DELIVERY ${written}`), [`987 654 321→${written}`]);
+  assert.deepEqual([wrong('Tel. 445-7788', 'TEL. 445-778'), wrong('Cel. 987 654 321', 'CEL. 912 345 678')], [['445-7788→445 778'], ['987 654 321→912 345 678']]);
+  for (const lines of [['RESERVAS', '987 654 321', '912 345 678'], ['RESERVAS 987654321', '912-345-678']]) assert.deepEqual(wrong('Reservas: 987 654 321 / 912 345 678', ...lines), [], lines.join(' / '));
+  // The day before it and the hour after it are not its digits.
+  assert.deepEqual(wrong(['Friday, April 7', '911 994 881'], 'FRIDAY, APRIL 7', '911 994', '881 AV. LA MARINA'), []);
+  assert.deepEqual(wrong(['949 265 052', '7 am - 9 pm'], '949 265', '052', '7 AM - 9 PM'), []);
+  assert.deepEqual(wrong('Tallas: 36 / 38 / 40', 'TALLAS', '36', '38', '40'), [], 'three sizes are not a date');
+});
+
+test('the same number with another sign, or of the other half of the day, is another thing', () => {
+  for (const [wanted, line, ...expected] of [
+    ['Ceviche S/ 25', 'CEVICHE $ 25', 'S/ 25→$ 25'], ['US$ 350', 'S/ 350', 'US$ 350→S/ 350'], ['Ceviche S/ 25', 'CEVICHE $/ 25'], ['Ceviche S/ 25', 'CEVICHE 25'],
+    ['de 8 am a 1 pm', 'DE 8 AM A 1 AM', '1 pm→1 AM'], ['Misa: 8 de la mañana', 'MISA: 8 DE LA NOCHE', '8 de la mañana→8 DE LA NOCHE'], ['Desde las 12:00 m.', 'DESDE LAS 12:00 PM'], ['Desde las 12:00 m.', 'DESDE LAS 12:00 AM', '12:00 m.→12:00 AM'],
+  ]) assert.deepEqual(wrong(wanted, line), expected, `${wanted} / ${line}`);
 });
 
 test('of two texts that are nearly the same, the one that is right is not taken for the other', () => {
@@ -148,6 +185,14 @@ test('the lines where a text is written are found also when it is misspelled', (
   const placed = (text) => linesOf(text, poster).map((line) => line.text);
   assert.deepEqual(placed('Feria Gastronómica de Arequipa'), ['FERIA GASTRONÓMICA', 'DE AREQUIPA']);
   for (const text of ['Plaza de Armas', 'Del 5 al 8 de agosto', 'Entrada de 9 a 5', 'Sí']) assert.deepEqual(placed(text), [text.toUpperCase()]);
+  // The «30» of another dish is like the «32» that is in its own line, and the 4 pm of a schedule is not the other one.
+  const at = (text, lines, others) => linesOf(text, lines.map((line) => ({ text: line })), others).map((line) => line.text);
+  assert.deepEqual(at('32', ['Ceviche', '30', 'Lomo saltado', '32']), ['32']);
+  assert.deepEqual(at('4:00 pm', ['10 AM - 4 PM', '9:00 PM'], ['10 am - 4 pm', '4:00 pm']), []);
+  // Where it is whole, as it is written there.
+  const places = placesIn('Sofía', [{ text: 'CUMPLEAÑOS DE SOFIA' }, { text: 'Sofía te espera' }, { text: 'SONIA' }]);
+  assert.deepEqual(places.map(({ text, lines }) => [text, lines[0].text]), [['SOFIA', 'CUMPLEAÑOS DE SOFIA'], ['Sofía', 'Sofía te espera']]);
+  assert.deepEqual(['S/ 25', '8:00 PM', 'Sábado 14', 'Ceviche S/ 25', 'SALE'].map(isFigure), [true, true, true, false, false]);
   assert.deepEqual([mistakes('mistura', 'mistrua'), mistakes('', 'ab'), spelled('Año')], [1, 2, 'A-ñ-o']);
   assert.deepEqual(wordsOf('  «Año» — nuevo… ').map(({ word }) => word), ['año', 'nuevo']);
 });
