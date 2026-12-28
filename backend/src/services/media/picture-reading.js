@@ -190,11 +190,11 @@ async function readTexts({ ask, picture, copy, texts, closer = true }) {
 }
 
 const DATA_RE = /\d{6}|@|\.\p{L}{2}/u;
-/** Whether a text has a telephone, a mail or a web page that they did not type: somebody copied it from what they sent. */
-function isCopied(text, typed) {
-  const theirs = new Set(wordsOf(typed).map(({ word }) => word));
-  const digits = typed.replace(/(?<=\d)[\s().,-]+(?=\d)/g, ''); // «987 65 43 21», in groups of its own
-  return wordsOf(text).some(({ raw, word }) => (DATA_RE.test(raw) || DATA_RE.test(word)) && !theirs.has(word) && !(/^\d+$/.test(word) && digits.includes(word)));
+/** Whether a text has a telephone, a mail or a web page that they did not type: somebody copied it from what they sent. `typed` may be a long conversation. */
+function copiedFrom(typed) {
+  const inOne = (text) => text.toLocaleLowerCase('es').replace(/[^\p{L}\p{N}]+/gu, ''); // «987 65 43 21», in groups of its own
+  const theirs = inOne(typed);
+  return (text) => wordsOf(text).some(({ raw, word }) => (DATA_RE.test(raw) || DATA_RE.test(word)) && !theirs.includes(inOne(word)));
 }
 const withTheirs = new WeakMap(); // the formats and the variants of a design have one list
 /**
@@ -204,14 +204,16 @@ const withTheirs = new WeakMap(); // the formats and the variants of a design ha
  * @returns {Promise<object[]>} the same list
  */
 function asTheirsSay({ ask, checks, sent, typed }) {
-  const texts = checks.filter(({ kind, text }) => kind === 'words' && isCopied(text, typed));
-  if (!texts.length || !sent.length) return checks;
+  if (!sent.length) return checks;
+  const isCopied = copiedFrom(typed);
+  const texts = checks.filter(({ kind, text }) => kind === 'words' && isCopied(text));
+  if (!texts.length) return checks;
   const read = async () => {
     const pictures = sent.slice(0, MOST_SENT).map(({ buffer }) => buffer);
     const copies = await Promise.all(pictures.map((picture) => Promise.resolve(copyOf({ ask, picture })).catch(() => null)));
     await Promise.all(texts.map(async (check) => {
       for (const [index, copy] of copies.entries()) {
-        const off = (copy ? wrongWords(check.text, copy.read) : []).filter(({ word, read: there }) => there && isCopied(word, typed) && isSlipOf(word.toLowerCase(), there.toLowerCase()));
+        const off = (copy ? wrongWords(check.text, copy.read) : []).filter(({ word, read: there }) => there && isCopied(word) && isSlipOf(word.toLowerCase(), there.toLowerCase()));
         // It is cut out of theirs and spelt before the list is taken for wrong: the list says another thing, so both have to agree.
         // eslint-disable-next-line no-await-in-loop
         const wrong = off.length ? await readTexts({ ask, picture: pictures[index], copy: null, texts: off.map(({ read: there, box }) => ({ text: there, told: false, box })) }).catch(() => []) : [];

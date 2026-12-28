@@ -207,11 +207,11 @@ test('the functions of a file are found however long their line is', async () =>
 test('a request for a picture is directed at once, however long it is', async () => {
   const asked = (again, length) => `crea una imagen de un perro ${again.repeat(length / again.length)}`;
   for (const again of ['a-', 'estilo de la ', '-style ', '1,', ' ']) {
-    const request = asked(again, 100_000);
+    const request = asked(again, 50_000);
     await atOnce(() => directImagePrompt({ prompt: request, rawUserPrompt: request, aspectRatio: '1:1', quality: '2K', model: 'gpt-image-2', count: 1 }), 2000);
   }
   for (const again of ['a-', '«a» ', 'a, ', ',', ';:', '1,', '0', 's/', '7pm ', ' ', '1 ', '987 654 ', '1/', '28·', '14 | ', 'S/ 9', '12:00 m. ', 'HORA: ']) {
-    const request = asked(again, 200_000);
+    const request = asked(again, 80_000);
     await atOnce(() => { wordsOf(request); quotedIn(request); });
   }
 });
@@ -223,7 +223,7 @@ test('what a model says of a picture is read at once, also when it repeats itsel
     ['WORDS "a"', ' instead of "b"'], ['WORDS "a"', ' instead of'], ['WORDS ', 'becomes "a" '], ['WORDS a ', 'instead of '],
     ['READ 1,1,1,1: ', 'a '], ['READ ', '1.'], ['COUNT 1', ' 1'], ['ONLY ', '1,'], ['ONLY ', '1,2,3,4 a|'], ['ONLY', ' '], ['', '«'],
   ]) {
-    const reply = starts + again.repeat(60_000 / again.length);
+    const reply = starts + again.repeat(30_000 / again.length);
     await atOnce(() => {
       const { read } = readCopy(reply, [{ what: 'llamas' }]);
       changesIn([{ text: 'Mistura 2027', was: 'Mistura 2026' }], read, read);

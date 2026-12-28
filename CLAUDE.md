@@ -3372,8 +3372,10 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   toma el lugar de cuál (`WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25"`, `was`): así se sabe si nadie lo cambió, también con
   «ponlo al doble», y el mismo precio en otro plato no es uno que tenía que irse.
 - **Un texto que cambia** (`changesIn` en `picture-words.js`): no se busca en todo lo escrito, donde otro plato puede costar lo
-  mismo. Se cuenta qué se fue y qué llegó respecto de lo que decía su imagen, y en qué lugar (`whereTheyWere`). Lo que tenía que
-  irse y sigue en otro renglón («las puertas se abren a las 8:00 PM») lo decide quien mira, con el pedido delante (`leftElsewhere`).
+  mismo. Se cuenta qué se fue y qué llegó respecto de lo que decía su imagen, y en qué lugar (`sideBySide`). La orden vale al pie de la
+  letra: de «Chicharrón de pollo» a «Pollo saltado» se cambia el nombre entero, no una palabra (`apart`). Lo que había que añadir y nadie
+  pintó («Cumpleaños de Sofía y Mateo») también se pide. Lo que tenía que irse y sigue en otro renglón («las puertas se abren a las
+  8:00 PM») lo decide quien mira, con el pedido delante, y cada número pasa a ser el que está en su lugar (`leftElsewhere`).
 - **Mirar** (`media/picture-review.js`): quien sabe qué se pidió responde punto por punto; a la vez se copian los textos y se
   cuentan las cosas sin saber qué se pidió (`picture-reading.js`), y cada texto se deletrea otra vez, recortado y solo
   (`picture-words.js`): «Mistrua» no es «Mistura». Una de 1400 px o más se ve también en cuatro partes, donde una mano o un rostro
@@ -3394,7 +3396,8 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   «Sábado 21 de marzo»), y un número que está en otra parte solo está mal si hay otro en su sitio (`writtenInstead`). Un teléfono es
   una palabra, en los grupos que sea y aunque le falte una cifra (`grouped`). Un número mal escrito da una sola orden: escribirlo bien.
   Los números de una carta o de un horario van en el orden de la lista, en filas o en columnas: si uno solo no, ese es el que está mal
-  (`outOfOrder`). «28 / 30 / 32» son tallas, no una fecha (`dateOf`), y una etiqueta solo sobra si la dice un icono (`labelsOf`).
+  (`numbersInOrder`). Si además falta otro, el que está mal es del nombre que tiene antes (`oneInPlace`). «28 / 30 / 32» son tallas, no
+  una fecha (`dateOf`), y una etiqueta solo sobra si la dice un icono (`labelsOf`).
 - **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
   eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).

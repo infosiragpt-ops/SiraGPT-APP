@@ -109,6 +109,10 @@ test('a telephone that nobody typed is the one of their card, whatever the list 
   for (const typed of ['987654312', '987 65 43 12', '987.654.312']) { // eslint-disable-next-line no-await-in-loop
     assert.deepEqual(await settled('Reservas 987 654 312', { request: `un afiche con mi nuevo número, ${typed}`, spelt: '987 654 321' }), ['Reservas 987 654 312', ''], typed);
   }
+  // Nor is the card read for a page or a mail that they typed, in capitals or not.
+  for (const [data, typed] of [['www.cafeluna.pe', 'mi web es CafeLuna.pe'], ['hola@cafeluna.pe', 'escriban a Hola@cafeluna.pe']]) { // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await settled(data, { request: `una tarjeta, ${typed}` }), [data, ''], typed);
+  }
   // Another telephone is not a slip, and nothing else is looked for in it.
   assert.deepEqual(await settled('Reservas 912 345 678'), ['Reservas 912 345 678', 'copy']);
   assert.deepEqual(await settled('Gran inauguración, sábado 14'), ['Gran inauguración, sábado 14', '']);

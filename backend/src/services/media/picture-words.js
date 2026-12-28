@@ -19,14 +19,15 @@ const hasNumber = (word) => /\p{N}/u.test(word);
 const asSaid = (text) => text.replace(/(?<=\d)[.,](?=\d{3}(?!\d))/g, '').replace(/(?<=\d)[.,:]0{1,2}(?!\d)/g, '').replace(/(?<=\d)[.,:](?=\d)/g, '.')
   .replace(/(?<![\p{L}\p{N}.])0(?=[1-9](?!\d))/gu, '');
 /**
- * «14/3/2027», of three numbers in a row, or nothing: «28 / 30 / 32» are sizes, and «6 / 12 / 24» or «10 / 20 / 30», instalments. The second one is a month
- * and the year, one of our days; or it is a whole one, and the month may come first.
+ * «14/3/2027», of three numbers in a row, or nothing: «28 / 30 / 32» are sizes, and «6 / 12 / 24» or «10 / 20 / 30», instalments, which go up and have no
+ * zero before them. The second one is a month, and the year may be one of our days; or it is a whole one, and the month may come first.
  */
 function dateOf(one, other, year) {
   const isWhole = year.length > 2;
   const [day, month] = isWhole && other > 12 ? [other, one] : [one, other];
-  const isDate = day >= 1 && day <= 31 && month >= 1 && month <= 12 && (isWhole ? /^(?:19|20)/.test(year) : year >= 26 && year <= 35);
-  return isDate ? `${Number(one)}/${Number(other)}/${isWhole ? year : `20${year}`}` : '';
+  const goesUp = ![one, other].some((its) => its.startsWith('0')) && Number(one) < Number(other) && Number(other) < Number(year);
+  const isDate = day >= 1 && day <= 31 && month >= 1 && month <= 12 && (isWhole ? /^(?:19|20)/.test(year) : !goesUp || (year >= 26 && year <= 35));
+  return isDate ? `${Number(one)}/${Number(other)}/${isWhole ? year : `${year > 35 ? 19 : 20}${year}`}` : '';
 }
 // What each one writes in its own way.
 const SAME_WAYS = [
@@ -344,31 +345,79 @@ function timesOf(words) {
   for (const { word } of words) times.set(word, (times.get(word) || 0) + 1);
   return times;
 }
+const MOST_PAIRS = 1_000_000; // a thousand words in each one: more than that is somebody who repeats himself
+/**
+ * Which word is in the place of which one, when one text is read beside another one: the same one, or another one instead of it, a number of a number.
+ * @returns {Array<[object, object]>}  in their order; none for a word that is only in one of them
+ */
+function sideBySide(some, others) {
+  if (some.length * others.length > MOST_PAIRS) return [];
+  const [isNumber, areNumbers] = [some, others].map((words) => words.map(({ word }) => hasNumber(word)));
+  const costOf = (at, by) => (isSame(some[at], others[by]) ? 0 : isNumber[at] === areNumbers[by] ? 1 : 2);
+  // How far apart they are from each place on: a word instead of another one, one more or one fewer.
+  const far = Array.from({ length: some.length + 1 }, (_, at) => new Uint16Array(others.length + 1).fill(some.length - at));
+  others.forEach((_, by) => { far[some.length][by] = others.length - by; });
+  for (let at = some.length - 1; at >= 0; at -= 1) {
+    for (let by = others.length - 1; by >= 0; by -= 1) far[at][by] = Math.min(far[at + 1][by] + 1, far[at][by + 1] + 1, far[at + 1][by + 1] + costOf(at, by));
+  }
+  const pairs = [];
+  let [at, by] = [0, 0];
+  while (at < some.length && by < others.length) {
+    const cost = costOf(at, by);
+    if (far[at][by] === far[at + 1][by + 1] + cost) {
+      if (cost < 2) pairs.push([some[at], others[by]]);
+      at += 1;
+      by += 1;
+    } else if (far[at][by] === far[at + 1][by] + 1) at += 1;
+    else by += 1;
+  }
+  return pairs;
+}
 /** What a number is or, when nothing says it, how it looks. */
 const sortOf = ({ word, kind }) => kind || shapeOf(word);
 /**
- * Which numbers are wrong, when the rest of them are there in their order. In a row of prices below a row of names nothing else says which one is of
- * which, and one that is out of its order alone is another number: only two may have changed places.
+ * Which number of a picture is in the place of each one, when all of them are in their order, or all but one. In a row of prices below a row of names
+ * nothing else says which one is of which, and one that is out of its order alone is another number: only two may have changed places.
  * @param {object[]} wanted  the words that the picture had to have, in the order of its texts
  * @param {object[]} read  the ones that it has. In a part of it there are fewer
- * @returns {Array<{ one: object, found: object }>|null}  one, or none when the names are in their order too. Null when nobody can tell
+ * @returns {Map<object, object>|null}  from each number that was wanted to the one that is there: none for one that is not, and null when nobody can tell
  */
-function outOfOrder(wanted, read) {
+function numbersInOrder(wanted, read) {
   const [its, there] = [wanted, read].map((some) => some.filter(({ word }) => hasNumber(word)));
   if (there.length < 2 || there.length > its.length) return null;
-  const offIn = (some, others) => others.map((found, index) => ({ one: some[index], found })).filter(({ one, found }) => !isSame(one, found));
+  const pair = (some, others) => others.map((found, index) => [some[index], found]);
+  const oddIn = (pairs) => pairs.filter(([one, found]) => !isSame(one, found));
   const bySort = (some) => [...some].sort((one, other) => (sortOf(one) < sortOf(other) ? -1 : Number(sortOf(one) > sortOf(other))));
   const isAll = there.length === its.length;
-  const inRow = Array.from({ length: its.length - there.length + 1 }, (_, from) => offIn(its.slice(from), there));
+  const inRow = Array.from({ length: its.length - there.length + 1 }, (_, from) => pair(its.slice(from), there));
   // In columns, all the minutes come before all the prices.
-  const ways = (isAll && inRow[0].length > 1 ? [offIn(bySort(its), bySort(there))] : inRow).filter(({ length }) => length < 2);
-  const [off] = ways;
-  const odd = off?.[0];
-  if (ways.length !== 1 || (!odd && !isAll)) return null;
-  if (odd) return odd.one.kind === odd.found.kind && shapeOf(odd.one.word) === shapeOf(odd.found.word) && (isAll || !its.some((one) => isSame(one, odd.found))) ? off : null;
+  const ways = (isAll && oddIn(inRow[0]).length > 1 ? [pair(bySort(its), bySort(there))] : inRow).filter((pairs) => oddIn(pairs).length < 2);
+  if (ways.length !== 1) return null;
+  const [[one, found] = []] = oddIn(ways[0]);
+  if (one) return one.kind === found.kind && shapeOf(one.word) === shapeOf(found.word) && (isAll || !its.some((other) => isSame(other, found))) ? new Map(ways[0]) : null;
   const times = timesOf(wanted);
   const [names, said] = [wanted, read].map((some) => some.filter(({ word }) => times.get(word) === 1 && isTelling(word) && !hasNumber(word)).map(({ word }) => word).join(' '));
-  return names === said ? [] : null;
+  return isAll && names === said ? new Map(ways[0]) : null;
+}
+
+/**
+ * The number that is where another one had to be, when a number that is nowhere is the only other thing that is wrong: of «Causa S/ 15» and
+ * «Jalea S/ 40», in «CAUSA / JALEA / S/ 48», the 48 is not the price of the first one.
+ * @returns {[object, object]|[]}  the one that was wanted, and the one that is there
+ */
+function oneInPlace(wanted, read) {
+  const pairs = sideBySide(wanted, read);
+  const off = pairs.filter(([one, found]) => hasNumber(one.word) && !isSame(one, found));
+  const [[one, found] = []] = off;
+  // Of «MESA 6» and «MESA 7», nobody can tell which one had to be «Mesa 5».
+  const isLikeIt = (other) => other.kind === one.kind && shapeOf(other.word) === shapeOf(one.word) && !wanted.some((its) => isSame(its, other));
+  if (off.length !== 1 || !isLikeIt(found) || read.filter(isLikeIt).length > 1) return [];
+  // It is after the name of what it is of. In «CEVICHE / JALEA S/ 40», where nobody asked for the jalea, the 40 is not of the ceviche.
+  const isName = ({ word }) => isTelling(word) && !hasNumber(word) && !isOfNumber(word);
+  const name = wanted.slice(0, wanted.indexOf(one)).findLast(isName);
+  const [, there] = pairs.find(([its, other]) => its === name && isSame(its, other)) || [];
+  const isBeside = there && !read.slice(read.indexOf(there) + 1, read.indexOf(found)).some((other) => isName(other) && !wanted.some((its) => isSame(its, other)));
+  return isBeside ? [one, found] : [];
 }
 
 const MOST_GROUPS = 5; // of digits, in a telephone
@@ -443,36 +492,42 @@ function without(some, others) {
 function swapOf(words, old) {
   // The «pm» of an hour goes with it.
   const tells = (some) => some.filter(({ word }, index) => isTelling(word) && !(isOfNumber(word) && some.slice(0, index).some((one) => hasNumber(one.word))));
-  return { goes: tells(without(old, words)), comes: tells(without(words, old)) };
+  const [goes, comes] = [tells(without(old, words)), tells(without(words, old))];
+  // «Lomo S/ 37» instead of «Lomo saltado» gives it a price: the dish is only said in short.
+  const isPriced = comes.length > 0 && comes.every(({ word }) => hasNumber(word)) && !goes.some(({ word }) => hasNumber(word));
+  return { goes: isPriced ? [] : goes, comes };
 }
-const MOST_PAIRS = 1_000_000; // a thousand words in each picture: more than that is somebody who repeats himself
+/** What is written from the first one of some words to the last one, with the little ones between them: «Pollo a la brasa». */
+const stretch = (all, some) => { const at = some.map((one) => all.indexOf(one)); return all.slice(Math.min(...at), Math.max(...at) + 1); };
 /**
- * The words that are still where they were, when a picture is read before and after a change. Of three dishes that now cost the same, the one that
- * changed is the one that had another price in that place.
- * @returns {Map<object, object>}  from each word of `now` that is the same, to the one of `before`
+ * Two texts without what they have in common at the start and at the end: of «Pollo a la brasa» and «Pollo saltado», «a la brasa» and «saltado». Of
+ * «Chicharrón de pollo» and «Pollo saltado», all: with only the words that are other, it would be «saltado de pollo».
  */
-function whereTheyWere(now, before) {
-  if (now.length * before.length > MOST_PAIRS) return new Map();
-  const [isNumber, wasNumber] = [now, before].map((words) => words.map(({ word }) => hasNumber(word)));
-  const costOf = (at, by) => (isSame(now[at], before[by]) ? 0 : isNumber[at] === wasNumber[by] ? 1 : 2);
-  // How far apart they are from each place on: a word instead of another one, one more or one fewer.
-  const apart = Array.from({ length: now.length + 1 }, (_, at) => new Uint16Array(before.length + 1).fill(now.length - at));
-  before.forEach((_, by) => { apart[now.length][by] = before.length - by; });
-  for (let at = now.length - 1; at >= 0; at -= 1) {
-    for (let by = before.length - 1; by >= 0; by -= 1) apart[at][by] = Math.min(apart[at + 1][by] + 1, apart[at][by + 1] + 1, apart[at + 1][by + 1] + costOf(at, by));
-  }
-  const pairs = new Map();
-  let [at, by] = [0, 0];
-  while (at < now.length && by < before.length) {
-    const cost = costOf(at, by);
-    if (apart[at][by] === apart[at + 1][by + 1] + cost) {
-      if (!cost) pairs.set(now[at], before[by]);
-      at += 1;
-      by += 1;
-    } else if (apart[at][by] === apart[at + 1][by] + 1) at += 1;
-    else by += 1;
-  }
-  return pairs;
+function apart(some, others) {
+  const most = Math.min(some.length, others.length);
+  const sharedBy = (limit, at) => Array.from({ length: limit }, (_, index) => index).find((index) => !isSame(some.at(at(index)), others.at(at(index)))) ?? limit;
+  const head = sharedBy(most, (index) => index);
+  const tail = sharedBy(most - head, (index) => -1 - index);
+  return [some, others].map((its) => its.slice(head, its.length - tail));
+}
+/**
+ * Of a new text, what is not already beside the place of the old one: when «Bodega Doña Rosita» takes the place of «Yolyta», in «BODEGA YOLYTA», it is
+ * «Doña Rosita». What is there begins a line or ends it: in «Clínica San Juan», the «Juan» is not the one of the «Juan Pérez» that goes below it.
+ */
+function notBeside(words, all, place) {
+  const [start, end] = [all.indexOf(place[0]), all.indexOf(place.at(-1)) + 1];
+  const isEdge = (at) => at <= 0 || at >= all.length || all[at - 1].at !== all[at].at;
+  const isRun = (some, from) => from >= 0 && from + some.length <= all.length && some.every((one, index) => isSame(one, all[from + index]));
+  const longest = (is) => Array.from({ length: words.length - 1 }, (_, index) => words.length - 1 - index).find(is) || 0;
+  const head = longest((many) => isEdge(start - many) && isRun(words.slice(0, many), start - many));
+  const tail = longest((many) => many < words.length - head && isEdge(end + many) && isRun(words.slice(-many), end));
+  return words.slice(head, words.length - tail);
+}
+/** What came to a picture with a change: what is written in it, without what was there before and did not have to go. */
+function cameIn(now, stays, were) {
+  const left = new Set(stays);
+  const others = now.filter((one) => !left.delete(were.get(one)));
+  return new Set(without(others, [...left]));
 }
 /**
  * What there is of some texts that had to take the place of others. Another dish may have the new price already, or the old one too, so none of them
@@ -480,55 +535,81 @@ function whereTheyWere(now, before) {
  * @param {Array<{ text: string, was: string }>} changes
  * @param {Array<{ text: string }>} copied  what somebody read in the result, line by line
  * @param {Array<{ text: string }>} theirs  and in the picture that changes
- * @returns {Array<{ wrong: Array<{ word: string, read: string }>, lines: object[], isAsItWas: boolean }|null>}  for each one, null when it was made, or when
- *   nobody can tell what there is instead. `lines`: the ones that have it, none when it may be in several. `isAsItWas`: the old one is still there
+ * @returns {Array<{ wrong: Array<{ word: string, read: string|null }>, lines: object[], isAsItWas: boolean, isLeftOut: boolean }|null>}  for each one, null when
+ *   it was made, or when nobody can tell what there is instead. `lines`: the ones that have it, none when it may be in several. `isAsItWas`: the old one is
+ *   still there, and `isLeftOut`, that something had to be added to it and did not come
  */
 function changesIn(changes, copied, theirs) {
   const sides = changes.map(({ text, was }) => [text, was].map(wordsOf));
   const swaps = sides.map(([words, old]) => swapOf(words, old));
-  const [now, before] = [copied, theirs].map((lines) => readFor(lines, sides.flat(2)));
+  const all = lettered(sides.flat(2));
+  // «Sabado» is the «Sábado» of the list, unless it is the accent that changes.
+  const asListed = (one) => (all.words.has(one.word) || !all.plain.has(toneless(one.word)) ? one : { ...one, word: all.plain.get(toneless(one.word)) });
+  const [now, before] = [copied, theirs].map((lines) => readFor(lines, sides.flat(2), [], all).map(asListed));
   const [whole, wasWhole] = [now, before].map(strung);
   const stays = without(before, swaps.flatMap(({ goes }) => goes));
-  const [were, left] = [whereTheyWere(now, before), new Set(stays)];
-  const others = now.filter((one) => !left.delete(were.get(one)));
-  const came = new Set(without(others, [...left]));
+  // Of three dishes that now cost the same, the one that changed is the one that had another price in that place.
+  const came = cameIn(now, stays, new Map(sideBySide(now, before).filter(([one, was]) => isSame(one, was))));
   /** Takes out of what came the same word, when it is there. */
   const take = (one) => { const there = [...came].find((other) => isSame(one, other)); if (there) came.delete(there); return there; };
-  const saysMore = (there, words, one) => wordsOfLine(there.at).some(({ word }) => word !== one.word && isTelling(word) && !hasNumber(word) && words.some((its) => its.word === word));
   // One that is whole, in the new text or in the old one, has its own before the others look for theirs.
-  const [isMade, isAsItWas] = [[], []];
-  sides.forEach(([words, old], index) => {
+  const places = sides.map(([words, old], index) => {
     const { goes, comes } = swaps[index];
-    const [news, olds] = [(all) => placesApart(words, old, all), (all) => placesOf(old, all, true)].map((placesIn) => [whole, wasWhole].map(placesIn));
-    isAsItWas[index] = goes.length > 0 && olds[0].length >= Math.max(1, olds[1].length) && news[0].length <= news[1].length;
-    isMade[index] = !isAsItWas[index] && comes.length > 0 && news[0].length > 0;
-    if (isMade[index]) news[0][0].forEach((one) => came.delete(one));
-    if (isAsItWas[index]) goes.forEach(take);
+    const [news, olds] = [(its) => placesApart(words, old, its), (its) => placesOf(old, its, true)].map((placesIn) => [whole, wasWhole].map(placesIn));
+    const isThere = olds[0].length >= Math.max(1, olds[1].length) && news[0].length <= news[1].length;
+    // The new price in another dish, where it was before, is not this one.
+    const made = !(isThere && goes.length) && comes.length > 0 && (news[0].find((place) => place.some((one) => came.has(one))) || (news[0].length > news[1].length && news[0][0]));
+    if (made) made.forEach((one) => came.delete(one));
+    else if (isThere) goes.forEach(take);
+    return { isMade: Boolean(made), isThere, old: olds[0] };
+  });
+  // And each one takes what it has of its own before any of them looks for what came instead: in a column nothing else says which price is of which.
+  const sought = places.map(({ isMade, isThere }, index) => {
+    const { goes, comes } = swaps[index];
+    const isStill = isThere && !isMade && goes.length > 0;
+    return { isStill, missing: isMade || isStill ? comes : comes.filter((one) => !take(one)), kept: isMade ? [] : goes.filter((one) => isStill || take(one)) };
   });
   const strangers = () => [...came].filter((one) => !swaps.some(({ goes }) => goes.some((other) => isSame(one, other))));
   return changes.map(({ text }, index) => {
     const [words, old] = sides[index];
     const { goes, comes } = swaps[index];
-    if (isMade[index]) return null;
-    const missing = isAsItWas[index] ? comes : comes.filter((one) => !take(one));
-    const still = goes.filter((one) => isAsItWas[index] || take(one)).map((one) => {
-      const all = now.filter((other) => isSame(one, other));
-      const own = all.filter((there) => saysMore(there, words, one));
-      return { ...all[0], places: all.length === 1 ? all : own.length === 1 ? own : [] };
-    });
-    // «Luis» instead of «Luis Pérez»: what changes is what goes.
-    if (!comes.length) {
-      const places = placesOf(old, whole, true);
-      return still.length ? { wrong: [{ word: text, read: asItIs(places[0] || still) }], lines: places.length > 1 ? [] : linesWith(places[0] || still.flatMap((one) => one.places)), isAsItWas: true } : null;
-    }
+    const { isMade, isThere, old: its } = places[index];
+    const { isStill, missing, kept } = sought[index];
+    if (isMade) return null;
+    const itsLines = (some) => (its.length === 1 ? linesWith(some) : []);
+    /** What has to be there, in the place of what is there: «Sofía» for «Mateo». Of more than a name, all of it. */
+    const instead = () => {
+      const [own, place] = [notBeside(words, now, its[0]), stretch(now, its[0])];
+      const names = [...goes, ...comes].some(({ word }) => hasNumber(word)) ? [] : apart(own, place);
+      const [wanted, there] = names.length && names.every((some) => some.length) ? names : [own, place];
+      return { wrong: [{ word: wanted.length < words.length ? asItIs(wanted) : text, read: asItIs(there) }], lines: itsLines(there), isAsItWas: true, isLeftOut: !goes.length };
+    };
+    const areNumbers = goes.length > 0 && goes.every(({ word }) => hasNumber(word));
+    const isName = ({ word }) => isTelling(word) && !hasNumber(word) && !isOfNumber(word);
+    const saysMore = (there, one) => wordsOfLine(there.at).some((its) => its.word !== one.word && isName(its) && words.some((other) => other.word === its.word));
     // «Pollo a la brasa S/ 70» instead of «S/ 65»: the dish was there before, and it only says which one it is.
-    const isThere = (one) => stays.some((other) => isSame(one, other) && (!hasNumber(one.word) || (saysMore(other, words, one) && !goes.some((its) => hasNumber(its.word) && !isOther(its, one)))));
-    const absent = missing.filter((one) => !isThere(one));
+    const isBeside = (one) => areNumbers && stays.some((other) => isSame(one, other) && (!hasNumber(one.word) || (saysMore(other, one) && goes.every((gone) => isOther(gone, one)))));
+    // When only a number changes it is told by itself. Of «Luis» instead of «Luis Pérez», what changes is what goes; of «Jalea mixta S/ 51» instead of «Jalea S/ 38», more than the price.
+    const isMore = old.some(isName) && comes.some((one) => isName(one) && !isBeside(one));
+    if (isStill && (!comes.length || !areNumbers || isMore)) return instead();
+    const still = kept.map((one) => {
+      const same = (isStill && its.length === 1 ? its[0] : now).filter((other) => isSame(one, other));
+      const own = same.filter((there) => saysMore(there, one));
+      return { ...same[0], places: same.length === 1 ? same : own.length === 1 ? own : [] };
+    });
+    if (!comes.length) return still.length ? { wrong: [{ word: text, read: asItIs(still) }], lines: linesWith(still.flatMap((one) => one.places)), isAsItWas: true, isLeftOut: false } : null;
+    const absent = missing.filter((one) => !isBeside(one));
     const off = absent.length || missing.length < comes.length ? absent : missing;
     const told = [];
-    const tell = (word, read, places, isOld) => told.push({ word, read, places, isOld });
+    const tell = (word, read, where, isOld) => told.push({ word, read, where, isOld });
     const [names, oldNames] = [off, still].map((some) => some.filter(({ word }) => !hasNumber(word)));
-    if (names.length && oldNames.length) tell(asItIs(names), asItIs(oldNames), oldNames.flatMap(({ places }) => places), true);
+    if (names.length && oldNames.length) {
+      // All of the old name when it is there, and of «Camila Quispe», which had to be «Camila Torres», only «Quispe».
+      const [wanted, gone] = apart(...[words, old].map((some) => some.filter(({ word }) => !hasNumber(word))));
+      const run = placesOf(gone, whole, true);
+      if (run.length) tell(asItIs(wanted), asItIs(stretch(now, run[0])), run.length === 1 ? run[0] : [], true);
+      else tell(asItIs(stretch(words, names)), asItIs(oldNames), oldNames.flatMap((one) => one.places), true);
+    }
     for (const one of off.filter(({ word }) => hasNumber(word) || !oldNames.length)) {
       const isLikely = (other) => (hasNumber(one.word) ? hasNumber(other.word) && !isOther(one, other) && shapeOf(one.word) === shapeOf(other.word) : isLike(one.word, other.word));
       const at = still.findIndex(isLikely);
@@ -539,17 +620,27 @@ function changesIn(changes, copied, theirs) {
         tell(...(isTurned(one, other) ? [one.said, other.said] : [one.raw, other.raw]), other.places || [other], at >= 0 && (one.word !== other.word || one.clock !== other.clock));
       }
     }
-    return told.length ? { wrong: told.map(({ word, read }) => ({ word, read })), lines: told.every(({ places }) => places.length) ? linesWith(told.flatMap(({ places }) => places)) : [], isAsItWas: told.some(({ isOld }) => isOld) } : null;
+    if (told.length) {
+      return {
+        wrong: told.map(({ word, read }) => ({ word, read })), lines: told.every(({ where }) => where.length) ? linesWith(told.flatMap(({ where }) => where)) : [],
+        isAsItWas: told.some(({ isOld }) => isOld), isLeftOut: false,
+      };
+    }
+    if (goes.length || !missing.length) return null;
+    return isThere && missing.length === comes.length ? instead() : { wrong: missing.map(({ raw }) => ({ word: raw, read: null })), lines: itsLines(its[0]), isAsItWas: false, isLeftOut: true };
   });
 }
 
-// Its logo says it, and the icon of a calendar says «Fecha:». Nothing says «Niños:» in its place, and the one of a telephone says «Reservas:» when there is no other telephone.
+// Its logo says it, and the icon of a calendar says «Fecha:» or «Cuándo:». Nothing says «Niños:» in its place, and the one of a telephone says «Reservas:»
+// when there is no other telephone. So does a pin say «Visítanos:», a verb with its «nos», which has its accent there.
 const LOGO_RE = /^(?:whatsapp|instagram|facebook|tiktok|youtube|telegram|twitter|linkedin)$/;
 const [ICON_RE, CALL_RE] = [
-  ['fecha|d[ií]a|hora|horario|inicio|atenci[oó]n|evento|duraci[oó]n|lugar|local|sede|direcci[oó]n|ubicaci[oó]n|modalidad|cupo|precio|costo|valor|inversi[oó]n|entrada',
-    'tel[eé]fono|telf?|cel(?:ular)?|m[oó]vil|contacto|correo|e-?mail|electr[oó]nico|p[aá]gina|web|date|day|time|hour|start|duration|place|venue|address|location|phone|contact|price|cost|ticket'],
-  ['consulta|cita|informe|informaci[oó]n|inscripci[oó]n|inscripcione|reserva|pedido|venta|delivery|llama|booking|reservation|order|call'],
+  ['fecha|d[ií]a|cu[aá]ndo|hora|horario|inicio|atenci[oó]n|evento|duraci[oó]n|lugar|d[oó]nde|local|sede|direcci[oó]n|ubicaci[oó]n|modalidad|cupo|precio|costo|valor|inversi[oó]n|entrada',
+    'tel[eé]fono|telf?|fono|cel(?:ular)?|m[oó]vil|contacto|correo|e-?mail|electr[oó]nico|p[aá]gina|web',
+    'date|when|day|time|hour|start|duration|place|where|venue|address|location|phone|contact|price|cost|ticket'],
+  ['consulta|cita|informe|informaci[oó]n|inscripci[oó]n|inscripcione|reserva|pedido|venta|delivery|llama|rsvp|booking|reservation|order|call'],
 ].map((names) => new RegExp(`^(?:${names.join('|')})s?$`));
+const TO_US_RE = /[áéíóú]\p{L}*nos$/u;
 /** The words of a line that tell of which text it is: not what the icon beside a number says and nobody asked for, «WhatsApp 987 654 321». */
 const tellingIn = (words, wanted) => new Set(words.map(({ word }) => word)
   .filter((word, _, all) => wanted.has(word) || !(ICON_RE.test(word) || LOGO_RE.test(word)) || !all.some(hasNumber)));
@@ -561,7 +652,11 @@ function labelsOf(text, others) {
   const all = callsIn([wordsOf(said), ...others].flat());
   return new Set([...said.matchAll(LABEL_RE)].flatMap((found, at, labels) => {
     const its = callsIn(wordsOf(said.slice(found.index + found[0].length, labels[at + 1]?.index)));
-    return wordsOf(found[1]).filter(({ word }) => ICON_RE.test(word) || (its > 0 && its === all && CALL_RE.test(word))).map(({ raw }) => raw);
+    const words = wordsOf(found[1]);
+    const isCall = its > 0 && its === all;
+    // «Haz tu pedido:», «Call now:». The «Don Lucho» of «Don Lucho Delivery:» is a name.
+    const isAsking = isCall && words.some(({ word }) => CALL_RE.test(word)) && words.slice(1).every(({ raw, word }) => raw === word);
+    return words.filter(({ word }) => isAsking || ICON_RE.test(word) || (isCall && CALL_RE.test(word)) || (TO_US_RE.test(word) && (isCall || !its))).map(({ raw }) => raw);
   }));
 }
 
@@ -581,18 +676,19 @@ function wrongWords(text, copied, others = []) {
   const read = readFor(copied, words, besides.flat(), all);
   const whole = strung(read);
   // What is another text, whole and right, has nothing of this one: «Sábado 14 de marzo», beside «Sábado 21 de marzo».
-  const [taken, pending, waiting] = [new Set(), new Set(), []];
+  const [taken, pending, waiting] = [new Map(), new Set(), []];
   const own = others.indexOf(text);
   besides.forEach((other, index) => {
     if (index === own) waiting.push(...words);
     // Of one that is there twice, the other one may be this one badly written. They are read in the order of the list.
     const place = placesOf(other, whole).at(index > own ? -1 : 0);
-    if (place) place.forEach((one) => taken.add(one));
+    if (place) place.forEach((one) => taken.set(one, { other, place }));
     else other.forEach((one) => { waiting.push(one); pending.add(one.word); });
   });
   if (placesOf(words, whole).some((place) => !place.every((one) => taken.has(one)))) return [];
   const free = read.filter((one) => !taken.has(one));
-  const off = outOfOrder(own < 0 ? [...waiting, ...words] : waiting, free);
+  const order = own < 0 ? [...waiting, ...words] : waiting;
+  const inOrder = numbersInOrder(order, free) || new Map();
   // Nor does a heading that is written again and again tell it: «Vaso S/ 8» and «Jarra S/ 20», below each drink.
   const [asked, said] = [[words, ...besides].flat(), read].map(timesOf);
   const isHeading = ({ word }) => !hasNumber(word) && said.get(word) > asked.get(word);
@@ -603,7 +699,7 @@ function wrongWords(text, copied, others = []) {
   const inHandle = runsOf(its, whole).some((run) => run.some(isHandle));
   const used = new Set();
   const left = words.map((one, index) => ({ one, index, there: runsOf([one.word], whole).filter(([there]) => !isOther(one, there) && (isHandle(one) || !isHandle(there))) })).filter(({ one, there }) => {
-    if (off && hasNumber(one.word)) return one === off[0]?.one;
+    if (inOrder.has(one)) return !isSame(one, inOrder.get(one));
     const right = there.filter((run) => !run.some((it) => taken.has(it) || used.has(it)) && (!hasNumber(one.word) || isTheOne(one, run[0], words, free)));
     // Of «05:00 - 17:00», the 5 pm is the second one.
     const here = right.find(([it]) => it.clock === one.clock && it.own === one.word) || right.find(([it]) => it.clock === one.clock) || right[0];
@@ -611,17 +707,32 @@ function wrongWords(text, copied, others = []) {
     return !here;
   });
   // What another text still has to say may be there because of it, unless it is in a line of this one.
-  let strangers = free.filter((one) => !used.has(one) && (hasNumber(one.word) || !its.includes(one.word))
+  const [odd, instead] = inOrder.size || !left.some(({ one }) => hasNumber(one.word)) ? [] : oneInPlace(order, free);
+  const inPlace = new Set([...inOrder.values(), ...(instead ? [instead] : [])]);
+  let strangers = free.filter((one) => !used.has(one) && !inPlace.has(one) && (hasNumber(one.word) || !its.includes(one.word))
     && (!pending.has(one.word) || its.some((word) => isTelling(word) && one.line.has(word))));
+  // The 8 of «Sábados 8 am a 1 pm» is not the one of «Domingos a 1 pm»: each one that is there is of another text, which is whole and has nothing of this
+  // one, or is in the place of another number. «Sábados y domingos», above the same hours, has it, and so does a text that the list says twice.
+  const namesOf = (some) => tellsOf(some).filter(({ word }) => !hasNumber(word)).map(({ word }) => word);
+  const names = namesOf(words);
+  const isOfAnother = ([it]) => {
+    if (inPlace.has(it)) return true;
+    const { other = [], place = [] } = taken.get(it) || {};
+    const theirs = namesOf(other);
+    const ofThis = names.filter((word) => !theirs.includes(word));
+    return ofThis.length > 0 && !theirs.every((word) => names.includes(word)) && !read.some((one) => ofThis.includes(one.word) && place.some(({ at }) => at === one.at));
+  };
   const turned = new Set(); // the hours that are of the other half of the day: «pm» has nothing more to say
   const wrong = left.flatMap(({ one: { raw, word }, one, index, there }) => {
     if (isOfNumber(word) && [1, 2, 3].some((by) => turned.has(index - by))) return [];
     const rest = its.filter((_, at) => at !== index);
     // What another text still has to say is right there: the wrong one is first the one that is of nobody.
-    const { found, place } = (one === off?.[0]?.one && { ...off[0], place: 3 })
+    const { found, place } = (inOrder.has(one) && { found: inOrder.get(one), place: 3 }) || (one === odd && { found: instead, place: 3 })
       || writtenInstead(one, rest, strangers.filter((other) => !pending.has(other.word)), all.words) || writtenInstead(one, rest, strangers, all.words) || {};
     // It is somewhere else, and nothing else is in its place. The same number of another text is not it, when it is another thing there.
-    if ((there.some((run) => run[0].kind === one.kind || !run.some((it) => taken.has(it))) && !(place > 1)) || (!found && inHandle)) return [];
+    const isElsewhere = there.some((run) => run[0].kind === one.kind || !run.some((it) => taken.has(it))) && !(place > 1);
+    if (isElsewhere && hasNumber(word) && there.every(isOfAnother)) return [{ word: one.said, read: null, box: null }];
+    if (isElsewhere || (!found && inHandle)) return [];
     strangers = strangers.filter((other) => other !== found);
     // Nobody could tell: it is not a mistake. «@pasteles_lucia» has a _ of its own, and «24 hrs» is «24 horas».
     if ((found?.unsure && !raw.includes(UNSURE)) || (!found && (!isTelling(word) || /^\+\d{1,3}$/.test(raw) || (isOfNumber(word) && its.slice(0, index).some(hasNumber)))) || (HOURS_RE.test(word) && HOURS_RE.test(found?.word))) return [];
@@ -641,7 +752,8 @@ const linesOf = (text, copied, others = []) => {
   const words = wordsOf(text);
   const its = words.map(({ word }) => word);
   const tells = words.filter(({ word }) => isTelling(word));
-  const plain = (said) => said.map(({ word }) => toneless(word)).join(' ');
+  // Whoever copied it may have left the «a» of «9 am a 4 pm» out.
+  const plain = (said) => said.filter(({ word }) => !LITTLE_RE.test(word)).map(({ word }) => toneless(word)).join(' ');
   const [own, theirs] = [plain(words), new Set(wordsOfAll(others).map(plain))];
   const some = copied.filter((line) => plain(wordsOfLine(line)) === own || !theirs.has(plain(wordsOfLine(line))));
   const free = some.length ? some : copied;
@@ -655,13 +767,19 @@ const linesOf = (text, copied, others = []) => {
     return wordsOfLine(line).map((one) => ({ ...one, line: inIt }));
   });
   const read = saidIn.flat();
-  return free
-    .map((line, index) => {
-      const isIn = (one) => saidIn[index].some((other) => (one.word.length < LEAST_LONG && !hasNumber(one.word) ? one.word === other.word : isLike(one.word, other.word))
-        && (!hasNumber(one.word) || isTheOne(one, other, words, one.kind === 'hour' ? read : [])));
-      return { line, has: (tells.length ? tells : words).filter(isIn).map(({ word }) => word) };
-    })
-    .sort((a, b) => b.has.join('').length - a.has.join('').length)
+  const each = free.map((line, index) => {
+    // The 45 of another dish is not the 15 of this one badly written.
+    const isIn = (one) => saidIn[index].some((other) => (one.word === other.word || (isLike(one.word, other.word) && (hasNumber(one.word) ? !wanted.has(other.word) : one.word.length >= LEAST_LONG)))
+      && (!hasNumber(one.word) || isTheOne(one, other, words, one.kind === 'hour' ? read : [])));
+    const has = (tells.length ? tells : words).filter(isIn).map(({ word }) => word);
+    return { line, index, has, most: has.join('').length };
+  });
+  const best = each.reduce((one, other) => (other.most > one.most ? other : one), each[0]);
+  // The price of a dish is in its row, or in the line below its name: it is not the one of the first dish that costs something like it.
+  const middle = ({ line: { box }, index }) => (box && best.line.box ? box.y + box.height / 2 : 100 * index);
+  const farOf = (one) => Math.abs(middle(one) - middle(best)) + (one.index < best.index ? 1 : 0);
+  return each
+    .sort((a, b) => b.most - a.most || farOf(a) - farOf(b))
     .filter(({ has }) => {
       const more = has.some((word) => !found.has(word));
       for (const word of has) found.add(word);

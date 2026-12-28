@@ -307,9 +307,9 @@ function newIn(text, was) {
 /**
  * A text that is not as the list says, and what is wrong in it. Whoever wrote the list, or the picture, copied the words that nobody asked for
  * from what they sent, and slips too: «YOLITA» for «YOLYTA», «John» for «JHON». Those are right as they are there.
- * @param {{ text: string, wrong: object[], sent: { read: object[] }|null, isAsked: Function, isDescribed: Function, isMadeUp: Function }} reading  `sent`: what is written in what they sent
+ * @param {{ text: string, was?: string, wrong: object[], sent: { read: object[] }|null, isAsked: Function, isDescribed: Function, isMadeUp: Function }} reading  `sent`: what is written in what they sent
  */
-function asTheyHaveIt({ text, wrong, sent, isAsked, isDescribed, isMadeUp }) {
+function asTheyHaveIt({ text, was, wrong, sent, isAsked, isDescribed, isMadeUp }) {
   // Nobody could read it: then it stays.
   const theirs = new Map((sent ? wrongWords(text, sent.read) : wrong).filter((one) => !isAsked(one)).map(({ word, read }) => [word, read]));
   // «PANADERIA» is no mistake, capitals may go without their accents, and it is how theirs has it.
@@ -321,8 +321,10 @@ function asTheyHaveIt({ text, wrong, sent, isAsked, isDescribed, isMadeUp }) {
     const same = lettered.get(toneless(inSmall(word)));
     return same && inSmall(same) !== inSmall(word) && !isAsked({ word, read: same }) ? same : word;
   };
+  const asTheirs = (said) => wordsOf(said).reduce((all, { raw }) => all.replace(raw, () => right(raw)), said);
   return {
-    text: wordsOf(text).reduce((all, { raw }) => all.replace(raw, () => right(raw)), text),
+    text: asTheirs(text),
+    was: was && asTheirs(was),
     wrong: wrong.flatMap((one) => {
       if (!one.read && isDescribed(one.word)) return [one];
       return theirs.has(one.word) && inSmall(theirs.get(one.word)) === inSmall(one.read) ? [] : [{ ...one, word: right(one.word) }];
@@ -345,21 +347,24 @@ async function keepTheirLetters({ ask, picture, copy, texts }) {
 
 /**
  * What two copies say together, the one of their picture and the one of the result, of the texts that had to take the place of others: that the old one is
- * still there, or what came instead of the new one, which is cut out and spelt when nobody had seen it.
- * @param {{ ask: Function, picture: Buffer, copy: { read: object[] }, theirs: { read: object[] }, texts: Array<{ text: string, was?: string }>, read: Array<object|null> }} reading
+ * still there, or what came instead of the new one, which is cut out and spelt when nobody had seen it. So is one with nothing added to it, when whoever
+ * knows the text sees all of it: whoever copied it may have left that out.
+ * @param {{ ask: Function, picture: Buffer, copy: { read: object[] }, theirs: { read: object[] }, texts: Array<{ text: string, was?: string, told: boolean|null }>, read: Array<object|null> }} reading
  *   `read`: what is wrong in each text, as readTexts says it; it is told better here
  */
 async function readSwaps({ ask, picture, copy, theirs, texts, read }) {
-  const swapped = texts.flatMap(({ text, was }, index) => (was ? [{ text, was, index }] : []));
+  const swapped = texts.flatMap((one, index) => (one.was ? [{ ...one, index }] : []));
   const found = changesIn(swapped, copy.read, theirs.read)
-    .flatMap((one, at) => (one ? [{ ...one, index: swapped[at].index, box: around(one.lines.flatMap(({ box }) => box || [])) }] : []));
-  const unseen = found.filter(({ index, isAsItWas, box }) => !read[index] && !isAsItWas && box);
+    .flatMap((one, at) => (one ? [{ ...swapped[at], ...one, box: around(one.lines.flatMap(({ box }) => box || [])) }] : []));
+  const isPlain = ({ isAsItWas, isLeftOut }) => isAsItWas || isLeftOut;
+  const unseen = found.filter((one) => one.box && (isPlain(one) ? one.isLeftOut && one.told : !read[one.index]));
   const spelt = !unseen.length ? [] : await readTexts({
-    ask, picture, copy: null, texts: unseen.map(({ wrong, box }) => ({ text: wrong.map(({ word }) => word).join(' '), told: false, box })),
+    ask, picture, copy: null, texts: unseen.map(({ text, wrong, isLeftOut, box }) => ({ text: isLeftOut ? text : wrong.map(({ word }) => word).join(' '), told: false, box })),
   }).catch(() => []);
   for (const one of found) {
-    const seen = read[one.index] || spelt[unseen.indexOf(one)];
-    if (seen || one.isAsItWas) read[one.index] = { wrong: one.wrong, box: one.box, sure: one.isAsItWas || seen.sure };
+    const seen = unseen.includes(one) ? spelt[unseen.indexOf(one)] : isPlain(one) || read[one.index];
+    if (seen) read[one.index] = { wrong: one.wrong, box: one.box, sure: isPlain(one) || seen.sure };
+    else if (one.isLeftOut) read[one.index] = null;
   }
 }
 
@@ -378,18 +383,24 @@ const MOST_PLACES = 2;
  * @returns {Array<{ text: string, box: object|null, old: string[], wanted: string[] }>}  `old`: as it is written there, and `wanted`, what comes for each one
  */
 function leftElsewhere({ text, was = '' }, read, texts) {
-  const { goes, comes } = swapOf(...[text, was].map(wordsOf));
+  const [words, old] = [text, was].map(wordsOf);
+  const { goes, comes } = swapOf(words, old);
   const isNumber = ({ word }) => /\d/.test(word);
   const [gone, come] = [goes, comes].map((some) => some.filter((one) => !isNumber(one)).map(({ raw }) => raw).join(' '));
+  // Each number is now the one in its place: of «5 a 7 pm» instead of «3 a 5 pm», the 3 is the 5.
+  const inPlaceOf = (one) => {
+    const [olds, news] = [old, words].map((some) => some.filter((other) => isNumber(other) && !isOther(one, other)));
+    return olds.length === news.length ? [[one.said, news[olds.indexOf(one)].said]] : [];
+  };
   const swaps = [
-    ...(come && /\p{L}{5}/u.test(gone) ? [[gone, come]] : []),
-    ...goes.filter(({ word, kind }) => /^(?:hour|date)$/.test(kind) || (!kind && /\d{4}/.test(word)))
-      .flatMap((one) => comes.filter((other) => isNumber(other) && !isOther(one, other)).slice(0, 1).map((other) => [one.said, other.said])),
+    ...(come && /\p{L}{5}/u.test(gone) ? [{ pair: [gone, come], isClear: true }] : []),
+    ...goes.filter(isNumber).flatMap((one) => inPlaceOf(one).map((pair) => ({ pair, isClear: /^(?:hour|date)$/.test(one.kind) || (!one.kind && /\d{4}/.test(one.word)) }))),
   ];
   const places = read.flatMap((line) => {
-    const there = swaps.flatMap(([old, wanted]) => placesIn(old, [line]).slice(0, 1).map((one) => [one.text, wanted]));
-    // A line that is one of the texts of the list is as it has to be.
-    return there.length && !texts.some((other) => placesIn(other, [line]).length) ? [{ ...line, old: there.map(([old]) => old), wanted: there.map(([, wanted]) => wanted) }] : [];
+    const there = swaps.flatMap(({ pair: [before, wanted], isClear }) => placesIn(before, [line]).slice(0, 1).map((one) => ({ before: one.text, wanted, isClear })));
+    // The 14 of «14 y 15 de marzo» goes with the 15. And a line that is one of the texts of the list is as it has to be.
+    return there.some(({ isClear }) => isClear) && !texts.some((other) => placesIn(other, [line]).length)
+      ? [{ ...line, old: there.map(({ before }) => before), wanted: there.map(({ wanted }) => wanted) }] : [];
   });
   return places.length > MOST_PLACES ? [] : places;
 }
@@ -602,11 +613,12 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
   // Of a change, the list says which texts take the place of another one, and the rest stay, also when it is the spelling that is put right.
   const [isWriting, saysWhich] = [ABOUT_ITS_WRITING_RE.test(request), texts.some(({ was }) => was)];
   const mayBeTheirs = ({ was }) => theirs.length > 0 && (!isWriting || (saysWhich && !was));
-  /** Whoever copied it did not find the new text, or it is not whole and what had to go is somewhere. */
+  /** Whoever copied it did not find the new text, or it is not whole and what had to go, or to get something more, is somewhere. */
   const seemsUnmade = ({ text, was }) => {
     if (!was || !copy) return false;
     const { goes } = swapOf(...[text, was].map(wordsOf));
-    return wrongWords(text, copy.read, words).length > 0 || (goes.length > 0 && !placesIn(text, copy.read, was).length && goes.every(({ raw }) => placesIn(raw, copy.read).length));
+    const old = goes.length ? goes.map(({ raw }) => raw) : [was];
+    return wrongWords(text, copy.read, words).length > 0 || (!placesIn(text, copy.read, was).length && old.every((one) => placesIn(one, copy.read).length));
   };
   // What is written in what they sent, said by somebody who knows nothing: before something of theirs is taken for wrong, or for made up.
   const reads = closer && (texts.some((one, index) => (read[index] ? one.was || mayBeTheirs(one) : seemsUnmade(one))) || (material.length > 0 && left.some(({ kind }) => kind === 'invented')));
@@ -620,14 +632,14 @@ async function lookAtPicture({ ask, request, piece = '', result: delivered, orig
     const { wrong } = read[index];
     const isNew = was ? newIn(text, was) : () => false;
     const its = { isAsked: (off) => isNew(off) || isAsked(off), mayBeTheirs: mayBeTheirs(one) };
-    return { ...its, ...(its.mayBeTheirs && (sent || changes) ? asTheyHaveIt({ text, wrong, sent, isAsked: its.isAsked, isDescribed, isMadeUp }) : { text, wrong }) };
+    return { ...its, ...(its.mayBeTheirs && (sent || changes) ? asTheyHaveIt({ text, was, wrong, sent, isAsked: its.isAsked, isDescribed, isMadeUp }) : { text, was, wrong }) };
   });
   if (changes && sent) await keepTheirLetters({ ask, picture: before, copy: sent, texts: asTheirs.filter((one) => one?.mayBeTheirs) });
   const misread = asTheirs.flatMap((one, index) => {
     if (!one) return [];
     const [{ check }, { box, sure, wrong: off }] = [texts[index], read[index]];
     const wrong = isWriting ? one.wrong : one.wrong.filter((its) => one.isAsked(its) || !isAsDescribed(its));
-    list[check].text = one.text; // for the attempts that come
+    Object.assign(list[check], { text: one.text, ...(one.was && { was: one.was }) }); // for the attempts that come
     return wrong.length || !off.length ? [{ check, kind: 'words', ...wordsFault(one.text, wrong, language), box, sure }] : [];
   });
   // A number that is in what they sent was not made up, nor was one that is only written wrong: that has its own order, and this one would take the text off.
