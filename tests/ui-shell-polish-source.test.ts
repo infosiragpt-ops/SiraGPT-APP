@@ -55,10 +55,10 @@ describe("composer controls stay monochrome and legible in dark mode", () => {
     assert.doesNotMatch(css, /\.composer-stop-button \{[^}]*#dc2626/)
   })
 
-  it("fast-mode on state is a neutral wash with an ink bolt", () => {
-    assert.match(css, /\.composer-fast-toggle\.is-on \{\s*color: hsl\(0 0% 46%\);\s*background: hsl\(var\(--foreground\) \/ 0\.07\);/)
-    assert.match(css, /\.dark \.composer-fast-toggle\.is-on \{\s*background: hsl\(0 0% 100% \/ 0\.1\);/)
-    assert.match(css, /\.dark \.composer-fast-toggle\.is-on svg \{\s*color: hsl\(var\(--foreground\)\);/)
+  it("voice-mode active state is a neutral wash with an ink waveform", () => {
+    assert.match(css, /\.composer-voice-mode-toggle\.is-on \{\s*color: hsl\(0 0% 46%\);\s*background: hsl\(var\(--foreground\) \/ 0\.07\);/)
+    assert.match(css, /\.dark \.composer-voice-mode-toggle\.is-on \{\s*background: hsl\(0 0% 100% \/ 0\.1\);/)
+    assert.match(css, /\.dark \.composer-voice-mode-toggle\.is-on svg \{\s*color: hsl\(var\(--foreground\)\);/)
   })
 
   it("permission rows and toolbar chips use theme-aware hover backgrounds", () => {

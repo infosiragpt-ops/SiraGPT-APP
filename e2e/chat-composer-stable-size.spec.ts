@@ -266,7 +266,7 @@ test("desktop composer keeps the approved width across text, attachment, tool, a
   expect(approved.permissionTitle).toBe("Acceso completo")
   expect(approved.permissionLevel).toBe("full")
   expect(approved.effortLabel).toBe("")
-  expect(approved.effortAria).toBe("Modo rápido desactivado")
+  expect(approved.effortAria).toBe("Usar el modo de voz")
   expect(approved.effortPressed).toBe("false")
   expect(approved.hasInlineAgentToggle).toBe(false)
   expect(approved.toolbarOrder).toEqual([...approved.toolbarOrder].sort((a, b) => a - b))
@@ -446,17 +446,12 @@ test("context popover and model menu with effort submenu use real data", async (
   await effortMenu.getByRole("menuitemradio", { name: /Alto/ }).click()
   await expect.poll(() => page.evaluate(() => localStorage.getItem("sira:composer:effort"))).toBe("Alto")
 
-  // The lightning is a one-click fast-mode switch that persists.
+  // The waveform trigger opens hands-free voice mode in place of the old lightning toggle.
   await page.keyboard.press("Escape")
-  const fastToggle = page.getByTestId("composer-fast-toggle")
-  await expect(fastToggle).toHaveAttribute("aria-pressed", "false")
-  await fastToggle.click()
-  await expect(fastToggle).toHaveAttribute("aria-pressed", "true")
-  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("sira.composer.session:v2:composer-size-user") || "{}").fast)).toBe(true)
+  const voiceTrigger = page.getByTestId("composer-voice-mode-trigger")
+  await expect(voiceTrigger).toHaveAttribute("aria-pressed", "false")
+  await expect(voiceTrigger).toHaveAttribute("aria-label", "Usar el modo de voz")
   await page.screenshot({ path: "test-results/composer-toolbar.png", clip: await page.locator('[data-testid="chat-composer-surface"]:visible').last().boundingBox() || undefined })
-
-  await page.reload({ waitUntil: "domcontentloaded" })
-  await expect(page.getByTestId("composer-fast-toggle")).toHaveAttribute("aria-pressed", "true", { timeout: 120_000 })
 })
 
 test("composer popovers remain inside a mobile viewport", async ({ page }) => {
