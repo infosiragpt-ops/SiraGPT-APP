@@ -3084,9 +3084,9 @@ palabras solas.
   marcada, el formato nuevo y los pedidos anteriores, y escribe qué se tiene que ver. Una petición al modelo elegido (15 s,
   sin razonar); si solo lee texto, mira otro que vea (`pictureReader` en `routes/ai.js`). El navegador manda ese modelo en
   `chatProvider`/`chatModel`; el que dibuja sigue sin elegirse. Las palabras de la persona van siempre al final.
-- **Comprobación**: ese modelo compara el original con el resultado. Si el cambio no está, se dibuja una vez más desde el
-  original diciendo qué falta, solo si queda tiempo; si el segundo intento falla, se entrega el primero. No se comprueba
-  una zona marcada, varias imágenes a la vez ni un fondo transparente.
+- **Comprobación**: ese modelo compara el original con el resultado, también en una zona marcada, y lo que no quedó como se pidió
+  se corrige (ver «Cada imagen se revisa y se corrige antes de entregarla»). No se miran un cambio de formato solo ni «quita el
+  fondo».
 - **Sin respuesta** deciden las reglas: `wholeLook` (`agents/image-directive.js`) describe un estilo pedido para toda la
   imagen (3D, anime, acuarela, realista…), nunca una parte, lo que la imagen ya es ni lo que no se quiere.
 - **Formato y algo más** («hazla vertical y en 3d»): solo el formato solo (`detectFrameOnly`) protege cada píxel; con otro
@@ -3295,10 +3295,10 @@ y las versiones de prueba de Gemini ya no existen.
 Pedido de Luis: «que edite exactamente las partes que el usuario le pide de esa imagen y que obviamente no se pierda la
 calidad». Un modelo de imagen pinta todo otra vez para cambiar una cosa: una cara, un texto o una textura que nadie
 nombró volvía distinta y más borrosa.
-- **Dónde está el cambio**: quien lee la imagen (`media/picture-instruction.js`) empieza su respuesta con `ONLY x,y,w,h`
-  (lo que cambia) o `KEEP x,y,w,h` (quien se queda cuando cambia lo demás, «cambia el fondo»). Un estilo, la luz o la
-  calidad de toda la imagen no llevan esa línea y salen como se pintaron. Si se equivoca de sitio, el cambio se toma de
-  donde está.
+- **Dónde está el cambio**: quien lee la imagen (`media/picture-instruction.js`) empieza su respuesta con `ONLY x,y,w,h THING`
+  (lo que cambia; `TEXT` si ahí solo cambian letras) o `KEEP x,y,w,h` (quien se queda cuando cambia lo demás, «cambia el
+  fondo»). Un estilo, la luz o la calidad de toda la imagen no llevan esa línea y salen como se pintaron. Si se equivoca de
+  sitio, el cambio se toma de donde está.
 - **Motor** (`media/exact-edit.js` + `workers/exact-edit.worker.js`: OpenCV en un hilo propio, 2 a 4 s): pone lo pintado
   sobre el original, iguala la luz, encuentra lo que cambió y toma solo eso. El resto conserva cada píxel. Con un fondo
   nuevo, la cara y los textos de quien se queda son los suyos, con la luz de la nueva escena.
@@ -3377,20 +3377,30 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   conserva cada píxel.
 - **Lo suyo está bien** (`asTheyHaveIt`): si quien escribe la lista copia mal un nombre de su volante, manda el volante, y antes de
   cambiar una letra se deletrea en el suyo (`keepTheirLetters`); lo que dice su logo no es un dato inventado, y «quita el texto
-  «OFERTA»» deja el nombre del negocio. Un texto que solo ve quien lo buscaba se mira otra vez, y un precio sin cambiar («S/ 25»)
-  se corrige en su sitio (`otherNumber`).
+  «OFERTA»» deja el nombre del negocio. Un cambio que la persona pidió nunca vuelve a como estaba en su volante, aunque la lista lo
+  escriba de otra manera (`askedIn`: «7 pm» y «7:00 PM», «Sofia» y «Sofía»); lo que nadie nombró, un «JHON» o un precio, se queda
+  como lo tiene, y una tilde la pide quien la escribe. Un texto que solo ve quien lo buscaba se mira otra vez.
+- **Horas y precios** (`picture-words.js`): «7:00 PM» es «7 pm» y «S/ 25.00» es «25 soles» (`asSaid`). Cada número sabe qué es (`kindOf`:
+  hora, día, precio, %): el 7 de «Sábado 7» no es el de «7 pm», ni los «20 años» el precio. Lo que es de otro texto, entero y bien, no es
+  de este («Sábado 14 de marzo» y «Sábado 21 de marzo»), y un número que está en otra parte solo está mal si hay otro en su sitio
+  (`writtenInstead`). Un teléfono es una palabra, en los grupos que sea. Un número mal escrito da una sola orden: escribirlo bien.
 - **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
   eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).
 - **Corregir** (`media/picture-harness.js` `paintUntilRight`): lo que está mal en una parte se corrige en su sitio, sobre la propia
   imagen (`exact-edit.js`); lo demás se pinta otra vez, diciendo qué falló. Una línea de texto se toma entera y solo ella (`inOnePiece`,
   `lineIn` en el worker): letra por letra quedarían trazos de la vieja, y un rostro o un renglón vecinos saldrían mitad y mitad. Es la
-  más cercana que se escribió de nuevo (`aboutIn`), porque quien mira puede equivocarse por un renglón. Una cosa no tiene renglones:
-  se toma todo lo que cambió en ella (`isThing` en cada caja; si nadie lo sabe, el motor lo nota porque quedaría a medias). El borde
-  que el modelo no llegó a pintar se queda como estaba (`paintedAt`). Se entrega la mejor, que no siempre es la última. Lo que siga
-  mal se le dice a la persona, solo si se vio dos veces, y «Corrige esto: …» es su primer pedido siguiente.
+  que tiene algo nuevo en su caja; si ahí no hay nada, la de al lado, porque quien mira puede equivocarse por un renglón (`aboutIn`).
+  Sus tildes van con ella (`onTop`), y una letra que el modelo cambió en el renglón vecino no se cuela. Una cosa no tiene renglones: se
+  toma todo lo que cambió en ella. Cada caja dice de qué es (`isThing`), porque quien la escribió vio la imagen; si nadie lo dijo, es
+  texto cuando la instrucción trae comillas (`isWritten`). Una lista de frases no sirve para eso: acierta con las que se usaron al
+  escribirla y falla con las demás. El borde que el modelo no llegó a pintar se queda como estaba (`paintedAt`). Se entrega la mejor,
+  que no siempre es la última: entre dos con algo mal en el mismo texto, la que tiene menos letras mal (`shareOf`). Lo que siga mal se
+  le dice a la persona, solo si se vio dos veces, y «Corrige esto: …» es su primer pedido siguiente; de una publicación social queda
+  anotado con ella (`mediaGeneration.stillWrong`).
 - **Costo**: la persona paga una imagen. Son dos intentos; un tercero solo en una tarea de una sola imagen y por algo que
-  cualquiera comprueba (una letra, un número, algo que ella dio). Tras diez seguidos que no mejoran nada, una hora sin repetir.
+  cualquiera comprueba (una letra, un número, algo que ella dio). Lo que se pintó de cerca y no encaja se pinta entero, una vez por
+  imagen (`mayRepeat`): tres pinturas como máximo, cuatro en esa tarea. Tras diez intentos seguidos que no mejoran nada, una hora sin repetir.
   Quien mira tarde o no responde nunca detiene la entrega, y sin nadie que vea se pinta una vez, como antes. En una serie, y dentro
   de una respuesta del chat (`clockOf` en `visual-media-tools.js`), se corrige solo si queda tiempo para lo que falta. Una respuesta
   con imágenes dura más (`pictureRuntimeMs` en `react-agent.js`), también si el mensaje no parecía pedirlas («sí, hazlas»).
@@ -3398,7 +3408,8 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   una época o un movimiento no son un artista (`image-rag-director.js` `isPlaceOrTime`): «al estilo de Cusco» llega al modelo; un
   artista por su nombre sigue sin imitarse (AGENTS.md §10.3; `NAMES`: los que terminan como un pueblo, «Mondrian»). Lo que va
   escrito en la imagen («Ceviche al estilo de Doña Rosa») se pinta letra por letra (`written`, `quotedIn`). Una palabra de
-  paso no decide el tipo de imagen (`image-rag-corpus.js` `isAbout`: «3 gatos negros» salía como maqueta 3D); un estilo nombrado, sí.
+  paso no decide el tipo de imagen (`image-rag-corpus.js` `isAbout`: «3 gatos negros» salía como maqueta 3D); una técnica nombrada, sí
+  (`MADE_AS`: «estilo anime», «estilo acuarela»). «Una sala estilo japonés» es una sala, no un dibujo.
 - **Motor** (`image-engine.js`): cuando cambia solo una parte va con `complexity: 'low'` (`touchesLittle`; lo recomienda OpenAI), y una
   respuesta lenta aparta a la versión nueva 10 minutos, no una hora. Dentro de una respuesta del chat se pinta en calidad alta.
 - **Sin fondo** (`image-background-key.js`): «un logo sin fondo» se pinta sobre un color que no está en él ni se nombra (`keyFor`; un
@@ -3410,10 +3421,11 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
 - **Dónde**: `/generate-image` (`drawChecked`), `generate_image` y `edit_image` del chat (`picture-change.js` `paintAnew` y
   `paintChange`) y las publicaciones sociales. Una vía nueva que pinte pasa por `paintUntilRight`.
 - **Medir**: `node backend/scripts/run-picture-eval.js --model=<modelo>` dice cuántos defectos conocidos encuentra un modelo real y
-  cuántas imágenes buenas da por malas. `tests/picture-eval.test.js` simula el ciclo entero; sus tasas de error son inventadas.
+  cuántas imágenes buenas da por malas (`--min=0.8` termina en 1 si no llega). `tests/picture-eval.test.js` simula el ciclo entero; sus
+  tasas de error son inventadas.
 - Tests: `backend/tests/picture-{harness,review,checks,reading,words,measures,eval,without-background}.test.js`,
   `social-company-picture`, casos en `image-generation-workflow`, `direct-task-http`, `chat-picture-tools`, `short-answer`,
-  `image-engine-versions` e `image-rag-director`.
+  `exact-edit` e `image-rag-director`.
 
 ## Mi estilo: skills que se guardan solas (added 2026-12-26)
 

@@ -85,12 +85,12 @@ test('several pictures in one: which one changes, what each of the others gives 
 test('several results of several pictures: each one is made from its own', async () => {
   const three = await Promise.all([picture(20, 20), picture(20, 20), picture(20, 20)]);
   const { pieces, given, instruction } = await writePictureInstruction({
-    ask: says('USE 3: the red cap\nSET: The light stays.\n1. Papá | [1] ONLY 38,2,20,15 The same man now wears the red cap of [3].\n2. Mamá | [2] The same woman now wears the red cap of [3].').ask,
+    ask: says('USE 3: the red cap\nSET: The light stays.\n1. Papá | [1] ONLY 38,2,20,15 THING The same man now wears the red cap of [3].\n2. Mamá | [2] The same woman now wears the red cap of [3].').ask,
     request: 'ponle esta gorra a cada uno', pictures: three, base: 1,
   });
   assert.equal(instruction, null);
   assert.deepEqual(pieces.map(({ name, base, part, text, prompt }) => [name, base, part, text, prompt]), [
-    ['Papá', 1, { only: [{ x: 38, y: 2, width: 20, height: 15 }] }, 'The same man now wears the red cap of [3].', 'The light stays.\n\nThe same man now wears the red cap of [3].'],
+    ['Papá', 1, { only: [{ x: 38, y: 2, width: 20, height: 15, isThing: true }] }, 'The same man now wears the red cap of [3].', 'The light stays.\n\nThe same man now wears the red cap of [3].'],
     ['Mamá', 2, undefined, 'The same woman now wears the red cap of [3].', 'The light stays.\n\nThe same woman now wears the red cap of [3].'],
   ]);
   assert.deepEqual(given.uses, [{ picture: 3, box: null, what: 'the red cap' }]);
@@ -157,6 +157,14 @@ test('a place is understood as each model says it', () => {
   const named = part('ONLY 38,2,20,15 the hat | 10,70,20,20: its 2 shoes');
   assert.deepEqual([named.part, named.text.trim()], [{ only: [{ x: 38, y: 2, width: 20, height: 15 }, { x: 10, y: 70, width: 20, height: 20 }] }, RENDER]);
   assert.deepEqual(takePart(`KEEP (38, 2, 20, 15) ${RENDER}`), { part: { stays: [{ x: 38, y: 2, width: 20, height: 15 }] }, text: RENDER });
+  // And whether it is something written or a thing, when it says so.
+  const [hat, price] = [{ x: 38, y: 2, width: 20, height: 15, isThing: true }, { x: 10, y: 80, width: 30, height: 6, isThing: false }];
+  for (const said of ['ONLY 38,2,20,15 THING | 10,80,30,6 TEXT', '**ONLY (38, 2, 20, 15) THING | (10, 80, 30, 6) TEXT**', 'ONLY THING 38,2,20,15 | TEXT 10,80,30,6', 'ONLY 38,2,20,15 (THING) the hat | 10,80,30,6 (TEXT): the price']) {
+    const { part: found, text } = part(said);
+    assert.deepEqual([found, text.trim()], [{ only: [hat, price] }, RENDER], said);
+  }
+  assert.deepEqual(part('ONLY 38,2,20,15 THING | 10,80,30,6').part.only.map(({ isThing }) => isThing), [true, undefined]);
+  assert.deepEqual(takePart(`ONLY 10,80,30,6 TEXT ${RENDER}`), { part: { only: [price] }, text: RENDER });
   for (const reply of ['Only the hat changes: 3 stripes and 2 bows.', 'ONLY the hat', 'ONLY x=38 y=2 …', 'KEEP the cat', '']) assert.equal(takePart(reply).part, null, reply);
 });
 

@@ -104,7 +104,7 @@ function pieces(mask, { width, height }) {
     const total = cv.connectedComponentsWithStats(matOf(keep, { data: mask, width, height }, cv.CV_8UC1), labels, stats, centres, 8, cv.CV_32S);
     const found = Array.from({ length: total - 1 }, (_, i) => {
       const [left, top, w, h, area] = [0, 1, 2, 3, 4].map((column) => stats.intAt(i + 1, column));
-      return { id: i + 1, area, top, bottom: top + h, inside: left > 0 && top > 0 && left + w < width && top + h < height };
+      return { id: i + 1, area, top, bottom: top + h, left, right: left + w, inside: left > 0 && top > 0 && left + w < width && top + h < height };
     });
     return { found, labels: Int32Array.from(labels.data32S) };
   });
@@ -359,27 +359,45 @@ function difference(reading, painted, tone) {
 
 // ── What changed, and who stays ─────────────────────────────────────────────
 
-const MISSED_BY = 5; // percent of the picture. Whoever looked may have said a line too high or too low
+const TALL = 10; // percent of the picture: a box that is higher has its line in it, although it was said a little too high or too low
+const ROOM = 4; // percent too: how much higher than its line a box may be
+const FEW = 6; // points, at SIDE: with no more than these, a line did not change
 /** Whether a piece is as high as a line that a box would be about, and not what the box is only a part of. */
 const isLineFor = (box, { top, bottom }, size) => bottom - top <= (1.6 * box.height * size.height) / 100;
 /**
- * The piece that a box is about, by its number: of the lines in it or near it, the one with most of what is `fresh`. It is the one that the
- * box may have cut, as what is wholly in it is taken in any case. Without any, it is the one with most in the middle.
+ * The piece that a box is about, by its number: the one in it with most of what is new or, without any, the one in its middle. With nothing
+ * new in it, it was said too high or too low, and is about the line beside it, that it has a part of. What changed beside a line that did
+ * change is a slip of whoever painted, unless this one is far lower: small print under a title always comes a little different.
+ * @param {{ seeds: Uint8Array, fresh: Uint8Array, isFaint: boolean }|null} [changed]  what is new, and what plainly is and did not only move.
+ *   `isFaint`: nothing stands out in the boxes, and `seeds` is what came a little different
  */
-function aboutIn(box, { found, labels }, fresh, size) {
-  const middle = box.y + box.height / 2;
-  /** The piece with most of a map up to a distance from the middle of the box, where what is nearer counts more. 0 when there is none. */
+function aboutIn(box, { found, labels }, size, changed = null) {
+  const [middle, half] = [box.y + box.height / 2, Math.max(box.height, 1) / 2];
+  /** The piece with most of a map up to a distance from the middle of the box, where what is nearer counts more. Its number is 0 when there is none. */
   const most = (map, far, isWanted = () => true) => {
     const has = new Float64Array(found.length + 1);
     boxesMask([{ ...box, y: middle - far, height: 2 * far }], size).forEach((v, i) => {
       if (v && labels[i] && (!map || map[i])) has[labels[i]] += Math.max(0, 1 - Math.abs(((Math.floor(i / size.width) + 0.5) * 100) / size.height - middle) / far);
     });
-    return has.reduce((best, v, id) => (v > has[best] && isWanted(found[id - 1]) ? id : best), 0);
+    const id = has.reduce((best, v, one) => (v > has[best] && isWanted(found[one - 1]) ? one : best), 0);
+    return { id, much: has[id] };
   };
-  const half = Math.max(box.height, 1) / 2;
-  // One that is higher than twice what it may be wrong by has the line in it all the same, and may be about something else.
-  const beyond = half <= MISSED_BY && fresh && most(fresh, half + Math.min(2 * half, MISSED_BY), (piece) => isLineFor(box, piece, size));
-  return beyond || (fresh && most(fresh, half)) || most(null, half);
+  const inMiddle = most(null, half).id;
+  if (!changed) return inMiddle;
+  const inIt = most(changed.fresh, half);
+  const own = inIt.id || inMiddle;
+  if (inIt.id && box.height > TALL) return own;
+  const [from, to] = [box.y - 2, box.y + box.height + 2].map((y) => (y * size.height) / 100);
+  const beside = most(changed.fresh, 3 * half, (piece) => isLineFor(box, piece, size)
+    && Math.min(to, piece.bottom) - Math.max(from, piece.top) > (piece.bottom - piece.top) * 0.4);
+  if (!beside.id || beside.id === own || !own) return beside.id || own;
+  const { top, bottom, area } = found[own - 1];
+  if (((bottom - top) * 100) / size.height < (box.height - ROOM) * 0.6) return beside.much > 10 * inIt.much ? beside.id : own;
+  const isNew = count(boxesMask([box], size).map((v, i) => (v && changed.seeds[i] && labels[i] && labels[i] !== beside.id ? 255 : 0)));
+  if (inIt.id) return isNew > FEW ? own : beside.id;
+  // Nothing plainly new in it: it is about this one if its middle is there, with more than what a whole line comes different by.
+  const isThere = middle * size.height >= top * 100 && middle * size.height <= bottom * 100;
+  return isThere && isNew > (changed.isFaint ? Math.max(FEW, area * 0.01) : FEW) ? own : beside.id;
 }
 
 /**
@@ -388,9 +406,10 @@ function aboutIn(box, { found, labels }, fresh, size) {
  * What else there is in a loose zone (a face beside the title, the grain of a photo) stays as it was, and so does another line that the
  * zone has only a part of: they would come half old and half new.
  * A box that is about a thing (`isThing`) has no rows: it is whatever changed in it, with what is between.
+ * `isBeside`: nothing changed in the boxes, and `seeds` is what did near them. `isFaint`: as in aboutIn.
  * @returns {{ line: Uint8Array, others: Uint8Array, undone: Box[] }}  `undone`: the boxes where something new was left out
  */
-function lineIn({ plain, size, only, near, calm, seeds, plainly }) {
+function lineIn({ plain, size, only, near, calm, seeds, plainly, isBeside, isFaint }) {
   const { width, height } = size;
   const [reach, margin] = [Math.round(SIDE * 0.03), Math.round(SIDE * 0.02)];
   const moved = blur(plain, size, 3);
@@ -411,12 +430,17 @@ function lineIn({ plain, size, only, near, calm, seeds, plainly }) {
       const ink = Uint8Array.from(plain, (v) => (v > inked ? 255 : 0));
       const joined = (far) => pieces(closed(ink, size, far, row), size);
       const all = joined(reach);
-      return { least, joined, all, line: all.found[aboutIn(box, all, fresh, size) - 1] };
+      return { least, joined, all, line: all.found[aboutIn(box, all, size, { seeds, fresh, isFaint }) - 1] };
     };
     // Where there are hard edges everywhere, that is as much as the letters do. A lower limit finds them, unless it joins half of the picture.
     const low = lettersOver(true);
     const { least, joined, all, line } = low.line && low.line.bottom - low.line.top > height / 4 ? lettersOver(false) : low;
     changed(least, within);
+    if (isBeside) {
+      // Far taller than a line, it is something else that the repaint changed: the title over it.
+      const tall = new Set(all.found.filter((piece) => !isLineFor(box, piece, size)).map(({ id }) => id));
+      all.labels.forEach((id, i) => { if (tall.has(id)) rest[i] = 255; });
+    }
     if (!line) {
       // What changed in it is too faint for its shape to be found: what stands out right beside it is something else.
       const isThere = zone.some((v, i) => v && within[i]);
@@ -426,7 +450,7 @@ function lineIn({ plain, size, only, near, calm, seeds, plainly }) {
     }
     // Words are as far apart as their letters are tall, more or less. What is farther is something else: a face, another column.
     const { found, labels } = joined(between(3, Math.round((line.bottom - line.top) * 0.6), reach));
-    const about = aboutIn(box, { found, labels }, fresh, size);
+    const about = aboutIn(box, { found, labels: labels.map((id, i) => (all.labels[i] === line.id ? id : 0)) }, size, { seeds, fresh, isFaint });
     // Its rows are the ones of its letters, wherever the box is, unless it goes on into something taller.
     const its = found[about - 1] || line; // there may be only a gap between words in the box
     const own = isLineFor(box, its, size) ? [{ y: (its.top * 100) / height, height: ((its.bottom - its.top) * 100) / height }] : [];
@@ -440,13 +464,19 @@ function lineIn({ plain, size, only, near, calm, seeds, plainly }) {
       if (fresh[i]) isNew[all.labels[i]] += 1;
     }
     // Only at the edges of the zone, which has more room than what was said, and with nothing new: another line, that only moved.
-    const middle = aboutIn(box, all, null, size);
+    const middle = aboutIn(box, all, size);
     const [from, to] = [(box.y * height) / 100 + margin, ((box.y + box.height) * height) / 100 - margin];
     const onlyMoved = ({ id, area, top, bottom }) => id !== middle && (top < from || bottom > to) && isNew[id] <= area * 0.002;
+    // An accent, or the tops of some letters: a low piece among the ones of the line, or a short and new one right over them. They go with it.
+    const high = its.bottom - its.top;
+    const isLine = isLineFor(box, its, size) && high >= (0.35 * box.height * height) / 100 && its.right - its.left >= 2 * high;
+    const onTop = new Set(!isLine ? [] : all.found.filter(({ id, top, bottom, left, right }) => id !== line.id && bottom - top <= high / 2 && bottom <= its.top + high / 2
+      && (bottom > its.top || (its.top - bottom <= high * 0.35 && right - left <= high * 1.5 && isNew[id] > 0)) && left >= line.left - high && right <= line.right + high).map(({ id }) => id));
+    if (onTop.size) all.labels.forEach((id, i) => { if (onTop.has(id)) letters[i] = 255; });
     const otherRows = new Set();
     for (const { id, area, top, bottom } of found) {
       const itsRow = all.found[rowOf[id] - 1];
-      if (!itsRow) continue;
+      if (!itsRow || onTop.has(itsRow.id)) continue;
       const each = (work) => { for (let i = top * width; i < bottom * width; i += 1) if (labels[i] === id) work(i, i % width); };
       // Another row comes whole or not at all, with what is between its letters.
       if (itsRow !== line && (insideRow[itsRow.id] < itsRow.area / 2 || onlyMoved(itsRow))) { otherRows.add(itsRow.id); continue; }
@@ -508,7 +538,7 @@ function changedIn({ maps: { plain, loose, soft }, size, only, calm, trust, else
     // Too slight to be told apart, or already asked for twice: the zone is taken as it came.
     seeds = which < 0 ? zone.map((v, i) => (v || (trust && seeds[i]) ? 255 : 0)) : over(...tries[which]);
     if (inOnePiece && which >= 0 && which < 3) {
-      const asLines = (boxes) => lineIn({ plain, size, only: boxes, near, calm, seeds, plainly });
+      const asLines = (boxes) => lineIn({ plain, size, only: boxes, near, calm, seeds, plainly, isBeside: which === 2, isFaint: which === 1 });
       let found = asLines(only);
       // Nobody said what those are, and a line leaves nothing new out: they are things.
       const isUndone = ({ isThing }, i) => isThing === undefined && found.undone.includes(only[i]);
@@ -631,16 +661,18 @@ function match({ original, painted, only = null, stays = null, trust = false, el
   }
   const zoneless = only ? opposite(boxesMask(only, size, Math.round(SIDE * 0.02))) : null;
   const calm = zoneless && count(zoneless) > n * 0.08 ? zoneless : new Uint8Array(n).fill(255);
-  const matrix = register(still, seen, calm);
-  let laid = lay(seen, matrix, size);
-  const light = lightBetween(still, laid, calm);
-  laid = under(laid, light);
-  const nearest = paintedAt(matrix, size);
-  if (nearest && only) {
-    // Most of a zone at a side has to be there: with the new thing cut, what is left of the old one would be beside it.
-    const zone = boxesMask(only, size);
-    if (count(zone.map((v, i) => (v && nearest[i] < 0 ? 255 : 0))) > count(zone) * 0.25) return null;
-  }
+  let matrix = null; let laid; let light; let nearest;
+  /** Lays the repaint over the original by what is in `among`. False when most of a zone at a side was never painted: the new thing would come cut, with what is left of the old one beside it. */
+  const place = (among) => {
+    matrix = register(still, seen, among, matrix);
+    laid = lay(seen, matrix, size);
+    light = lightBetween(still, laid, among);
+    laid = under(laid, light);
+    nearest = paintedAt(matrix, size);
+    const zone = nearest && only && boxesMask(only, size);
+    return !zone || count(zone.map((v, i) => (v && nearest[i] < 0 ? 255 : 0))) <= count(zone) * 0.25;
+  };
+  if (!place(calm)) return null;
   let tone = toneBetween(still, laid, calm);
   let maps = onlyPainted(difference(reading, laid, tone), nearest);
   const first = changedIn({ maps, size, only, calm, trust, elsewhere, inOnePiece });
@@ -649,7 +681,10 @@ function match({ original, painted, only = null, stays = null, trust = false, el
   if (count(quiet) > n * 0.05) {
     // Read again, now that it is known what did not change. What did and is not taken would give its tone to what is beside it.
     const other = spread(spread(first.plainly, size, -1), size, 7);
-    tone = toneBetween(still, laid, quiet.map((v, i) => (other[i] ? 0 : v)));
+    const same = quiet.map((v, i) => (other[i] ? 0 : v));
+    // Nor does it say where the rest lies, when it is much: a title that came in other letters.
+    if (count(calm.map((v, i) => (v && !same[i] ? 255 : 0))) > n * 0.03 && !place(same)) return null;
+    tone = toneBetween(still, laid, same);
     maps = onlyPainted(difference(reading, laid, tone), nearest);
     ({ mask, inside } = changedIn({ maps, size, only, calm: quiet, trust, elsewhere, inOnePiece }));
   }

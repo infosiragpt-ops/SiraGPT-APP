@@ -13,6 +13,7 @@
 const sharp = require('sharp');
 const { Semaphore } = require('../../utils/async-semaphore');
 const { inThread } = require('../../utils/in-thread');
+const { quotedIn } = require('./picture-words');
 
 const WORKER = require.resolve('../../workers/exact-edit.worker.js');
 const COMPARED_SIDE = 1024; // the size where the worker compares two pictures
@@ -29,8 +30,12 @@ const threads = new Semaphore(2);
 // Close ups in a row that did not fit. After three, the whole picture is painted at once for a while: nobody pays for two.
 const closeUps = { missed: 0, restUntil: 0 };
 const closeUpsOfWords = { missed: 0, restUntil: 0 }; // small letters are the hardest ones, and say nothing of the rest
-/** What changes is something written: whoever says it puts it in quotes. */
-const isWritten = (instruction) => /"[^"]+"|“[^“”]+”|«[^«»]+»/.test(instruction);
+/**
+ * Whether what changes is something written. Whoever wrote the instruction says what is in each box; when nobody did, what is written comes in
+ * quotes. In doubt it is written: small letters are the ones that come half old and half new.
+ */
+const isWritten = ({ only }, instruction) => (only?.some(({ isThing }) => isThing !== undefined)
+  ? only.some(({ isThing }) => isThing === false) : quotedIn(instruction).length > 0);
 
 const open = (buffer) => sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'none' });
 
@@ -122,7 +127,8 @@ async function protect(changed, picture, mask) {
  *   with what is between, as the letters of a word are, and not point by point. Its boxes say whether each one is about a thing or about
  *   something written (`isThing`), when that is known.
  *   `mayRepeat`: there is time to paint the whole picture if the close up does not fit.
- * @returns the result of `paint` with the exact picture in it, `exact: true`; as it was painted when it cannot be put on the other
+ * @returns the result of `paint` with the exact picture in it, `exact: true`; as it was painted when it cannot be put on the other.
+ *   `repeated`: the close up did not fit, and it was painted twice
  */
 async function editExactly({ picture, part, mask = null, shapeFor, paint, trust = false, elsewhere = false, inOnePiece = false, mayRepeat = true, signal }) {
   // Who was meant to stay may be what was not right («más pequeño», «de espaldas»): the second time it comes as it is painted.
@@ -186,7 +192,8 @@ async function editExactly({ picture, part, mask = null, shapeFor, paint, trust 
     if (changed) return deliver(result, image(whole).composite([{ input: await changed.png().toBuffer(), left: near.left, top: near.top }]));
   }
   const { result, changed } = await change({ left: 0, top: 0, ...size }, '');
-  return changed ? deliver(result, changed) : result;
+  const its = near ? { ...result, repeated: true } : result;
+  return changed ? deliver(its, changed) : its;
 }
 
 module.exports = { editExactly, isWritten, takeChange, keptAt, pixelsOf, protect, closeUp, marginsFor, LEAST_PIXELS, _closeUps: closeUps };

@@ -31,7 +31,7 @@ Picture the result the person imagines and describe it, so that anyone who compa
 - A specific change («los cordones blancos», «quita a la persona del fondo») touches only that. Say what changes, where it is in the picture and how it ends up, and that everything else stays exactly as it is.
 - More quality («en 4K», «más nítida», «mejor calidad») changes nothing that is seen: the same picture, redrawn with finer detail, clean edges, even light and no noise.
 - Whatever the request does not change stays recognisable: who or what the subject is, its design, its brand marks, the text of the picture.
-- Words to be written in the picture go in quotes, exactly as the person wrote them, in their language.
+- Words to be written in the picture go in quotes, exactly as the person wrote them, in their language. When they take the place of others, say in quotes which ones too.
 - Nothing that was not asked for is added. Do not mention sizes, proportions or file formats.
 
 Several requests in one message are all part of the instruction. Earlier requests only explain what this one refers to. When the picture is drawn on a new canvas, say how the composition fills it; if the request asks for nothing but that format, answer FORMAT.
@@ -49,14 +49,14 @@ const EACH = (count, seen, material) => `The same change is made to each of ${co
 // «para la portada de mi Behance»: a place whose size only the model knows.
 const RESHAPE = 'The picture keeps its canvas. Only when the request names a place or a piece that needs another one, start with a line that says its size in pixels: CANVAS 1500x600.';
 // What nobody asked to change keeps every pixel: exact-edit.js puts the change on the original.
-const PART = (together) => `When only a part of the picture ${together ? 'that is the BASE ' : ''}changes, start with a line that says where it will be seen: ONLY x,y,w,h, the box around it in percent of ${together ? 'that picture' : 'the first image'} from its top left corner, loose enough for all that appears, disappears or moves, with its shadow and its reflection. Several boxes are separated with |. When all of it changes except someone or something that stays as it is («cambia el fondo», «ponlo en la playa»), that line is KEEP x,y,w,h, with a box around each one that stays. A look, a style, the light or the quality of the whole picture, and a frame, a band or more scene around it, have no such line. The editing model may be shown only that part: name colours and shapes, never «like the one on the left».`;
+const PART = (together) => `When only a part of the picture ${together ? 'that is the BASE ' : ''}changes, start with a line that says where it will be seen: ONLY x,y,w,h THING, the box around it in percent of ${together ? 'that picture' : 'the first image'} from its top left corner, loose enough for all that appears, disappears or moves, with its shadow and its reflection. When nothing but letters changes in that box (a price, a name, the size or the colour of a title), its word is TEXT: ONLY x,y,w,h TEXT. Several boxes, each with its word, are separated with |. When all of it changes except someone or something that stays as it is («cambia el fondo», «ponlo en la playa»), that line is KEEP x,y,w,h, with a box around each one that stays. A look, a style, the light or the quality of the whole picture, and a frame, a band or more scene around it, have no such line. The editing model may be shown only that part: name colours and shapes, never «like the one on the left».`;
 const PART_OF_EACH = 'When only a part of each picture changes, start with a line that says ONLY and nothing else; when all of it changes except who or what is in it, with a line that says KEEP. A look, a style, the light or the quality of the whole picture, and a frame or a band around it, have no such line.';
 // A logo in a PNG with nothing behind it stays so when its color changes, and not when it goes on a mug.
 const BARE = (which, whose) => `${which} nothing behind it: the plain colour that you see there is not part of it. ${whose} has nothing behind it either, and the instruction says nothing of a background. Only when the request gives it one, or puts it in or on something, or makes of it a piece that has one (a scene, a wall, a mug, a card, a story), start with the line BACKGROUND.`;
 const BEHIND_RE = /^[^\w\n]*BACKGROUND[^\w\n]*$/m;
-const PART_RE = /^\W*(ONLY|KEEP)\b([\s\d.,;:|%x×()[\]=*-]*)$/;
+const PART_RE = /^\W*(ONLY|KEEP)\b((?:[\s\d.,;:|%x×()[\]=*–—-]|TEXT\b|THING\b)*)$/;
 const IS_PART_RE = /^\W*(ONLY|KEEP)\b(.*)$/;
-const NAMED_BOX_RE = /^[\s:([*]*((?:\d+(?:\.\d+)?[\s,;:%)\]*]+){4})(.*)$/;
+const NAMED_BOX_RE = /^((?:[\s:([*]|TEXT\b|THING\b)*(?:\d+(?:\.\d+)?[\s,;:%)\]*]+){4}(?:[(–—-]?\s*(?:TEXT|THING)\b[\s:).,*–—-]*)?)(.*)$/;
 const CANVAS_RE = /^\W*canvas\W*\s*(\d+(?:\.\d+)?)\s*(:|x|×)\s*(\d+(?:\.\d+)?)[^\n]*$/im;
 
 /**
@@ -130,8 +130,8 @@ function readSplit(reply) {
   return parts > 1 && parts <= MOST_PARTS ? split : null;
 }
 
-// «2. Con gorro | [4] ONLY 38,2,20,15 The same cat, now with…»
-const OWN_RE = /^\W*\[\s*(\d{1,2})\s*\]\W*(?:(ONLY|KEEP)\b[\s:(]*((?:\d+(?:\.\d+)?[\s,;%)]*){4})?)?/;
+// «2. Con gorro | [4] ONLY 38,2,20,15 THING The same cat, now with…»
+const OWN_RE = /^\W*\[\s*(\d{1,2})\s*\]\W*(?:(ONLY|KEEP)\b[\s:(]*((?:\d+(?:\.\d+)?[\s,;%)]*){4}(?:(?:TEXT|THING)\b[\s:.,–—-]*)?)?)?/;
 /** The picture that a piece of a set is made from, and what changes in it, when it says so. «[1] and [2] side by side» speaks of its material. */
 function takeOwn(piece, count) {
   const [said, number, word, numbers = ''] = OWN_RE.exec(piece.text) || [];

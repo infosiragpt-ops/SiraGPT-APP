@@ -95,9 +95,13 @@ test('several texts are cut out and spelt in one question', async () => {
 });
 
 test('a number that nobody gave is told from the ones of the request', () => {
+  const madeUp = (known, ...lines) => numbersNobodyGave(lines.map((text) => ({ text })), known).map(({ text }) => text);
+  // One digit is enough for an hour, a day or a price, and another thing with the same number does not give it.
+  assert.deepEqual(madeUp('afiche de mi fiesta el 7 de marzo, mesa 4', '7 DE MARZO', '8:00 PM', 'DOMINGO 05 DE ABRIL', 'S/ 5', '7:00 PM', 'PASO 3', '2x1'), ['8:00 PM', 'DOMINGO 05 DE ABRIL', 'S/ 5', '7:00 PM']);
+  assert.deepEqual(madeUp('del 14/03, S/ 1897, al 01 445 7788 y 987654321', '14.03.27', 'S/ 1 897.00', '(01) 445-7788', '+51 987 654 321', '14 DE MARZO', '45% DE DESCUENTO'), ['45% DE DESCUENTO']);
   const known = 'afiche de la pollada del 14 de febrero, S/ 25, al 987654321';
   const lines = [`14 DE FEBRERO ${new Date().getFullYear()}`, 'S/ 25.00', 'Cel. 987 654 321', 'Av. Los Olivos 482', 'Tel. (01) 455-7788', 'Mesa 4'].map((text) => ({ text }));
   assert.deepEqual(numbersNobodyGave(lines, known).map(({ text }) => text), ['Av. Los Olivos 482', 'Tel. (01) 455-7788']);
   const hours = (request) => numbersNobodyGave(['5:00 PM', '17:00', '18:30'].map((text) => ({ text })), request).map(({ text }) => text);
-  assert.deepEqual([hours('mi fiesta, sábado 5 pm'), hours('mi fiesta, sábado a las 5')], [['18:30'], ['17:00', '18:30']]);
+  assert.deepEqual([hours('mi fiesta, sábado 5 pm'), hours('mi fiesta, sábado a las 5')], [['18:30'], ['18:30']]);
 });

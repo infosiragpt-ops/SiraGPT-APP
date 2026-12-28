@@ -14,7 +14,7 @@ const { smallCopy, withoutThoughts } = require('./picture-instruction');
 const { shapeOf } = require('./picture-file');
 const { readBoxes, takeFrom } = require('./picture-material');
 const { REVIEW } = require('./picture-checks');
-const { wrongWords, wordsOf, linesOf } = require('./picture-words');
+const { wrongWords, wordsOf, linesOf, isSameHour, isOther } = require('./picture-words');
 
 const COPIED_SIDE = 1536; // the small print of a poster is lost in a smaller copy
 const DETAIL_SIDE = 1024;
@@ -124,7 +124,7 @@ function around(boxes) {
   const [left, top] = [Math.min(...boxes.map(({ x }) => x)), Math.min(...boxes.map(({ y }) => y))];
   return { x: left, y: top, width: Math.max(...boxes.map(({ x, width }) => x + width)) - left, height: Math.max(...boxes.map(({ y, height }) => y + height)) - top };
 }
-const dotted = (word) => [...word].join('·');
+const dotted = (word) => word.split(' ').map((part) => [...part].join('·')).join('  ');
 
 /**
  * Whether each text is written as it has to be.
@@ -133,9 +133,10 @@ const dotted = (word) => [...word].join('·');
  * @returns {Promise<Array<{ wrong: Array<{ word: string, read: string|null }>, box: object|null, sure: boolean }|null>>}  null for one that is right
  */
 async function readTexts({ ask, picture, copy, texts, closer = true }) {
+  const all = texts.map(({ text }) => text);
   const readings = texts.map(({ text, told, box }) => {
-    const copied = copy && (wrongWords([text], copy.read)[0]?.wrong || []);
-    const there = copy && (around(linesOf(text, copy.read).flatMap((line) => line.box || [])) || copied.find((one) => one.box)?.box);
+    const copied = copy && wrongWords(text, copy.read, all);
+    const there = copy && (around(linesOf(text, copy.read, all).flatMap((line) => line.box || [])) || copied.find((one) => one.box)?.box);
     return { text, told, copied, box: there || box || null };
   });
   const cut = closer ? readings.filter(({ box }) => box).slice(0, MOST_TEXTS) : [];
@@ -148,7 +149,7 @@ async function readTexts({ ask, picture, copy, texts, closer = true }) {
       if (!answer) return;
       // Some spell with hyphens: then the ones of the text itself cannot be told.
       const [text, line] = answer.includes('·') ? [reading.text, answer.replace(/·/g, '')] : [reading.text, answer].map((words) => words.replace(/[-–—]/g, ''));
-      reading.spelt = wrongWords([text], [{ text: line }])[0]?.wrong || [];
+      reading.spelt = wrongWords(text, [{ text: line }], all);
       reading.detail = details[index];
     });
     // One against the other two: which of the two words is there?
@@ -183,15 +184,17 @@ async function readTexts({ ask, picture, copy, texts, closer = true }) {
   });
 }
 
-const AFTERNOON_RE = /\b(?:p\.? ?m|tarde|noche|evening|night|afternoon)\b/i;
+// The code of a country says nothing by itself.
+const digitsOf = ({ word, raw }) => (raw.startsWith('+') && word.length < 4 ? [] : word.match(/\d+/g) || []);
 /** The lines of a design with a number that nobody gave: a date, a price, a telephone. `known`: everything that was said of it. */
 function numbersNobodyGave(read, known) {
-  const given = known.match(/\d+/g) || [];
+  const given = wordsOf(known).filter((one) => digitsOf(one).length);
   const year = new Date().getFullYear(); // «14 de febrero» may say of which one
-  const hours = AFTERNOON_RE.test(known) ? given.filter((number) => number < 12).map((number) => Number(number) + 12) : [];
-  const all = [...given, year, year + 1].join('');
-  // «S/ 25» and «S/ 25.00» are the same price, and «5 pm», «5:00 PM» and «17:00» the same hour.
-  return read.filter(({ text }) => (text.replace(/(\d)[.,:]0{1,2}(?!\d)/g, '$1').match(/\d{2,}/g) || []).some((number) => !all.includes(number) && !hours.includes(Number(number))));
+  const all = [...given.flatMap(digitsOf), year, year + 1].join('');
+  // A long number may be written in other groups. Two digits are in any telephone, and the 7 of «16/7» is not an hour.
+  const isGiven = (one, number) => (number.length > 2 && all.includes(number)) || given.some((other) => isSameHour(one, other) || (!isOther(one, other) && digitsOf(other).includes(number)));
+  // One digit is in any picture, «2x1» or «paso 3», unless it is an hour, a day or a price.
+  return read.filter(({ text }) => wordsOf(text).some((one) => digitsOf(one).some((number) => (number.length > 1 || one.kind) && !isGiven(one, number))));
 }
 
 module.exports = { copyOf, readCopy, readTexts, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE };

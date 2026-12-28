@@ -47,7 +47,8 @@ const IN_VAIN = 10;
 const REST_MS = 60 * 60_000;
 const inARow = { inVain: 0, restUntil: 0 };
 
-const lacks = ({ blank, faults }) => faults.reduce((all, { weight }) => all + weight, blank ? EMPTY : 0);
+/** How much of what they asked for is not in a picture. With `Math.ceil`, a text that is nearly right is as wrong as any other. */
+const lacks = ({ blank, faults }, weigh = Number) => faults.reduce((all, { weight }) => all + weigh(weight), blank ? EMPTY : 0);
 
 /** Where what is wrong is, with some room around it. The end of a line moves with any of its letters, and one that is cut is left half old and half new. */
 const placeOf = ({ box: { x, y, width, height }, kind, wrong }) => {
@@ -103,8 +104,8 @@ function isPartOfIt(faults, { changes = false } = {}) {
  * @param {{ edit: (spec: { prompt: string, imageBuffer: Buffer, mimeType: string, referenceImages: object[], canvas?: object }) => Promise<object>,
  *   shapeFor: (canvas: object) => object, mayRepeat: () => boolean, signal?: AbortSignal }} by  as in editExactly. `edit`: one picture made from another
  */
-const inItsPlace = ({ edit, shapeFor, mayRepeat, signal }) => (picture, { words, boxes, elsewhere, material }) => editExactly({
-  picture, part: { only: boxes }, inOnePiece: true, elsewhere: elsewhere && boxes.length > 0, shapeFor, mayRepeat: mayRepeat(), signal,
+const inItsPlace = ({ edit, shapeFor, mayRepeat, signal }) => (picture, { words, boxes, elsewhere, material, mayRepeat: repeats }) => editExactly({
+  picture, part: { only: boxes }, inOnePiece: true, elsewhere: elsewhere && boxes.length > 0, shapeFor, mayRepeat: repeats && mayRepeat(), signal,
   paint: ({ imageBuffer, canvas, note }) => edit({
     prompt: [note, words].filter(Boolean).join('\n\n'), imageBuffer, mimeType: 'image/png', touchesLittle: true,
     referenceImages: material.map(({ buffer, mimeType = 'image/png' }) => ({ buffer, mimeType })), ...(canvas ? { canvas } : {}),
@@ -118,13 +119,14 @@ const inItsPlace = ({ edit, shapeFor, mayRepeat, signal }) => (picture, { words,
 const untilThen = (ms, signal) => AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.round(ms)))].filter(Boolean));
 
 /**
- * @param {{ paint: (words: string, again: boolean) => Promise<object>,
- *   repair?: ((picture: Buffer, part: { words: string, boxes: object[], elsewhere: boolean, material: object[] }) => Promise<object|null>)|null,
+ * @param {{ paint: (words: string, again: boolean, mayRepeat: boolean) => Promise<object>,
+ *   repair?: ((picture: Buffer, part: { words: string, boxes: object[], elsewhere: boolean, material: object[], mayRepeat: boolean }) => Promise<object|null>)|null,
  *   finish?: ((result: object) => Promise<object>)|null, instruction: string, request: string, piece?: string, ask?: Function|null,
  *   checks?: Promise<object[]>|object[]|null, original?: Buffer|null, whole?: boolean, given?: object[], colours?: object|null, key?: object|null,
  *   timeLeft: () => number, began?: number, turns?: () => number, most?: number, keep?: (result: object) => void,
  *   onAgain?: (done: number) => void, signal?: AbortSignal }} picture
- *   `paint`: all of it, as the image engine answers. `again`: it is not the first time that this is asked for.
+ *   `paint`: all of it, as the image engine answers. `again`: it is not the first time that this is asked for. `mayRepeat`: what does not fit
+ *   the picture that changes may be painted twice in the same attempt, which is `repeated` in the answer: that is once for each picture.
  *   `repair`: only what is in some boxes of a picture that was painted and, with `elsewhere`, what is found to change out of them (inItsPlace);
  *   null when the model cannot. `finish`: a picture as it is delivered, with its margins cut off. `instruction`: what is told to who paints, and
  *   `request`, the words of the person; `piece`: what this one shows, when they asked for more things. `ask`: who sees it, or null.
@@ -145,6 +147,7 @@ async function paintUntilRight({
   // It is written while the first one is painted: nobody waits for it.
   const list = Promise.resolve(!ask ? [] : checks ?? writeChecks({ ask, request, piece, original, whole })).catch(() => []);
   const told = [];
+  let mayRepeat = true;
   let onKey = null;
   /** The one that changes, on the same colour as what is painted. */
   const before = () => (key && original ? (onKey ??= flat(original, key.hex)) : original);
@@ -154,6 +157,7 @@ async function paintUntilRight({
     const startedAt = told.length ? Date.now() : began;
     let result = await work();
     if (!result) return null;
+    mayRepeat &&= !result.repeated;
     // One that cannot be opened here is delivered as it came.
     if ((ask || key) && finish) result = await finish(result).catch(() => { signal?.throwIfAborted(); return result; });
     const painted = Buffer.from(result.images[0].b64, 'base64');
@@ -165,7 +169,7 @@ async function paintUntilRight({
     const spare = timeLeft() - LOOK_MS - (turns() - 1) * (Date.now() - startedAt + LOOK_MS);
     const { blank, facts } = await measurePicture(painted, { original: whole && !result.exact ? await before() : null, had: original, cutOut: Boolean(key) }).catch(() => ({ blank: false, facts: [] }));
     const { seen, faults, next } = await lookAtPicture({
-      ask: spare > 0 ? eyes : null, request, piece, result: picture, original, given, colours, checks: (spare > 0 && await inTime(list)) || [], known: `${request}\n${instruction}`, measured: facts, clear: key && Boolean(off?.clear), closer: spare > LOOK_MS,
+      ask: spare > 0 ? eyes : null, request, piece, result: picture, original, given, colours, checks: (spare > 0 && await inTime(list)) || [], instruction, measured: facts, clear: key && Boolean(off?.clear), closer: spare > LOOK_MS,
     }).catch(() => ({ seen: false, faults: [], next: [] }));
     signal?.throwIfAborted();
     // Whoever sees an empty picture knows whether it is what they asked for.
@@ -175,7 +179,7 @@ async function paintUntilRight({
   };
 
   const ready = ({ result, next, faults }) => ({ ...result, next, left: faults });
-  let best = await attempt('painted', () => paint(instruction, false));
+  let best = await attempt('painted', () => paint(instruction, false, mayRepeat));
   keep(ready(best));
   let number = 1;
   let inVain = false; // the last thing that was put right did not leave it better
@@ -191,9 +195,9 @@ async function paintUntilRight({
     let failed = false;
     // eslint-disable-next-line no-await-in-loop
     const next = await attempt(inPlace ? 'put right' : 'painted again', async () => {
-      if (!inPlace) return paint(againWords(instruction, wrong), true);
+      if (!inPlace) return paint(againWords(instruction, wrong), true, mayRepeat);
       const words = repairWords(wrong, material);
-      const { exact, ...repaired } = await repair(painted, { words: key ? onItsKey(words, key) : words, boxes, elsewhere: boxes.length < faults.length, material }) || {};
+      const { exact, ...repaired } = await repair(painted, { words: key ? onItsKey(words, key) : words, boxes, elsewhere: boxes.length < faults.length, material, mayRepeat }) || {};
       // On its place in the picture, that one is still as finished as it was.
       return repaired.images && { ...repaired, ...(exact && { exact: result.exact, finished: result.finished }) };
     }).catch((error) => {
@@ -203,7 +207,8 @@ async function paintUntilRight({
     });
     if (failed || (!next && !inPlace)) break;
     const better = Boolean(next) && lacks(next) < lacks(best);
-    if (next?.seen) inARow.inVain = better ? 0 : inARow.inVain + 1;
+    // One wrong letter fewer may be chance, and does not say that whoever paints is up to it.
+    if (next?.seen) inARow.inVain = lacks(next, Math.ceil) < lacks(best, Math.ceil) ? 0 : inARow.inVain + 1;
     if (inARow.inVain >= IN_VAIN) {
       Object.assign(inARow, { inVain: 0, restUntil: Date.now() + REST_MS });
       console.warn(`[images] ${IN_VAIN} attempts in a row did not leave a picture better: for an hour, each one is painted once`);
@@ -253,4 +258,4 @@ function whatIsLeft(pictures, request) {
   };
 }
 
-module.exports = { paintUntilRight, inItsPlace, isPartOfIt, repairWords, againWords, untilThen, whatIsLeft, _inARow: inARow };
+module.exports = { paintUntilRight, inItsPlace, isPartOfIt, untilThen, whatIsLeft, _inARow: inARow };

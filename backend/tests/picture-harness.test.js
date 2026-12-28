@@ -3,9 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
-const { paintUntilRight, isPartOfIt, untilThen, whatIsLeft, _inARow } = require('../src/services/media/picture-harness');
+const { paintUntilRight, inItsPlace, isPartOfIt, untilThen, whatIsLeft, _inARow } = require('../src/services/media/picture-harness');
 const { readChecks } = require('../src/services/media/picture-checks');
 const { whoSees } = require('./helpers/picture-questions');
+const { clouds } = require('./helpers/repainted-picture');
 
 const LIST = 'MUST a poster of a food fair\nWORDS "Mistura 2027"\nMUST a brown dog';
 const RIGHT = { title: 'MISTURA 2027', dog: true };
@@ -89,6 +90,16 @@ test('the best one is delivered, not the last one, and what is still wrong in it
   assert.deepEqual(whatIsLeft([{ left }], 'un afiche'), { said: 'Un detalle no quedó como pediste: falta el perro. Pídemelo y lo corrijo.', fix: 'Corrige esto: falta el perro' });
 });
 
+test('of two with something wrong in the same text, the one that is nearer to it is delivered', async () => {
+  const [far, near] = ['MISTRUA 2072', 'MISTURA 2072'].map((title) => ({ title, dog: true }));
+  const nearer = world([far, near]);
+  assert.deepEqual([(await run(nearer)).what, nearer.how()], [near, 'paint repair'], 'one of its two words was put right');
+  assert.equal((await run(world([near, far]))).what, near);
+  // And what is left of it is put right too.
+  const its = world([far, near, RIGHT]);
+  assert.deepEqual([(await run(its, { most: 3 })).what, its.how()], [RIGHT, 'paint repair repair']);
+});
+
 test('a third attempt is only for what anyone can check: a letter, a number, something that they gave', async () => {
   const noDog = { title: RIGHT.title, dog: false };
   const its = world([noDog, noDog, RIGHT]);
@@ -116,14 +127,35 @@ test('time and money end it: without time for another one, the first is delivere
   assert.deepEqual(await looks({ timeLeft: () => 250_000, turns: () => 4 }), ['paint repair', 'copy copy look look spell spell']);
 });
 
+test('a picture is painted once more than its attempts at most: another close up is not paid when one did not fit', async () => {
+  const [side, words, at] = [720, ['Mistura', 'Lima', 'Cerrado'], ['30,8,10,5', '32,14,8,5', '31,20,10,5']];
+  const answer = async (picture) => ({ ok: true, images: [{ b64: (await picture.png().toBuffer()).toString('base64') }] });
+  // Each repair puts one of them right, and none comes in the proportions of the picture: it cannot go on it.
+  const now = (turn) => words.map((word, index) => (index < turn ? word : `${word}s`));
+  const ask = whoSees({
+    list: words.map((word) => `WORDS "${word}"`).join('\n'),
+    look: (_, turn) => now(turn).map((word, index) => `${index + 1}: «${word}». ${index < turn ? 'YES' : `NO: it is not so [${at[index]}]`}`).join('\n'),
+    copy: (_, turn) => now(turn).map((word, index) => `READ ${at[index]}: ${word}`).join('\n'),
+    spell: (_, turn) => now(turn).map((word, index) => `${index + 1}: ${dotted(word)}`).join('\n'),
+  });
+  const painted = [];
+  const edit = async ({ canvas: { width, height } }) => { painted.push(width < side ? 'close up' : 'whole'); return answer(await clouds(7, width, 2 * height)); };
+  await run({
+    ask, paint: async () => { painted.push('new'); return answer(await clouds(7, side, side)); }, repair: inItsPlace({ edit, shapeFor: (canvas) => canvas, mayRepeat: () => true }),
+  }, { most: 3 });
+  assert.deepEqual(painted, ['new', 'close up', 'whole', 'whole']);
+});
+
 test('when one after another does not leave a picture better, nobody pays for more of them for a while', async () => {
-  const wrong = { title: 'MISTRUA 2027', dog: true };
-  const its = world(Array.from({ length: 40 }, () => wrong));
-  const once = async () => { const before = its.calls.length; await paintUntilRight({ ...its, instruction: 'x', request: 'x', timeLeft: () => 300_000 }); return its.calls.length - before; };
-  Object.assign(_inARow, { inVain: 0, restUntil: 0 });
-  const paid = [];
-  for (let i = 0; i < 12; i += 1) paid.push(await once()); // eslint-disable-line no-await-in-loop
-  assert.deepEqual(paid, [...Array(10).fill(2), 1, 1]);
+  // The second title has fewer wrong letters, and is delivered; it is as wrong as the first one all the same.
+  for (const titles of [['MISTRUA 2027', 'MISTRUA 2027'], ['MASTERA 2027', 'MISTURO 2027']]) {
+    const its = world(Array.from({ length: 40 }, (_, i) => ({ title: titles[i % 2], dog: true })));
+    const once = async () => { const before = its.calls.length; await paintUntilRight({ ...its, instruction: 'x', request: 'x', timeLeft: () => 300_000 }); return its.calls.length - before; };
+    Object.assign(_inARow, { inVain: 0, restUntil: 0 });
+    const paid = [];
+    for (let i = 0; i < 12; i += 1) paid.push(await once()); // eslint-disable-line no-await-in-loop
+    assert.deepEqual(paid, [...Array(10).fill(2), 1, 1], titles.join());
+  }
   Object.assign(_inARow, { inVain: 0, restUntil: 0 });
 });
 

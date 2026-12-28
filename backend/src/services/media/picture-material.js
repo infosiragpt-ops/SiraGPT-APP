@@ -30,21 +30,26 @@ const severalPictures = ({ sure = null } = {}) => `They sent several pictures, e
 BASE 2 for the picture that changes and keeps its framing and its people. BASE NEW when none of them does, because a new picture is made with what they have («fusiónalas», «una sola foto con todos», «un afiche con estas fotos»): then add the line CANVAS 1536x1024 with the size that suits it.${sure ? ` Here it is BASE ${sure}: the person chose it.` : ''}
 USE 5 x,y,w,h: the straw hat, for what another picture gives, in a few words, with the box around it in percent of that picture from its top left corner, loose enough to have all of it. The most important first, one line for each thing. Without a box when the whole picture is used. A picture that gives nothing has no line, and no picture that the person wants in it is left out.
 In the instruction name each thing with the number of its picture in brackets, «the straw hat of [5]», and say where it goes and how large it is there. It can be as long as it takes to place everything. People stay who they are: the face, hair, skin, build and age of each one exactly as in their picture, once each. In a photo everything has the light, the scale, the perspective and the shadows of one single shot.
-When the person wants several results and each is a change of one picture, each piece of the SET starts with the number of its picture in brackets, followed, when only a part of that one changes, by ONLY and its box: «2. Con gorro | [4] ONLY 38,2,20,15 The same cat, now with…».`;
+When the person wants several results and each is a change of one picture, each piece of the SET starts with the number of its picture in brackets, followed, when only a part of that one changes, by ONLY, its box and THING, or TEXT when nothing but letters changes in it: «2. Con gorro | [4] ONLY 38,2,20,15 THING The same cat, now with…».`;
 
-/** The boxes that a line of numbers says, in percent. Some models count up to a thousand or up to one, or say the opposite corner. */
+/**
+ * The boxes that a line of numbers says, in percent. Some models count up to a thousand or up to one, or say the opposite corner.
+ * «10,80,30,6 TEXT»: what changes in it is something written; `isThing` is only there when it was said.
+ */
 function readBoxes(line) {
-  const groups = line.split('|').map((group) => (group.match(/\d+(?:\.\d+)?/g) || []).map(Number));
+  const said = line.split('|');
+  const groups = said.map((group) => (group.match(/\d+(?:\.\d+)?/g) || []).map(Number));
   const lists = groups.every((group) => group.length === 4) ? groups : [];
   const all = groups.flat();
   if (!lists.length && all.length % 4 === 0) for (let i = 0; i < all.length; i += 4) lists.push(all.slice(i, i + 4));
   const largest = Math.max(...lists.flat());
   const scale = largest > 100 ? 10 : largest <= 1 ? 0.01 : 1;
-  return lists.map((list) => {
+  return lists.map((list, index) => {
+    const [what] = (lists === groups && said[index].match(/\b(?:TEXT|THING)\b/)) || [];
     let [x, y, width, height] = list.map((value) => value / scale);
     if ((x + width > 102 || y + height > 102) && width > x && height > y) [width, height] = [width - x, height - y];
     [x, y] = [Math.min(100, x), Math.min(100, y)];
-    return { x, y, width: Math.min(width, 100 - x), height: Math.min(height, 100 - y) };
+    return { x, y, width: Math.min(width, 100 - x), height: Math.min(height, 100 - y), ...(what && { isThing: what === 'THING' }) };
   }).filter(({ width, height }) => width >= 0.5 && height >= 0.5);
 }
 

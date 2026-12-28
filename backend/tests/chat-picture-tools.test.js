@@ -208,7 +208,7 @@ const seenBy = (words, ...verdicts) => {
   const ask = whoSees({ write: words, look: (question, before) => verdicts[before] || 'YES' });
   return { asked: ask.asked, pictureReader: async () => ask, of: (kind) => ask.asked.filter((one) => one.kind === kind) };
 };
-const HAT_ON = 'ONLY 40,8,22,22\nThe cat now wears a blue party hat; everything else stays exactly as it is.';
+const HAT_ON = 'ONLY 40,8,22,22 THING\nThe cat now wears a blue party hat; everything else stays exactly as it is.';
 /** What a model paints: the picture, or the part of it that it was shown close up. */
 const paints = (...pictures) => {
   const specs = [];
@@ -238,7 +238,7 @@ test('a change made inside an answer takes only what changed, and the rest is th
   assert.ok(same(before, after) > 0.93);
   assert.equal(specs.length, 1);
   assert.match(specs[0].prompt, /blue party hat/);
-  assert.doesNotMatch(specs[0].prompt, /ONLY 40/);
+  assert.doesNotMatch(specs[0].prompt, /ONLY 40|THING/);
   assert.deepEqual(asked.map(({ kind }) => kind), ['write', 'list', 'look'], 'who words it also looks at the result');
   assert.match(of('write')[0].words, /escríbeme un poema/, 'with what the whole message asks for');
 });

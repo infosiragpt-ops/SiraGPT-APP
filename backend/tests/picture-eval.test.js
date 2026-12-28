@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 require('../src/services/media/picture-measures').measurePicture = async () => ({ blank: false, facts: [] });
 require('../src/services/media/picture-material').takeFrom = async ({ buffer }) => ({ buffer, mimeType: 'image/png' });
 require('../src/services/media/picture-instruction').smallCopy = async () => ({ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } });
-const { loadBank, runEval } = require('../scripts/run-picture-eval');
+const { loadBank, runEval, isEnough } = require('../scripts/run-picture-eval');
 const { readChecks } = require('../src/services/media/picture-checks');
 const { paintUntilRight, whatIsLeft, _inARow } = require('../src/services/media/picture-harness');
 const { dice, whoReads, studio } = require('./helpers/picture-studio');
@@ -46,6 +46,9 @@ test('whoever sees well finds every defect of the bank, and none in the pictures
   assert.ok(result.defects >= 20 && Object.keys(result.by).length >= 10, 'of many kinds');
   // What is told is what is wrong, seen twice, and not something else of the same picture.
   for (const { defect, faults } of result.pictures.filter((one) => one.defect)) assert.ok(faults.length === 1 && faults[0].sure, `${defect}: ${JSON.stringify(faults)}`);
+  // One that never answers finds nothing wrong in the right ones either.
+  const nobody = await runEval({ ask: async () => null, bank: loadBank().slice(0, 3), given: true });
+  assert.deepEqual([isEnough(result, 0.8), nobody.found, nobody.alarms, isEnough(nobody, 0.8)], [true, 0, 0, false]);
 });
 
 const AT_ONCE = 16;

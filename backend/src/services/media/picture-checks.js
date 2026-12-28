@@ -130,4 +130,4 @@ const inWords = (check) => ({
   words: () => `the words «${check.text}» are written in it and can be read`,
 }[check.kind]());
 
-module.exports = { writeChecks, readChecks, inWords, asPainted, LARGEST_COUNT, REVIEW };
+module.exports = { writeChecks, readChecks, inWords, asPainted, REVIEW };

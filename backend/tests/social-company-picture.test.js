@@ -33,12 +33,23 @@ test('the picture of a post is looked at, and a wrong word is put right by the o
   });
   const { media, metadata } = await prepareMediaForPost({ post, look, transformImage, imageGenerator: async (spec) => { painted.push(spec); return answer(wrong); } });
   assert.equal(metadata.status, 'generated');
+  assert.equal(metadata.stillWrong, undefined);
   assert.equal(edited.mock.callCount(), 1, 'once, over the picture');
   assert.deepEqual([painted[1].provider, painted[1].model, painted[1].quality], ['openai', 'gpt-image-2', '1K']);
   assert.match(painted[1].prompt, /"Feilz" has to be exactly "Feliz" \(F-e-l-i-z\)/);
   assert.ok(painted.every(({ signal }) => signal instanceof AbortSignal));
   assert.ok(media.buffer.length > 0);
   assert.equal(media.altText, post.config.mediaBrief);
+});
+
+test('what is still wrong in the picture of a post is noted with it', async () => {
+  const wrong = await poster('Feilz lunes');
+  mock.method(engine, 'editImage', async () => answer(wrong));
+  mock.method(engine, 'canEditImage', () => true);
+  const look = whoSees({ list: 'WORDS "Feliz lunes"', look: '1: «Feilz lunes». NO: «Feliz lunes» [10,10,80,20]', copy: 'READ 10,10,80,20: Feilz lunes', spell: '1: F·e·i·l·z  l·u·n·e·s' });
+  const { media, metadata } = await prepareMediaForPost({ post, look, transformImage, imageGenerator: async () => answer(wrong) });
+  assert.ok(media.buffer.length > 0, 'a letter does not keep it from going out');
+  assert.equal(metadata.stillWrong, 'Un detalle no quedó como pediste: dice «Feilz» en vez de «Feliz». Pídemelo y lo corrijo.');
 });
 
 test('without anybody who sees, or when it is right, it is painted once', async () => {

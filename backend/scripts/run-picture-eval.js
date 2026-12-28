@@ -87,7 +87,7 @@ async function runEval({ ask, bank = loadBank(), given = false, onPicture = null
     const picture = await drawn;
     onPicture?.(one, version, scene);
     const { seen, faults } = await lookAtPicture({
-      ask, request: one.request, result: picture, checks: await listOf(one), known: one.request, measured: (await measurePicture(picture)).facts,
+      ask, request: one.request, result: picture, checks: await listOf(one), instruction: '', measured: (await measurePicture(picture)).facts,
     });
     pictures[index] = { request: one.request, defect: version.defect || null, seen, faults: faults.map(({ kind, wrong, sure }) => ({ kind, wrong, sure })) };
   };
@@ -110,6 +110,9 @@ async function runEval({ ask, bank = loadBank(), given = false, onPicture = null
   };
 }
 
+/** Whether it finds enough. A defect of a picture that nobody looked at was not found. */
+const isEnough = ({ pictures, found, right, alarms }, min) => found >= min * pictures.filter(({ defect }) => defect).length && alarms <= MOST_ALARMS * right;
+
 async function main() {
   const options = Object.fromEntries(process.argv.slice(2).map((arg) => arg.replace(/^--/, '').split('=')).map(([name, value = true]) => [name, value]));
   const { pictureReaderOf } = require('../src/services/ai/short-answer');
@@ -129,9 +132,9 @@ async function main() {
       console.log(`  ${defect ? `not found (${defect})` : `false alarm (${faults[0].wrong})`}: ${request}`);
     }
   }
-  if (options.min && (result.found < Number(options.min) * result.defects || result.alarms > MOST_ALARMS * result.right)) process.exitCode = 1;
+  if (options.min && !isEnough(result, Number(options.min))) process.exitCode = 1;
 }
 
 if (require.main === module) main().then(() => process.exit(), (error) => { console.error(error.message); process.exit(2); });
 
-module.exports = { loadBank, sceneOf, drawScene, runEval };
+module.exports = { loadBank, sceneOf, drawScene, runEval, isEnough };

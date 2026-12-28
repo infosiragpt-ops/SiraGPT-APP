@@ -1040,11 +1040,11 @@ test('in the picture that is delivered, only what was asked for is new', async (
     return { calls, asked, after: await pixels(calls.saves[0].buffer), options: calls.saves[0].options };
   };
 
-  const { calls, asked, after, options } = await delivered('ONLY 40,8,22,22', 'YES');
+  const { calls, asked, after, options } = await delivered('ONLY 40,8,22,22 THING', 'YES');
   assert.equal(calls.edit.length, 1);
   assert.match(calls.edit[0].prompt, /^The first image is a part of a larger picture, seen close up/);
   assert.match(calls.edit[0].prompt, /\n\nPut a blue party hat on the cat/);
-  assert.doesNotMatch(calls.edit[0].prompt, /ONLY 40/, 'the place is for the engine, not for the model that paints');
+  assert.doesNotMatch(calls.edit[0].prompt, /ONLY 40|THING/, 'the place is for the engine, not for the model that paints');
   assert.deepEqual(calls.edit[0].canvas, { width: closeUp(HAT, before).width, height: closeUp(HAT, before).height });
   assert.equal((await sharp(calls.edit[0].imageBuffer).metadata()).width, 1024, 'it sees it large');
   assert.deepEqual([after.width, after.height, options.preservePixels], [before.width, before.height, true]);

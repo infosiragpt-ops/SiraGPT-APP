@@ -119,6 +119,8 @@ async function prepareMediaForPost({
       error.code = 'SOCIAL_IMAGE_NORMALIZATION_FAILED';
       throw error;
     }
+    // eslint-disable-next-line global-require
+    const { said } = require('../media/picture-harness').whatIsLeft([result], prompt);
     return {
       media: {
         buffer: normalized.buffer,
@@ -132,6 +134,7 @@ async function prepareMediaForPost({
         model: result.model || null,
         bytes: normalized.buffer.length,
         mime: normalized.mime || 'image/jpeg',
+        ...(said ? { stillWrong: said } : {}),
       },
     };
   } catch (error) {

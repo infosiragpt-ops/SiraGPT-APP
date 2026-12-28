@@ -12439,7 +12439,7 @@ router.post(
         return paintUntilRight({
           instruction: key ? (original ? onItsKey : onKey)(instruction, key) : instruction, key, request, piece: shownIn(job), ask, original, given, colours, whole, timeLeft, signal,
           checks: ask && checksOf(job, { ask, request, original, whole }),
-          paint: async (words, again) => inColours(await inTurn(() => draw(words, drawingTime(), again))),
+          paint: async (words, again, mayRepeat) => inColours(await inTurn(() => draw(words, drawingTime(), again, mayRepeat))),
           repair: repairs && imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })
             ? async (picture, part) => inColours(await inTurn(() => repair(picture, part))) : null,
           finish: (result) => asDelivered(job, result),
@@ -12595,13 +12595,12 @@ router.post(
           : instructed && operation === 'edit' && !canvas.reshapes && (piece?.part || part);
         return drawChecked(job, {
           instruction: editPrompt,
-          draw: (instruction, timeoutMs, again) => {
+          draw: (instruction, timeoutMs, again, mayRepeat) => {
             const signal = requestAbortController.signal;
             const paint = (view) => paintOn(view, instruction, timeoutMs);
-            const mayRepeat = () => timeLeft() > timeoutMs;
-            if (operation === 'reframe') return paintSides({ canvas: its.editCanvas, shapeFor, paint, mayRepeat, signal });
+            if (operation === 'reframe') return paintSides({ canvas: its.editCanvas, shapeFor, paint, mayRepeat: () => mayRepeat && timeLeft() > timeoutMs, signal });
             return changes ? exactEdit.editExactly({
-              picture: imageBuffer, part: changes, mask: maskBuffer, trust: again, inOnePiece: exactEdit.isWritten(instructed || asks), mayRepeat: timeLeft() > 2 * timeoutMs, signal, shapeFor, paint,
+              picture: imageBuffer, part: changes, mask: maskBuffer, trust: again, inOnePiece: exactEdit.isWritten(changes, instructed || asks), mayRepeat: mayRepeat && timeLeft() > 2 * timeoutMs, signal, shapeFor, paint,
             }) : paintOn({ imageBuffer, maskBuffer }, instruction, timeoutMs);
           },
           // Only another format: their picture keeps every pixel, and nobody else has to see it.

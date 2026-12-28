@@ -252,7 +252,7 @@ const IMAGE_RAG_ARCHETYPES = [
     id: 'comic_graphic_novel_ligne_claire',
     category: 'illustration',
     title: 'Comic, Graphic Novel & Ligne-Claire Art',
-    keywords: 'comic historieta novela grafica viñeta superheroe entintado linea clara pop art halftone caricatura comic book graphic novel inked ligne claire',
+    keywords: 'comic historieta novela grafica viñeta superheroe entintado linea clara pop art halftone caricatura cartoon comic book graphic novel inked ligne claire',
     cameraAndOptics: 'Bold sequential-art staging with dramatic foreshortening, crisp silhouette readability, and strong foreground-background contrast.',
     lightingAndColor: 'Deliberate spotted blacks, crisp ink hatching, and vibrant flat/halftone colorists palette.',
     surfaceAndMaterial: 'razor-clean brush/nib inking, deliberate contour hierarchy, classic print paper texture.',
@@ -285,7 +285,7 @@ const IMAGE_RAG_ARCHETYPES = [
     id: 'minimalist_flat_vector_icon',
     category: 'illustration',
     title: 'Minimalist Editorial Vector & Icon Illustration',
-    keywords: 'minimalista plano flat vector geometrico icono sticker pegatina ilustracion corporativa web limpia simple silueta minimalist flat illustration geometric sticker',
+    keywords: 'minimalista plano flat vector vectorial geometrico icono sticker pegatina ilustracion corporativa web limpia simple silueta minimalist flat illustration geometric sticker',
     cameraAndOptics: 'Clean 2D geometric composition with generous negative space, crisp silhouette instant readability, and balanced visual weight.',
     lightingAndColor: 'Curated 3-to-5 color modern editorial palette with harmonious contrast and subtle grain or flat tonal planes.',
     surfaceAndMaterial: 'Smooth geometric curves, consistent corner radii, crisp die-cut outline if sticker, uncluttered background.',
@@ -568,9 +568,18 @@ const SAID_AS = {
 // «crea una imagen de…»: the order is not the subject.
 const ORDER_RE = /^(?:cre[ae]\w*|gener\w+|haz\w*|hacer|dibuj[ae]\w*|disen[ae]\w*|pint[ae]\w*|quiero|necesito|dame|muestra\w*|imagen(?:es)?|fotos?|por|favor|please|create|make|draw|generate|design|paint|want|need|show|images?|pictures?|photos?)$/;
 
-// «un guerrero estilo cyberpunk»: a style that is named is how it is made, and not a word in passing.
-const NAMED_STYLE_RE = /\b(?:estilo|style)\s+(?:(?:de|del|of|la|el|un|una|a|an|the)\s+){0,2}([\p{L}-]{3,})|\b([\p{L}-]{3,})[\s-]style\b/gu;
-const namedStyles = (query) => [...query.matchAll(NAMED_STYLE_RE)].flatMap(([, after, before]) => tokenizeVisualCorpus(after || before));
+// «un guerrero estilo cyberpunk»: a way of making pictures that is named is no word in passing. «Una sala estilo japonés» is a room, and not a drawing.
+const MADE_AS = new Map(Object.entries({
+  anime_manga_cel_illustration: 'anime|manga',
+  comic_graphic_novel_ligne_claire: 'comics?|historieta|novela grafica|graphic novel|caricaturas?|cartoon',
+  watercolor_ink_editorial: 'acuarelas?|watercolou?r|bocetos?|sketch|tinta(?: china)?|ink',
+  fine_art_oil_impasto: 'oleo|oil painting',
+  pixel_art_retro_game: 'pixel(?: ?art)?',
+  cyberpunk_scifi_futurism: 'c[iy]berpunk',
+  cinematic_film_still: 'cinematografic[oa]|cinematic',
+  minimalist_flat_vector_icon: 'flat(?: design)?|vectorial|vector|stickers?|pegatinas?',
+  vintage_analog_film_polaroid: 'polaroid',
+}).map(([id, names]) => [id, new RegExp(`\\b(?:estilo|style)\\s+(?:(?:de|del|of|la|el|un|una|an?|the)\\s+){0,2}(?:${names})\\b|\\b(?:${names})[\\s-]style\\b`)]));
 
 /**
  * Whether the request is about that kind of picture, and does not only mention a
@@ -578,10 +587,10 @@ const namedStyles = (query) => [...query.matchAll(NAMED_STYLE_RE)].flatMap(([, a
  * its «3», and «una mujer tomando café en Miraflores» as a plate of food. What is
  * named first is the subject.
  */
-function isAbout(id, query, words, styles) {
+function isAbout(id, query, words) {
   if (SAID_AS[id]) return SAID_AS[id].test(query);
   const known = keywordsOf(id);
-  if (styles.some((form) => known.has(form))) return true;
+  if (MADE_AS.get(id)?.test(query)) return true;
   const said = words.map((forms) => forms.some((form) => known.has(form)));
   const times = said.filter(Boolean).length;
   return said[0] === true || times >= 2 || (times > 0 && times * 2 >= words.length);
@@ -663,8 +672,7 @@ function searchVisualDirectionCorpus(query, opts = {}) {
   const rawHits = index.search(rawQuery, { topK: 6 });
   // A number is how many there are. Each word is one, with all of its forms.
   const words = [...new Set(normQuery.split(/[^\p{L}\p{N}]+/u))].filter((word) => !/^\d+$/.test(word) && !ORDER_RE.test(word)).map(tokenizeVisualCorpus).filter((forms) => forms.length);
-  const styles = namedStyles(normQuery);
-  const scoreMap = new Map(rawHits.filter(({ id }) => isAbout(id, normQuery, words, styles)).map((h) => [h.id, h.score]));
+  const scoreMap = new Map(rawHits.filter(({ id }) => isAbout(id, normQuery, words)).map((h) => [h.id, h.score]));
 
   const styleKey = String(opts.style || '').trim().toLowerCase();
   const typeKey = String(opts.imageType || '').trim().toLowerCase();

@@ -627,9 +627,17 @@ test('a word in passing does not decide how a picture is made', () => {
   assert.equal(kindOf('un señor vendiendo fruta en el mercado'), 'faithful_subject_focus');
   assert.notEqual(kindOf('una mujer tomando café en Miraflores'), 'culinary_gastronomy');
   assert.notEqual(kindOf('un niño leyendo un libro'), 'childrens_storybook_whimsical');
-  // A style that is named is not in passing, wherever it is said.
-  assert.equal(kindOf('un guerrero samurai estilo cyberpunk'), 'cyberpunk_scifi_futurism');
-  assert.equal(kindOf('a portrait of my sister, anime style'), 'anime_manga_cel_illustration');
+  // A way of making pictures that is named is not in passing, wherever it is said.
+  for (const [request, kind] of Object.entries({
+    'un guerrero samurai estilo cyberpunk': 'cyberpunk_scifi_futurism', 'a portrait of my sister, anime style': 'anime_manga_cel_illustration', 'una sala con mi perro al estilo de una acuarela': 'watercolor_ink_editorial',
+    'mi casa de playa en estilo pixel art': 'pixel_art_retro_game', 'el puente de mi ciudad, oil painting style': 'fine_art_oil_impasto', 'dibuja a mi perro en estilo caricatura': 'comic_graphic_novel_ligne_claire',
+    'a dog in cartoon style': 'comic_graphic_novel_ligne_claire', 'un cóndor estilo vectorial': 'minimalist_flat_vector_icon',
+    'un colibrí estilo boceto': 'watercolor_ink_editorial', 'una llama estilo sticker': 'minimalist_flat_vector_icon', 'mis abuelos en la plaza, estilo polaroid': 'vintage_analog_film_polaroid',
+  })) assert.equal(kindOf(request), kind, request);
+  // The style of a room, a dress or a menu is not one: it stays a room, and not a drawing of it.
+  for (const thing of ['una sala', 'un vestido', 'un auto', 'una casa']) {
+    for (const style of ['japonés', 'retro', 'minimalista', 'clásico', 'industrial', 'vintage', 'natural', 'deportivo']) assert.equal(kindOf(`${thing} estilo ${style}`), kindOf(thing), `${thing} estilo ${style}`);
+  }
   assert.equal(searchVisualDirectionCorpus('un retrato estilo anime de mi hermana', { style: 'anime', imageType: 'portrait' }).primary.id, 'anime_manga_cel_illustration');
   for (const [request, kind] of Object.entries({
     'una hamburguesa con papas fritas': 'culinary_gastronomy', 'casa isométrica 3d': 'isometric_3d_illustration', 'cuento infantil de un zorro': 'childrens_storybook_whimsical',

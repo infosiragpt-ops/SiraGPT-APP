@@ -102,16 +102,15 @@ async function paintChange({
   const repair = inItsPlace({ edit, shapeFor, mayRepeat: () => spare() > ENOUGH_FOR_TWO, signal });
   const make = () => {
     const startedAt = Date.now();
-    const mayRepeat = () => timeLeft() > Date.now() - startedAt;
     return paintUntilRight({
       instruction: key ? onItsKey(prompt, key) : prompt, key, request, ask: eyes, checks, original, whole, given: material.given, colours: cutOut ? null : change?.colours, timeLeft: spare, signal, finish, onAgain,
-      paint: async (words, again) => {
+      paint: async (words, again, mayRepeat) => {
         const view = one(words);
-        if (reframes) return paintSides({ canvas, shapeFor, paint: view, mayRepeat, signal });
+        if (reframes) return paintSides({ canvas, shapeFor, paint: view, mayRepeat: () => mayRepeat && timeLeft() > Date.now() - startedAt, signal });
         if (changes) {
           return editExactly({
-            picture: canvas.imageBuffer, part: changes, mask: canvas.maskBuffer, trust: again, inOnePiece: isWritten(change?.instruction || request),
-            mayRepeat: (marked || !again) && timeLeft() > ENOUGH_FOR_TWO, shapeFor, paint: view, signal,
+            picture: canvas.imageBuffer, part: changes, mask: canvas.maskBuffer, trust: again, inOnePiece: isWritten(changes, change?.instruction || request),
+            mayRepeat: mayRepeat && (marked || !again) && timeLeft() > ENOUGH_FOR_TWO, shapeFor, paint: view, signal,
           });
         }
         return inColours(await view(canvas || {}));

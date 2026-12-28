@@ -151,4 +151,4 @@ async function measurePicture(result, { original = null, had = null, cutOut = fa
   };
 }
 
-module.exports = { measurePicture, paintedSquares, newShare, bandsOf, smallPixels };
+module.exports = { measurePicture, paintedSquares, newShare };

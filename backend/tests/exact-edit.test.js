@@ -6,6 +6,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const sharp = require('sharp');
 const { editExactly, isWritten, closeUp, marginsFor, _closeUps } = require('../src/services/media/exact-edit');
+const { takePart } = require('../src/services/media/picture-instruction');
 const { WIDTH, HEIGHT, HAT, LINES, CAT, svg, clouds, drawn, photo, withHat, repainted, pixels, near, same, written } = require('./helpers/repainted-picture');
 
 const answer = async (picture) => ({ images: [{ b64: (await picture).toString('base64') }], model: 'painter' });
@@ -104,8 +105,14 @@ test('a line that is written again has no strokes of the old one', async () => {
   };
   assert.ok(await left({ inOnePiece: true }) < 2);
   assert.ok(await left({}) > 6, 'point by point, the letters that only moved a little are of both lines');
-  for (const words of ['Change the title to "Mistura 2027"', 'cambia «Mistrua» por «Mistura»', 'Write “Abierto” on the sign']) assert.equal(isWritten(words), true, words);
-  for (const words of ['Put a red hat on the cat', "Make the dog's collar 5\" wide"]) assert.equal(isWritten(words), false, words);
+});
+
+test('it is about words when whoever wrote the instruction says so and, when nobody did, when there are words in quotes', () => {
+  const [text, thing, unknown] = [false, true, undefined].map((isThing) => ({ x: 1, y: 2, width: 3, height: 4, ...(isThing === undefined ? {} : { isThing }) }));
+  const [said, plain] = ['A red mug on the shelf. The sign «MENÚ» stays as it is.', 'The price is larger.'];
+  assert.deepEqual([[text], [thing, text], [text, unknown]].map((only) => isWritten({ only }, plain)), [true, true, true]);
+  assert.deepEqual([[thing], [thing, unknown]].map((only) => isWritten({ only }, said)), [false, false]);
+  assert.deepEqual([{ only: [unknown] }, { only: [] }, { stays: [unknown] }].flatMap((part) => [isWritten(part, said), isWritten(part, plain)]), [true, false, true, false, true, false]);
 });
 
 test('of a loose zone, only the line that is written again: the photo around it stays, and so does the small print that it cuts', async () => {
@@ -209,6 +216,73 @@ test('an accent that was missing brings its whole line, also when whoever looked
       before: word() + small(6), wanted: word({ x: 91.5, y: 631, wide: 1.004 }, '<path d="M221 600 l7 -6" stroke="#fff" stroke-width="3.6"/>') + small(7.2, 1.2), only: boxOf(lower),
     });
     assert.ok(old > 12 && right < old / 4, `${lower} lower: ${old.toFixed(1)} from the line without it, ${right.toFixed(1)} from the right one`);
+  }
+});
+
+test('a letter is put right by itself, although the line beside it came with a slip that is larger', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  for (const down of [34, -34]) {
+    const reads = (word, telephone) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 400, tall: 22 }) + written(telephone, { x: 90, y: 400 + down, tall: 22 })) }]).png().toBuffer();
+    const [picture, wanted] = [await reads('0312401230412', '4321043210432'), await reads('0312401230012', '4322143410432')]; // eslint-disable-line no-await-in-loop
+    const { result } = await edit({ picture, part: { only: [{ x: 8, y: 53.4, width: 32, height: 4.6 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) }); // eslint-disable-line no-await-in-loop
+    assert.equal(result.exact, true);
+    const made = Buffer.from(result.images[0].b64, 'base64');
+    const line = (y) => ({ left: 68, top: Math.round((y - 25) * 0.8), width: 214, height: 23 });
+    const [old, right] = await Promise.all([picture, wanted].map((other) => apart(line(400), made, other))); // eslint-disable-line no-await-in-loop
+    assert.ok(right < old / 2, `the line: ${old.toFixed(2)} from the one with the wrong letter, ${right.toFixed(2)} from the right one`);
+    assert.equal(await apart(line(400 + down), made, picture), 0, 'the telephone beside it keeps its numbers'); // eslint-disable-line no-await-in-loop
+  }
+});
+
+test('a line lands in its place, although the title over it came in larger letters and lower', async () => {
+  const ground = await clouds(7, WIDTH, HEIGHT).linear(0.4, 0).png().toBuffer();
+  const flyer = (inside) => sharp(ground).composite([{ input: svg(inside) }]).removeAlpha().png().toBuffer();
+  const [title, line] = [{ x: 90, y: 330, tall: 72 }, { x: 90, y: 400, tall: 22 }];
+  const picture = await flyer(written('03124012', title) + written('0312401230412034', line));
+  const wanted = await flyer(written('03124012', { x: 100, y: 340, tall: 80, wide: 0.95 }) + written('0312430124012034', { ...line, wide: 1.01 }));
+  const { result } = await edit({ picture, part: { only: [{ x: 9, y: 53.2, width: 38.2, height: 4.8 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  assert.ok(await apart({ left: 65, top: 298, width: 280, height: 26 }, made, wanted) < 18, 'the line is the new one');
+  assert.ok(await apart({ left: 65, top: 200, width: 520, height: 70 }, made, picture) < 0.5, 'the title is the one that they had');
+});
+
+test('the accents of a line go with it, although whoever looked said it a little lower', async () => {
+  const accent = (x) => `<path d="M${x} 367 l9 -7" stroke="#fff" stroke-width="4"/>`;
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const reads = (word, x) => sharp(dark).composite([{ input: svg(written(word, { x: 90, y: 400, tall: 24 }) + accent(x)) }]).png().toBuffer();
+  // A letter was missing before the one with the accent: it goes a letter further.
+  const [picture, wanted] = [await reads('031240230412', 226), await reads('0312401230412', 248)];
+  const { result } = await edit({ picture, part: { only: [{ x: 8, y: 54.6, width: 36, height: 4.6 }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  assert.equal(result.exact, true);
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  const [old, right] = await Promise.all([picture, wanted].map((other) => apart({ left: 176, top: 284, width: 34, height: 13 }, made, other)));
+  assert.ok(right < old / 4, `${old.toFixed(1)} from where it was, ${right.toFixed(1)} from where it goes`);
+});
+
+test('the ends of a small line right over the title, that only moved, are not taken for its accents', async () => {
+  const dark = await sharp(await photo).linear(0.4, 0).png().toBuffer();
+  const flyer = (title, off) => sharp(dark).composite([{ input: svg(written(title, { x: 90, y: 330, tall: 72, wide: 1 - off / 150 })
+    + [[0, 1, -off], [1, 14, 0], [14, 16, off]].map(([from, to, by]) => written('0312401230412034'.slice(from, to), { x: 200 + from * 19.8 + by, y: 248, tall: 22 })).join('')) }]).png().toBuffer();
+  const [picture, wanted] = [await flyer('0312401', 0), await flyer('03124012', 3)];
+  const { result } = await edit({ picture, part: { only: [{ x: 8, y: 35.9, width: 62, height: 12.3, isThing: false }] }, inOnePiece: true, paint: async () => answer(repainted(wanted, { softer: 1 })) });
+  const made = Buffer.from(result.images[0].b64, 'base64');
+  assert.ok(await apart({ left: 428, top: 206, width: 44, height: 58 }, made, wanted) < 5, 'the letter that was missing is there');
+  assert.ok(await apart({ left: 150, top: 179, width: 293, height: 20 }, made, picture) < 2, 'the small line is the one that they had, also at its ends');
+});
+
+test('a new thing that was painted beside its place comes whole, although the instruction names words that stay', async () => {
+  const mug = '<rect x="380" y="420" width="120" height="150" rx="14" fill="#c23b2e"/><path d="M500 455 q70 0 70 45 t-70 45" stroke="#c23b2e" stroke-width="18" fill="none"/>';
+  const shelves = [150, 290, 575].map((y) => `<rect y="${y}" width="900" height="14" fill="#e8d9b8"/>`).join('');
+  const sign = written('0312401230412', { x: 90, y: 100, tall: 30 });
+  const dark = await sharp(await photo).linear(0.5, 0).png().toBuffer();
+  const [picture, wanted] = await Promise.all([shelves + sign, shelves + sign + mug].map((inside) => sharp(dark).composite([{ input: svg(inside) }]).png().toBuffer()));
+  for (const y of [37.2, 52, 72, 82.6]) { // the place of the mug is from 60 to 81.4
+    const { part, text } = takePart(`ONLY 41,${y},23,17 THING\nAdd a red mug on the shelf, in the middle. The sign "MENÚ DEL DÍA" stays exactly as it is.`);
+    const { result } = await edit({ picture, part, inOnePiece: isWritten(part, text), paint: async () => answer(repainted(wanted, { softer: 1 })) }); // eslint-disable-line no-await-in-loop
+    assert.equal(result.exact, true, `at ${y}`);
+    const made = await pixels(Buffer.from(result.images[0].b64, 'base64')); // eslint-disable-line no-await-in-loop
+    for (const [x, at] of [[395, 435], [440, 495], [485, 555], [569, 500]]) assert.ok(near(made.at(x, at), [194, 59, 46], 14), `said at ${y}, the mug is not at ${x},${at}: ${made.at(x, at)}`);
   }
 });
 
