@@ -201,7 +201,33 @@ const ARTIST_ATTRIBUTION_PATTERNS = [
   },
 ];
 
+// Peoples, places and times are styles too: «in the style of Peruvian cumbia
+// flyers» lost all that it said, because it begins with a capital letter.
+const PEOPLE_RE = /^\p{L}{2,}(?:ian|ean|ese|ish|ican|esque|eno|ense|ism|ismo)$/u;
+// Names that end like the one of a people.
+const NAMES = new Set(`titian mondrian veronese parrish loish sarian moreno kardashian
+  adrian brian christian cristian damian dorian fabian florian gillian julian kilian lilian lillian marian maximilian sebastian vivian`.split(/\s+/));
+const PLACES_AND_TIMES = new Set(`swiss french dutch greek czech thai welsh german nordic scandinavian slavic soviet celtic viking roman ottoman byzantine persian arab
+  arabic moorish gothic colonial modern modernist midcentury mid-century industrial tropical zen kawaii y2k disco punk rock jazz blues hip-hop chicha cumbia salsa criollo criolla
+  andean andino andina inca inka maya mayan aztec azteca moche mochica nazca paracas wari chimu chavin quechua aymara shipibo shipibo-conibo amazonian amazonico amazonica precolombino precolombina prehispanico
+  school escuela cusqueno cusquena limeno limena sarhua elizabethan day dia dead muertos carnaval carnival oruro fiestas patrias semana santa inti raymi selva
+  art deco nouveau pop op memphis bauhaus hollywood bollywood broadway old new year ano nuevo navidad christmas halloween easter wild west western belle epoque
+  america latina latin european europe europa asia africa african oriental mediterraneo mediterranean caribe caribbean
+  peru cusco cuzco lima arequipa ayacucho puno trujillo iquitos piura chiclayo huancayo cajamarca miraflores barranco callao loreto machu picchu titicaca
+  mexico oaxaca colombia cartagena medellin bogota ecuador quito bolivia chile santiago argentina buenos aires uruguay paraguay brasil brazil rio bahia venezuela cuba habana havana
+  espana spain madrid barcelona sevilla andalucia andalusia francia france paris provenza provence italia italy roma rome venecia venice toscana tuscany grecia greece santorini
+  inglaterra england london londres alemania germany berlin holanda holland rusia russia turquia turkey estambul istanbul marruecos morocco marrakech egipto egypt india
+  china japon japan tokio tokyo kyoto kioto corea korea seul seoul bali tailandia thailand
+  usa york miami california texas vegas angeles nueva los las san north south east norte sur`.split(/\s+/));
+
+/** The capital letters are of a people, a place or a time, and not of a person. */
+function isPlaceOrTime(name) {
+  const capitals = name.split(/\s+/).filter((word) => /^\p{Lu}/u.test(word)).map((word) => normalizePlain(word).replace(/[.'’-]+$/, ''));
+  return capitals.length > 0 && capitals.every((word) => PLACES_AND_TIMES.has(word) || (PEOPLE_RE.test(word) && !NAMES.has(word)));
+}
+
 function isAllowedStylePhrase(candidate) {
+  if (isPlaceOrTime(String(candidate || ''))) return true;
   const norm = normalizePlain(candidate)
     .replace(/\b(?:de|del|la|el|los|las|un|una|a|an|the|and|y|con|en|para|esta|este|esa|ese|mi|nuestra|nuestro|this|that|my|our)\b/g, ' ')
     .replace(/\s+/g, ' ')
