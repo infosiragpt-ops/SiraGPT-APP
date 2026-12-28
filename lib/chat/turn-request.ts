@@ -38,6 +38,8 @@ export interface TurnChoices {
   pictureIntent?: PictureIntent | "ask"
   /** Agent Skills picked in the composer («+ → Skills») for this turn. */
   skills?: string[]
+  /** Said in a voice call: answered at once and for the ear. */
+  voiceCall?: true
 }
 
 /** The model picker as it is now. */
@@ -146,6 +148,7 @@ export function composeTurn({ content, files, messages, owner, picker, choices =
     ...(choices.pinnedAppIds?.length ? { pinnedAppIds: choices.pinnedAppIds.slice(0, 4) } : {}),
     ...(choices.webSearchMode === "dedicated" ? { webSearchMode: "dedicated" } : {}),
     ...(choices.pictureIntent ? { pictureIntent: choices.pictureIntent } : {}),
+    ...(choices.voiceCall ? { voiceCall: true as const } : {}),
     ...(choices.skills?.length ? { skills: choices.skills.slice(0, 3) } : {}),
   }
   return { displayFiles, attachedIds, fileIds: borrows ? collectRecentDocumentContextIds(messages) : attachedIds, model, envelope }

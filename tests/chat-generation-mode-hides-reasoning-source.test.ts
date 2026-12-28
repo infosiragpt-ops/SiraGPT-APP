@@ -30,11 +30,11 @@ describe("generation modes hide text-reasoning controls", () => {
     )
   })
 
-  it("hides the fast-mode switch while a generation modality is active", () => {
+  it("hides the voice call while a generation modality is active", () => {
     assert.match(
       chatInterface,
-      /\{!isMediaToolActive && <ComposerFastModeToggle \/>\}/,
-      "fast mode takes no reasoningEffort on generation turns (effort lives in the hidden model menu)",
+      /\{!isMediaToolActive && <VoiceCallButton /,
+      "a call is a conversation: it does not start over a picture, a video or a song",
     )
   })
 

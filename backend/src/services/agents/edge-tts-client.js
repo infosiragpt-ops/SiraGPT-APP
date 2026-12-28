@@ -180,8 +180,15 @@ function synthesizeChunk({ text, voice, timeoutMs, skewSec, signal }) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      try { ws.removeAllListeners(); } catch { /* ignore */ }
-      try { ws.close(); } catch { /* ignore */ }
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        ws.removeAllListeners();
+        // Closing a socket that has not connected yet emits an 'error' later.
+        // With nobody listening that is an uncaughtException, and index.js
+        // ends the whole server: a refusal or an interruption must stay here.
+        ws.on('error', () => {});
+        ws.close();
+      } catch { /* ignore */ }
       if (err) reject(err);
       else resolve(buffer);
     };

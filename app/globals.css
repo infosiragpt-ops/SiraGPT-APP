@@ -2958,7 +2958,7 @@ details[open] > summary .think-chevron,
   /* The composer footer is a content-sized grid track, so the model pill is
      the ONE control capped by the viewport: full width minus the dock
      gutters, the surface padding and the fixed icon controls
-     (+ · shield · ring · ⚡ · mic · send ≈ 16.1rem on phones). A fixed rem
+     (+ · shield · ring · voice call · mic · send ≈ 16.1rem on phones). A fixed rem
      cap used to push the send disc outside the surface on 360–390 px. */
   .composer-model-inline {
     flex: 0 1 auto;
@@ -6517,16 +6517,6 @@ footer {
 .composer-permission-chip.is-full {
   color: #dc2626;
 }
-.composer-fast-toggle.is-on {
-  color: hsl(0 0% 46%);
-  background: hsl(var(--foreground) / 0.07);
-}
-.composer-fast-toggle.is-on svg {
-  color: hsl(var(--foreground));
-}
-.dark .composer-fast-toggle.is-on {
-  background: hsl(0 0% 100% / 0.1);
-}
 .composer-context-trigger {
   order: 10;
   width: 2rem;
@@ -7064,7 +7054,7 @@ button.anti-bribery-context-chip:not(:disabled):active {
   .composer-input-row .composer-toolbar-actions {
     gap: 0.15rem !important;
   }
-  /* Phone footer budget (360–430 px): + · shield | ring · model · ⚡ · mic · send
+  /* Phone footer budget (360–430 px): + · shield | ring · model · voice call · mic · send
      must fit on ONE row inside the surface. Icon controls keep ≥ 40 px touch
      targets, the effort chip collapses to its lightning glyph, the model
      trigger drops its chevron and its label is the only element that
@@ -7206,14 +7196,14 @@ button.anti-bribery-context-chip:not(:disabled):active {
 }
 .dark .composer-permission-chip:hover,
 .dark .composer-permission-chip[data-state="open"],
-.dark .composer-effort-chip:not(.is-on):hover,
-.dark .composer-effort-chip:not(.is-on)[data-state="open"],
+.dark .composer-effort-chip:hover,
+.dark .composer-effort-chip[data-state="open"],
 .dark .composer-context-trigger:hover,
 .dark .composer-context-trigger[data-state="open"] {
   background: hsl(0 0% 100% / 0.08);
 }
 .dark .composer-input-row .composer-model-inline .chat-model-trigger,
-.dark .composer-fast-toggle.is-on,
+.dark .composer-voice-call,
 .dark .composer-dictation-button:not([aria-pressed="true"]) {
   color: hsl(0 0% 72%) !important;
 }
@@ -7231,9 +7221,6 @@ button.anti-bribery-context-chip:not(:disabled):active {
 }
 .dark .composer-permission-chip.is-full {
   color: #f87171;
-}
-.dark .composer-fast-toggle.is-on svg {
-  color: hsl(var(--foreground));
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -9838,7 +9825,7 @@ body:has(.admin-sidebar-drawer[data-state="open"]) [data-radix-dialog-overlay] {
     height: 2.25rem !important;
     min-height: 2.25rem;
   }
-  /* Every footer control shares the 36px line: pill, shield, ring and ⚡. */
+  /* Every footer control shares the 36px line: pill, shield, ring and voice call. */
   .chat-model-trigger,
   .chat-context-trigger,
   .composer-input-row .composer-model-inline .chat-model-trigger,

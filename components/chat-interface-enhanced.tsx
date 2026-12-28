@@ -96,6 +96,7 @@ import { browserUrlFromPrompt } from "@/lib/computer-navigate-client"
 import { DictationPanel } from "@/components/chat/dictation-panel"
 import { spaced } from "@/lib/chat/dictation"
 import { hasMouse, useDictation } from "@/lib/chat/use-dictation"
+import { useVoiceCall } from "@/lib/chat/use-voice-call"
 import { motion, AnimatePresence } from "framer-motion"
 import { dedupeMessages, mergeChatPreservingUserMessages } from "@/lib/message-preservation"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -189,7 +190,9 @@ import {
 } from "@/components/chat/ChatComposerSurface"
 import { ComposerContextMenu } from "@/components/chat/composer-context-menu"
 import { ComposerEffortSubmenu } from "@/components/chat/composer-effort-submenu"
-import { ComposerFastModeToggle } from "@/components/chat/composer-fast-mode-toggle"
+import { ComposerFastModeSign, ComposerFastModeToggle } from "@/components/chat/composer-fast-mode-toggle"
+import { VoiceCallButton } from "@/components/chat/voice-call-button"
+import { VoiceCallPanel } from "@/components/chat/voice-call-panel"
 import { modelSupportsComposerEffort } from "@/lib/chat/composer-effort"
 import { getModelTagline } from "@/lib/chat/model-tagline"
 import { ComposerPermissionMenu } from "@/components/chat/composer-permission-menu"
@@ -4419,6 +4422,7 @@ const NavbarModelSelector = React.memo(function NavbarModelSelector({
         <span className="chat-model-label min-w-0 max-w-[180px] truncate font-medium">
           {selectedModelData ? getModelDisplayLabel(selectedModelData) : selectedModel ? brandModelLabel(selectedModel) : "Sin modelos activos"}
         </span>
+        <ComposerFastModeSign />
         <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-55 transition-transform duration-200 group-data-[state=open]/model:rotate-180" strokeWidth={2} />
       </DropdownMenuTrigger>
 
@@ -4475,12 +4479,15 @@ const NavbarModelSelector = React.memo(function NavbarModelSelector({
           )}
         </ScrollArea>
 
-        {typeof setSelectedEffort === "function" && modelSupportsComposerEffort(selectedModelData) ? (
+        {typeof setSelectedEffort === "function" ? (
           <div className="model-picker-footer">
-            <ComposerEffortSubmenu
-              selectedEffort={selectedEffort}
-              setSelectedEffort={setSelectedEffort}
-            />
+            {modelSupportsComposerEffort(selectedModelData) ? (
+              <ComposerEffortSubmenu
+                selectedEffort={selectedEffort}
+                setSelectedEffort={setSelectedEffort}
+              />
+            ) : null}
+            <ComposerFastModeToggle />
           </div>
         ) : null}
       </DropdownMenuContent>
@@ -7843,6 +7850,23 @@ But first, you need to connect your Spotify account securely using the button be
     insertTextAtCaret(spaced(before, text, after), { focus: false })
   })
 
+  const { call: voiceCall, starting: isVoiceCallStarting, start: startVoiceCall, moved: voiceCallMoved } = useVoiceCall({
+    messages: currentChat?.messages, place: currentChatId,
+    send: (text, key) => sayInVoiceCall(text, key),
+    stop: () => stopActiveGeneration(),
+  })
+  const openVoiceCall = () => {
+    if (isCurrentChatStreaming || isCurrentChatLocalJobBusy || (isSending && sendingChatId === currentChatId) || dictation || isDictationStarting || attachmentHold) {
+      toast.info("Espera a que termine lo que está en curso para iniciar la llamada.")
+      return
+    }
+    if (!isActiveCatalogSelection(selectedModel, availableModels)) {
+      toast.info("Elige un modelo para iniciar la llamada.")
+      return
+    }
+    void startVoiceCall()
+  }
+
   // Composer model selector (Claude-style), rendered inline in the right action
   // cluster next to the mic.
   const renderComposerModelControls = () => {
@@ -7895,7 +7919,7 @@ But first, you need to connect your Spotify account securely using the button be
     <ChatComposerSurface
       layout="stacked"
       expanded={composerExpanded}
-      dictation={dictation && <DictationPanel dictation={dictation} {...dictationPlace()} onCancel={cancelDictation} />}
+      dictation={voiceCall ? <VoiceCallPanel call={voiceCall} /> : dictation && <DictationPanel dictation={dictation} {...dictationPlace()} onCancel={cancelDictation} />}
       overlayVisible={pasteCapture.overlayVisible}
       overlay={pasteCapture.Overlay}
       slashMenu={
@@ -8151,9 +8175,8 @@ But first, you need to connect your Spotify account securely using the button be
             />
           )}
           {renderComposerModelControls()}
-          {/* Effort lives at the foot of the model menu; the lightning is the
-              fast-mode switch only (no reasoning control on generation turns). */}
-          {!isMediaToolActive && <ComposerFastModeToggle />}
+          {/* Effort and fast mode live at the foot of the model menu. */}
+          {!isMediaToolActive && <VoiceCallButton starting={isVoiceCallStarting} onStart={openVoiceCall} />}
           {renderDictationButton()}
           <ChatComposerPrimaryAction
             input={input}
@@ -13245,6 +13268,43 @@ I can help you with Google Calendar and Drive tasks. But first, you need to conn
       },
     }).then(status => { if (status !== "sent") failed() }).catch(failed)
     return undefined
+  }
+
+  // What was said in a voice call is an ordinary message of this chat, with a
+  // short answer to be heard. The draft of the box is not touched.
+  function sayInVoiceCall(text: string, key: string): Promise<boolean> | null {
+    const sending = sendInFlightChatsRef.current
+    if (!queueOwnerId || (currentChatId && isUnboundComposerQueueChatId(currentChatId)) || currentChatIdRef.current !== currentChatId ||
+        isCurrentChatStreaming || isCurrentChatLocalJobBusy || (isSending && sendingChatId === currentChatId) || pendingStop ||
+        sending.has(currentChatId ?? unboundComposerChatId)) return null
+    const revision = composerRevision(queueOwnerId)
+    const session = captureAuthSession()
+    const controller = new AbortController()
+    scrollToBottom()
+    return sendReadingQuestion({
+      request: { question: text, prompt: text },
+      choices: { answerOnly: true, voiceCall: true, workspaceMode: "chat", pictureIntent: "words" },
+      owner: queueOwnerId, chat: currentChatRef.current, key,
+      revision, sending, unboundChatId: unboundComposerChatId, createNewChat, addMessage,
+      selectedChatId: () => currentChatIdRef.current,
+      canSend: () => !controller.signal.aborted && isAuthSessionCurrent(session) &&
+        queueOwnerRef.current === queueOwnerId && sameComposerRevision(queueOwnerId, revision),
+      beginCreation: () => {
+        intentAbortControllerRef.current = controller
+        setSendingChatId(null)
+        setIsSending(true)
+        return () => {
+          if (intentAbortControllerRef.current !== controller) return
+          intentAbortControllerRef.current = null
+          setIsSending(false)
+        }
+      },
+      onSelect: id => {
+        voiceCallMoved(id)
+        // The draft that waits in the box goes along with the conversation.
+        bindCreatedChat(id)
+      },
+    }).then(status => status === "sent")
   }
 
   // Resume is strictly a local edit. Never select a tool, submit, or flush

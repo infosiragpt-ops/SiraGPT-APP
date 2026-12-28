@@ -473,6 +473,7 @@ const {
 const thesisRoutes = require('./src/routes/thesis');
 const thesisEngineRoutes = require('./src/routes/thesis-engine');
 const voiceGrokRoutes = require('./src/routes/voice-grok');
+const voiceCallRoutes = require('./src/routes/voice-call');
 const voiceStudioRoutes = require('./src/routes/voice-studio');
 const researchRoutes = require('./src/routes/research');
 const scientificSearchRoutes = require('./src/routes/scientific-search');
@@ -1327,6 +1328,7 @@ app.use('/api/desktop', desktopRoutes.router);
 app.use('/api/thesis', thesisRoutes);
 app.use('/api/thesis', thesisEngineRoutes);
 app.use('/api/voice/grok', voiceGrokRoutes);
+app.use('/api/voice/call', voiceCallRoutes);
 // Sira Voz — VoiceStudio (open source, local): cloning, dubbing, transcription, audiobooks. Free tier.
 app.use('/api/voice-studio', voiceStudioRoutes);
 app.use('/api/research', researchRoutes);

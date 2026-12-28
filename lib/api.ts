@@ -366,7 +366,7 @@ export type PictureVerdict = {
   piece?: PieceKind
 }
 
-export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
+export type GenerateStreamRequest = { provider: string; model: string; prompt: string; chatId?: string; files?: string[], streamId: string, regenerate?: boolean, regenerationAttempt?: number, codingWorkspace?: boolean, workspaceMode?: "chat" | "coding", disableAgentic?: boolean, disableWebSearch?: boolean, codeReviewProjectId?: string, readingExcerpts?: true, voiceCall?: true, enableWebGrounding?: boolean, webGroundingQuery?: string, webSearchMode?: string, reasoningEffort?: string, permission?: string, idempotencyKey?: string, mentionedApps?: string[], pinnedAppIds?: string[]; imageModel?: string; imageProvider?: string; imageQuality?: string; pictureIntent?: string; skills?: string[]; timeZone?: string }
 
 /**
  * The browser's IANA time zone, or undefined when Intl cannot tell (some
@@ -5171,8 +5171,9 @@ class ApiClient {
   }
 
   /** The words of a recording. `draft`: one attempt only, because a whole reading comes after it. */
-  async speechToText(audioFile: File, { signal, draft = false }: { signal?: AbortSignal; draft?: boolean } = {}) {
+  async speechToText(audioFile: File, { signal, draft = false, language }: { signal?: AbortSignal; draft?: boolean; language?: string } = {}) {
     const formData = new FormData();
+    if (language) formData.append('language', language);
     formData.append('audio', audioFile);
     return this.request('/elevenlabs/speech-to-text', {
       method: 'POST',
@@ -5180,6 +5181,19 @@ class ApiClient {
       signal,
       ...(draft && { maxRetries: 0, suppressFailureLog: true }),
     });
+  }
+
+  /** One sentence of a voice call, as sound. A failure is answered by the voice of the browser. */
+  async voiceCallSpeech(text: string, { signal, language }: { signal?: AbortSignal; language?: string } = {}): Promise<ArrayBuffer> {
+    const late = AbortSignal.timeout(12_000);
+    const response = await this.authenticatedFetch(`${this.baseURL}/voice/call/speech`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(this.token && { Authorization: `Bearer ${this.token}` }) },
+      body: JSON.stringify({ text, language }),
+      signal: signal ? AbortSignal.any([signal, late]) : late,
+    });
+    if (!response.ok) throw new Error('voice_unavailable');
+    return response.arrayBuffer();
   }
 
   async transcribeGrokVoice(audioFile: File, data: { model?: string; language?: string } = {}): Promise<GrokVoiceTranscriptEnvelope> {

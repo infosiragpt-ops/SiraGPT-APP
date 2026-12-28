@@ -1166,8 +1166,12 @@ class AIService {
                 // at 256 a plain "hola" finished with `length` and no content.
                 // Keep a roomier trivial cap there (reasoning_effort is minimal).
                 const trivialCap = /^(meta|llama)$/i.test(String(currentProvider || '')) ? 1024 : 256;
+                // A caller that declares the direct lane itself (a voice call) may
+                // ask for a longer answer than a greeting needs.
+                const askedCap = trivialTurn === true && requestedMax > trivialCap
+                    ? Math.min(1024, requestedMax, modelCap || requestedMax) : 0;
                 const effectiveMaxOutput = isTrivial
-                    ? Math.min(trivialCap, modelCap || trivialCap)
+                    ? Math.max(askedCap, Math.min(trivialCap, modelCap || trivialCap))
                     : (Number.isFinite(requestedMax) && requestedMax > 0
                         ? Math.min(modelCap, Math.max(1024, Math.floor(requestedMax)))
                         : Math.min(modelCap, 16384));
