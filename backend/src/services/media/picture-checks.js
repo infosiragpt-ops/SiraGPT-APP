@@ -11,7 +11,7 @@
  */
 
 const { quoted, smallCopy, withoutThoughts } = require('./picture-instruction');
-const { wordsOf, quotesIn, quotedIn, isFigure, isOther } = require('./picture-words');
+const { wordsOf, quotesIn, quotedIn, isFigure, isOther, saysANumber } = require('./picture-words');
 
 const MOST = 10;
 const LARGEST_COUNT = 12; // nobody tells thirteen from fourteen at a glance, nor is asked to
@@ -33,7 +33,7 @@ NEVER people
 
 - MUST: one visible fact of what the person asked for: what there is, its colour, what it does, where it is with respect to something else, the look, the place. In English and in a few words.${changes ? ` The change comes first, as it is seen once it is made; then what the request itself says that stays${whole ? ' and, because all of the picture is painted again, who or what it is of, with what makes it recognisable: «the same woman with short grey hair and round glasses»' : ''}.` : ''}
 - COUNT: how many there are of something${changes ? ' in the end, with the ones that the picture already has' : ''}, when they said a number up to ${LARGEST_COUNT}: the number, what is counted, in English, and the same in their language between «».
-- WORDS: each text that is written in the picture, exactly as it has to be read, with its accents: ${!changes ? 'the ones that they gave and the ones that the description puts in quotes for it to be written there.' : whole ? 'the ones that the change writes or corrects, and the ones that it already has and that stay, copied from it: the ones that are read at first sight.' : 'only the ones that the change writes or corrects.'}${changes ? ` One that takes the place of another says which one, as the picture has it now: WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25". A price or an hour goes with what it is of. One that is new, or that stays, says nothing else.` : ''}
+- WORDS: each text that is written in the picture, exactly as it has to be read, with its accents: ${!changes ? 'the ones that they gave and the ones that the description puts in quotes for it to be written there.' : whole ? 'the ones that the change writes or corrects, and the ones that it already has and that stay, copied from it: the ones that are read at first sight.' : 'only the ones that the change writes or corrects.'}${changes ? ` One that takes the place of another says which one, as the picture has it now: WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25". A price or an hour goes with what it is of, and one that is written in several places has a line for each. One that is new, or that stays, says nothing else.` : ''}
 - NEVER: what they said that they do not want in it. A text that has to go${changes ? ', and that no other takes the place of,' : ''} is written as it is, in quotes: NEVER the text "SALE".
 
 The most important first, ${MOST} lines at most and only the ones that the request calls for: with «un gato» there is one, MUST a cat. What the description adds on its own (light, lens, mood, finish, decoration) is not in the list, except its WORDS. Nothing else: no title, no explanation.
@@ -110,13 +110,16 @@ function wordsAskedFor(request) {
   return NO_TEXT_RE.test(request.replace(/«[^«»]+»|“[^“”]+”|"[^"]+"/g, ' ')) ? [] : extractQuotedTypography(request).filter((text) => wordsOf(text).length).map((text) => ({ kind: 'words', text }));
 }
 
-/** «NEVER the text "S/ 25"», when another price takes its place: another dish may cost the same, and whether this one was changed is seen in the new one. */
-function isReplaced(never, checks) {
+/**
+ * «NEVER the text "S/ 25"», when another price takes its place: another dish may cost the same, and whether this one was changed is seen in the new one.
+ * When the list does not say which one takes the place of which, another price is one if they asked for a number: «quítale el precio» asks for none.
+ */
+function isReplaced(never, checks, request) {
   const texts = checks.filter(({ kind }) => kind === 'words');
   const saysWhich = texts.some(({ was }) => was);
   return quotedIn(never.text).filter(isFigure).flatMap(wordsOf).some((old) => texts.some(({ text, was = '' }) => (saysWhich
     ? wordsOf(was).some(({ word }) => word === old.word && /\d/.test(word))
-    : wordsOf(text).some((one) => one.kind && old.kind && !isOther(one, old)))));
+    : saysANumber(request) && wordsOf(text).some((one) => one.kind && old.kind && !isOther(one, old)))));
 }
 
 // «agrega 2 globos más»: the number is of the ones that come or go, and not of how many there are in the end.
@@ -144,7 +147,7 @@ async function writeChecks({ ask, request, piece = '', description = '', origina
     ...REVIEW,
   });
   const list = readChecks(ask && await write().catch(() => null));
-  const checks = !original ? list : list.filter((check) => !((check.kind === 'count' && COMES_OR_GOES_RE.test(request)) || (check.kind === 'never' && isReplaced(check, list))));
+  const checks = !original ? list : list.filter((check) => !((check.kind === 'count' && COMES_OR_GOES_RE.test(request)) || (check.kind === 'never' && isReplaced(check, list, request))));
   return checks.length || original ? checks : wordsAskedFor(request);
 }
 

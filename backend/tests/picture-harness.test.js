@@ -239,9 +239,12 @@ test('the telephone that somebody copied from their card is read there again whi
     list: 'MUST a poster\nWORDS "987 654 312"', look: '1: YES\n2: YES\n3: YES', closer: '1: YES',
     copy: async (question) => `READ 10,10,60,12: ${await telephone(question)}`, spell: async (question) => `1: ${dotted(await telephone(question))}`,
   });
-  const { faults } = await run(its, { ask, given: [card], request: 'un afiche con los datos de mi tarjeta', instruction: 'A poster with the telephone "987 654 312".' });
-  assert.deepEqual([its.how(), faults], ['paint repair', []]);
+  const asked = { ask, given: [card], request: 'un afiche con los datos de mi tarjeta', instruction: 'A poster with the telephone "987 654 312".' };
+  assert.deepEqual([(await run(its, asked)).faults, its.how()], [[], 'paint repair']);
   assert.match(its.calls[1].words, /"987 654 312" has to be exactly "987 654 321"/);
+  // They had said before that the one of the card is not right.
+  its.calls.length = 0;
+  assert.deepEqual([(await run(its, { ...asked, typed: 'hola\nel de la tarjeta está mal, es 987654312' })).faults, its.how()], [[], 'paint']);
 });
 
 test('the order of an artist by name is not repeated in what is put right', async () => {

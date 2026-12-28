@@ -278,6 +278,9 @@ test('a change that nobody made is told, however it was asked for', async () => 
   // Another name, that has nothing of the old one, and a price that nobody said.
   const shop = await changed({ theirs: ['BODEGA YOLYTA', 'JR. CUSCO 145'], there: ['BODEGA YOLYTA', 'JR. CUSCO 145'], list: 'WORDS "Doña Rosita" instead of "Yolyta"', request: 'cámbiale el nombre, ahora es de mi mamá', instruction: 'The name is now "Doña Rosita".' });
   assert.deepEqual([shop.told, shop.boxes], [['dice «YOLYTA» en vez de «Doña Rosita»'], [10]]);
+  // One that only loses a part: the old one has it whole.
+  const only = async (there) => (await changed({ theirs: ['BODEGA YOLITA', 'JR. CUSCO 145'], there: [there, 'JR. CUSCO 145'], list: 'WORDS "Yolita" instead of "Bodega Yolita"', request: 'quita la palabra bodega', instruction: 'Take the first word of the name off.' })).told;
+  assert.deepEqual([await only('BODEGA YOLITA'), await only('YOLITA')], [['dice «BODEGA YOLITA» en vez de «Yolita»'], []]);
   assert.deepEqual((await changed({ theirs: ['CEVICHE S/ 25'], there: ['CEVICHE S/ 25'], list: 'WORDS "Ceviche S/ 50" instead of "Ceviche S/ 25"', request: 'ponlo al doble', instruction: 'It costs "S/ 50".' })).told, ['dice «S/ 25» en vez de «S/ 50»']);
 });
 
@@ -296,6 +299,34 @@ test('the price that changes is the one of its dish, and the others stay as they
   assert.deepEqual((await price(['CEVICHE S/ 38', ...menu.slice(1)], bare, { closer: '1: it says 38. NO' })).told, ['dice «S/ 38» en vez de «S/ 35»']);
   // One that nobody asked to be changed is as it was, also when whoever wrote the list slipped.
   assert.deepEqual((await price(['CEVICHE S/ 35', ...menu.slice(1)], 'WORDS "Ceviche S/ 35" instead of "Ceviche S/ 25"\nWORDS "Lomo S/ 38"')).told, []);
+  // It is below the slogan, in a line of its own, and whoever looks for it lets it pass.
+  const alone = (there) => changed({ theirs: ['CEVICHE', 'EL MEJOR DE LIMA', 'S/ 25'], there: ['CEVICHE', 'EL MEJOR DE LIMA', there], list: 'WORDS "Ceviche S/ 35" instead of "Ceviche S/ 25"', request: 'súbelo a 35', instruction: 'It costs "S/ 35".' });
+  assert.deepEqual([await alone('S/ 25'), await alone('S/ 38'), await alone('S/ 35')].map(({ told }) => told), [['dice «S/ 25» en vez de «S/ 35»'], ['dice «S/ 38» en vez de «S/ 35»'], []]);
+  // In soles and not in dollars, the number is the same.
+  const soles = (there) => changed({
+    theirs: ['CEVICHE $ 25', 'JALEA $ 32'], there, list: 'WORDS "Ceviche S/ 25" instead of "Ceviche $ 25"\nWORDS "Jalea mixta S/ 32" instead of "Jalea $ 32"', request: 'los precios son en soles', instruction: 'Write the prices in soles.',
+  });
+  assert.deepEqual([(await soles(['CEVICHE S/ 25', 'JALEA MIXTA $ 32'])).told, (await soles(['CEVICHE S/ 25', 'JALEA MIXTA S/ 32'])).told], [['dice «$ 32» en vez de «S/ 32»'], []]);
+});
+
+test('what had to go and is still in another line is told when it had to change there too', async () => {
+  let asked;
+  const left = async (answer, { theirs, there, ...more }) => {
+    asked = null;
+    const { told, boxes } = await changed({ theirs, there, ...more, closer: (question) => { asked = wordsIn(question); return `1: ${answer}`; } });
+    return [told, boxes];
+  };
+  const night = ['NOCHE CRIOLLA', 'SÁBADO 14 DE MARZO, 8:00 PM', 'LAS PUERTAS SE ABREN A LAS 8:00 PM'];
+  const hour = { theirs: night, there: [night[0], 'SÁBADO 14 DE MARZO, 7:00 PM', night[2]], list: 'WORDS "7:00 PM" instead of "8:00 PM"', request: 'cambia la hora, ahora es a las 7', instruction: 'The hour is now "7:00 PM".' };
+  assert.deepEqual(await left('the doors open at that hour. YES', hour), [['todavía dice «8:00 PM» en «LAS PUERTAS SE ABREN A LAS 8:00 PM»'], [40]]);
+  // The words of the person tell it, and whoever looks has them there.
+  assert.match(asked, /What the person asked for[\s\S]*cambia la hora, ahora es a las 7[\s\S]*1\. SO\? «what is asked for in <request> changes «8:00 PM» too where it says «LAS PUERTAS SE ABREN A LAS 8:00 PM»»/);
+  assert.deepEqual(await left('that one is of another day. NO', hour), [[], []]);
+  const name = { theirs: ['MIS 15 AÑOS', 'VALENTINA', 'VALENTINA TORRES Y FAMILIA'], there: ['MIS 15 AÑOS', 'CAMILA', 'VALENTINA TORRES Y FAMILIA'], list: 'WORDS "Camila" instead of "Valentina"', request: 'cambia el nombre de Valentina por Camila', instruction: 'The name is now "CAMILA".' };
+  assert.deepEqual(await left('it is her name. YES', name), [['todavía dice «VALENTINA» en «VALENTINA TORRES Y FAMILIA»'], [40]]);
+  // The price of another dish is its own: nobody is asked.
+  const menu = { theirs: ['CEVICHE S/ 25', 'CHAUFA S/ 25'], there: ['CEVICHE S/ 35', 'CHAUFA S/ 25'], list: 'WORDS "Ceviche S/ 35" instead of "Ceviche S/ 25"', request: 'el ceviche ahora cuesta 35', instruction: 'It costs "S/ 35".' };
+  assert.deepEqual([await left('YES', menu), asked], [[[], []], null]);
 });
 
 test('what they say in passing asks for no other letters, and what they correct does', async () => {

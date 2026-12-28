@@ -14,7 +14,7 @@ const { smallCopy, withoutThoughts } = require('./picture-instruction');
 const { shapeOf } = require('./picture-file');
 const { readBoxes, takeFrom } = require('./picture-material');
 const { REVIEW } = require('./picture-checks');
-const { wrongWords, wordsOf, linesOf, placesIn, isSameHour, isOther, isSameNumber, isSlipOf } = require('./picture-words');
+const { wrongWords, wordsOf, linesOf, isSameHour, isOther, isSameNumber, isSlipOf } = require('./picture-words');
 
 const COPIED_SIDE = 1536; // the small print of a poster is lost in a smaller copy
 const DETAIL_SIDE = 1024;
@@ -177,8 +177,9 @@ async function readTexts({ ask, picture, copy, texts, closer = true }) {
   }
   return readings.map(({ told, copied, spelt, settled, box }) => {
     if (settled === 'right' || (spelt && !spelt.length && settled !== 'wrong')) return null;
-    // Cut out and spelt, nothing tells whoever reads what it should be.
-    if (spelt?.some(({ read }) => read)) return { wrong: spelt, box, sure: true };
+    // Cut out and spelt, nothing tells whoever reads what it should be. What is not in the detail, and whoever copied all of it saw, is in another line:
+    // the price of a dish, in its column.
+    if (spelt?.some(({ read }) => read)) return { wrong: spelt.filter(({ word, read }) => read || !copied || copied.some((one) => one.word === word)), box, sure: true };
     if (!copied) return told === false ? { wrong: [], box, sure: false } : null;
     // It was copied right by who did not know what it had to say.
     if (!copied.length) return null;
@@ -188,52 +189,29 @@ async function readTexts({ ask, picture, copy, texts, closer = true }) {
   });
 }
 
-/**
- * What there is of a text that had to take the place of another one. The price that is most like the new one may be of another dish: what is
- * there as many times as before is what did not change, and a line that theirs has too is not what came out wrong.
- * @param {{ text: string, was: string }} change
- * @param {string[]} texts  every text that the picture had to have
- * @param {{ read: object[] }} copy  what is written in the result, and `theirs`, in the picture that was changed; null when nobody could say
- * @returns {{ wrong: Array<{ word: string, read: string|null }>, box: object|null, isAsItWas: boolean }|null}  `box`: null when nobody can tell which place it is
- */
-function changeIn({ text, was }, texts, { read }, theirs) {
-  const [now, before] = [read, theirs?.read || []].map((lines) => placesIn(was, lines));
-  if (now.length && now.length >= before.length && !placesIn(text, read).length) {
-    const [{ text: there, lines }] = now;
-    const off = wrongWords(text, lines);
-    return {
-      wrong: off.length && off.every((one) => one.read) ? off : [{ word: text, read: there }],
-      box: now.length > 1 ? null : around(lines.flatMap(({ box }) => box || [])), isAsItWas: true,
-    };
-  }
-  if (!theirs) return null;
-  const own = new Set(theirs.read.map((line) => line.text.toLowerCase()));
-  const off = wrongWords(text, read, [...texts, ...read.map((line) => line.text).filter((line) => own.has(line.toLowerCase()))]);
-  return off.length ? { wrong: off, box: off.find(({ box }) => box)?.box || null, isAsItWas: false } : null;
-}
-
 const DATA_RE = /\d{6}|@|\.\p{L}{2}/u;
 /** Whether a text has a telephone, a mail or a web page that they did not type: somebody copied it from what they sent. */
-function isCopied(text, request) {
-  const typed = new Set(wordsOf(request).map(({ word }) => word));
-  return wordsOf(text).some(({ raw, word }) => (DATA_RE.test(raw) || DATA_RE.test(word)) && !typed.has(word));
+function isCopied(text, typed) {
+  const theirs = new Set(wordsOf(typed).map(({ word }) => word));
+  const digits = typed.replace(/(?<=\d)[\s().,-]+(?=\d)/g, ''); // «987 65 43 21», in groups of its own
+  return wordsOf(text).some(({ raw, word }) => (DATA_RE.test(raw) || DATA_RE.test(word)) && !theirs.has(word) && !(/^\d+$/.test(word) && digits.includes(word)));
 }
 const withTheirs = new WeakMap(); // the formats and the variants of a design have one list
 /**
  * A list with the telephones, the mails and the web pages as they are in what came with the request. Whoever described the picture copied them from
  * their card, and the list was written after that description: with the same slip in both of them, a wrong telephone seems right.
- * @param {{ ask: Function, checks: object[], sent: Array<{ buffer: Buffer }>, request: string }} reading  `checks`: picture-checks.js
+ * @param {{ ask: Function, checks: object[], sent: Array<{ buffer: Buffer }>, typed: string }} reading  `checks`: picture-checks.js. `typed`: all that the person wrote
  * @returns {Promise<object[]>} the same list
  */
-function asTheirsSay({ ask, checks, sent, request }) {
-  const texts = checks.filter(({ kind, text }) => kind === 'words' && isCopied(text, request));
+function asTheirsSay({ ask, checks, sent, typed }) {
+  const texts = checks.filter(({ kind, text }) => kind === 'words' && isCopied(text, typed));
   if (!texts.length || !sent.length) return checks;
   const read = async () => {
     const pictures = sent.slice(0, MOST_SENT).map(({ buffer }) => buffer);
     const copies = await Promise.all(pictures.map((picture) => Promise.resolve(copyOf({ ask, picture })).catch(() => null)));
     await Promise.all(texts.map(async (check) => {
       for (const [index, copy] of copies.entries()) {
-        const off = (copy ? wrongWords(check.text, copy.read) : []).filter(({ word, read: there }) => there && isCopied(word, request) && isSlipOf(word.toLowerCase(), there.toLowerCase()));
+        const off = (copy ? wrongWords(check.text, copy.read) : []).filter(({ word, read: there }) => there && isCopied(word, typed) && isSlipOf(word.toLowerCase(), there.toLowerCase()));
         // It is cut out of theirs and spelt before the list is taken for wrong: the list says another thing, so both have to agree.
         // eslint-disable-next-line no-await-in-loop
         const wrong = off.length ? await readTexts({ ask, picture: pictures[index], copy: null, texts: off.map(({ read: there, box }) => ({ text: there, told: false, box })) }).catch(() => []) : [];
@@ -278,4 +256,4 @@ function numbersNobodyGave(read, known, most = Infinity) {
   return [...made];
 }
 
-module.exports = { copyOf, readCopy, readTexts, changeIn, asTheirsSay, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE, MOST_SENT };
+module.exports = { copyOf, readCopy, readTexts, around, asTheirsSay, numbersNobodyGave, detailOf, quartersOf, answersIn, NO_ORDERS, COPIED_SIDE, MOST_SENT };

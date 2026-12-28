@@ -123,7 +123,7 @@ const untilThen = (ms, signal) => AbortSignal.any([signal, AbortSignal.timeout(M
 /**
  * @param {{ paint: (words: string, again: boolean, mayRepeat: boolean) => Promise<object>,
  *   repair?: ((picture: Buffer, part: { words: string, boxes: object[], elsewhere: boolean, material: object[], mayRepeat: boolean }) => Promise<object|null>)|null,
- *   finish?: ((result: object) => Promise<object>)|null, instruction: string, request: string, piece?: string, ask?: Function|null,
+ *   finish?: ((result: object) => Promise<object>)|null, instruction: string, request: string, typed?: string, piece?: string, ask?: Function|null,
  *   checks?: Promise<object[]>|object[]|null, original?: Buffer|null, whole?: boolean, given?: object[], colours?: object|null, key?: object|null,
  *   timeLeft: () => number, began?: number, turns?: () => number, most?: number, keep?: (result: object) => void,
  *   onAgain?: (done: number) => void, signal?: AbortSignal }} picture
@@ -131,7 +131,7 @@ const untilThen = (ms, signal) => AbortSignal.any([signal, AbortSignal.timeout(M
  *   the picture that changes may be painted twice in the same attempt, which is `repeated` in the answer: that is once for each picture.
  *   `repair`: only what is in some boxes of a picture that was painted and, with `elsewhere`, what is found to change out of them (inItsPlace);
  *   null when the model cannot. `finish`: a picture as it is delivered, with its margins cut off. `instruction`: what is told to who paints, and
- *   `request`, the words of the person; `piece`: what this one shows, when they asked for more things. `ask`: who sees it, or null.
+ *   `request`, the words of the person; `typed`: what else they wrote in the chat; `piece`: what this one shows, when they asked for more things. `ask`: who sees it, or null.
  *   `checks`: what has to be seen in it (picture-checks.js), also while it is being written. `original`: the picture that changes,
  *   and `whole`, that all of it is painted again. `given`, `colours`: as in lookAtPicture. `key`: the colour that a picture with nothing behind
  *   it is painted on (image-background-key.js), which is taken off here; its `original` has nothing behind it either. `began`: when the first one began to be painted, if it was before.
@@ -140,7 +140,7 @@ const untilThen = (ms, signal) => AbortSignal.any([signal, AbortSignal.timeout(M
  * @returns {Promise<object>} what the engine answered for the best one, with `next`, what they will ask of it, and `left`, what is still not right in it
  */
 async function paintUntilRight({
-  paint, repair = null, finish = null, instruction, request, piece = '', ask = null, checks = null, original = null, whole = true,
+  paint, repair = null, finish = null, instruction, request, typed = '', piece = '', ask = null, checks = null, original = null, whole = true,
   given = [], colours = null, key = null, timeLeft, began = Date.now(), turns = () => 1, most = USUAL_ATTEMPTS, keep = () => {}, onAgain = () => {}, signal,
 }) {
   // Whoever looks has until the end of the time of the picture, and then it is delivered as it is.
@@ -148,7 +148,7 @@ async function paintUntilRight({
   const eyes = ask && ((question) => inTime(ask(question)));
   // It is written while the first one is painted: nobody waits for it.
   const list = Promise.resolve(!ask ? [] : checks ?? writeChecks({ ask, request, piece, original, whole }))
-    .then((its) => asTheirsSay({ ask: eyes, checks: its, sent: given, request })).catch(() => []);
+    .then((its) => asTheirsSay({ ask: eyes, checks: its, sent: given, typed: `${request}\n${typed}` })).catch(() => []);
   const told = [];
   let mayRepeat = true;
   let onKey = null;

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { wrongWords, wordsOf, linesOf, placesIn, isFigure, mistakes, spelled } = require('../src/services/media/picture-words');
+const { wrongWords, wordsOf, linesOf, placesIn, changesIn, isFigure, mistakes, spelled } = require('../src/services/media/picture-words');
 
 /** «Mistura→MISTRUA»: what was wanted and what was read, for each word that is not right. */
 const wrong = (wanted, ...lines) => [].concat(wanted)
@@ -85,6 +85,65 @@ test('a label is not of the number before it, and an icon may say it', () => {
   assert.deepEqual(wrong(['Entrada: S/ 20', 'Hora: 7 pm'], 'ENTRADA: S/ 28', 'HORA: 7 PM'), ['S/ 20→S/ 28'], 'it is told with what is written there');
   assert.deepEqual(wrong([...event, 'WhatsApp 987 654 321'], '14/03/2027', '7:00 PM', 'S/ 20', '987 654 321'), [], 'a calendar, a clock and a telephone say the rest');
   assert.deepEqual([wrong('No fumar', 'FUMAR'), wrong('Lugar: Club Lima', 'LUGAR: CLUB')], [['No→null'], ['Lima→null']]);
+  // No icon says these, and without them nobody knows what the price, the hour or the telephone is of.
+  assert.deepEqual(wrong(['Adultos: S/ 20', 'Niños: S/ 10'], 'ADULTOS S/ 20', 'S/ 10'), ['Niños→null']);
+  assert.deepEqual(wrong(['Lunes a viernes: 9 am - 6 pm', 'Sábados: 9 am - 1 pm'], 'LUNES A VIERNES', '9 AM - 6 PM', '9 AM - 1 PM'), ['Sábados→null']);
+  assert.deepEqual(wrong(['Ventas: 987 654 321', 'Reservas: 912 345 678'], 'VENTAS 987 654 321', '912 345 678'), ['Reservas→null']);
+  assert.deepEqual(wrong(['Reservas: 987 654 321', 'Café Aurora'], 'CAFÉ AURORA', '987 654 321'), [], 'there is no other telephone');
+  // Whoever copies the logo of an icon writes its name, and that is not of which text the number is.
+  assert.deepEqual(wrong('Informes: 921 536 838 y 939 696 494', 'CEL: 921 53 68 38', 'WHATSAPP: 939 69 64 94'), []);
+  assert.deepEqual(wrong(['WhatsApp: 987 654 321', 'Teléfono: 445 778 899'], 'WHATSAPP 445 778 899', 'TELÉFONO 987 654 321').length, 2, 'unless somebody asked for it');
+});
+
+test('a row of sizes, of days or of instalments is not a date, whichever its signs are', () => {
+  for (const [wanted, lines, ...expected] of [
+    ['Tallas 28, 30 y 32', ['TALLAS', '28 / 30 / 32']], ['Tallas 28 / 30 / 32', ['TALLAS', '28', '30', '32']], ['Tallas 28, 30, 32', ['TALLAS 28/30/32']], ['Tallas 28, 30 y 32', ['TALLAS 28/30/34'], '32→34'],
+    ['Sábados 7, 14, 21 y 28 de marzo', ['SÁBADOS', '7 · 14 · 21 · 28', 'DE MARZO']], ['12, 18 o 24 cuotas', ['12 / 18 / 24', 'CUOTAS']], ['Paquetes de 10, 20 y 30 sesiones', ['PAQUETES DE', '10/20/30', 'SESIONES']],
+    ['14/03/2027', ['14 · 03 · 27']], ['03/14/2027', ['3-14-2027']], ['14/03/2027', ['14 | 04 | 2027'], '14/03/2027→14 | 04 | 2027'],
+  ]) assert.deepEqual(wrong(wanted, ...lines), expected, `${wanted} / ${lines.join(' / ')}`);
+});
+
+test('the numbers of a poster keep their order, in rows and in columns: the one that is out of it is the wrong one', () => {
+  const hours = ['Lunes a viernes de 9 am a 8 pm', 'Sábados de 9 am a 1 pm'];
+  const services = ['Masaje relajante 60 minutos S/ 80', 'Limpieza facial 45 minutos S/ 65'];
+  const drinks = ['Vaso Jarra', 'Chicha S/ 5 S/ 18', 'Limonada S/ 8 S/ 24'];
+  for (const [wanted, lines, ...expected] of [
+    [hours, ['LUNES A VIERNES', '9 AM - 8 PM', 'SÁBADOS', '9 AM - 1 PM']], [hours, ['LUNES A VIERNES', '8 AM - 8 PM', 'SÁBADOS', '9 AM - 1 PM'], '9→8'],
+    [['Ceviche S/ 25', 'Lomo saltado S/ 28', 'Chicha S/ 8'], ['CEVICHE  LOMO SALTADO  CHICHA', 'S/ 25  S/ 35  S/ 8'], 'S/ 28→S/ 35'],
+    // All the names, all the minutes and all the prices, with their signs or without them.
+    [services, ['MASAJE RELAJANTE', 'LIMPIEZA FACIAL', '60 MIN', '45 MIN', 'S/ 80', 'S/ 65']], [services, ['MASAJE RELAJANTE', 'LIMPIEZA FACIAL', '60 MIN', '45 MIN', '80', '65']],
+    [services, ['MASAJE RELAJANTE', 'LIMPIEZA FACIAL', '60 MIN', '30 MIN', 'S/ 80', 'S/ 65'], '45→30'], [services, ['MASAJE RELAJANTE', 'LIMPIEZA FACIAL', '60 MIN', '45 MIN', 'S/ 80', 'S/ 60'], 'S/ 65→S/ 60'],
+    // What is written below each drink does not say which one it is.
+    [drinks, ['CHICHA', 'VASO S/ 5', 'JARRA S/ 18', 'LIMONADA', 'VASO S/ 8', 'JARRA S/ 24']], [drinks, ['CHICHA', 'VASO S/ 5', 'JARRA S/ 13', 'LIMONADA', 'VASO S/ 8', 'JARRA S/ 24'], 'S/ 18→S/ 13'],
+    [['Pollo 1 kilo S/ 12', 'Violencia no'], ['POLLO 1KG', 'S/ 12', 'VIOLENCIA', 'NO.']],
+  ]) assert.deepEqual(wrong(wanted, ...lines), expected, `${[].concat(wanted).join(' + ')} / ${lines.join(' / ')}`);
+});
+
+test('of a text that takes the place of another one, it is told what went and what came', () => {
+  /** «S/ 35→S/ 25 @CEVICHE S/ 25 as it was»: what is wrong in each change, and where; «made» when nothing is. */
+  const change = (its, theirs, there) => changesIn([].concat(its).map((one) => { const [text, was] = one.split(' <= '); return { text, was }; }), ...[there, theirs].map((lines) => lines.split(' / ').map((text) => ({ text }))))
+    .map((one) => (one ? `${one.wrong.map(({ word, read }) => `${word}→${read}`).join(', ')} @${one.lines.map(({ text }) => text).join('+') || '?'}${one.isAsItWas ? ' as it was' : ''}` : 'made')).join(' ¦ ');
+  const menu = 'CEVICHE S/ 25 / JALEA S/ 32 / CHAUFA S/ 25';
+  const chain = ['Ceviche S/ 30 <= Ceviche S/ 25', 'Lomo S/ 35 <= Lomo S/ 30'];
+  for (const [its, theirs, there, expected] of [
+    // Not with the price of another dish, that was there.
+    ['Ceviche S/ 35 <= Ceviche S/ 25', menu, menu, 'S/ 35→S/ 25 @CEVICHE S/ 25 as it was'], ['Ceviche S/ 35 <= Ceviche S/ 25', menu, 'CEVICHE S/ 35 / JALEA S/ 32 / CHAUFA S/ 25', 'made'],
+    ['Ceviche S/ 35 <= Ceviche S/ 25', menu, 'CEVICHE S/ 38 / JALEA S/ 32 / CHAUFA S/ 25', 'S/ 35→S/ 38 @CEVICHE S/ 38'], ['Ceviche S/ 30 <= Ceviche S/ 25', menu, 'CEVICHE S/ 25 / JALEA S/ 32 / CHAUFA S/ 30', 'S/ 30→S/ 25 @CEVICHE S/ 25 as it was'],
+    // Two dishes had that price, and nobody can tell which of them it is. When the wrong one is that of others too, it is the one that was another in its place.
+    ['S/ 35 <= S/ 25', menu, menu, 'S/ 35→S/ 25 @? as it was'], ['S/ 21 <= S/ 16', 'CHAUFA S/ 29 / CEVICHE S/ 16 / LOMO S/ 29', 'CHAUFA S/ 29 / CEVICHE S/ 29 / LOMO S/ 29', 'S/ 21→S/ 29 @CEVICHE S/ 29'],
+    // The text is not in one piece, or it says more than the one whose place it takes.
+    ['Ceviche S/ 30 <= Ceviche S/ 25', 'CEVICHE / EL MEJOR DE LIMA / S/ 25', 'CEVICHE / EL MEJOR DE LIMA / S/ 25', 'S/ 30→S/ 25 @S/ 25 as it was'],
+    ['Sábado 21 de marzo, 7:00 PM <= Sábado 14 de marzo, 8:00 PM', 'SÁBADO 14 DE MARZO / 8:00 PM', 'SÁBADO 21 DE MARZO / 8:00 PM', '7:00→8:00 @8:00 PM as it was'],
+    ['Pollo a la brasa S/ 70 <= S/ 65', 'POLLO A LA BRASA / S/ 65', 'POLLO A LA BRASA / S/ 65', 'S/ 70→S/ 65 @S/ 65 as it was'], ['Bodega Doña Rosita <= Yolyta', 'BODEGA / YOLYTA', 'BODEGA / YOLYTA', 'Doña Rosita→YOLYTA @YOLYTA as it was'],
+    [chain, 'CEVICHE S/ 25 / LOMO S/ 30', 'CEVICHE S/ 25 / LOMO S/ 30', 'S/ 30→S/ 25 @CEVICHE S/ 25 as it was ¦ S/ 35→S/ 30 @LOMO S/ 30 as it was'], [chain, 'CEVICHE S/ 25 / LOMO S/ 30', 'CEVICHE S/ 30 / LOMO S/ 35', 'made ¦ made'],
+    // Something is added, or something goes.
+    ['Valentina y Mateo <= Valentina', 'BAUTIZO DE / VALENTINA', 'BAUTIZO DE / VALENTINA & MATEO', 'made'], ['Valentina y Mateo <= Valentina', 'BAUTIZO DE / VALENTINA', 'BAUTIZO DE / VALENTINA & MATHEO', 'Mateo→MATHEO @VALENTINA & MATHEO'],
+    ['Ceviche S/ 30 <= Ceviche', 'CEVICHE / PESCADO FRESCO / JALEA', 'CEVICHE / PESCADO FRESCO / S/ 38 / JALEA', 'S/ 30→S/ 38 @S/ 38'],
+    ['Luis <= Luis Pérez', 'MIS 50 / LUIS PÉREZ', 'MIS 50 / LUIS PÉREZ', 'Luis→LUIS PÉREZ @LUIS PÉREZ as it was'], ['Luis <= Luis Pérez', 'MIS 50 / LUIS PÉREZ', 'MIS 50 / LUIS', 'made'],
+    // The same number in another money, or of the other half of the day, and the same word with its accent.
+    ['Jalea S/ 32 <= Jalea $ 32', 'JALEA $ 32', 'JALEA $ 32', 'S/ 32→$ 32 @JALEA $ 32'], ['Show 7 pm <= Show 7 am', 'SHOW 7 AM', 'SHOW 7 AM', '7 pm→7 AM @SHOW 7 AM as it was'],
+    ['Panadería El Sol <= Panaderia El Sol', 'PANADERIA EL SOL', 'PANADERIA EL SOL', 'Panadería→PANADERIA @PANADERIA EL SOL as it was'], ['Luis Ramírez <= Juan Pérez', 'JUAN PÉREZ', 'LUIS PÉREZ', 'Ramírez→PÉREZ @LUIS PÉREZ as it was'],
+  ]) assert.equal(change(its, theirs, there), expected, `${its} / ${theirs} / ${there}`);
 });
 
 test('a number is of what it goes with, in one line, in two or in a row of them', () => {
@@ -192,6 +251,9 @@ test('the lines where a text is written are found also when it is misspelled', (
   // Where it is whole, as it is written there.
   const places = placesIn('Sofía', [{ text: 'CUMPLEAÑOS DE SOFIA' }, { text: 'Sofía te espera' }, { text: 'SONIA' }]);
   assert.deepEqual(places.map(({ text, lines }) => [text, lines[0].text]), [['SOFIA', 'CUMPLEAÑOS DE SOFIA'], ['Sofía', 'Sofía te espera']]);
+  // Not as a part of the one that it takes the place of.
+  const shop = (...lines) => placesIn('Yolita', lines.map((line) => ({ text: line })), 'Bodega Yolita').length;
+  assert.deepEqual([shop('BODEGA YOLITA'), shop('YOLITA'), shop('YOLITA', 'BODEGA YOLITA TE ESPERA'), shop('BODEGA', 'YOLITA')], [0, 1, 1, 0]);
   assert.deepEqual(['S/ 25', '8:00 PM', 'Sábado 14', 'Ceviche S/ 25', 'SALE'].map(isFigure), [true, true, true, false, false]);
   assert.deepEqual([mistakes('mistura', 'mistrua'), mistakes('', 'ab'), spelled('Año')], [1, 2, 'A-ñ-o']);
   assert.deepEqual(wordsOf('  «Año» — nuevo… ').map(({ word }) => word), ['año', 'nuevo']);

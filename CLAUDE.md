@@ -3369,8 +3369,11 @@ Pedido: «mejora la generación de imágenes a nivel muy muy avanzado». Antes a
 no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las vías.
 - **Lista** (`media/picture-checks.js`): mientras se pinta, el modelo elegido escribe qué tiene que verse, un hecho por línea
   (`MUST`, `COUNT 3 …`, `WORDS "…"`, `NEVER`). Es la misma para todos los intentos, formatos y variantes. En un cambio dice qué texto
-  toma el lugar de cuál (`WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25"`, `was`): así se sabe si nadie lo cambió (`changeIn` en
-  `picture-reading.js`), también con «ponlo al doble», y el mismo precio en otro plato no es uno que tenía que irse.
+  toma el lugar de cuál (`WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25"`, `was`): así se sabe si nadie lo cambió, también con
+  «ponlo al doble», y el mismo precio en otro plato no es uno que tenía que irse.
+- **Un texto que cambia** (`changesIn` en `picture-words.js`): no se busca en todo lo escrito, donde otro plato puede costar lo
+  mismo. Se cuenta qué se fue y qué llegó respecto de lo que decía su imagen, y en qué lugar (`whereTheyWere`). Lo que tenía que
+  irse y sigue en otro renglón («las puertas se abren a las 8:00 PM») lo decide quien mira, con el pedido delante (`leftElsewhere`).
 - **Mirar** (`media/picture-review.js`): quien sabe qué se pidió responde punto por punto; a la vez se copian los textos y se
   cuentan las cosas sin saber qué se pidió (`picture-reading.js`), y cada texto se deletrea otra vez, recortado y solo
   (`picture-words.js`): «Mistrua» no es «Mistura». Una de 1400 px o más se ve también en cuatro partes, donde una mano o un rostro
@@ -3382,14 +3385,16 @@ no y una sola corrección. Ahora hay un ciclo cerrado, el mismo en todas las ví
   «OFERTA»» deja el nombre del negocio. Un cambio que la persona pidió nunca vuelve a como estaba en su volante, aunque la lista lo
   escriba de otra manera (`askedIn`: «7 pm» y «7:00 PM», «Sofia» y «Sofía»); lo que nadie nombró, un «JHON» o un precio, se queda
   como lo tiene, y una tilde la pide quien la escribe. Una palabra dicha de paso («la hora de mi cevicheria») no pide otras letras. Un
-  teléfono, un correo o una web que la persona no escribió se leen en su tarjeta mientras se pinta (`asTheirsSay`): quien la describió y
-  la lista pueden tener el mismo desliz. Un texto que solo ve quien lo buscaba se mira otra vez.
+  teléfono, un correo o una web que la persona no escribió en el chat (`typed`) se leen en su tarjeta mientras se pinta
+  (`asTheirsSay`): quien la describió y la lista pueden tener el mismo desliz. Un texto que solo ve quien lo buscaba se mira otra vez.
 - **Horas y precios** (`picture-words.js`): «7:00 PM» es «7 pm» y «S/ 25.00» es «25 soles». Cada número sabe qué es (`kindOf`:
   hora, día, precio, %): el 7 de «Sábado 7» no es el de «7 pm», ni los «20 años» el precio. Otro signo («$ 25») u otra mitad del día
   es otra cosa. Un número es de lo que acompaña (`isTheOne`): una etiqueta («HORA:») es de lo que viene después, y en una fila de
   precios cada uno es del nombre que tiene encima. Lo que es de otro texto, entero y bien, no es de este («Sábado 14 de marzo» y
   «Sábado 21 de marzo»), y un número que está en otra parte solo está mal si hay otro en su sitio (`writtenInstead`). Un teléfono es
   una palabra, en los grupos que sea y aunque le falte una cifra (`grouped`). Un número mal escrito da una sola orden: escribirlo bien.
+  Los números de una carta o de un horario van en el orden de la lista, en filas o en columnas: si uno solo no, ese es el que está mal
+  (`outOfOrder`). «28 / 30 / 32» son tallas, no una fecha (`dateOf`), y una etiqueta solo sobra si la dice un icono (`labelsOf`).
 - **Quien mira no piensa en voz alta** (`ai/short-answer.js` `visionReader`): DeepSeek razona si no se le dice que no, y se le iba en
   eso el espacio de la respuesta: nadie había mirado. Cada modelo de la escalera recibe su «no pienses» (`tune`) y su propio
   tiempo (`eachMs`); el que no contesta queda el último para las demás preguntas de la misma imagen (`movesOn`).

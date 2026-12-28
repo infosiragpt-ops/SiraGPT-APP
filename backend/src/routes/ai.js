@@ -12438,6 +12438,7 @@ router.post(
         });
         return paintUntilRight({
           instruction: key ? (original ? onItsKey : onKey)(instruction, key) : instruction, key, request, piece: shownIn(job), ask, original, given, colours, whole, timeLeft, signal,
+          typed: earlier.filter(({ role }) => role === 'USER').map(({ text }) => text).join('\n'),
           checks: ask && checksOf(job, { ask, request, original, whole }),
           paint: async (words, again, mayRepeat) => inColours(await inTurn(() => draw(words, drawingTime(), again, mayRepeat))),
           repair: repairs && imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })

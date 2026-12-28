@@ -39,10 +39,13 @@ test('a text that takes the place of another one says which, in the ways in whic
 test('a price that had to go is seen in the one that takes its place: another dish may cost the same', async () => {
   const original = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#335577' } }).png().toBuffer();
   let question;
-  const list = async (reply, more = { original }) => brief(await writeChecks({ ask: async (asked) => { question = asked; return reply; }, request: 'cambia el precio', ...more }));
+  const list = async (reply, more = { original }) => brief(await writeChecks({ ask: async (asked) => { question = asked; return reply; }, request: 'cambia el precio a 30', ...more }));
   assert.deepEqual(await list('WORDS "Ceviche S/ 30" instead of "Ceviche S/ 25"\nNEVER the text "S/ 25"'), ['words Ceviche S/ 30']);
   assert.match(question.system, /WORDS "Mistura 2027" instead of "Mistura 2026"[\s\S]*says which one, as the picture has it now[\s\S]*has to go, and that no other takes the place of/);
   assert.deepEqual(await list('WORDS "S/ 30"\nNEVER the text "S/ 25"'), ['words S/ 30']);
+  // Nobody asked for another price here: one that only goes has nothing in its place, whatever the other dishes cost.
+  const goes = 'NEVER the text "S/ 28"\nWORDS "Ceviche S/ 30"\nWORDS "Lomo saltado"';
+  assert.deepEqual(await list(goes, { original, request: 'quítale el precio al lomo saltado y hazla más moderna' }), ['never the text "S/ 28"', 'words Ceviche S/ 30', 'words Lomo saltado']);
   // Another price, a name, and a design where nothing was before.
   assert.deepEqual(await list('WORDS "Jalea S/ 40" instead of "Jalea S/ 35"\nNEVER the text "S/ 25"'), ['words Jalea S/ 40', 'never the text "S/ 25"']);
   assert.deepEqual(await list('WORDS "Doña Rosita" instead of "Yolyta"\nNEVER the text "Yolyta"'), ['words Doña Rosita', 'never the text "Yolyta"']);
