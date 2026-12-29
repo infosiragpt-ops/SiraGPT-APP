@@ -557,7 +557,7 @@ function asksForWords(text) {
   });
 }
 
-const HOW_IT_SHOULD_BE_RE = new RegExp(`^que\\s+(?:(?:ya|tambien|solo|solamente|tod[oa]s?|nadie|nada|siempre)\\s+)?(?:(?:no|nunca)\\s+)?(?:(?:se|me|te|le|les|lo|la|los|las)\\s+)?${ASKS_FOR}\\b`);
+const HOW_IT_SHOULD_BE_RE = new RegExp(`^que\\s+(?:(?:ya|tambien|solo|solamente|tod[oa]s?|nadie|nada|siempre)\\s+)?(?:(?:no|nunca)\\s+)?(?:(?:se|me|te|le|les|lo|la|los|las)\\s+)?${ORDERED}\\b`);
 /** «que sonría», «que no se vea la marca de agua». */
 const saysHowItShouldBe = (text) => HOW_IT_SHOULD_BE_RE.test(withoutLead(clausesOf(fold(text))[0] || ''));
 
@@ -624,10 +624,10 @@ const wantsPicture = (text) => pictureRequest(text).asks || WITH_A_PICTURE_RE.te
 // ── Is it worth asking the model of the turn? ─────────────────────────────
 // Things that are drawn as often as they are written or programmed.
 const PIECES = nouns(
-  'invitacion(?:es)?', 'tarjet(?:it)?as?', 'letreros?', 'pancartas?', 'gigantografias?', 'etiquetas?', 'comics?', 'historietas?', 'vinetas?', 'caratulas?', 'portadas?', 'personajes?', 'mascotas?', 'uniformes?', 'camisetas?', 'camisas?', 'poleras?', 'polos?',
-  'empaques?', 'envases?', 'escudos?', 'emblemas?', 'banderas?', 'banderines', 'sellos?', 'volantes?', 'folletos?', 'infografias?', 'anuncios?', 'publicidad(?:es)?', 'publicacion(?:es)?', 'posts?', 'historias? (?:de|para) \\w+', 'estados? (?:de|para) \\w+', 'menus?', 'calendarios?', 'almanaques?', 'diplomas?', 'certificados?',
+  'invitacion(?:es)?', 'tarjet(?:it)?as?', 'letreros?', 'pancartas?', 'gigantografias?', 'lonas?', 'pendon(?:es)?', 'rotulos?', 'roll ?ups?', 'flayers?', 'etiquetas?', 'comics?', 'historietas?', 'vinetas?', 'caratulas?', 'portadas?', 'personajes?', 'mascotas?', 'uniformes?', 'camisetas?', 'camisas?', 'poleras?', 'polos?',
+  'empaques?', 'envases?', 'escudos?', 'emblemas?', 'banderas?', 'banderines', 'sellos?', 'volantes?', 'volantitos?', 'folletos?', 'tripticos?', 'dipticos?', 'infografias?', 'anuncios?', 'publicidad(?:es)?', 'publicacion(?:es)?', 'posts?', 'historias? (?:de|para) \\w+', 'estados? (?:de|para) \\w+', 'menus?', 'calendarios?', 'almanaques?', 'diplomas?', 'certificados?',
   'fondos?', 'disenos?', 'arte', 'escenas?', 'carrusel(?:es)?', 'carousels?', 'laminas?', 'story ?boards?', 'barajas?', 'flash ?cards?', 'mockups?', 'fachadas?', 'mapas?', 'postal(?:es)?', 'cuadros?', 'moodboards?', 'colorear', 'silueta', 'robots?', 'monstruos?', 'heroes?', 'casas?',
-  'invitations?', 'cards?', 't ?shirts?', 'signs?', 'labels?', 'covers?', 'characters?', 'comic strips?', 'scenes?', 'designs?', 'brochures?', 'badges?', 'patterns?', 'mascots?', 'postcards?', 'infographics?',
+  'invitations?', 'cards?', 't ?shirts?', 'signs?', 'labels?', 'covers?', 'characters?', 'comic strips?', 'scenes?', 'designs?', 'brochures?', 'trifolds?', 'leaflets?', 'certificates?', 'badges?', 'patterns?', 'mascots?', 'postcards?', 'infographics?',
 );
 const HOW_IT_LOOKS_RE = /\bcomo (?:se (?:veria|verian|vera|veran)|quedaria|quedarian|seria|serian|luciria|lucirian)\b|\bwhat would .* look like\b/;
 const SUGGESTED_RE = /\bque tal (?:si|con|en|sin|una?|otr[oa]|mas|menos|de|algo)\b|\bwhat (?:if|about)\b|\bpor que no\b|\bque te parece si\b|(?:^|[?¿,.] ?)y si\b|\bhow about\b|\bwhy don t you\b/;

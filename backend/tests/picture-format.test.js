@@ -199,7 +199,8 @@ test('how many pixels it has is no other picture, and full HD has the shape that
   const tall = (words) => several(words, (part) => readNewFormat(part, { width: 900, height: 1600 }));
   assert.deepEqual(['hazla en full HD', 'hazla vertical y en 4K', 'en historia y en 4K', 'dámela en full HD y en 4K', 'en 4K y en A4'].map(tall),
     ['Full HD 1080×1920', '4K 2880×3840', 'historia 2160×3840', 'Full HD 1080×1920 | 4K 2160×3840', '4K 2160×3840 | A4 2480×3508']);
-  assert.ok(['hazla en full HD', 'en 1080p', 'dámela en 4K y en 8K'].every(formats.asksOnlyForFormat));
+  assert.ok(['hazla en full HD', 'en 1080p', 'dámela en 4K y en 8K', 'tarjeta para mi mamá', 'menú para mi restaurante', 'cartel 90x120'].every(formats.asksOnlyForFormat));
+  assert.equal(formats.asksOnlyForFormat('fondo de pantalla del real madrid para mi compu'), false);
   for (const words of ['crea un flyer para mi bar, en 4K', 'crea una historia para mi bar, en 4K', 'un post, full HD, para mi tienda']) assert.equal(formats.formatReadings(words, readFormat).all, null, words);
 });
 
@@ -315,8 +316,8 @@ test('pieces that are counted and then told one by one are those, and «uno …�
     'crea dos afiches, uno vertical y otro horizontal': 'afiche 2514×3555 | afiche 3555×2514', 'hazme 2 banners, uno 3x1 y otro 2x1': 'portada 3:1 | portada 2:1',
     'and the square post too': '1:1', 'now the square instagram post': 'publicación de Instagram 1080×1080', 'ahora el cuadrado con el mismo texto': '1:1', 'y el cuadrado de instagram': '1:1', 'haz el cuadrado más grande': null, 'remove the square behind the text': null,
     'con el mismo texto en vertical': '3:4', 'same text in landscape': '16:9', 'con mi logo en cuadrado para el feed': 'publicación 1080×1080', 'pon las letras en vertical': null }, readNewFormat);
-  // Something in the picture, or its new shape: whoever understands it says which.
-  assert.deepEqual(formats.formatReadings('agrega un banner horizontal para mi web', readNewFormat).all.map(shown), ['16:9', 'banner web 1920×640']);
+  // The logo in the picture, or the picture itself: the model that they chose says which.
+  assert.deepEqual(formats.formatReadings('pon el logo horizontal', readNewFormat).all.map(shown), ['16:9']);
 });
 
 test('a tale, a meal, a game and a part of a name are not the piece that they sound like', () => {
@@ -527,6 +528,18 @@ test('a change of the picture in view goes to the shape that they want, and not 
   'con este diseño hazme una tarjeta de presentación': 'tarjeta de presentación 1063×591', 'la quiero de portada a mi Facebook': 'portada de Facebook 1640×624', 'para subir a mi estado': 'estado 1080×1920', 'mejor ponlo en 2x1': '2:1',
   // The picture, and not what is put on it.
   'ponme en la playa en vertical': '3:4', 'agrega un gato en horizontal': '16:9', 'put me on the beach in portrait mode': '3:4', 'ponle el título en vertical': null, 'ponle un letrero vertical': null,
+}, readNewFormat));
+
+test('the shape, the size and the place of the design that is there are its new canvas, and those of a thing in it are not', () => allPainted({
+  'pon el flyer horizontal': '16:9', 'pon la misma foto pero vertical': '3:4', 'ponme la portada horizontal': '16:9', 'pon la imagen rectangular': '16:9', 'me falta el cuadrado': '1:1', 'agrega una vertical': '3:4', 'add a square post': '1:1',
+  'pon el cartel vertical a la izquierda': null, 'agrega un árbol vertical': null, 'ponle techo panorámico y aros 18': null, 'quita el cuadrado blanco': null, 'pon el texto pero vertical': null,
+  'cambia las medidas a 90x50': '90 × 50 cm 4004×2224', 'cambia la medida a 40x60': '40 × 60 cm 2441×3661', 'pon la medida 60x40': '60 × 40 cm 3661×2441', 'cambia las dimensiones a 1080x1080': '1080×1080', 'ponle 9:16': '9:16', 'ponle 20x30': '20 × 30 cm 2362×3543',
+  'agrega las medidas 90x50': null, 'cambia las medidas de la mesa a 90x50': null, 'ponle 2x1': null, 'ponle 9:16 pm': null, 'ponle 10x15 soles': null,
+  'haz este post en historia': 'historia 1080×1920', 'del flyer hazme una historia': 'historia 1080×1920', 'de flyer a historia': 'historia 1080×1920', 'haz este flyer en vertical': 'volante 1748×2480', 'del flyer quiero 2 fotos más grandes': null, 'quiero esta foto para mi menú': null,
+  'adapta este flyer a mi página de Facebook': 'Facebook 1080×1350', 'adapta el banner a mi página de Facebook': 'portada de Facebook 1640×624', 'pon las fotos para mi cuenta de Facebook': 'Facebook 1080×1350', 'tengo una página de Facebook, necesito una portada': 'portada de Facebook 1640×624',
+  'pon 4 fotos iguales en una hoja A4': 'A4 2480×3508', 'adáptala a pantalla led': 'pantalla 3840×2160', 'agrega también un banner horizontal para mi web': '16:9', 'agrega un banner horizontal arriba que diga oferta': null,
+  'arregla la portada de Facebook': 'portada de Facebook 1640×624', 'cambia la portada para Facebook': 'portada de Facebook 1640×624', 'dame el afiche': null, 'necesito el afiche para el viernes': null, 'ahora el afiche': 'afiche 2514×3555',
+  'pon la tarjeta en A5': 'A5 1748×2480', 'pon el afiche de 20x30 cm': '20 × 30 cm 2362×3543', 'pon mi foto para celular': 'fondo de celular 1290×2796', 'haz este flyer a historia': 'historia 1080×1920', 'pon el logo en un cuadrado blanco': null, 'pon el logo de 5x5 cm': null,
 }, readNewFormat));
 
 test('«4K» says how fine a new picture is, and nothing of its shape', () => {

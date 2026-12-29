@@ -13,7 +13,7 @@ import { wantsGif } from "../../backend/src/services/media/gif-request"
  * answers everything else, and it sees the picture.
  */
 const OTHER_DELIVERABLE_RE =
-  /\b(?:word|docx|excel|xlsx|pdf|ppt|pptx|powerpoint|presentacion(?:es)?|diapositivas?|documento|informe|reporte|tabla|codigo|html|pagina web|sitio web|videos?|audio|cancion|musica|voz|correo|email|busca(?:r|me)?|investiga|transcri\w+|articulo|caption|copy|descripcion|post para)\b/
+  /\b(?:word|docx|excel|xlsx|pdf|ppt|pptx|powerpoint|presentacion(?:es)?|diapositivas?|documentos?|parrafos? \d+|informe|reporte|tabla|codigo|html|pagina web|sitio web|videos?|audio|cancion|musica|voz|correo|email|busca(?:r|me)?|investiga|transcri\w+|articulo|caption|copy|descripcion|post para)\b/
 const QUESTION_RE = /[?¿]|^(?!donde .*\bpon(?:le|lo|la)?\b)(?:que|cual|como|cuando|cuanto|donde|quien|por que|what|how|why|who|when)\b(?!\s+(?:sea|quede|tenga|diga|este|se vea|el|la|los|las)\b)/
 const NEW_THING_RE =
   /\b(?:crea|creame|genera|generame|dibuja|dibujame|disena|disename|haz|hazme|create|generate|draw|make)\s+(?:un|una|unos|unas|otro|otra|a|an|another|\d+)\s/
@@ -35,6 +35,16 @@ const HOMEWORK_RE = /\b(?:por mi|paso a paso|notas?|respuestas?|ejercicios?|preg
 // «completa el dibujo», «que el perro sea negro», «escribe Feliz Día arriba»
 const WORKS_ON_IT_RE =
   /\b(?:completa|termina|colorea|regenera|restaura|arregla|une|junta)\w* (?:el|la|los|las|esta|este|estas|estos) (?:\w+ )?(?:dibujos?|imagen(?:es)?|fotos?|logos?|ilustracion(?:es)?|afiches?|carteles?)\b|^(?:haz|deja|pon|pasa|vuelve|convierte)(?:me)? (?:el|la|mi|esta|este) (?:dibujo|imagen|foto|logo|ilustracion|afiche|cartel) (?:en|a|como|estilo|mas|menos|con|sin)\b|^(?:ahora |pero |y )*que (?:(?:diga|lleve)n?|(?:el|la|los|las|su|sus) .{2,40} (?:sean?|tengan?|digan?|lleven?|esten?))\b|\b(?:quiero|necesito) (?:esta?|el|la) (?:misma? )?(?:dibujo|imagen|foto|logo|afiche) (?:con|sin|en|mas|pero)\b|\b(?:primer|segundo|medio) plano\b/
+// «pon todo en vertical», «cambia el 2x1 por 3x1», «cambia las medidas», «al flyer ponle mi logo»
+const CHANGES_WHAT_IS_THERE_RE = new RegExp(
+  "^(?:(?:ahora|pero|y|mejor|solo|ok|vale|si)[\\s,]+)*(?:" + [
+    "pon(?:me)? .{0,40}\\b(?:vertical|horizontal|cuadrad[oa]s?|tamano)\\b",
+    "pon(?:me)? .{2,60} en (?:el|la|mi|este|esta) (?:banner|flyer|volante|tarjeta|imagen|foto|diseno|post|portada|poster|invitacion)\\b",
+    "pon(?:le|lo|la)? (?:un |el )?\\d{1,4} ?[x:] ?\\d|pon (?:el|la|las) (?:medidas?|precio|telefono|numero|fecha|hora) (?:de |a )?\\S{0,3}\\d",
+    "(?:cambi|reemplaz|change|replace)\\w* (?:(?:solo|only|el|la|los|las|the) ){0,2}(?:(?:\\S+ ){0,3}\\d[\\d.,:x]* ?(?:por|a|to|for|with) (?:el |la |the )?\\d|(?:medidas?|dimension(?:es|s)?|flyer|volante|afiche|tarjeta|cartel|letrero|post|pantalla)\\b)",
+    "al? (?:(?:la|este|esta|mi) )?(?:flyer|volante|afiche|poster|cartel|banner|post|logo|tarjeta|imagen|foto|diseno) (?:pon|cambi|quit|agreg|anad|borr)",
+  ].join("|") + ")",
+)
 const WRITES_ON_IT_RE =
   /^(?:escrib\w+|pon\w*|coloca\w*|traduce\w*|define|write|put|donde)\b.*\b(?:arriba|abajo|encima|debajo|centro|medio|esquina|fondo|titulo|letras?|bordes?|afiche|cartel|logo|top|bottom|pon(?:le|lo|la)?)\b/
 
@@ -99,7 +109,7 @@ export function isImageEditFollowup(text: string): boolean {
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 40) return false
   if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NEW_THING_RE.test(value) || pictureRequest(text).asks || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false
-  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
+  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || CHANGES_WHAT_IS_THERE_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
   return (FORMAT_LEAD_RE.test(value) && (FORMAT_RE.test(value) || PICTURE_PART_RE.test(value)))
     || (EDIT_LEAD_RE.test(value) && (PICTURE_PART_RE.test(value) || FORMAT_RE.test(value)))
 }
@@ -115,7 +125,7 @@ export function isAttachedImageEditPrompt(text: string): boolean {
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 50) return false
   if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false
-  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
+  if (DIRECT_CLITIC_EDIT_RE.test(value) || WORKS_ON_IT_RE.test(value) || CHANGES_WHAT_IS_THERE_RE.test(value) || WRITES_ON_IT_RE.test(value) || saysHowItShouldBe(text)) return true
   if (/^(?:por favor\s+)?(?:edita|modifica|retoca|transforma|convierte|cambia|quita|elimina|borra|agrega|anade|pon(?:me)?|mejora|arregla|restaura|colorea|recorta|une|junta|quiero que mejores|edit|modify|retouch|remove|replace|change|add|make|turn)\b/.test(value)) {
     return PICTURE_PART_RE.test(value) || FORMAT_RE.test(value) || /\b(?:estas?|las?)\s+(?:\w+ )?(?:imagen(?:es)?|fotos?|fotografias?|ilustracion(?:es)?|calidad)\b/.test(value)
   }

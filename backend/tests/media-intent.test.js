@@ -637,6 +637,7 @@ test('what the model of the turn read in the message wins over the words', () =>
   assert.deepEqual(kinds('cuéntame la leyenda del sol y cómo se vería', { picture: 'both' }), ['generate_image:high']);
   assert.deepEqual(kinds('escribe feliz día mamá arriba', { picture: 'edit' }), ['edit_image:high']);
   assert.deepEqual(kinds('hazla vertical', { picture: 'edit', hasRecentImage: true }), ['edit_image:high']);
+  for (const words of ['hazla en full hd', 'hazlo a4', 'pásala a historia']) assert.equal(classifyImageRequest(words, { hasRecentImage: true }).operation, 'edit', words);
   assert.deepEqual(kinds('un perro manejando un taxi', { picture: 'draw' }), ['generate_image:high']);
   // And these do, but an answer in words was wanted.
   for (const text of ['mejora la foto de mi perfil, ¿qué me recomiendas?', 'cambia el color del logo', 'crea una imagen de un gato']) {

@@ -3304,7 +3304,8 @@ también el contenido de sus carteles.
   foto del menú de hoy», «vendo sofá en buen estado».
 - **En un cambio** (`asItShouldBe`, `withoutAdded`) cuenta la forma que quieren, no la que tiene («pásalo de vertical a horizontal»,
   «convierte esto en historia», «con este diseño hazme una tarjeta»). Lo que se pone, se quita o se escribe no dice nada del lienzo:
-  «ponle 2x1», «agrega las medidas», «pon el precio en un cuadrado rojo», «agrégale mi logo y un sticker».
+  «ponle 2x1», «agrega las medidas», «pon el precio en un cuadrado rojo», «agrégale mi logo y un sticker». Lo que se dice del diseño
+  entero, sí (`PUTS_A_SHAPE_RE`, `SETS_ITS_SIZE_RE`): «pon el flyer horizontal», «cambia las medidas a 90x50», «ponle 9:16».
 - **Tamaños**: una hoja sin unidad es la suya si va junto a la pieza («menu 11x17», «volante 14x21», «tarjeta 9x5»; `INCH_SHEETS`,
   `CM_SHEETS`), y con palabras también («3 metros de largo por 1 de alto», «3 mts x 80 cm»). No los de lo que venden (`isSold`). Lo que
   cuelga va acostado (`LIES_RE`: «un banner 3x6»), salvo un pendón, uno que se para solo («0.80 x 1.80») o con «vertical». La foto de la
@@ -3327,7 +3328,8 @@ también el contenido de sus carteles.
   de imagen (`givesWords`).
 - **Antes de tocar una regla**, compárala con producción en frases reales: ninguna puede quedar peor. Pruébala en combinaciones al
   azar («post, formato post, formato» la rompía; si aun así falla, la imagen se pinta como si nadie hubiera dicho un formato) y en un
-  texto de 40.000 letras: lo que se mira junto a una palabra es solo lo que la rodea (`BESIDE`).
+  texto de 40.000 letras: lo que se mira junto a una palabra es solo lo que la rodea (`BESIDE`). Compara también a quien la usa:
+  `asksOnlyForFormat`, `continuesRecentImage` y la página cuando el modelo no responde (`lib/chat/image-followup.ts`).
 - Tests: `format-judge`, `picture-format`, `media-request`, `meant-words`, `image-prompt-fidelity`, `picture-instruction`,
   `visual-media-tools`, `chat-picture-tools`, `direct-task-http` e `image-generation-workflow`.
 

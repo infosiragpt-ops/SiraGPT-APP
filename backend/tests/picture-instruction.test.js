@@ -177,7 +177,7 @@ test('a number that may be of what the picture shows is one change, with its pla
   };
   const open = await word({ mayBeOne: true });
   assert.deepEqual([open.instruction, open.part], [RENDER, { only: [{ x: 5, y: 60, width: 90, height: 35 }] }]);
-  assert.match(open.text, /The number 4 in the request may be how many pictures they want, each one of its own, or how many things a single picture shows/);
+  assert.match(open.text, /The number 4 in the request may be how many pictures they want, each one of its own, or say something of a single picture: how many things it shows/);
   const four = await word({});
   assert.equal(four.part, null, 'each of the four would have its own');
   assert.match(four.text, /They want 4 pictures\./);

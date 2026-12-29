@@ -25,14 +25,16 @@ test('words about the current picture continue it', () => {
   for (const prompt of ['cambia el texto a HOLA', 'hazlo más profesional', 'me gusta pero el título en blanco', 'portada de facebook',
     'mejora', 'otra versión', 'quiero que el logo esté al centro', 'agrega mi número 999888777', 'el fondo blanco', 'quiero un fondo azul',
     'hazme un banner para facebook', 'más grande', 'traduce todo al inglés', 'dibuja un rectángulo rojo alrededor del logo',
-    'crea un banner con esta imagen', 'en formato historia', 'make it wider', 'pon un botón que diga Contáctanos']) {
+    'crea un banner con esta imagen', 'en formato historia', 'make it wider', 'pon un botón que diga Contáctanos', 'pon el flyer horizontal', 'no quiero un flyer, quiero una historia', 'hazlo de 80x120']) {
     assert.equal(intent.continuesRecentImage(prompt), true, prompt);
   }
 });
 
 test('a new subject is a new picture', () => {
   for (const prompt of ['ahora un perro en la playa', 'crea un logo de una cafetería', 'un gato astronauta', 'genera una imagen de un carro',
-    'crea otra imagen de una ciudad', 'quiero una foto de un león', 'paisaje de montañas al atardecer', 'haz un banner de zapatos', 'a cat on the moon']) {
+    'crea otra imagen de una ciudad', 'quiero una foto de un león', 'paisaje de montañas al atardecer', 'haz un banner de zapatos', 'a cat on the moon',
+    // Its size is of that piece, and no change of the picture that there is.
+    'banner 3x6 para mi taquería', 'menú para mi local', '4x6 flyer for my bar', 'una lona de 3x2 metros para mi taller']) {
     assert.equal(intent.continuesRecentImage(prompt), false, prompt);
     assert.equal(resolveImageOperation({ prompt, hasRecentImage: true, imageComposer: true }), 'generate', prompt);
   }

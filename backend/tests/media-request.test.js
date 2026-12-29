@@ -6,7 +6,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { pictureRequest, pictureDoubt, pictureCount, mayBeOne, recordingRequest, asksForWords, turnsIntoText, askedPicture, picturesMeant } = require('../src/services/media/media-request')
+const { pictureRequest, pictureDoubt, pictureCount, mayBeOne, recordingRequest, asksForWords, turnsIntoText, askedPicture, picturesMeant, saysHowItShouldBe } = require('../src/services/media/media-request')
 
 const list = (text) => text.split('|').map((phrase) => phrase.trim()).filter(Boolean)
 const each = (text, check) => assert.deepEqual(list(text).filter((phrase) => !check(phrase)), [])
@@ -354,6 +354,13 @@ test('beside a picture, a remark needs no answer about it and an order is always
   each('cuantos gatos hay | ¿qué dice aquí? | cual es la respuesta correcta', (phrase) => doubt(phrase) === 'answer')
   // Without a picture none of these has anything to do with one.
   each('cuantos gatos hay | hazlo por mi | ahora en azul | hazme un chiste', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+})
+
+test('what is printed to hang or to hand out is asked about, and so is how the picture should be', () => {
+  each('lona para mi taquería | pendón para mi clínica | flayer para mi pollería | roll up para mi feria | rótulo para mi peluquería | tríptico de los derechos del niño | certificate for my students', (phrase) => pictureDoubt(phrase, { inView: false }) === 'any')
+  each('¿cuánto cuesta una lona? | qué es un pendón | resume el tríptico | hazme un tríptico en word', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+  each('que sonría | que tenga 15 velas | que no se vea la marca de agua | que parezca un dibujo', saysHowItShouldBe)
+  each('que es una lona | que tiene de malo | crea un logo', (phrase) => !saysHowItShouldBe(phrase))
 })
 
 test('a format alone is about the picture in view, and says nothing without one', () => {
