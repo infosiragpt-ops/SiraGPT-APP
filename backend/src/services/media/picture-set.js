@@ -118,7 +118,7 @@ function inTurns({ until, signal, now = Date.now, sleep = (ms) => pause(ms, unde
 const howMany = (count, mayBeOne = false) => {
   if (!(count > 1)) return '';
   return mayBeOne
-    ? `The number ${count} in the request may be how many pictures they want, each one of its own, or how many things a single picture shows, such as a flyer with 6 photos in it. Read which of the two it is.`
+    ? `The number ${count} in the request may be how many pictures they want, each one of its own, or say something of a single picture: how many things it shows, such as a flyer with 6 photos in it, or a price, a date, an age or a size. Read which of the two it is.`
     : `They want ${count} pictures.`;
 };
 

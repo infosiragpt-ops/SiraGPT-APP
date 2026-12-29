@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const formats = require('../src/services/media/picture-format');
+const { formatReadings: readingsOf } = require('../src/services/media/format-doubts');
 
 const { readFormat, readNewFormat, readFormats, readFileTypes, replacedFiles, readQuality, asksOnlyForFormat, onlyConverts } = formats;
 /** «name width×height», or «name w:h» when it is only a ratio. */
@@ -389,14 +390,194 @@ test('a size is of what is printed, and not of what is sold or drawn', () => {
   }, readNewFormat);
 });
 
-test('a message is read at once, however many times it says the same', () => {
-  for (const again of ['promo 2x1 ', '2x1 los ', 'facebook: ', 'facebook, ', 'tel 987654321, ']) {
-    const message = `crea un flyer ${again.repeat(120_000 / again.length)}`;
-    const started = process.cpuUsage(); // its own work, whatever else the machine does
-    formats.formatReadings(message, readFormat);
-    const { user } = process.cpuUsage(started);
-    assert.ok(user < 4_000_000, `${again} ${Math.round(user / 1000)} ms`);
+test('what is there already, what they refuse and what they sell is not the picture that they ask for', () => {
+  allPainted({
+    // The piece that they do not want.
+    'no quiero un flyer, quiero una historia para Instagram': 'historia de Instagram 1080×1920', 'no quiero un banner, solo una foto de 3 perritos': null, 'no necesito flyer, necesito un post para mi página': 'publicación 1080×1350',
+    'no quiero que sea flyer, quiero que sea historia': 'historia 1080×1920', 'que no sea historia sino post': 'publicación 1080×1350', 'quiero que sea historia de terror': null,
+    'no quiero logo ni flyer, solo la foto de mis tortas': null, 'ya no quiero menú, solo la foto del plato': null,
+    // Screens that are sold, and one where it is seen.
+    'flyer de soportes para tv a $15 con instalación': 'volante 1748×2480', 'crea un afiche de descuentos en pantallas': 'afiche 2514×3555', 'flyer for my screen printing shop': 'volante 1748×2480', 'un flyer de reparación de televisores': 'volante 1748×2480',
+    'un menú para la tele de mi local': 'menú 1920×1080', 'menú de helados para pantalla': 'menú 1920×1080', 'a menu for tv': 'menú 1920×1080', 'un afiche con las promociones para la tele del restaurante': 'afiche 1920×1080',
+    // Pennsylvania, and «pa» for «para».
+    'flyer para mi barber shop en Allentown PA teléfono 484 555 0132': 'volante 1748×2480', 'flyer for my food truck in Philadelphia PA instagram @tacosphilly': 'volante 1748×2480', 'un flyer pa mi bar': 'volante 1748×2480', 'HAZ UN FLYER PA MI HISTORIA': 'historia 1080×1920',
+    // A menu, and a word of something else.
+    'make a menu photo of a burger with fries': null, 'the menu is boring, make me a picture of a happy chef for it': null, 'menu for an rpg': null, 'new menu is here! post for my cafe': 'publicación 1080×1350', 'nuevo menú disponible, post para mi café': 'publicación 1080×1350',
+    'post: nuevo menú de verano': 'publicación 1080×1350', 'story: new menu': 'historia 1080×1920', 'facebook: nuevo menú disponible': null, 'nuevo menú: ceviche 20, arroz 15': 'menú 2480×3508',
+    'new menu for my pizzeria': 'menú 2480×3508', 'menu trifold for a chinese takeout': 'tríptico 3508×2480', 'new logo announcement for instagram': 'Instagram 1080×1350', 'logo cookies for my facebook': 'Facebook 1080×1350',
+    // The size of the letters, and the sheet.
+    'instagram story with bigger letter size, sale 30% off': 'historia de Instagram 1080×1920', 'poster with the legal size of fish in florida': 'afiche 2514×3555', 'ad for facebook: letter size flyers 100 for $25': 'publicación de Facebook 1080×1350',
+    'half letter size flyer for our bake sale': 'half letter 1650×2550', 'letter size certificate for my students': 'letter 3300×2550', 'brochure in letter size for my school': 'letter 3300×2550',
+    // One logo, wherever it is printed; the photo for the menu and the other one.
+    'un logo para mi facebook y para las tarjetas': 'foto de perfil de Facebook 1080×1080', 'un logo para mi instagram y mis volantes': 'foto de perfil de Instagram 1080×1080', 'una foto de ceviche para el menú de mi restaurante y otra para facebook': 'menú 2480×3508 | Facebook 1080×1350',
+    'historia de mi negocio en 5 fechas 1998 2005 2012 2020 2027': null,
+  });
+  allPainted({
+    // In a change, the design that is there.
+    'al menú quítale las bebidas': null, 'ese cartelito quítalo': null, 'mi logo ponlo más grande': null, 'my menu needs a dessert section': null, 'a este flyer ponle mi número': null, 'menú con fondo negro': null, 'necesito un menú igual con otros precios': null, 'mi tarjeta dice mal el número': null,
+    'hazme esa portada pero para una revista': 'portada de revista 2516×3260', 'make it a flyer for the big game on the big screen': 'volante 1748×2480',
+    'ponle el precio, un banner para Facebook y un post para Instagram': 'portada de Facebook 1640×624 | publicación de Instagram 1080×1350',
+    'no quiero que sea un flyer sino una historia': 'historia 1080×1920', 'que sea historia': 'historia 1080×1920', 'no quiero un cartel, solo cambia el fondo': null,
+    'conviértela en un menú': 'menú 2480×3508', 'quisiera un menú para mi restaurante con esta foto': 'menú 2480×3508', 'ahora un menú con el mismo estilo': 'menú 2480×3508', 'turn it into a menu': 'menú 2480×3508', 'hazme flyer, menú y tarjeta con este diseño': 'volante 1748×2480 | menú 2480×3508 | tarjeta 1063×591',
+    'adapta este flyer a: historia, post y banner': 'historia 1080×1920 | publicación 1080×1350 | portada 16:9', 'ahora el logo para mi página de face': 'foto de perfil de Facebook 1080×1080', 'make the letter size bigger': null, 'make it half letter size': 'half letter 1650×2550',
+    'al flyer ponle mi logo y un sticker': null, 'agrega mi logo y hazme un flyer': 'volante 1748×2480', 'ponle mi logo y conviértela en sticker': 'sticker 1:1',
+  }, readNewFormat);
+});
+
+test('what is sold for a phone, a steak and a photo studio are no wallpaper nor official photo', () => {
+  allPainted({
+    'flyer de fundas para celular': 'volante 1748×2480', 'flyer de fundas y micas para celular desde 15 soles': 'volante 1748×2480', 'flyer for my phone repair shop': 'volante 1748×2480', 'post de audífonos para celular': 'publicación 1080×1350', 'logo for a phone store': 'logo 1:1',
+    'flyer de iPhone 13 a 2500 soles': 'volante 1748×2480', 'un flyer con la foto de un celular': 'volante 1748×2480', 'una foto de un celular sobre una mesa': null, 'imagen de cargadores para celular, oferta': null, 'publicidad de iphone 15 en oferta': null,
+    'un fondo para mi celular con montañas': 'fondo de celular 1290×2796', 'una foto de mi perro para mi celular': 'fondo de celular 1290×2796', 'fondo de celular con accesorios de moda': 'fondo de celular 1290×2796', 'un flyer en tamaño de celular': 'fondo de celular 1290×2796', 'diseño de funda para iphone': 'fondo de celular 1290×2796',
+    'una foto de carne a la parrilla para mi menú': null, 'foto de carne asada con fondo negro': null, 'foto tamaño carné': 'foto carnet 827×1063', 'foto carné con fondo blanco': 'foto carnet 827×1063', 'foto carnet': 'foto carnet 827×1063',
+    'letrero fotos carnet a 5 soles': 'afiche 2514×3555', 'flyer de pantallas led para eventos': 'volante 1748×2480', 'un diseño para pantalla led': 'pantalla 3840×2160', 'flyer para vender shorts y blusas': 'volante 1748×2480', 'youtube shorts': 'historia de YouTube 1080×1920',
+    'credencial 8.5x5.5 para mi empresa': '8.5 × 5.5 cm 1004×650',
+  });
+  allPainted({ 'ponle una funda de celular': null, 'agrega un cargador de celular': null, 'hazla para celular': 'fondo de celular 1290×2796', 'ahora ese logo para mi página de face': 'foto de perfil de Facebook 1080×1080' }, readNewFormat);
+});
+
+test('a card is for who they greet or for their work', () => allPainted({
+  'hazme una tarjeta con mi nombre Juan Pérez soldador 987 654 321 gracias': 'tarjeta 1063×591', 'tarjeta para mi tío albañil 987 654 321': 'tarjeta 1063×591', 'tarjetas para mi estética gracias': 'tarjeta 1063×591', 'tarjeta guardería Mundo Feliz 612 345 678': 'tarjeta 1063×591',
+  'tarjeta tortas para bodas desde 150': 'tarjeta 1063×591', 'tarjetas para mi papelería con globos': 'tarjeta 1063×591', 'tarjeta que diga feliz día seño': 'tarjeta 1500×2100', 'tarjeta con flores que diga gracias': 'tarjeta 1500×2100', 'tarjeta gracias para mis alumnos': 'tarjeta 1500×2100',
+  'tarjeta para mi tía': 'tarjeta 1500×2100', 'tarjeta para la boda de mi hermana 15 08 2027': 'tarjeta 1500×2100',
+}, readFormat));
+
+test('a sheet has the size that they say, also with no unit', () => {
+  allPainted({
+    'menu 11x17 for my pizzeria': '11 × 17 in 2409×3723', '500 flyers 8.5x11 for our church': '8.5 × 11 in 2550×3300', '4x6 postcard for my cafe': '4 × 6 in 1800×1200', 'a 24x36 poster for my gym': '24 × 36 in 2448×3672', 'un volante de 14x21': '14 × 21 cm 1654×2480',
+    'un flyer horizontal 8.5x11': '8.5 × 11 in 3300×2550', 'tarjetas 9x5 feliz día mamá para los chocolates': '9 × 5 cm 1063×591', 'tarjeta 8.5x5.5 para mi estudio': '8.5 × 5.5 cm 1004×650',
+    'quiero una tarjeta y un flyer, la tarjeta 9x5, el flyer 14x21': 'tarjeta, 9 × 5 cm 1063×591 | volante, 14 × 21 cm 1654×2480',
+    // Said at the end, as nothing but paper has it; and what lies down, also in inches.
+    'make a menu for my diner 8.5x14': '8.5 × 14 in 2338×3850', 'flyer for my church bake sale 8.5x11': '8.5 × 11 in 2550×3300', 'un flyer 8.5x11 para mi imprenta': '8.5 × 11 in 2550×3300', 'real estate postcard 6x9 just sold in 5 days': '6 × 9 in 2700×1800', 'diploma 8.5x11 for my students': '8.5 × 11 in 3300×2550',
+    'foto 6x9 para título con terno': '6 × 9 cm 709×1063', 'una etiqueta de 8x10 para miel': '8 × 10 cm 945×1181', '4x6 thank you card for my students': '4 × 6 in 1200×1800', '8x10 wedding sign': '8 × 10 in 2400×3000',
+    // Of what they sell, or of what the photo shows.
+    'instagram post: we print 11x17 posters': 'publicación de Instagram 1080×1350', 'instagram post custom canvas prints 16x20 for $35': 'publicación de Instagram 1080×1350', 'fb post for my print shop: flyers 8.5x11 100 for $25': 'publicación de Facebook 1080×1350', 'photo of a 8.5x11 frame on a wall': null,
+    // Hours, prices, lots and what is far larger than a sheet.
+    'un letrero 24x7 para mi farmacia': 'afiche 2514×3555', 'menu 4x6 soles': 'menú 2480×3508', 'un flyer de lotes de 6x9': 'volante 1748×2480', 'una mesa 4x6 para foto': null, 'letrero 4x6 para mi tienda': 'afiche 2:3',
+    // The size of a banner, and then its day or its price.
+    'lona para la kermés 3x2 sábado 20 de junio': 'valla 3:2', 'cartel para la feria 3x2 sábado': 'afiche 3:2', 'lona 3x2 los martes': 'valla 4134×2067', 'a 3x6 banner for my car wash': 'portada 2:1', 'a 2x6 banner for a kids party': 'portada 3:1', 'banner para mi hostal 1 metro x 2 metros desde 15 dólares la noche': 'portada 1:2',
+  });
+});
+
+test('the picture in view takes the size of the sheet that they name, and lies as it did', () => {
+  allPainted({ 'hazlo 8.5x11': '8.5 × 11 in 2550×3300', 'make it 11x17 please': '11 × 17 in 2409×3723', 'print it 8x10': '8 × 10 in 2400×3000', 'hazlo horizontal 11x17': '11 × 17 in 3723×2409', 'hazlo 4x6': null, 'ponlo en 5x5': null }, readNewFormat);
+  const lying = (words) => readNewFormat(words, { width: 1536, height: 1024 });
+  allPainted({ 'hazlo 8.5x11': '8.5 × 11 in 3300×2550', 'make it a 24x36 poster': '24 × 36 in 3672×2448', 'hazlo vertical 8.5x11': '8.5 × 11 in 2550×3300', 'conviértelo en un menú 8.5x14': '8.5 × 14 in 2338×3850', 'hazlo A4': 'A4 3508×2480' }, lying);
+});
+
+// Five readers wrote 21,000 messages of shops, trades and families (2026-12-29): what follows is what the rules had read wrong.
+test('a shape, a size or a figure of something else is no canvas', () => {
+  allPainted({
+    'hazme un flyer para vender mi auto, techo panorámico, pantalla táctil': 'volante 1748×2480', 'una foto de mi novia y yo en Times Square': null, 'una imagen con el versículo Proverbios 16:9 y un amanecer': null,
+    'almuerzos a 8k, hazme un flyer': 'volante 1748×2480', 'smart TV 4K en oferta, hazme un post': 'publicación 1080×1350', 'tarjetas madre Gigabyte, hazme un post': 'publicación 1080×1350', 'square nails design': null,
+    'flyer para ver el partido en pantalla gigante en mi bar': 'volante 1748×2480', 'a flyer for my two story house for rent': 'volante 1748×2480', 'all sizes available, dress sale': null,
+    '8 íconos para mi web: casa, teléfono y menú': 'icono 1:1', '8 stickers de princesas en una hoja A4': 'A4 2480×3508',
+  });
+  allPainted({
+    'ponle espejos 50x70 a 90 soles': null, 'agrega que tenemos vista panorámica': null, 'pon el precio en un cuadrado rojo': null, 'agrega las medidas y el precio': null, 'ponle un letrero de 2x1': null,
+    'ponle cuaderno tamaño carta a $45': null, 'ponle que cuesta 4k': null, 'put a square around the price': null, 'agrega horario de 9:00 a 6:00': null,
+  }, readNewFormat);
+});
+
+test('a size is read however they say it', () => {
+  allPainted({
+    'una lona de 3 metros de largo por 2 de alto': '3 × 2 m 3661×2441', 'un banner de 2 metros de alto por 80 cm de ancho': '80 × 200 cm 1890×4724', 'letrero de 3 mts x 80 cm para mi tienda': '300 × 80 cm 5787×1543',
+    'un banner araña 80x180': '80 × 180 cm 1984×4465', 'gigantografía para mi pollería 5x2': 'valla 5:2', 'a 3x6 ft banner for my car wash': '6 × 3 ft 4176×2088', '4 fotos de 10x15 en una hoja A4': 'A4 2480×3508',
+    // An official photo is printed fine, and only the one of two inches is not in centimetres.
+    'foto para visa americana': 'foto carnet 1200×1200', 'foto carnet 2x2 fondo blanco': 'foto carnet 1200×1200', 'foto carnet 4x4': 'foto carnet 945×945', 'foto para pasaporte': 'foto carnet 827×1063', '3.5 x 4.5 foto para pasaporte': 'foto carnet 827×1063',
+    // With decimals they are metres, and «3 x 1.50» is a price where nothing has that size.
+    'manta vinílica 2 x 1.50': '4:3', 'un cuadro 1 x 1.20 para mi consultorio': '5:6', 'backing de 3x2.40 para mi evento': '5:4', 'lona para mi puesto, medida 4x1.50': 'valla 8:3', 'flyer de colchones, medidas 1.05x1.90, 350 soles': 'volante 1748×2480', 'imagen de churros 3 x 1.50': null, 'flyer empanadas 2 x 1.50': 'volante 1748×2480', 'cuadros 1 x 1.20 a 90 soles': null,
+    // Neither is a price by the metre, nor a piece of land.
+    'pintura $500 por 100 metros, flyer': 'volante 1748×2480', 'terreno de 100 x 200 metros, imagen': null, 'portada KDP 6x9': '6 × 9 in 1800×2700', '6x9 cover for my novel': '6 × 9 in 1800×2700', 'roll up 0.80 x 2.00 para mi academia': 'roll up 1941×4567',
+  });
+  allPainted({
+    'hazlo de 60 cm de ancho por 90 de alto': '60 × 90 cm 2433×3650', 'make it a 5.5x8.5 flyer': '5.5 × 8.5 in 1650×2550', 'resize to 8x10': '8 × 10 in 2400×3000', 'hazla tamaño carnet, fondo blanco': 'foto carnet 827×1063',
+    'que mida 2 x 1.50': '4:3', 'ponle 2 x 1.50': null,
+  }, readNewFormat);
+});
+
+test('a verse is no shape, and the shape of a picture with a verse is', () => {
+  const { formatReadings } = require('../src/services/media/format-doubts');
+  allPainted({ 'imagen con Proverbios 3:5': null, 'una taza con Filipenses 4:13': null, 'la cita Mateo 5:4 con flores': null, 'crea una imagen con el versículo Génesis 1:1': null }, readFormat);
+  allPainted({ 'ponle Proverbios 16:9 abajo': null, 'cambia el versículo por Génesis 1:1': null, 'tiene que verse 9:16': '9:16' }, readNewFormat);
+  for (const words of ['una imagen con un versículo 9:16', 'debe verse 16:9', 'Miles Morales estilo Spider Verse 16:9']) assert.equal(formatReadings(words, readFormat).all, null, words);
+  // Either: it is asked, and without an answer it is the shape.
+  for (const words of ['gladiadores romanos 16:9', 'una foto de mi hijo Mateo 9:16', 'un Hyundai Génesis 16:9', 'imagen de Proverbios 16:9']) {
+    const { read, all } = formatReadings(words, readFormat);
+    assert.deepEqual([read.map(shown), Boolean(all)], [[words.match(/\d+:\d+/)[0]], true], words);
   }
+});
+
+test('a cover and a card are the ones of what they are for', () => allPainted({
+  'la portada del menú de mi cevichería': 'portada A4 2480×3508', 'portada en formato APA': 'portada A4 2480×3508', 'portada de cuaderno de matemáticas': 'portada A4 2480×3508', 'cover for a recipe book': 'portada de libro 1600×2560',
+  'tarjeta digital para mi casamiento': 'tarjeta 1500×2100', 'una tarjeta con flores que diga gracias': 'tarjeta 1500×2100', 'tarjeta de descuento por Navidad para mis clientes': 'tarjeta 1063×591', 'tarjetas para decoradora de cumpleaños': 'tarjeta 1063×591', 'tarjeta: hacemos piñatas para cumpleaños': 'tarjeta 1063×591',
+  'foto profesional para LinkedIn con traje azul': 'foto de perfil de LinkedIn 1080×1080', 'icon for my Discord server': 'foto de perfil de Discord 1024×1024',
+  'la portada y el logo de mi Facebook': 'portada de Facebook 1640×624 | foto de perfil de Facebook 1080×1080',
+}));
+
+test('how it is sent is no canvas, and where it is seen is', () => allPainted({
+  'flyer para enviar por WhatsApp y Facebook': 'volante 1748×2480', 'un flyer con mi logo y WhatsApp, gracias': 'volante 1748×2480', 'un volante para stories de mis clases de zumba': 'historia 1080×1920', 'menú para dos pantallas de TV': 'menú 1920×1080',
+  'imagen para mi canal de WhatsApp, promo de uñas': 'WhatsApp 1080×1080', 'imagen para el grupo de WhatsApp del colegio': null,
+  'phone and desktop wallpaper of a sunset': 'fondo de celular 1290×2796 | fondo de escritorio 3840×2160',
+  'necesito esta promo en todas las medidas': 'publicación 1080×1350 | publicación cuadrada 1080×1080 | historia 1080×1920 | horizontal 1920×1080',
+}));
+
+test('a change of the picture in view goes to the shape that they want, and not to the one that it has', () => allPainted({
+  'pásalo de vertical a horizontal': '16:9', 'no la quiero vertical, hazla horizontal': '16:9', 'la quiero de post a historia': 'historia 1080×1920', 'convierte esto en historia': 'historia 1080×1920', 'ahora hazme la historia': 'historia 1080×1920',
+  'con este diseño hazme una tarjeta de presentación': 'tarjeta de presentación 1063×591', 'la quiero de portada a mi Facebook': 'portada de Facebook 1640×624', 'para subir a mi estado': 'estado 1080×1920', 'mejor ponlo en 2x1': '2:1',
+  // The picture, and not what is put on it.
+  'ponme en la playa en vertical': '3:4', 'agrega un gato en horizontal': '16:9', 'put me on the beach in portrait mode': '3:4', 'ponle el título en vertical': null, 'ponle un letrero vertical': null,
+}, readNewFormat));
+
+test('«4K» says how fine a new picture is, and nothing of its shape', () => {
+  const portrait = readFormat('un retrato de mi abuela en 4K');
+  assert.equal(portrait.anyShape, true);
+  assert.equal(formats.formatLabel(portrait), '4K', 'its size is not known yet');
+  assert.deepEqual(formats.withPixelsOf(portrait, { width: 3, height: 4 }), { name: '4K', width: 2880, height: 3840, exact: true });
+  for (const words of ['un retrato vertical en 4K', 'una imagen 4K, 9:16', 'un post en 4K', 'un paisaje 4K para mi tele', 'un flyer en 4K']) assert.ok(!readFormat(words).anyShape, words);
+  assert.ok(!readNewFormat('en 4K', { width: 1080, height: 1350 }).anyShape);
+});
+
+test('a word of a canvas that is said where nobody asks for one is asked about', () => {
+  const { formatReadings } = require('../src/services/media/format-doubts');
+  const asked = (words, readOne = readFormat) => formatReadings(words, readOne).all?.map(shown) || null;
+  // [the message, the canvas that has to be among the ones that it may be about]
+  for (const [words, offered] of [
+    ['vendo puertas de 90x210 cm, hazme un post', 'publicación 1080×1350'], ['un flyer con QR para WhatsApp', 'volante 1748×2480'], ['flyer: edición de videos para YouTube', 'volante 1748×2480'], ['flyer con menú y logo de mi restaurante', 'volante 1748×2480'],
+    ['un flyer de cuadros personalizados 30x40 a 45 soles', 'volante 1748×2480'], ['hazme un post de 2x1', 'publicación 1080×1350'], ['covers para iPhone 13, hazme un post', 'publicación 1080×1350'], ['una portada sobre los dinosaurios del Jurásico', 'portada A4 2480×3508'],
+  ]) assert.ok(asked(words)?.includes(offered), `${words}: ${asked(words)}`);
+  // Without an answer the picture is the one that the rules read, whatever is asked.
+  for (const words of ['un flyer con QR para WhatsApp', 'hazme un post de 2x1', 'crea un flyer y un post para mi bar, letras grandes', 'un gato', 'un letrero para mi bar 100x50 cm']) {
+    assert.deepEqual(formatReadings(words, readFormat).read, formats.formatReadings(words, readFormat).read, words);
+  }
+  // What is clear waits for nobody.
+  for (const words of ['un letrero para mi bar 100x50 cm', 'etiquetas redondas de 4x4 cm para los dulces', 'tarjetas de presentación para mi negocio', 'una presentación de biología', 'miniatura para mi canal de cocina', 'un gato astronauta 9:16', 'imagen cuadrada de un perro', 'un wallpaper 1920x1080 de anime',
+    'portada para mi web', 'un banner de 3x2 en azul', 'crea un flyer para mi pollería', 'un gato']) assert.equal(asked(words), null, words);
+  for (const words of ['hazla cuadrada', 'ponla en 9:16', 'hazla horizontal para mi web', 'ponle un marco dorado']) assert.equal(asked(words, readNewFormat), null, words);
+  const started = process.cpuUsage();
+  for (const long of ['vendo mesa cuadrada de 90x210, '.repeat(900), 'flyer con menú y logo, '.repeat(1200), 'un gato 9:16 '.repeat(2000), `${'a '.repeat(20000)}hazme un post cuadrado`, 'para iphone '.repeat(3000), '2x1 en '.repeat(4000)]) formatReadings(long, readFormat);
+  assert.ok(process.cpuUsage(started).user < 6_000_000, `${process.cpuUsage(started).user / 1000} ms`);
+});
+
+test('no order of the words stops the reading', () => {
+  // «una foto de mi local y el menú en tamaño carta»: with no piece read, its size was looked up in none.
+  for (const thing of ['una foto de mi local', '2x1 en pizzas']) for (const join of [' y ', ', ', ' y otra ', '\n']) for (const piece of ['el menú', 'un logo', 'la portada', 'una historia', 'mi tarjeta']) for (const how of ['en vertical', 'en tamaño carta', '1:1', '9x5', 'para la tele']) {
+    for (const words of [`${thing}${join}${piece} ${how}`, `${piece} ${how}${join}${thing}`]) {
+      assert.doesNotThrow(() => { formats.formatReadings(words, readFormat); formats.formatReadings(words, (part) => readNewFormat(part, { width: 1536, height: 1024 })); }, words);
+    }
+  }
+});
+
+test('a message is read at once, however many times it says the same', () => {
+  const isQuick = (words, readOne) => {
+    const started = process.cpuUsage(); // its own work, whatever else the machine does
+    formats.formatReadings(words, readOne);
+    const { user } = process.cpuUsage(started);
+    assert.ok(user < 4_000_000, `${words.slice(0, 40)} ${Math.round(user / 1000)} ms`);
+  };
+  for (const again of ['promo 2x1 ', '2x1 los ', 'facebook: ', 'facebook, ', 'tel 987654321, ', 'foto carnet 4x4 ', '60 x ', 'un cuadrado ']) isQuick(`crea un flyer ${again.repeat(120_000 / again.length)}`, readFormat);
+  // And a change: while one text is read, nobody else is served.
+  for (const again of ['ponme en la playa en vertical ', 'pon abajo el ', 'un cuadrado ', '60 x ', 'agrega un gato en horizontal, ']) isQuick(again.repeat(120_000 / again.length), readNewFormat);
 });
 
 test('a sentence that may mean something else offers every canvas that it may be about', () => {
@@ -407,7 +588,7 @@ test('a sentence that may mean something else offers every canvas that it may be
   for (const [words, read, all] of [
     ['crea un flyer y un post para mi bar, letras grandes', 'volante 1748×2480 | publicación 1080×1350', 'volante 1748×2480 | publicación 1080×1350'],
     ['crea un flyer para mi pollería, WhatsApp y Facebook Don Pepe', 'volante 1748×2480 | WhatsApp 1080×1920 | Facebook 1080×1350', 'volante 1748×2480 | WhatsApp 1080×1920 | Facebook 1080×1350'],
-    ['crea un flyer con foto del producto, logo, precio y teléfono', 'volante 1748×2480 | logo 1:1 | fondo de celular 1290×2796', 'volante 1748×2480 | logo 1:1 | fondo de celular 1290×2796'],
+    ['crea un flyer con foto del producto, logo, precio y teléfono', 'volante 1748×2480 | logo 1:1', 'volante 1748×2480 | logo 1:1'],
     ['Crea un flyer para mi bar. También quiero un post', 'volante 1748×2480 | publicación 1080×1350', 'volante 1748×2480 | publicación 1080×1350'],
     ['hazme un banner con mi logo y un flyer', 'portada 16:9', 'portada 16:9 | volante 1748×2480 | logo 1:1'],
     ['crea 3 imágenes, 2 verticales y 1 horizontal', '3:4', '3:4 | 16:9'],
@@ -432,17 +613,18 @@ test('a sentence that may mean something else offers every canvas that it may be
     ['crea un flyer para mi pizzería, 2x1, solo hoy', 'volante 1748×2480 | 2:1', 'volante 1748×2480 | 2:1'],
     ['Perú 2:1 Chile', '2:1', '2:1'], ['vendo un terreno de 10x20 metros, crea un afiche', '10 × 20 m 1969×3937', '10 × 20 m 1969×3937 | afiche 2514×3555'],
     // Seen in the picture, or not wanted in it.
-    ['una foto de un celular sobre una mesa', 'fondo de celular 1290×2796', 'fondo de celular 1290×2796'], ['un flyer con la foto de un celular', 'fondo de celular 1290×2796', 'fondo de celular 1290×2796 | volante 1748×2480'], ['una mujer con un sombrero y un cartel', 'afiche 2514×3555', 'afiche 2514×3555'],
+    ['una imagen de mi celular', null, null], ['una mujer con un sombrero y un cartel', 'afiche 2514×3555', 'afiche 2514×3555'],
     ['un gato en la luna, sin texto, logos ni marcas de agua', 'logo 1:1', 'logo 1:1'],
     ['flyer para mi imprenta: hacemos tarjetas, banners, stickers y lonas', 'volante 1748×2480', 'volante 1748×2480 | portada 16:9 | sticker 1:1 | valla 4134×2067 | tarjeta 1063×591'], ['crea un flyer de mis servicios: posts, historias, portadas de Facebook', 'volante 1748×2480', 'volante 1748×2480 | portada de Facebook 1640×624 | historia de Facebook 1080×1920 | publicación de Facebook 1080×1350'],
     ['crea un banner de mi negocio de sublimación, tazas, polos, stickers, calendarios', 'portada 16:9 | sticker 1:1', 'portada 16:9 | sticker 1:1 | calendario 2514×3555'], ['un logo para mi marca: también tarjetas y volantes', 'tarjeta 1063×591 | volante 1748×2480', 'tarjeta 1063×591 | volante 1748×2480 | logo 1:1'],
     // What goes in a flyer may be all that they want, and beside a poster a story is no tale.
     ['un logo para mi flyer', 'volante 1748×2480', 'volante 1748×2480 | logo 1:1'], ['necesito 3 fotos para mi afiche', 'afiche 2514×3555', 'afiche 2514×3555'], ['un afiche y una historia del Día de la Madre', 'afiche 2514×3555', 'afiche 2514×3555 | historia 1080×1920'],
   ]) assert.deepEqual(readings(words, readFormat), [read, all], words);
-  for (const [words, read] of [['hazla cuadrada, para Instagram', '1:1 | Instagram 1080×1350'], ['pásala a historia, 4:5', 'historia 1080×1920 | 4:5'], ['ponle un sombrero y un cartel que diga hola', 'afiche 2514×3555'], ['agrega el precio y mi logo', 'logo 1:1'], ['quita el 2x1', '2:1'], ['ponle el 2x1', '2:1'], ['cambia el 2x1 por 3x1', '2:1']]) {
+  for (const [words, read] of [['hazla cuadrada, para Instagram', '1:1 | Instagram 1080×1350'], ['pásala a historia, 4:5', 'historia 1080×1920 | 4:5']]) {
     assert.deepEqual(readings(words, readNewFormat), [read, read], words);
   }
-  assert.deepEqual(readings('incluye una mesa y un menú', readNewFormat), [null, 'menú 2480×3508']);
+  // What is put on a picture is no picture of its own.
+  for (const words of ['incluye una mesa y un menú', 'ponle un sombrero y un cartel que diga hola', 'agrega el precio y mi logo', 'agrégale mi logo, el precio y un sticker de oferta', 'ponle 2x1', 'quita el 2x1', 'cambia el 2x1 por 3x1', 'mejor pon 2x1']) assert.deepEqual(readings(words, readNewFormat), [null, null], words);
   for (const [words, read] of [['historia de Instagram: happy hour 2x1', 'historia de Instagram 1080×1920'], ['historia de Instagram: los martes 2x1', 'historia de Instagram 1080×1920'], ['flyer para la barbería, corte 2x1 los martes, teléfono 987654321', 'volante 1748×2480'], ['hazme un cartel, 3x2 en shampoo', 'afiche 2514×3555'], ['make a flyer for my nail salon, 2x1 on Mondays', 'volante 1748×2480'],
     ['una lona 2x1 en vinil', 'valla 2:1'], ['flyer para una fiesta, DJ en vivo, cover 100 pesos', 'volante 1748×2480'], ['quiero un afiche\nTienda Moda Bella\nFacebook: Moda Bella\nInstagram: @modabella', 'afiche 2514×3555'], ['haz un flyer de mi pollería, promo 2x1, teléfono 987654321', 'volante 1748×2480'], ['un flyer con la oferta de 3 x 2 en zapatos', 'volante 1748×2480'], ['un flyer con el estado de cuenta, WhatsApp 987654321', 'volante 1748×2480'],
     ['mi Instagram es @nailsbydani. hazme un flyer con mis precios', 'volante 1748×2480'], ['Quiero una portada para mi página de Facebook\nBarbería El Tigre\nTel +51 987654321\nInstagram @eltigre', 'portada de Facebook 1640×624'],
@@ -496,6 +678,26 @@ test('the same picture in another file or size is not painted again', () => {
   const converts = (words) => onlyConverts(words, readNewFormat(words, current), current);
   for (const words of ['pásala a jpg', 'en pdf', 'en 1920x1080', 'en 16:9', 'que sea una miniatura para youtube']) assert.equal(converts(words), true, words);
   for (const words of ['en 4K', 'en alta resolución', 'en historia', 'en jpg con el fondo azul', 'ponle un sombrero']) assert.equal(converts(words), false, words);
+});
+
+test('no message breaks the reading, and with it the request', () => {
+  const isRead = (words) => assert.doesNotThrow(() => {
+    for (const readOne of [readFormat, readNewFormat]) {
+      const { read, all } = readingsOf(words, readOne);
+      assert.ok([...read, ...(all || [])].every(({ width, height }) => width > 0 && height > 0));
+    }
+  }, words);
+  for (const words of ['una foto de mi local y el menú en tamaño carta', 'post, formato post, formato', 'poda de pasto $200 por 100 metros']) isRead(words);
+  const parts = ['un flyer', 'el menú', 'mi menú', 'post', 'una historia', 'un logo', 'una portada', 'portada de Facebook', 'una tarjeta', 'un diploma', 'tres stickers', 'una foto de mi local', 'un gato', 'un cuadro', 'formato', 'formato historia',
+    'tamaño carta', 'en a4', 'en vertical', 'horizontal', 'cuadrado', 'en 4K', '9:16', '2x1', '2x1 en pizzas', '2 x 1.50', '90x60', '9x5 cm', '3 metros', 'para Facebook', 'para mi celular', 'para la tele', 'con mi logo', 'que diga Mateo 9:16', 'a 15 soles', 'WhatsApp 987654321', 'ponle', 'hazla', 'otra'];
+  const joins = [' ', ' ', ', ', ', ', ' y ', ' y ', '\n', '. ', ' para ', ' de ', ' con ', ': '];
+  let seed = 7;
+  const pick = (list) => { seed = (seed * 48271) % 2147483647; return list[seed % list.length]; };
+  for (let at = 0; at < 600; at += 1) {
+    let words = pick(parts);
+    for (let more = 1 + (at % 5); more > 0; more -= 1) words += pick(joins) + pick(parts);
+    isRead(at % 7 ? words : `${words}, ${words}`);
+  }
 });
 
 test('any text is read at once', () => {

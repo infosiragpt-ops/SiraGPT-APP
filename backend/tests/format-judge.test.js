@@ -33,9 +33,9 @@ test('the canvases that the message may be about are numbered, with their size',
   const listed = async (text) => (await judged(text, '1')).asked[0].system.match(/^\d\. .*$/gm).slice(0, -1);
   assert.deepEqual(await listed('crea un flyer para mi pollería y en 9:16'), ['1. vertical 1:1.42 (volante), 14.8 × 21 cm', '2. vertical 9:16 (volante)']);
   assert.deepEqual(await listed('crea dos fotos de perfil, una para Instagram y otra para WhatsApp'), ['1. square 1:1 (foto de perfil)', '2. square 1:1 (foto de perfil de Instagram, foto de perfil de WhatsApp), 1080 × 1080 px', '3. vertical 4:5 (Instagram), 1080 × 1350 px', '4. vertical 9:16 (WhatsApp), 1080 × 1920 px']);
-  const change = await judged('ponle un sombrero y un cartel que diga hola', '0', { editing: true });
+  const change = await judged('ponle un qr para el whatsapp', '0', { editing: true });
   assert.deepEqual(change.answer, []);
-  assert.match(change.asked[0].system, /\n1\. vertical[^\n]*\(afiche\)[^\n]*\n0\. None of them: the picture keeps the canvas that it has\.\n/);
+  assert.match(change.asked[0].system, /\n1\. vertical 9:16 \(WhatsApp\)[^\n]*\n0\. None of them: the picture keeps the canvas that it has\.\n/);
 });
 
 test('an answer is the canvases that it chooses, and not the numbers of its reasons', async () => {

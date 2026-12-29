@@ -42,7 +42,10 @@ const shapeOf = (source?: WorkspaceImage) => (source?.width && source.height ? {
 /** What comes out of a picture, or of nothing: one for each format of the words, or one with its own shape. */
 function framesOf(words: string, source?: WorkspaceImage, aspectRatio?: string, keepsCanvas = false): PictureFrame[] {
   const shape = shapeOf(source)
-  const formats = keepsCanvas ? [] : readFormats(words, source ? (part: string) => readNewFormat(part, shape) : readFormat)
+  let formats: ReturnType<typeof readFormats> = []
+  try {
+    if (!keepsCanvas) formats = readFormats(words, source ? (part: string) => readNewFormat(part, shape) : readFormat)
+  } catch { /* It only shapes the card: the message is sent all the same. */ }
   const from = source?.url ? { sourceUrl: source.url } : {}
   if (!formats.length) return [{ aspectRatio: aspectRatio || source?.aspectRatio || (shape ? `${shape.width}:${shape.height}` : "1:1"), ...from }]
   return formats.map((format) => ({ aspectRatio: `${format.width}:${format.height}`, ...(formatLabel(format) ? { label: formatLabel(format) } : {}), ...from }))
@@ -50,7 +53,8 @@ function framesOf(words: string, source?: WorkspaceImage, aspectRatio?: string, 
 
 const cardOf = (frames: PictureFrame[], words: string, request: PictureRequest): PictureCard => ({
   ...frames[0],
-  imageCount: frames.length > 1 ? frames.length : Math.min(MOST_PICTURES, pictureCount(words) || 1),
+  // In a change, «ponle 3 opciones de sopa» is one picture.
+  imageCount: frames.length > 1 ? frames.length : Math.min(MOST_PICTURES, pictureCount(words, { editing: Boolean(frames[0].sourceUrl) }) || 1),
   ...(frames.length > 1 ? { formats: frames } : {}),
   request,
 })

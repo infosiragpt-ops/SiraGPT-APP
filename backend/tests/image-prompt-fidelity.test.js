@@ -316,6 +316,12 @@ test('words that are refused, taken away or are the name of somebody are not wri
   ]) assert.equal(compileEnglishVisualSceneOffline(words).englishScene, shows);
 });
 
+test('«al pastel» is the cake where something is put on it, and how it is drawn elsewhere', async () => {
+  assert.match((await compilePromptFidelitySpec('ponle flores moradas al pastel')).clause, / to the cake\.$/);
+  assert.equal((await compilePromptFidelitySpec('ponle 3 velas al pastel')).clause, 'Exact scene specification: Ponle exactly three (3) distinct velas to the cake.');
+  assert.equal((await compilePromptFidelitySpec('retrato al pastel de mi abuela')).clause, 'Exact scene specification: Portrait in pastel of my grandmother.');
+});
+
 test('an order in other words than «crea…» needs more than the dictionary to be sure', async () => {
   // «necesito un logo para Café Luna» was a logo «for coffee moon».
   for (const words of ['necesito un logo para Café Luna', 'dibújame un gato en la playa', 'quiero una mujer con sombrero', 'puedes crearme un logo para cafe luna', 'crear una imagen de mi perro oso en el parque',

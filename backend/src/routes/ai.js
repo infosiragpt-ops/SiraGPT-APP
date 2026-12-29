@@ -11996,7 +11996,7 @@ router.post(
         const cleaned = imageDirective.stripImageCommand(prompt);
         // «hazme un logo que diga Dulce Hogar»: without its head, nobody knows that it is a logo.
         if (cleaned && !require('../services/media/image-prompt-fidelity').givesWords(prompt)) providerPromptBase = cleaned;
-        const parsedCount = imageDirective.detectImageCount(prompt, Infinity);
+        const parsedCount = imageDirective.detectImageCount(prompt, Infinity, { editing: operation !== 'generate' });
         if (parsedCount && parsedCount >= 1) spokenImageCount = parsedCount;
       } catch (_) { /* best-effort: keep the raw prompt and default count */ }
       const imageCount = rawImageCount === undefined || rawImageCount === null || rawImageCount === ''
@@ -12004,7 +12004,7 @@ router.post(
         : normalizeImageCount(rawImageCount);
       // «un post con 4 fotos», «3 rosas foto realista»: one that shows them, or that many. Whoever words the picture
       // says it; without them, as many as the words say.
-      const isCountOpen = !rawImageCount && imageCount > 1 && require('../services/agents/image-directive').isCountOpen(prompt);
+      const isCountOpen = !rawImageCount && imageCount > 1 && require('../services/agents/image-directive').isCountOpen(prompt, { editing: operation !== 'generate' });
       const userId = req.user.id;
       console.log('userId', userId);
 
@@ -12064,7 +12064,13 @@ router.post(
       const answers = new Map();
       const formatsFor = async (shape) => {
         if (keepsCanvas) return [];
-        const readings = pictureFormats.formatReadings(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, shape));
+        let readings;
+        try {
+          readings = require('../services/media/format-doubts').formatReadings(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, shape));
+        } catch (error) { // However odd the message, they get their picture.
+          console.error('[images] the format could not be read:', error);
+          return [];
+        }
         if (!readings.all || !req.body.chatModel) return readings.read;
         // «todas a 4K y verticales»: what it may be is another list for a picture of another shape.
         const list = JSON.stringify(readings.all);
@@ -12078,6 +12084,8 @@ router.post(
         return picks ? pictureFormats.formatsPicked(picks, readings) : readings.read;
       };
       const formats = await formatsFor(currentShape);
+      // «un retrato de mi abuela en 4K» says how fine, and whoever words the picture knows that it stands.
+      const fine = formats.length === 1 && formats[0].anyShape ? formats[0] : null;
       const fileTypes = pictureFormats.readFileTypes(prompt);
       const fileNote = pictureFormats.fileNote(fileTypes);
       if (formats.length > 1 && operation === 'reframe') operation = 'edit';
@@ -12296,7 +12304,7 @@ router.post(
             request: prompt,
             count,
             mayBeOne: isCountOpen,
-            canvas: formats.length ? pictureFormats.canvasName(formats[0]) : null,
+            canvas: formats.length && !fine ? pictureFormats.canvasName(formats[0]) : null,
             style: styleNote(userId, 'images'),
             note: [
               formats[0]?.note, fileNote, fromBefore?.note,
@@ -12306,7 +12314,7 @@ router.post(
             documents: await documentsForPicture().catch(() => []),
           });
           ({ pieces, alike, colours } = directed);
-          if (directed.canvas) target.canvases = [canvasFor(directed.canvas)];
+          if (directed.canvas) target.canvases = [canvasFor(fine ? pictureFormats.withPixelsOf(fine, directed.canvas) : directed.canvas)];
         } catch { /* the rules word it */ }
       };
       const inOrder = inOrderSeen(sourceImages, requestOrder);
@@ -12372,7 +12380,7 @@ router.post(
       const titleOf = ({ piece, target: { source } }) => (pieces.length > 1 && piece?.name)
         || ((targets.length > 1 || sourceImages.length === 1) && source?.metadata?.title) || '';
       // A name says enough of a picture of a set, unless each one comes in several formats.
-      const labelFormat = (job) => (titleOf(job) && job.target.canvases.length < 2 ? null : job.canvas.format);
+      const labelFormat = ({ canvas: { format }, ...job }) => (!format || (titleOf(job) && job.target.canvases.length < 2) ? null : { ...format, anyShape: false });
       const frameOf = (job) => pictureFrame({
         size: job.canvas.size, format: labelFormat(job), title: titleOf(job), source: job.target.source, url: job.file?.url,
       }, userId);

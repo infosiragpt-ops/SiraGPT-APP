@@ -323,6 +323,29 @@ test('an amount is sure only where it is ordered, and what they send, put in or 
   each('agrega 3 imágenes más | un niño pegando 3 stickers en su cuaderno | una pared con un espejo y 4 fotos familiares | quiero 30 stickers para mis productos', mayBeOne)
 })
 
+// Read wrong in the messages that five readers wrote as shops, trades and families (2026-12-29).
+test('the number of a price, a day, a size or a team paints one picture, and so do several things on one sheet', () => {
+  each(`
+  combo pollo papas y gaseosa 1.5 lt flyer | almuerzo casero 3.50 flyer | combo 1/4 pollo flyer | fiesta viernes 13 flyer | torneo de fútbol 7 flyer | zapatillas talla 40 imagen | 12 inch poster of a cat | 24x36 poster of my dog |
+  2 sided flyer for my gym | 8 stickers de princesas en una hoja A4 | 5 fotos en una imagen | 4 fotos en un solo flyer | 6 fotos carnet por 10 soles, hazme un letrero
+  `, (phrase) => pictureCount(phrase) === null)
+  const ordered = { 'hazme 3 flyers': 3, '3 diseños de logo': 3, 'dame 3 opciones de logo': 3, '5 different versions of my logo': 5, 'hazme 8 stickers': 8 }
+  assert.deepEqual(Object.fromEntries(Object.keys(ordered).map((phrase) => [phrase, pictureCount(phrase)])), ordered)
+  each(Object.keys(ordered).join(' | '), (phrase) => !mayBeOne(phrase))
+  // What is on the menu, or who they look for: whoever words the picture says it.
+  each('cartel menú del día 3 opciones | logo para mi restaurante 3 opciones | necesito 4 costureras flyer | un post con 3 versiones del logo', (phrase) => pictureCount(phrase) > 2 && mayBeOne(phrase))
+  // In a change, what is put on the picture is not counted.
+  const editing = { editing: true }
+  each('ponle 3 opciones de sopa | agrega combo 1: 1 hamburguesa + papas | agrega 4 fotos de mis tortas | pon 3 logos abajo', (phrase) => pictureCount(phrase, editing) === null)
+  each('hazme 3 versiones | dame 4 opciones', (phrase) => pictureCount(phrase, editing) > 2 && !mayBeOne(phrase, editing))
+})
+
+test('each offer with its own piece is one picture', () => {
+  const each = { 'un flyer 2x1 en pizzas y un flyer 3x2 en hamburguesas': 2, 'una historia con 2x1 en cafés y otra con 3x2 en postres': 2, '2 posts: martes 2x1, jueves 3x2': 2, 'post lunes 2x1, post jueves 3x2': 2, 'haz un cartel 2x1, otro 3x2 y otro 50% off': 3, '3 flyers: 2x1 pizzas, 3x2 alitas y 4x3 cervezas': 3 }
+  assert.deepEqual(Object.fromEntries(Object.keys(each).map((phrase) => [phrase, pictureCount(phrase)])), each)
+  for (const phrase of ['un flyer con 2x1 en pizzas y 3x2 en alitas', 'un flyer: lunes 2x1, martes 3x2', 'un flyer que diga 2x1', 'un flyer del 2x1 y otro para mi bar', 'un flyer 2x1 en cortes y un logo']) assert.equal(pictureCount(phrase), null, phrase)
+})
+
 test('beside a picture, a remark needs no answer about it and an order is always looked at', () => {
   const doubt = (phrase) => pictureDoubt(phrase, { inView: true })
   each('gracias | gracias, me encanta | esta muy bonito | no me gusta | perfecto | jajaja | ok | te quedó genial | no, gracias', (phrase) => doubt(phrase) === null)

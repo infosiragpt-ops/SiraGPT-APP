@@ -444,13 +444,13 @@ function toolQualityFor(appQuality) {
 // ── Count ─────────────────────────────────────────────────────────────────
 
 /** How many images the user asked for (2..5), or null when unspecified or singular. */
-function detectImageCount(text, most = 5) {
-  const count = pictureCount(withoutTypos(text)); // with its lines: «Vendo iPhone⏎12 fotos»
+function detectImageCount(text, most = 5, { editing = false } = {}) {
+  const count = pictureCount(withoutTypos(text), { editing }); // with its lines: «Vendo iPhone⏎12 fotos»
   return count && Math.min(most, count);
 }
 
 /** Whether that number may be of what one picture shows. */
-const isCountOpen = (text) => mayBeOne(withoutTypos(text));
+const isCountOpen = (text, { editing = false } = {}) => mayBeOne(withoutTypos(text), { editing });
 
 // ── Style + image type ────────────────────────────────────────────────────
 

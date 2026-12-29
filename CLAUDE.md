@@ -3278,54 +3278,56 @@ archivos y el `.env` los nombran para trabajos propios de SiraGPT: leer qué pid
 
 ## Pedidos de imagen leídos como se quisieron decir (added 2026-12-29)
 
-Cada imagen se paga, y las reglas que leen el pedido pintaban de más. Las reglas deciden lo seguro, el modelo que eligió la
-persona lo dudoso y, sin su respuesta, queda lo que ya se leía. Las palabras de la persona nunca se corrigen: son también el
-contenido de sus carteles.
-- **En qué formatos** (`media/picture-format.js` `formatReadings` → `media/format-judge.js`): «un flyer con foto, logo, precio y
-  teléfono» pintaba y cobraba tres, y «ponle un sombrero y un cartel» repintaba la foto como un póster. Si la frase puede decir otra
-  cosa, `/generate-image` pregunta antes de pintar y de guardar la tarjeta (una petición corta, 6 s): numera los lienzos posibles y
-  el modelo contesta «1», «1 3» o «0». Un pedido claro no espera.
-- **Lo que añadas a esas reglas tiene que ser seguro.** Hoy no son otra imagen: lo que describe la pieza («portada de Facebook, con
-  fondo azul»), cómo va («un flyer, horizontal») ni su medida dicha después («un flyer, letras grandes, tamaño A4»); cómo encontrar a
-  quien vende («mi número de celular», «Instagram @mibar», «Facebook: Don Pepe», «síguenos en…», `withoutCalls`), ni una promoción
-  («happy hour 2x1», «3x2 en zapatos», `OFFER_RE`). «En 4K» y «full HD» son calidad, no otra forma. Un diploma va acostado en su hoja (una
-  constancia de trabajo, de pie), «misa 9:20 am» es una hora y «3 opciones de flyer» son flyers. Una regla para cada frase con coma
-  perdía piezas que sí se pedían: para eso está la pregunta. Una duda nueva se añade en `doubtfulWords` o `isNamedLater`; un lienzo
-  que falte en la lista, en `namedAnywhere`, que solo ofrece.
-- **Dónde se verá manda sobre la pieza**: «un flyer formato historia», «una portada con mis hijos, es para Facebook»
-  (`WHERE_IT_IS_SEEN`, `withItsPlace`). «Mi Facebook» es el destino, salvo que diga cómo encontrarlos («con mi Facebook»). Un logo para
-  una red es su foto de perfil, cuadrada. Una tarjeta de cumpleaños es de felicitación, no de presentación.
+Cada imagen se paga, y las reglas que leen el pedido pintaban de más o en otra forma. Las reglas deciden lo seguro, el modelo
+que eligió la persona lo dudoso y, sin su respuesta, queda lo que ya se leía. Las palabras de la persona nunca se corrigen: son
+también el contenido de sus carteles.
+- **En qué formatos** (`media/picture-format.js` lee, `media/format-doubts.js` duda, `media/format-judge.js` pregunta): «un flyer con
+  foto, logo, precio y teléfono» pintaba y cobraba tres. Si la frase puede decir otra cosa, `/generate-image` pregunta antes de
+  pintar y de guardar la tarjeta (una petición corta, 6 s): numera los lienzos posibles y el modelo contesta «1», «1 3» o «0». Un
+  pedido claro no espera: se pregunta en uno de cada diez.
+- **Una palabra de formato puede ser de otra cosa**: «vendo puertas de 90x210, hazme un anuncio», «covers para iPhone 13», «un
+  flyer con QR para WhatsApp», «cartel 2x1 en copas». Ninguna lista de cosas estaría completa, así que `format-doubts.js` (solo en el
+  servidor) quita lo que se dice donde nadie pide un lienzo, vuelve a leer y, si cambia, pregunta con las dos lecturas. Nunca cambia
+  lo que se pinta sin respuesta. Una duda nueva va ahí; un lienzo que falte en la lista, en `namedAnywhere`, que solo ofrece.
+- **Lo que añadas a las reglas tiene que ser seguro.** Hoy no son otra imagen: lo que describe la pieza o cómo va («portada de
+  Facebook, con fondo azul», «un flyer, horizontal»), cómo encontrar o escribir a quien vende («Instagram @mibar», «síguenos en…»,
+  «para enviar por WhatsApp y Facebook», `withoutCalls`), una promoción («happy hour 2x1», `OFFER_RE`), un versículo, un precio en miles
+  («almuerzos a 8k») ni lo que solo suena igual (`ANOTHER_THING_RE`: «Times Square», «tarjeta madre», «techo panorámico»).
+- **«En 4K» dice cuántos píxeles, no la forma** (`anyShape`): un retrato en 4K salía apaisado. La forma la elige quien redacta la imagen
+  y `withPixelsOf` le da esos píxeles; sin su respuesta, 16:9.
+- **Dónde se verá manda sobre la pieza** (`WHERE_IT_IS_SEEN`, `withItsPlace`): «un flyer formato historia», «una portada con mis
+  hijos, es para Facebook», «un menú para la tele de mi local» (`isSeenOnATv`). Un logo o una foto profesional para una red es su foto
+  de perfil. La portada de un menú, una tesis o un cuaderno es una hoja A4, y una tarjeta de cumpleaños no es de presentación.
 - **Para qué es, lo que se escribe y lo que se vende no son la pieza** (`isForThat`, `isSaid`, `tellsWhatTheySell`): «3 fotos para mi
-  menú» son tres fotos, «ponle abajo: tarjetas y volantes» escribe esa línea sin cambiar la imagen, y «un flyer para mi imprenta:
-  tarjetas, banners y lonas» es ese flyer. Con otra pieza al lado («un logo para mi flyer») se pregunta.
-- **Un nombre no es la pieza ni el lugar** (`PART_OF_A_NAME_RE`, `A_MEAL_RE`, `OF_AN_APP`, `TALE_RE`): «a poster for my post punk
-  band» es un póster, «vendo sofá en buen estado» o «estado 10/10» no es un estado, «una foto del menú de hoy» es comida, «el menú de mi
-  servidor de Minecraft» no es una carta y «500 tarjetas por $350, imagen» es un anuncio. «Una historia ilustrada para mi hija» es un
-  cuento: se pregunta. «Portada de matemáticas» es una hoja A4, y una tarjeta y una invitación son dos.
-- **Lo que cuelga va acostado** (`LIES_RE`): «un banner 3x6» o «una lona de 2x4» miden más de ancho, diga el lado que diga primero,
-  salvo con «vertical» o con la unidad escrita. Un pendón va como se dice.
+  menú» son tres fotos y «un flyer para mi imprenta: tarjetas, banners y lonas» es ese flyer. Con otra pieza al lado («un logo para mi
+  flyer») se pregunta. Un nombre tampoco lo es (`PART_OF_A_NAME_RE`, `A_MEAL_RE`, `TALE_RE`): «a poster for my post punk band», «una
+  foto del menú de hoy», «vendo sofá en buen estado».
+- **En un cambio** (`asItShouldBe`, `withoutAdded`) cuenta la forma que quieren, no la que tiene («pásalo de vertical a horizontal»,
+  «convierte esto en historia», «con este diseño hazme una tarjeta»). Lo que se pone, se quita o se escribe no dice nada del lienzo:
+  «ponle 2x1», «agrega las medidas», «pon el precio en un cuadrado rojo», «agrégale mi logo y un sticker».
+- **Tamaños**: una hoja sin unidad es la suya si va junto a la pieza («menu 11x17», «volante 14x21», «tarjeta 9x5»; `INCH_SHEETS`,
+  `CM_SHEETS`), y con palabras también («3 metros de largo por 1 de alto», «3 mts x 80 cm»). No los de lo que venden (`isSold`). Lo que
+  cuelga va acostado (`LIES_RE`: «un banner 3x6»), salvo un pendón, uno que se para solo («0.80 x 1.80») o con «vertical». La foto de la
+  visa de Estados Unidos mide 2 × 2 pulgadas.
 - **Una lista se lee entera** (`listed`, `punctuated`): por líneas, con números o marcas en una sola línea («1) un logo 2) un flyer»,
-  «✅ flyer ✅ historia», `unmarked`), dictada sin comas («un flyer una historia y un post»), en otra frase («un flyer. También quiero un
-  logo») o con «baner» y «targeta» (`MISTYPED`). Una forma tras una coma es de la misma pieza («hazme un post, 1:1»); con otra pieza
-  nombrada, son dos. «Dos banners, uno para Facebook y otro para YouTube» son esos dos, y «dos afiches, uno vertical y otro horizontal»,
-  dos afiches (`those` en `readFormats`).
+  `unmarked`), dictada sin comas («un flyer una historia y un post»), en otra frase («un flyer. También quiero un logo») o con «baner» y
+  «targeta» (`MISTYPED`). «Dos banners, uno para Facebook y otro para YouTube» son esos dos (`those` en `readFormats`).
 - **Cuántas** (`media/media-request.js` `whatIsCounted`): «cumple 15 años, foto de ella» pintaba quince. Un número cuenta imágenes
-  (`pictures`), lo que se ve en una (`shown`: «a 15 soles», «20 niños, imagen para colorear», «iPhone 15 fotos», «una hoja con 20
-  stickers», «un volante con 6 fotos») o puede ser las dos cosas (`either`: «un post con 4 fotos», «mi menú con 10 fotos»). En la
-  duda decide quien redacta la imagen (`isCountOpen` en `/generate-image`, `mayBeOne` en su encargo), que lee la conversación; sin
-  él, son las que dice el número. `shown` es solo para lo seguro: con reglas más amplias, «ayúdame con 5 fotos para mi menú»
-  perdía cuatro. Lo que se vende por un precio («un post de oferta 20 stickers por 10 soles», `withoutTheSold`) no se cuenta, y el
-  precio tampoco («2 pizzas por $219 flyer»).
+  (`pictures`), algo de una sola (`shown`: «a 15 soles», «viernes 13», «talla 40», «una hoja con 20 stickers», «un volante con 6
+  fotos») o puede ser las dos cosas (`either`: «un post con 4 fotos», «cartel menú del día 3 opciones»). En la duda decide quien
+  redacta la imagen (`mayBeOne` en su encargo), que lee la conversación; sin él, son las que dice el número. `shown` es solo para lo
+  seguro: con reglas más amplias, «ayúdame con 5 fotos para mi menú» perdía cuatro. En un cambio (`{ editing: true }`) lo que se pone
+  en la imagen no se cuenta.
 - **El verbo mal escrito** (`services/meant-words.js` `verbMeant`): «geenra una imagen», «asme un logo», «ocupo un logo» o
   «hacé un logo» se preguntan al modelo elegido (`pictureDoubt`); por sí solos no dibujan nada.
 - **Cuando redactan las reglas** (`media/image-prompt-fidelity.js`): la orden no se pinta («dibújame»), una cifra va como se
   escribió y cada palabra tiene su traducción («un piano» era «a guitar»). Una palabra nueva es una fila de `NOUN_ENTRIES`; la
-  que puede ser otra cosa («planes», «Brujas») o es el nombre de alguien («para Rosa», `withoutNames`) se deja como está.
-- **Lo que dice un cartel** (`GIVES_WORDS_RE`): «que diga Dulce Hogar con flores» o «se llama Luna», sin comillas, no dicen dónde
-  termina el texto, y ninguna regla lo adivina bien: escribía «con flores» en el logo. La escena se detiene ahí y el mensaje llega
-  entero al modelo de imagen (`givesWords`, también en la ruta y en la herramienta del chat). Entre comillas es seguro, y «no le
-  pongas texto» no da ninguno.
-- Antes de tocar una regla, compárala con producción en frases reales: ninguna puede quedar peor.
+  que puede ser otra cosa («planes», «Brujas») o es el nombre de alguien («para Rosa», `withoutNames`) se deja como está. «Que diga
+  Dulce Hogar con flores», sin comillas, no dice dónde termina el texto: la escena se detiene ahí y el mensaje llega entero al modelo
+  de imagen (`givesWords`).
+- **Antes de tocar una regla**, compárala con producción en frases reales: ninguna puede quedar peor. Pruébala en combinaciones al
+  azar, porque si la lectura falla la persona se queda sin imagen («una foto de mi local y el menú en tamaño carta»), y en un texto de
+  40.000 letras: lo que se mira junto a una palabra es solo lo que la rodea (`BESIDE`).
 - Tests: `format-judge`, `picture-format`, `media-request`, `meant-words`, `image-prompt-fidelity`, `picture-instruction`,
   `visual-media-tools`, `chat-picture-tools`, `direct-task-http` e `image-generation-workflow`.
 

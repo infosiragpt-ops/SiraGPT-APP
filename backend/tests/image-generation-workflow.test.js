@@ -1244,8 +1244,8 @@ test('in doubt, the model that they chose says which formats they want before an
     // As many as were asked for, on that canvas.
     ['crea 3 flyers para mi bar, cervezas 2x1', '2', ['1748x2480', '1748x2480', '1748x2480']],
     ['Volante para mi inmobiliaria con 6 fotos de departamentos, Facebook Inmobiliaria Vive', '1', ['1748x2480']],
-    // A phone that is seen in the picture is no wallpaper.
-    ['una foto de un celular sobre una mesa', '0', ['1x1']],
+    // What is seen in the picture is no canvas.
+    ['una mujer con un sombrero y un cartel', '0', ['1x1']],
   ]) assert.deepEqual((await made(prompt, said)).canvases, canvases, prompt);
 
   // Without its answer they are the ones that the words name.
@@ -1304,11 +1304,13 @@ test('what is put on a picture leaves its canvas alone', async () => {
   };
   // «ponle un sombrero y un cartel» repainted the photograph as a poster, and a telephone made a phone wallpaper of the flyer.
   for (const prompt of ['ponle un sombrero y un cartel que diga hola', 'agrega globos, el precio y mi logo', 'quita el 2x1 de la esquina']) {
-    const { canvases, asked } = await change(prompt, '0');
-    assert.deepEqual([canvases, asked.length], [['12x8'], 1], prompt);
-    assert.match(asked[0].system, /\n0\. None of them: the picture keeps the canvas that it has\./);
+    const { canvases, asked } = await change(prompt, '1');
+    assert.deepEqual([canvases, asked.length], [['12x8'], 0], prompt);
   }
-  assert.deepEqual((await change('ponle un sombrero y un cartel que diga hola', null)).canvases, ['2514x3555']);
+  // The network of what is put on it may be where the picture goes.
+  const { canvases: kept, asked: [{ system }] } = await change('ponle un QR para el WhatsApp', '0');
+  assert.deepEqual(kept, ['12x8']);
+  assert.match(system, /\n0\. None of them: the picture keeps the canvas that it has\./);
   // A format alone is not asked about, and a marked zone keeps its canvas without reading any.
   assert.deepEqual((await change('cambia el número de teléfono a 999888777', null)).canvases, ['12x8']);
   const shaped = await change('hazla 2x1', '0');
@@ -1318,9 +1320,38 @@ test('what is put on a picture leaves its canvas alone', async () => {
   const { asked, writer } = knowsFormats((system) => /^(\d+)\..*\(4K\)/m.exec(system)[1]);
   const pictures = { wide: await image('#336699', 12, 8), tall: await image('#663399', 8, 12), wider: await image('#993366', 12, 8) };
   const { request, calls } = await harness({ writer, reader: sees().reader, pictures });
-  const res = await request({ prompt: 'ponles un sombrero y un cartel, en 4K', eachFileIds: Object.keys(pictures), ...chatModel });
+  const res = await request({ prompt: 'ponles un QR para el WhatsApp, en 4K', eachFileIds: Object.keys(pictures), ...chatModel });
   assert.ok(!res.body.error, res.body.error);
   assert.deepEqual([canvasesOf(calls.edit).sort(), asked.length], [['2560x3840', '3840x2560', '3840x2560'], 2]);
+});
+
+test('«4K» says how fine the picture is, and whoever words it says that a portrait stands', async () => {
+  const made = async (prompt, reply) => {
+    const asked = [];
+    const create = async ({ messages }) => { asked.push(messages.map(({ content }) => content).join('\n')); return { choices: [{ message: { content: reply } }] }; };
+    const { request, calls } = await harness({ source: false, ...(reply && { writer: { provider: 'OpenAI', model: 'gpt-6-luna', client: { chat: { completions: { create } } } } }) });
+    const res = await request({ prompt, ...(reply && chatModel) });
+    assert.ok(!res.body.error, res.body.error);
+    return { canvases: canvasesOf(calls.generate), asked: asked.join('\n') };
+  };
+  const standing = await made('un retrato de mi abuela en 4K', `CANVAS 3:4\n${BRIEF}`);
+  assert.deepEqual(standing.canvases, ['2880x3840']);
+  assert.match(standing.asked, /Start with a line that says the canvas/);
+  // Nobody words it, or they say the shape: the one of a screen, and theirs.
+  assert.deepEqual((await made('un retrato de mi abuela en 4K')).canvases, ['3840x2160']);
+  const said = await made('un paisaje 4K, 9:16', `CANVAS 3:2\n${BRIEF}`);
+  assert.deepEqual(said.canvases, ['2160x3840']);
+  assert.doesNotMatch(said.asked, /Start with a line that says the canvas/);
+});
+
+test('a message whose format cannot be read gets its picture all the same', async (t) => {
+  t.mock.method(require('../src/services/media/format-doubts'), 'formatReadings', () => { throw new TypeError('unreadable'); });
+  for (const [source, how] of [[false, 'generate'], [true, 'edit']]) {
+    const { request, calls } = await harness({ source });
+    const res = await request(source ? { operation: 'edit', prompt: 'ponle un sombrero' } : { prompt: 'un gato con sombrero' });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls[how].length, 1);
+  }
 });
 
 test('what is counted in the picture is not how many are painted, and in doubt whoever words it decides', async () => {
@@ -1338,7 +1369,7 @@ test('what is counted in the picture is not how many are painted, and in doubt w
   // One post with the four photos in it, or a carousel of four.
   const POST = 'un post con 4 fotos de peinados';
   const FOUR = `SET: Photographs of a bright hair salon with soft daylight, beige walls and a round mirror.\n${['a braided bun seen from behind', 'loose copper waves over one shoulder', 'a short bob with a straight fringe', 'a high ponytail with a satin ribbon'].map((shows, index) => `${index + 1}. Peinado ${index + 1} | A woman with ${shows}, close up, in front of the mirror`).join('\n')}`;
-  const note = /The number 4 in the request may be how many pictures they want, each one of its own, or how many things a single picture shows/;
+  const note = /The number 4 in the request may be how many pictures they want, each one of its own, or say something of a single picture: how many things it shows/;
   for (const [reply, painted] of [[BRIEF, 1], [FOUR, 4]]) {
     const its = await made(POST, reply);
     assert.equal(its.painted, painted);
@@ -1361,14 +1392,14 @@ test('what is counted in the picture is not how many are painted, and in doubt w
   assert.match(animals.asked, /The number 30 in the request may be how many pictures they want/);
   // In several formats it is one design.
   assert.doesNotMatch((await made('un post y una historia con 4 fotos de mis tortas', BRIEF)).asked, /may be how many pictures they want/);
-  // A change that shows the four is one, and without anybody who says it they are as many as the words say.
-  for (const [instruction, edits] of [[RENDER, 1], [null, 4]]) {
+  // In a change, what goes in the picture is no other one. What may be another one is as many as the words say when nobody says it.
+  for (const [prompt, instruction, edits, isOpen] of [['quiero que tenga 4 fotos de peinados', RENDER, 1, false], ['quiero que tenga 4 fotos de peinados', null, 1, false], ['4 fotos de peinados con este estilo', RENDER, 1, true], ['4 fotos de peinados con este estilo', null, 4, true]]) {
     const { reader, asked } = sees('YES', instruction);
     const { request, calls } = await harness({ reader });
-    const res = await request({ operation: 'edit', prompt: 'quiero que tenga 4 fotos de peinados', ...chatModel });
+    const res = await request({ operation: 'edit', prompt, ...chatModel });
     assert.ok(!res.body.error, res.body.error);
-    assert.equal(calls.edit.reduce((sum, { n = 1 }) => sum + n, 0), edits);
-    assert.match(asked.writes[0].user[0].text, note);
+    assert.equal(calls.edit.reduce((sum, { n = 1 }) => sum + n, 0), edits, prompt);
+    assert.equal(note.test(asked.writes[0].user[0].text), isOpen, prompt);
   }
 });
 

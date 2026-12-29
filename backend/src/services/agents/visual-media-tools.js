@@ -337,6 +337,8 @@ function canvasAsked([person, prompt], hint, read) {
     return !others.length || others.some(isTurned) ? others : formats;
   };
   const said = formatsOf(person);
+  // «un retrato en 4K»: the model knows that it stands.
+  if (asked && said.length === 1 && said[0].anyShape) return pictureFormats.withPixelsOf(said[0], asked);
   const named = said.length ? said : formatsOf(prompt);
   if (said.length === 1 || !named.length || !asked) return named[0] || asked;
   return named.find((format) => sameShape(format, asked)) || named.find((format) => orientationOf(format) === orientationOf(asked)) || asked;

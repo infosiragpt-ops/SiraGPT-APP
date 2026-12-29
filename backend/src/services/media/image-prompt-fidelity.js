@@ -1234,6 +1234,8 @@ function withWordsLeftOut(prompt, message) {
   return prompt;
 }
 
+const TO_THE_CAKE_RE = /^(?:pon|agreg|anad|coloc|cambi|quit|dal[eo]?$|ech|sopl|decor|unt|met)/;
+
 function fixEnglishIndefiniteArticle(phrase) {
   return phrase.replace(/\ba\s+(?!uni|eu|one\b)([aeiou8])/gi, (m, v) => `${m[0] === 'A' ? 'An' : 'an'} ${v}`);
 }
@@ -1574,7 +1576,9 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
         pendingRelation = matchedConnector.en;
       } else {
         pendingRelation = null;
-        outFragments.push(matchedConnector.en);
+        // «ponle 3 velas al pastel»: the cake. «Un retrato al pastel»: how it is drawn.
+        const isTheCake = matchedConnector.en === 'in pastel' && normTokens.slice(0, i).some((word) => TO_THE_CAKE_RE.test(word));
+        outFragments.push(isTheCake ? 'to the cake' : matchedConnector.en);
       }
       totalContentTokens += matchedConnector.words.length;
       translatedContentTokens += matchedConnector.words.length;
