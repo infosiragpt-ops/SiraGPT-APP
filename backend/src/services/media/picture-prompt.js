@@ -21,7 +21,7 @@ const ART_DIRECTION = `Everything the person says is in the picture: what it sho
 
 - The medium: theirs, if they name one. Otherwise the one a studio would use: a photograph for a person, a product, food, an animal or a place; a flat vector mark for a logo or an icon; a finished graphic design for a poster, a flyer, a post, a thumbnail, an invitation or a cover; an illustration for a story or a character. Say it first, with its use.
 - The subject: pose, expression, materials and textures as they really are, what the hands do, where it looks. The things of a country (its food, clothes, streets, people) look as they do there.
-- The composition: how near, from what angle, where the subject sits in the canvas, what fills the rest, what stays calm.
+- The composition: how near, from what angle, where the subject sits in the canvas, what fills the rest, what stays calm. A number is exact: more than four of the same are placed one by one («three in the back row, two kneeling in front»). Left and right are the ones of whoever looks at the picture.
 - The light: where it comes from, hard or soft, its colour, its shadows. Then three to five colours that work together, and the finish.
 - A photograph reads as one: photorealistic, with the lens and depth of field that suit it, natural skin and surfaces with their small imperfections, nothing plastic.
 - A design has one focal point, a clear order to read it in, generous margins, and few words, big enough to read on a phone.

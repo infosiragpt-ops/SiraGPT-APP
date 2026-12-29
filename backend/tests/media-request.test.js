@@ -208,6 +208,7 @@ test('the amount counts pictures, never what is in them', () => {
     'créame una imagen de un gato': null, 'una imagen de varias personas': null, 'crea una foto de familia con distintas personas': null,
     'crea una imagen de una pareja bailando': null, 'crea una foto de un par de zapatos': null, 'agrega varios pajaros a la foto': null,
     'ponle a la foto un par de lentes': null, 'pon flores de diferentes colores en la imagen': null, 'un afiche con 3 logos': null,
+    'haz una infografía con 8 iconos': null, 'una lámina de matemáticas con 12 dibujos': null, 'an infographic about water with 8 icons': null, 'crea un cuento con 3 dibujos': 3, 'un set de 6 iconos': 6,
     'une las 3 fotos en una': null, 'imagen 4k de una casa': null, '3 ideas para un logo': null,
   }
   assert.deepEqual(Object.fromEntries(Object.keys(counts).map((phrase) => [phrase, pictureCount(phrase)])), counts)

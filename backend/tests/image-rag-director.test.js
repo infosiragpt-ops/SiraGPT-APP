@@ -594,11 +594,35 @@ test('the style of a people, a place or a time reaches the model; the name of an
   for (const kept of [
     'A flyer in the style of Peruvian cumbia flyers from the 80s', 'A tapestry in the style of Andean weavings', 'A cover in the style of Swiss modernist design',
     'A poster in the style of Art Deco travel brochures', 'A portrait in the style of Victorian daguerreotypes', 'un flyer al estilo de Perú con llamas', 'una casa al estilo de Cusco colonial',
+    'A cover in the style of Russian Constructivism', 'A still life in the style of Cubism', 'una virgen al estilo de la Escuela Cusqueña', 'an altar in the style of Mexican Day of the Dead',
   ]) assert.deepEqual(neutralizeNamedArtistImitation(kept), { prompt: kept, neutralized: false, matchedNames: [] });
-  for (const name of ['Frida Kahlo', 'Vincent van Gogh', 'Banksy', 'Yayoi Kusama', 'Christian Dior', 'Fernando Botero', 'Titian']) {
+  // Some names end like the one of a people.
+  for (const name of ['Frida Kahlo', 'Vincent van Gogh', 'Banksy', 'Yayoi Kusama', 'Christian Dior', 'Fernando Botero', 'Titian', 'Mondrian', 'Piet Mondrian', 'Veronese', 'Maxfield Parrish']) {
     const { prompt, neutralized } = neutralizeNamedArtistImitation(`A portrait in the style of ${name}`);
     assert.equal(neutralized, true, name);
     assert.doesNotMatch(prompt, new RegExp(name));
+  }
+});
+
+// «Ceviche al estilo de Doña Rosa» came out of a menu as «Ceviche con dirección artística autoral original…».
+test('what is written in a picture names nobody to imitate, and is written letter by letter', () => {
+  const { quotedIn } = require('../src/services/media/picture-words');
+  for (const [words, asked = words] of [
+    ['Ceviche al estilo de Doña Rosa', 'ceviche al estilo de  Doña Rosa'], ['Pollo a la brasa estilo Don Lucho', 'pollo a la brasa estilo Don Lucho'], ['Escrito e ilustrado por Camila Rojas', 'escrito e ilustrado por Camila Rojas'],
+    ['Ilustrado por Camila Rojas'], ['ilustrado por Camila Rojas'], ['fotografiado por Laura Díaz'], ['Wedding photographed by Laura Diaz'],
+  ]) {
+    const described = `A menu on dark wood. The title reads "${words}" in cream letters.`;
+    const all = `${described} In the person's own words: «una carta que diga ${asked}».`;
+    const { prompt, neutralized } = neutralizeNamedArtistImitation(all, quotedIn(described));
+    assert.deepEqual([prompt, neutralized], [all, false], words);
+  }
+  // The artist is not named for being between quotes, nor for having a picture of their own.
+  for (const [prompt, written] of [
+    ['A portrait "al estilo de Frida Kahlo" with flowers', ['al estilo de Frida Kahlo']], ['A poster that reads "Frida Kahlo", painted in the style of Frida Kahlo', ['Frida Kahlo']],
+    ['A menu with "Ceviche al estilo de Doña Rosa", al estilo de Frida Kahlo', ['Ceviche al estilo de Doña Rosa']],
+  ]) {
+    const made = neutralizeNamedArtistImitation(prompt, written).prompt;
+    assert.doesNotMatch(made, /(?:estilo de|style of) Frida/, made);
   }
 });
 
@@ -610,6 +634,18 @@ test('a word in passing does not decide how a picture is made', () => {
   assert.equal(kindOf('un señor vendiendo fruta en el mercado'), 'faithful_subject_focus');
   assert.notEqual(kindOf('una mujer tomando café en Miraflores'), 'culinary_gastronomy');
   assert.notEqual(kindOf('un niño leyendo un libro'), 'childrens_storybook_whimsical');
+  // A way of making pictures that is named is not in passing, wherever it is said.
+  for (const [request, kind] of Object.entries({
+    'un guerrero samurai estilo cyberpunk': 'cyberpunk_scifi_futurism', 'a portrait of my sister, anime style': 'anime_manga_cel_illustration', 'una sala con mi perro al estilo de una acuarela': 'watercolor_ink_editorial',
+    'mi casa de playa en estilo pixel art': 'pixel_art_retro_game', 'el puente de mi ciudad, oil painting style': 'fine_art_oil_impasto', 'dibuja a mi perro en estilo caricatura': 'comic_graphic_novel_ligne_claire',
+    'a dog in cartoon style': 'comic_graphic_novel_ligne_claire', 'un cóndor estilo vectorial': 'minimalist_flat_vector_icon',
+    'un colibrí estilo boceto': 'watercolor_ink_editorial', 'una llama estilo sticker': 'minimalist_flat_vector_icon', 'mis abuelos en la plaza, estilo polaroid': 'vintage_analog_film_polaroid',
+  })) assert.equal(kindOf(request), kind, request);
+  // The style of a room, a dress or a menu is not one: it stays a room, and not a drawing of it.
+  for (const thing of ['una sala', 'un vestido', 'un auto', 'una casa']) {
+    for (const style of ['japonés', 'retro', 'minimalista', 'clásico', 'industrial', 'vintage', 'natural', 'deportivo']) assert.equal(kindOf(`${thing} estilo ${style}`), kindOf(thing), `${thing} estilo ${style}`);
+  }
+  assert.equal(searchVisualDirectionCorpus('un retrato estilo anime de mi hermana', { style: 'anime', imageType: 'portrait' }).primary.id, 'anime_manga_cel_illustration');
   for (const [request, kind] of Object.entries({
     'una hamburguesa con papas fritas': 'culinary_gastronomy', 'casa isométrica 3d': 'isometric_3d_illustration', 'cuento infantil de un zorro': 'childrens_storybook_whimsical',
     'botella de perfume sobre mármol': 'commercial_product_studio', 'un anillo de diamantes': 'jewelry_horology_luxury', 'flyer para mi pollada este sábado': 'poster_cover_editorial_layout',

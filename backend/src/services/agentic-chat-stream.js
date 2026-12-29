@@ -3381,6 +3381,8 @@ function shouldUseAgenticChat({ prompt, history = [], files = [], customGptCapab
         parallelToolCalls: __parallelToolCalls,
         thinkingLevel,
         thinkingLevelExplicit,
+        // Somebody looks at a picture, and what is wrong is put right before it is shown.
+        pictureRuntimeMs: require('./agents/visual-media-tools').PICTURE_TIMEOUT_MS + 4 * 60 * 1000,
         ctx: {
           ...toolContext,
           projectFileTurn: require('./codex/project-file-turn').createProjectFileTurn(reactAgent.DEFAULT_OBS_MAX_CHARS),

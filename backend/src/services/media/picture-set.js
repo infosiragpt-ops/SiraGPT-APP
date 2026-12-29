@@ -72,10 +72,13 @@ async function inLanes(jobs, work, lanes = LANES) {
   return done;
 }
 
-/** How many times the work of one picture: the first one that the others follow, and then a lane each. */
+/** How many times the work of one picture: the first one that the others follow, and then a lane each, where one that is painted `again` waits for itself. */
 function turnsOf(jobs) {
-  const first = jobs.filter(({ leads }) => leads).length;
-  return Math.ceil(first / LANES) + Math.ceil((jobs.length - first) / LANES);
+  const inTheirLanes = (group) => {
+    const times = group.map(({ again = 0 }) => 1 + again);
+    return Math.max(0, ...times, Math.ceil(times.reduce((all, one) => all + one, 0) / LANES));
+  };
+  return inTheirLanes(jobs.filter(({ leads }) => leads)) + inTheirLanes(jobs.filter(({ leads }) => !leads));
 }
 
 /** «Libra y Piscis», «Libra, Escorpio y Piscis» */

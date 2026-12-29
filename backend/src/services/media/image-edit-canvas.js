@@ -171,7 +171,7 @@ const WHERE_IT_IS = 'The photograph in the middle stays exactly where it is and 
  * @param {{ canvas: object, shapeFor: (canvas: { width: number, height: number }) => { width: number, height: number },
  *   paint: (view: { imageBuffer: Buffer, maskBuffer: Buffer, canvas?: object, note?: string }) => Promise<{ images: Array<{ b64: string }> }>,
  *   mayRepeat?: () => boolean, signal?: AbortSignal }} edit  `mayRepeat`: there is time for another when what comes is another picture
- * @returns the result of `paint` with the finished picture in it, `exact: true`; as it was painted when it could not be told
+ * @returns the result of `paint` with the finished picture in it, `exact: true`; as it was painted when it could not be told. `repeated`: it was painted twice
  */
 async function paintSides({ canvas, shapeFor, paint, mayRepeat = () => false, signal }) {
   const { width, height } = canvas;
@@ -194,7 +194,8 @@ async function paintSides({ canvas, shapeFor, paint, mayRepeat = () => false, si
     return { result, painted, joined: await join(painted, canvas, { signal }) };
   };
   let last = await attempt('');
-  if (last.joined === false && mayRepeat()) {
+  const repeated = last.joined === false && mayRepeat();
+  if (repeated) {
     last = await attempt(WHERE_IT_IS).catch((error) => {
       signal?.throwIfAborted();
       console.warn('[images] second try of the new sides failed:', error?.message || error);
@@ -203,7 +204,7 @@ async function paintSides({ canvas, shapeFor, paint, mayRepeat = () => false, si
   }
   const { result, painted, joined } = last;
   const picture = joined || (joined === false ? await finishWhole(painted, canvas) : null);
-  return { ...result, ...(picture ? { exact: true } : {}), images: [{ ...result.images[0], b64: (picture || painted).toString('base64') }] };
+  return { ...result, repeated, ...(picture ? { exact: true } : {}), images: [{ ...result.images[0], b64: (picture || painted).toString('base64') }] };
 }
 
 /**
