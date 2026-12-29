@@ -316,6 +316,13 @@ test('resolveVisualContinuity: distinguishes strict character sequel vs style se
 
 // ── Quoted Typography Precision & Edit Grounding ──────────────────────────
 
+test('whoever paints a change is told of words to write only when they are in what it reads', async () => {
+  const told = async (editPrompt, rawInstruction) => /words to write, if it gives any/.test((await directImageEditPrompt({ editPrompt, rawInstruction, fileIds: [] })).prompt);
+  assert.equal(await told('pon un cartel rojo que diga Hola', 'pon un cartel rojo que diga Hola'), true);
+  // The greeting is for the answer, and what it paints does not carry it.
+  assert.equal(await told('ponle un sombrero rojo', 'escribe un post que diga Hola y ponle un sombrero rojo'), false);
+});
+
 test('extractQuotedTypography & directImageEditPrompt: enforces exact quoted lettering and brand edit grounding', async () => {
   assert.deepEqual(
     extractQuotedTypography('crea un póster minimalista con el título "CAFÉ AURORA" y subtítulo «Tostado Artesanal»'),

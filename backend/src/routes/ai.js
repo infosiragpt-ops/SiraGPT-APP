@@ -11994,13 +11994,17 @@ router.post(
         // eslint-disable-next-line global-require
         const imageDirective = require('../services/agents/image-directive');
         const cleaned = imageDirective.stripImageCommand(prompt);
-        if (cleaned) providerPromptBase = cleaned;
+        // «hazme un logo que diga Dulce Hogar»: without its head, nobody knows that it is a logo.
+        if (cleaned && !require('../services/media/image-prompt-fidelity').givesWords(prompt)) providerPromptBase = cleaned;
         const parsedCount = imageDirective.detectImageCount(prompt, Infinity);
         if (parsedCount && parsedCount >= 1) spokenImageCount = parsedCount;
       } catch (_) { /* best-effort: keep the raw prompt and default count */ }
       const imageCount = rawImageCount === undefined || rawImageCount === null || rawImageCount === ''
         ? normalizeImageCount(spokenImageCount || 1)
         : normalizeImageCount(rawImageCount);
+      // «un post con 4 fotos», «3 rosas foto realista»: one that shows them, or that many. Whoever words the picture
+      // says it; without them, as many as the words say.
+      const isCountOpen = !rawImageCount && imageCount > 1 && require('../services/agents/image-directive').isCountOpen(prompt);
       const userId = req.user.id;
       console.log('userId', userId);
 
@@ -12055,9 +12059,25 @@ router.post(
       // marked zone and a cut-out stay on their canvas; the viewer sends its own.
       const currentShape = sourceImages.length ? await shapeOf(sourceImages[0].buffer) : null;
       const keepsCanvas = Boolean(editSelection || maskDataUrl || background || (requestedOperation === 'reframe' && req.body.aspectRatio));
-      const formatsFor = (shape) => (keepsCanvas ? []
-        : pictureFormats.readFormats(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, shape)));
-      const formats = formatsFor(currentShape);
+      // «un flyer y un post» are two pictures, and «un flyer, 2x1 en cervezas» is one. Each is paid for, so in doubt
+      // the model that they chose says which ones they want; without its answer, the ones that the words name.
+      const answers = new Map();
+      const formatsFor = async (shape) => {
+        if (keepsCanvas) return [];
+        const readings = pictureFormats.formatReadings(prompt, operation === 'generate' ? pictureFormats.readFormat : (part) => pictureFormats.readNewFormat(part, shape));
+        if (!readings.all || !req.body.chatModel) return readings.read;
+        // «todas a 4K y verticales»: what it may be is another list for a picture of another shape.
+        const list = JSON.stringify(readings.all);
+        if (!answers.has(list)) {
+          answers.set(list, pickedModelRuntime(req, { provider: req.body.chatProvider, model: req.body.chatModel }).catch(() => null)
+            .then((runtime) => require('../services/media/format-judge').judgeFormats({
+              runtime, text: prompt, readings, editing: operation !== 'generate', signal: requestAbortController.signal, count: isCountOpen ? 1 : imageCount,
+            })));
+        }
+        const picks = await answers.get(list);
+        return picks ? pictureFormats.formatsPicked(picks, readings) : readings.read;
+      };
+      const formats = await formatsFor(currentShape);
       const fileTypes = pictureFormats.readFileTypes(prompt);
       const fileNote = pictureFormats.fileNote(fileTypes);
       if (formats.length > 1 && operation === 'reframe') operation = 'edit';
@@ -12139,9 +12159,10 @@ router.post(
       for (const id of eachFileIds.slice(1, pictureSet.LARGEST_SET)) {
         const [source] = await resolveImageSources({ fileId: id }, sourceAccess);
         // «ponle este logo a todas»: each one with the same material.
-        const other = { sources: [source, ...sourceImages.slice(1)], source, shape: await shapeOf(source.buffer) };
-        targets.push({ ...other, canvases: canvasesFor(formatsFor(other.shape), other) });
+        targets.push({ sources: [source, ...sourceImages.slice(1)], source, shape: await shapeOf(source.buffer) });
       }
+      // One of another shape may be another question: they are put at the same time.
+      await Promise.all(targets.slice(1).map(async (its) => { its.canvases = canvasesFor(await formatsFor(its.shape), its); }));
       // What a model that cannot paint those proportions has to know.
       const safeArea = ({ size }) => keepInside(size, imageEngine.paintedShape({ provider: engineProviderForPick(), model, canvas: size, pinned: imageModelNamed }));
 
@@ -12226,7 +12247,7 @@ router.post(
       const asks = require('../services/agents/image-directive').askedOf(prompt, typeof editTarget === 'string' ? editTarget : '');
       const wordThePicture = async () => {
         const chosen = { provider: req.body.chatProvider, model: req.body.chatModel };
-        const count = target.canvases.length > 1 ? 1 : imageCount;
+        const count = target.canvases.length > 1 ? 1 : isCountOpen ? spokenImageCount : imageCount;
         try {
           ask = await pictureReader(req, { ...chosen, signal: requestAbortController.signal });
           if (sourceImage) {
@@ -12242,6 +12263,7 @@ router.post(
               each,
               material: each ? sourceImages.slice(1).map(({ buffer }) => buffer) : [],
               count,
+              mayBeOne: isCountOpen,
               zone: Number.isFinite(editSelection?.width) ? editSelection : editCanvas?.maskBounds,
               canvas: target.canvases.filter((canvas) => canvas.reshapes).map(({ format }) => pictureFormats.canvasName(format)).join('; and also on ') || null,
               cutOut: background === 'transparent',
@@ -12273,6 +12295,7 @@ router.post(
             material: looks ? material.map(({ buffer }) => buffer) : [],
             request: prompt,
             count,
+            mayBeOne: isCountOpen,
             canvas: formats.length ? pictureFormats.canvasName(formats[0]) : null,
             style: styleNote(userId, 'images'),
             note: [
@@ -12298,7 +12321,7 @@ router.post(
           if (source !== its.source) Object.assign(its, { source, shape: source && await shapeOf(source.buffer), editCanvas: undefined });
           its.given = { base: number, uses };
           its.sources = [source];
-          const theirs = formatsFor(its.shape);
+          const theirs = await formatsFor(its.shape);
           // A new one has no canvas to keep: it has the proportions that suit it, or the ones of the first.
           const suits = chosen ? [{ ...chosen, exact: chosen.exact && Boolean(source) }] : source ? [] : [{ name: '', width, height, exact: false }];
           its.canvases = canvasesFor(theirs.length ? theirs : suits, its);
@@ -12328,14 +12351,16 @@ router.post(
       let jobs = [];
       let asked = 0;
       const planJobs = () => {
-        const count = target.canvases.length > 1 || targets.length > 1 ? 1 : imageCount;
+        const count = target.canvases.length > 1 || targets.length > 1 || (isCountOpen && (written || pieces.length === 1)) ? 1 : imageCount;
         const ideas = pieces.length > 1 ? pieces : Array.from({ length: count }, () => pieces[0] || null);
         const all = targets.flatMap((one) => ideas.flatMap((piece) => {
           const its = piece?.target || one;
           return its.canvases.map((canvas) => ({ target: its, piece, canvas }));
         }));
         jobs = all.slice(0, pictureSet.LARGEST_SET);
-        asked = Math.max(all.length, eachFileIds.length, count > 1 ? spokenImageCount || 0 : 0);
+        // «un catálogo de 2 páginas con 6 fotos»: the two pages are all of it.
+        const theySaid = isCountOpen && pieces.length > 1 && pieces.length < pictureSet.LARGEST_SET;
+        asked = Math.max(all.length, eachFileIds.length, count > 1 && !theySaid ? spokenImageCount || 0 : 0);
         if (sourceImage || !imageEngine.canEditImage({ model, provider: engineProviderForPick(), pinned: imageModelNamed })) return;
         // One design in several formats, or the look of a set: the others are made from the first.
         for (const job of jobs) {

@@ -114,4 +114,12 @@ function inTurns({ until, signal, now = Date.now, sleep = (ms) => pause(ms, unde
   };
 }
 
-module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, several, readSet, inLanes, inTurns, turnsOf, whatIsMissing };
+/** What the words say of how many they want. `mayBeOne`: that number may be of what one picture shows. */
+const howMany = (count, mayBeOne = false) => {
+  if (!(count > 1)) return '';
+  return mayBeOne
+    ? `The number ${count} in the request may be how many pictures they want, each one of its own, or how many things a single picture shows, such as a flyer with 6 photos in it. Read which of the two it is.`
+    : `They want ${count} pictures.`;
+};
+
+module.exports = { LARGEST_SET, LANES, LIKE_THE_FIRST, howMany, several, readSet, inLanes, inTurns, turnsOf, whatIsMissing };

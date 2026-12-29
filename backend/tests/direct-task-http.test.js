@@ -84,6 +84,8 @@ before(async () => {
         return { choices: [{ finish_reason: 'stop', message: { content: provider.whole } }] };
       }
       if (/how a real 3D model is made/.test(params.messages[0].content)) return modelsAsked(params.messages);
+      // Which formats a picture is wanted in (media/format-judge.js).
+      if (/is a canvas that their words may be about/.test(params.messages[0].content)) return { choices: [{ finish_reason: 'stop', message: { content: provider.formats } }] };
       provider.asked.push(params);
       await new Promise((resolve, reject) => {
         provider.finish = resolve;
@@ -496,6 +498,23 @@ test('image: a change shows the picture it starts from, and keeps the request th
   assert.deepEqual(later.metadata.picture, picture);
   await until(() => charged.length, 'the usage');
   assert.deepEqual(charged, [['owner', 'gpt-image-2', 1000]]);
+});
+
+test('image: the card shows the formats that the person wants, not every one that the words name', async () => {
+  const FLYER = 'crea un flyer para mi pollería, WhatsApp y Facebook Don Pepe';
+  const launched = async (formats) => {
+    h.db.rows.length = 0;
+    provider = { asked: [], aborted: 0, read: [], each: [], questions: [], instant: true, formats };
+    const { status, body } = await launch('image', { chatProvider: 'DeepSeek', chatModel: 'deepseek-v4-flash' }, FLYER);
+    assert.equal(status, 202);
+    assert.equal((await ended(body.taskId)).status, 'completed');
+    return { card: body.metadata.picture, saved: (await opened()).metadata.picture.imageCount, made: JSON.parse((await opened()).files).map(({ formatLabel }) => formatLabel) };
+  };
+  const flyer = await launched('1');
+  assert.deepEqual([flyer.card.label, flyer.card.imageCount, flyer.card.formats, flyer.saved, flyer.made], ['volante · 1748 × 2480', 1, undefined, 1, ['volante · 1748 × 2480']]);
+  // Without an answer, the ones that the words name.
+  const both = await launched('');
+  assert.deepEqual([both.card.imageCount, both.card.formats.map(({ label }) => label), both.saved, both.made], [3, both.made, 3, ['volante · 1748 × 2480', 'WhatsApp · 1080 × 1920', 'Facebook · 1080 × 1350']]);
 });
 
 test('image: every picture of a set is seen as soon as it is ready, and a Stop leaves the ones there are', async () => {

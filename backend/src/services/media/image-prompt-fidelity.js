@@ -34,6 +34,7 @@
 
 const OpenAI = require('openai');
 const { visionClientConfig, visionRuntimeCandidates } = require('../ai/vision-runtime');
+const { asksForWords, ordersWriting } = require('./media-request');
 
 const DEFAULT_TRANSLATION_TIMEOUT_MS = 1200;
 const MAX_SCENE_SPEC_CHARS = 420;
@@ -52,6 +53,9 @@ function stripDiacritics(text) {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
 }
+
+/** Without accents and with a letter for each letter: what is cut from this copy is cut from the words. */
+const plainCopy = (text) => [...text].map((letter) => (letter.length === 1 ? stripDiacritics(letter)[0] || letter : letter)).join('');
 
 function normalizeTokenKey(word) {
   return stripDiacritics(String(word || '').toLowerCase()).trim();
@@ -80,19 +84,46 @@ function sanitizeCompiledScene(raw, maxChars = MAX_SCENE_SPEC_CHARS) {
 
 // Strip conversational Spanish/English creation prefixes while preserving
 // determiners, counts, and the full visual subject (`"crea una imagen de un perro celeste"` -> `"un perro celeste"`).
-const LEADING_CREATION_WRAPPER_RE = /^(?:(?:por\s+favor|oye|hola)[\s,]*)*(?:(?:quiero\s+que\s+(?:me\s+)?(?:crees|generes|hagas|dibujes|disenes)|puedes\s+(?:crearme|generarme|hacerme|dibujarme|crear|generar|hacer|dibujar)|necesito\s+que\s+(?:crees|generes|hagas)|crea(?:me)?|genera(?:me)?|haz(?:me)?|dibuja(?:me)?|disena(?:me)?|pinta(?:me)?|ilustra(?:me)?|renderiza(?:me)?|muestrame|dame|quiero(?:\s+ver)?|create|generate|make|draw|render|design|show\s+me)\s+)?(?:(?:una?\s+|otra?\s+|la\s+|el\s+)?(?:imagen|foto|fotografia|ilustracion|dibujo|pintura|render|retrato|escena|image|photo|photograph|picture|illustration|drawing|rendering)\s+(?:de\s+|con\s+|sobre\s+|mostrando\s+|of\s+|showing\s+|featuring\s+)?)/i;
-const BARE_LEADING_VERB_RE = /^(?:por\s+favor[\s,]*)*(?:crea(?:me)?|genera(?:me)?|haz(?:me)?|dibuja(?:me)?|disena(?:me)?|pinta(?:me)?|ilustra(?:me)?|muestrame|dame|quiero\s+ver)\s+(?=(?:un|una|unos|unas|el|la|los|las|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|\d+)\b)/i;
+// They are read without accents: «créame», «dibújame» and «diseña» are the usual way to write them.
+const COURTESY = '(?:(?:por\\s+favor|oye|hola)[\\s,]*)*';
+const ORDER_IN_SPANISH = `(?:${[
+  '(?:quiero|quisiera|necesito|me\\s+gustaria)\\s+que\\s+(?:me\\s+)?(?:crees|generes|hagas|dibujes|disenes|pintes|ilustres)',
+  '(?:me\\s+)?(?:puedes?|podrias?)\\s+(?:crear|generar|hacer|dibujar|disenar|pintar|ilustrar)(?:me)?',
+  '(?:crea|genera|haz|dibuja|disena|pinta|ilustra|renderiza|cree|genere|haga|dibuje|disene|pinte|ilustre)(?:me)?', '(?:crear|generar|disenar)(?:me)?',
+  'haceme', 'muestrame', 'dame', '(?:quiero|quisiera)(?:\\s+ver)?', 'necesito',
+].join('|')})`;
+const ORDER_IN_ENGLISH = '(?:create|generate|make|draw|render|design|show\\s+me)';
+const ORDER = `(?:${ORDER_IN_SPANISH}|${ORDER_IN_ENGLISH})`;
+// «una foto de un reloj», but «una foto carnet», «una escena del crimen» and «una foto de estudio» say what it is.
+const MEDIUM = `(?:${[
+  'imagen(?:\\s+(?:de|con|sobre|mostrando)(?!\\S))?', '(?:image|picture)(?:\\s+(?:of|showing|featuring|with)(?!\\S)|(?=\\s+(?:an?|the|my)\\s))',
+  '(?:foto|fotografia|ilustracion|dibujo|pintura|render|retrato|escena|photo|photograph|illustration|drawing|rendering)(?:\\s+(?:de|con|sobre|mostrando|of|showing|featuring)(?!\\S)(?!\\s+(?:estudio|producto|perfil|carnet|pasaporte|grupo|archivo|prensa|moda)(?!\\S))|(?=\\s+(?:un|una|unos|unas|a|an)\\s))',
+].join('|')})`;
+const LEADING_CREATION_WRAPPER_RE = new RegExp(`^${COURTESY}(?:${ORDER}\\s+)?(?:(?:una?|otra?|la|el|an?|the)\\s+)?${MEDIUM}\\s+`, 'i');
+// «dibuja a mi perro» shows «mi perro», and «dibuja al perro de mi hija», «el perro de mi hija»; «dibuja al pastel un gato» says how. «Design a
+// 3 tier cake» keeps its article.
+const BARE_LEADING_VERB_RE = new RegExp(`^${COURTESY}(?:${ORDER_IN_SPANISH}\\s+(?:a\\s+)?|${ORDER_IN_ENGLISH}\\s+)(?=(?:un|unos|unas?|el|la|los|las|al(?!\\s+\\S+\\s+(?:a\\s+)?(?:una?|unos|unas|mis?|el|la|los|las)\\s)|mis?|tus?|sus?|nuestr[oa]s?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|an?|the|my|\\d+)\\b)`, 'i');
 
-function stripCreationWrapper(text) {
-  let out = collapseSpaces(text);
-  const stripped1 = out.replace(LEADING_CREATION_WRAPPER_RE, '').trim();
-  if (stripped1 && stripped1.length < out.length) {
-    out = stripped1;
-  } else {
-    out = out.replace(BARE_LEADING_VERB_RE, '').trim();
-  }
-  return out;
+/** «dibújame una foto de un perro» → «dibújame una foto de » and «un perro». */
+function splitOrder(text) {
+  const out = collapseSpaces(text).normalize('NFC');
+  const bare = plainCopy(out);
+  const [named] = LEADING_CREATION_WRAPPER_RE.exec(bare) || [''];
+  const { length } = named || (BARE_LEADING_VERB_RE.exec(bare) || [''])[0];
+  const said = out.slice(length).trim();
+  if (!length || !said) return { order: '', shown: out };
+  // «dibuja al perro» shows the dog; «una imagen al atardecer» and «dibuja al amanecer un lago» say when.
+  const shown = named ? said : said.replace(/^al\s+(?!(?:atardecer|amanecer|anochecer|mediodia|mediodía|fondo|lado|centro|aire|oleo|óleo|estilo|reves|revés)(?!\S))/i, 'el ');
+  return { order: out.slice(0, length), shown };
 }
+const stripCreationWrapper = (text) => splitOrder(text).shown;
+
+// «puedes crearme un logo para Café Luna», «dibújame una hoja en blanco»: in a few words the dictionary takes a name for a thing. An order that
+// is not one of these, plain or before the medium, counts as words that it does not know.
+const PLAIN_ORDER = '(?:(?:crea|genera|haz|dibuja|disena|pinta|ilustra)(?:me)?|muestrame|dame|quiero\\s+ver)';
+const KNOWN_ORDER_RE = new RegExp(`^(?:(?:por\\s+favor[\\s,]*)*${PLAIN_ORDER}|${COURTESY}(?:(?:${PLAIN_ORDER}|${[
+  'renderiza(?:me)?', 'quiero', 'quiero\\s+que\\s+(?:me\\s+)?(?:crees|generes|hagas|dibujes|disenes)', 'puedes\\s+(?:crear|generar|hacer|dibujar)(?:me)?', 'necesito\\s+que\\s+(?:crees|generes|hagas)', ORDER_IN_ENGLISH,
+].join('|')})\\s+)?(?:(?:una?|otra?|la|el)\\s+)?${MEDIUM})\\s*$`, 'i');
 
 // ── Verbatim Quote Shielding (On-Image Text Protection) ───────────────────
 
@@ -100,6 +131,10 @@ const QUOTED_LITERAL_PATTERNS = [
   /«([^«»\n]{1,80})»/g,
   /“([^“”\n]{1,80})”/g,
   /"([^"\n]{1,80})"/g,
+  /‘([^‘’\n]{1,80})’/g,
+  /(?<![\p{L}\p{N}])'([^'\n]{2,80})'(?![\p{L}\p{N}])/gu, // not of «Rock 'n' Roll»
+  // «un cartel que diga *Gran Bingo*», from WhatsApp, and not «un perro *rojo*»
+  /(?<=(?<!\p{L})(?:dig[ae]n?|dice|pong?a|textos?|frases?|t[ií]tulo|nombre|mensaje|palabras?|says?|saying|text|title):?\s+)\*(?! )([^*\n]{1,80})(?<! )\*(?![\p{L}\p{N}*])/giu,
 ];
 
 function shieldQuotedLiterals(text) {
@@ -109,8 +144,10 @@ function shieldQuotedLiterals(text) {
     shielded = shielded.replace(re, (_match, inner) => {
       const cleanInner = collapseSpaces(inner);
       if (!cleanInner) return _match;
+      const [itself] = /^__Q\d+__$/.exec(cleanInner) || []; // «*"Gran Bingo"*»: quoted twice
+      if (itself) return itself;
       const idx = quotes.length;
-      quotes.push(cleanInner);
+      quotes.push(cleanInner.replace(/__Q(\d+)__/g, (_quoted, at) => `“${quotes[at]}”`));
       return `__Q${idx}__`;
     });
   }
@@ -503,13 +540,19 @@ const NOUN_ENTRIES = [
   [['coche deportivo', 'auto deportivo', 'carro deportivo', 'superdeportivo', 'coches deportivos'], 'sports car', 'sports cars', 'vehicle'],
   [['globo aerostatico', 'globos aerostaticos'], 'hot-air balloon', 'hot-air balloons', 'vehicle'],
   [['taza de cafe', 'tazas de cafe'], 'coffee cup', 'coffee cups', 'object'],
-  [['taza de te', 'tazas de te'], 'teacup', 'teacups', 'object'],
+  [['taza de te', 'tazas de te', 'taza de tea', 'tazas de tea'], 'teacup', 'teacups', 'object'],
   [['letrero de neon', 'cartel de neon'], 'neon sign', 'neon signs', 'object'],
   [['cartel luminoso', 'letrero luminoso'], 'illuminated sign', 'illuminated signs', 'object'],
   [['ciudad costera', 'ciudades costeras'], 'coastal city', 'coastal cities', 'place'],
   [['bosque encantado', 'bosques encantados'], 'enchanted forest', 'enchanted forests', 'place'],
   [['sala de estar', 'salas de estar'], 'living room', 'living rooms', 'place'],
   [['portada de facebook'], 'Facebook cover banner', 'Facebook cover banners', 'object'],
+  [['fondo de escritorio', 'fondos de escritorio'], 'desktop wallpaper', 'desktop wallpapers', 'object'],
+  [['costa rica'], 'Costa Rica', 'Costa Rica', 'place'],
+  [['selva negra'], 'Black Forest', 'Black Forest', 'place'],
+  [['torta selva negra', 'pastel selva negra'], 'Black Forest cake', 'Black Forest cakes', 'object'],
+  [['cataratas del iguazu'], 'Iguazu Falls', 'Iguazu Falls', 'place'],
+  [['cataratas del niagara'], 'Niagara Falls', 'Niagara Falls', 'place'],
   [['arco iris', 'arcoiris'], 'rainbow', 'rainbows', 'place'],
 
   // Furred animals
@@ -551,7 +594,8 @@ const NOUN_ENTRIES = [
   [['jirafa', 'jirafas', 'giraffe', 'giraffes'], 'giraffe', 'giraffes', 'hide'],
   [['rinoceronte', 'rinocerontes', 'rhino', 'rhinoceros'], 'rhinoceros', 'rhinoceroses', 'hide'],
   [['hipopotamo', 'hipopotamos', 'hippo', 'hippopotamus'], 'hippopotamus', 'hippopotamuses', 'hide'],
-  [['vaca', 'vacas', 'toro', 'toros', 'cow', 'cows', 'bull'], 'cow', 'cows', 'hide'],
+  [['vaca', 'vacas', 'cow', 'cows'], 'cow', 'cows', 'hide'],
+  [['toro', 'toros', 'bull'], 'bull', 'bulls', 'hide'],
   [['cerdo', 'cerdito', 'cerdos', 'chancho', 'puerco', 'pig', 'pigs', 'piglet'], 'pig', 'pigs', 'hide'],
   [['cebra', 'cebras', 'zebra', 'zebras'], 'zebra', 'zebras', 'hide'],
   [['camello', 'camellos', 'dromedario', 'camel', 'camels'], 'camel', 'camels', 'hide'],
@@ -562,138 +606,246 @@ const NOUN_ENTRIES = [
   [['aguila', 'aguilas', 'eagle', 'eagles'], 'eagle', 'eagles', 'feathered'],
   [['buho', 'buhos', 'lechuza', 'lechuzas', 'owl', 'owls'], 'owl', 'owls', 'feathered'],
   [['pinguino', 'pinguinos', 'penguin', 'penguins'], 'penguin', 'penguins', 'feathered'],
-  [['loro', 'loros', 'papagayo', 'guacamayo', 'guacamayos', 'parrot', 'parrots', 'macaw'], 'parrot', 'parrots', 'feathered'],
+  [['loro', 'loros', 'papagayo', 'parrot', 'parrots'], 'parrot', 'parrots', 'feathered'],
+  [['guacamayo', 'guacamayos', 'macaw'], 'macaw', 'macaws', 'feathered'],
   [['flamenco', 'flamencos', 'flamingo', 'flamingos'], 'flamingo', 'flamingos', 'feathered'],
   [['cisne', 'cisnes', 'swan', 'swans'], 'swan', 'swans', 'feathered'],
-  [['pato', 'patito', 'patos', 'patitos', 'duck', 'ducks', 'duckling'], 'duck', 'ducks', 'feathered'],
+  [['pato', 'patos', 'duck', 'ducks'], 'duck', 'ducks', 'feathered'],
+  [['patito', 'patitos', 'duckling'], 'duckling', 'ducklings', 'feathered'],
   [['colibri', 'colibries', 'hummingbird', 'hummingbirds'], 'hummingbird', 'hummingbirds', 'feathered'],
   [['tucan', 'tucanes', 'toucan'], 'toucan', 'toucans', 'feathered'],
   [['paloma', 'palomas', 'dove', 'pigeon'], 'dove', 'doves', 'feathered'],
   [['cuervo', 'cuervos', 'raven', 'crow'], 'raven', 'ravens', 'feathered'],
   [['halcon', 'halcones', 'falcon', 'hawk'], 'falcon', 'falcons', 'feathered'],
-  [['gallo', 'gallos', 'gallina', 'gallinas', 'pollo', 'pollito', 'rooster', 'chicken', 'chick'], 'rooster', 'roosters', 'feathered'],
+  [['gallo', 'gallos', 'rooster'], 'rooster', 'roosters', 'feathered'],
+  [['gallina', 'gallinas'], 'hen', 'hens', 'feathered'],
+  [['pollo', 'chicken'], 'chicken', 'chickens', 'feathered'],
+  [['pollito', 'chick'], 'baby chick', 'baby chicks', 'feathered'],
 
   // Scaled, marine & insect creatures
   [['dragon', 'dragones', 'dragons'], 'dragon', 'dragons', 'scaled'],
-  [['dinosaurio', 'dinosaurios', 'tiranosaurio', 'dinosaur', 'dinosaurs'], 'dinosaur', 'dinosaurs', 'scaled'],
+  [['dinosaurio', 'dinosaurios', 'dinosaur', 'dinosaurs'], 'dinosaur', 'dinosaurs', 'scaled'],
+  [['tiranosaurio'], 'tyrannosaurus rex', 'tyrannosaurus rexes', 'scaled'],
   [['tortuga', 'tortugas', 'turtle', 'turtles', 'tortoise'], 'turtle', 'turtles', 'scaled'],
-  [['rana', 'ranas', 'sapo', 'frog', 'frogs'], 'frog', 'frogs', 'scaled'],
-  [['serpiente', 'serpientes', 'cobra', 'snake', 'snakes'], 'snake', 'snakes', 'scaled'],
-  [['camaleon', 'camaleones', 'iguana', 'lagarto', 'chameleon', 'lizard'], 'chameleon', 'chameleons', 'scaled'],
-  [['cocodrilo', 'cocodrilos', 'caiman', 'crocodile'], 'crocodile', 'crocodiles', 'scaled'],
+  [['rana', 'ranas', 'frog', 'frogs'], 'frog', 'frogs', 'scaled'],
+  [['sapo'], 'toad', 'toads', 'scaled'],
+  [['serpiente', 'serpientes', 'snake', 'snakes'], 'snake', 'snakes', 'scaled'],
+  [['cobra'], 'cobra', 'cobras', 'scaled'],
+  [['camaleon', 'camaleones', 'chameleon'], 'chameleon', 'chameleons', 'scaled'],
+  [['iguana'], 'iguana', 'iguanas', 'scaled'],
+  [['lagarto', 'lizard'], 'lizard', 'lizards', 'scaled'],
+  [['cocodrilo', 'cocodrilos', 'crocodile'], 'crocodile', 'crocodiles', 'scaled'],
+  [['caiman'], 'caiman', 'caimans', 'scaled'],
   [['delfin', 'delfines', 'dolphin', 'dolphins'], 'dolphin', 'dolphins', 'scaled'],
-  [['ballena', 'ballenas', 'orca', 'whale', 'whales'], 'whale', 'whales', 'scaled'],
+  [['ballena', 'ballenas', 'whale', 'whales'], 'whale', 'whales', 'scaled'],
+  [['orca'], 'orca', 'orcas', 'scaled'],
   [['tiburon', 'tiburones', 'shark', 'sharks'], 'shark', 'sharks', 'scaled'],
   [['pulpo', 'pulpos', 'octopus', 'octopuses'], 'octopus', 'octopuses', 'scaled'],
   [['medusa', 'medusas', 'jellyfish'], 'jellyfish', 'jellyfish', 'scaled'],
-  [['pez', 'peces', 'koi', 'fish'], 'fish', 'fish', 'scaled'],
+  [['pez', 'peces', 'fish'], 'fish', 'fish', 'scaled'],
+  [['pez koi', 'peces koi', 'koi'], 'koi fish', 'koi fish', 'scaled'],
   [['cangrejo', 'cangrejos', 'crab', 'crabs'], 'crab', 'crabs', 'scaled'],
   [['mariposa', 'mariposas', 'butterfly', 'butterflies'], 'butterfly', 'butterflies', 'scaled'],
   [['abeja', 'abejas', 'bee', 'bees'], 'bee', 'bees', 'scaled'],
-  [['mariquita', 'mariquitas', 'escarabajo', 'ladybug', 'beetle'], 'beetle', 'beetles', 'scaled'],
+  [['mariquita', 'mariquitas', 'ladybug'], 'ladybug', 'ladybugs', 'scaled'],
+  [['escarabajo', 'beetle'], 'beetle', 'beetles', 'scaled'],
 
   // People & characters
   [['astronauta', 'astronautas', 'astronaut', 'astronauts'], 'astronaut', 'astronauts', 'person'],
-  [['mujer', 'mujeres', 'chica', 'joven', 'woman', 'women'], 'woman', 'women', 'person'],
-  [['hombre', 'hombres', 'chico', 'man', 'men'], 'man', 'men', 'person'],
+  [['mujer', 'mujeres', 'woman', 'women'], 'woman', 'women', 'person'],
+  [['hombre', 'hombres', 'man', 'men'], 'man', 'men', 'person'],
+  [['chica'], 'young woman', 'young women', 'person'],
+  [['chico'], 'young man', 'young men', 'person'],
+  [['joven'], 'young person', 'young people', 'person'],
   [['nino', 'ninos', 'boy', 'boys', 'child', 'children'], 'boy', 'children', 'person'],
   [['nina', 'ninas', 'girl', 'girls'], 'girl', 'girls', 'person'],
   [['bebe', 'bebes', 'baby', 'babies'], 'baby', 'babies', 'person'],
-  [['anciano', 'anciana', 'abuelo', 'abuela', 'elderly man', 'elderly woman'], 'elderly person', 'elderly people', 'person'],
+  [['anciano', 'elderly man'], 'elderly man', 'elderly men', 'person'],
+  [['anciana', 'elderly woman'], 'elderly woman', 'elderly women', 'person'],
+  [['abuelo'], 'grandfather', 'grandfathers', 'person'],
+  [['abuela'], 'grandmother', 'grandmothers', 'person'],
   [['chef', 'cocinero', 'cocinera'], 'chef', 'chefs', 'person'],
   [['cientifico', 'cientifica', 'investigador'], 'scientist', 'scientists', 'person'],
   [['medico', 'medica', 'doctor', 'doctora'], 'doctor', 'doctors', 'person'],
-  [['caballero', 'guerrero', 'guerrera', 'samurai', 'knight', 'warrior'], 'warrior', 'warriors', 'person'],
-  [['mago', 'hechicero', 'bruja', 'wizard', 'witch'], 'wizard', 'wizards', 'person'],
+  [['guerrero', 'guerrera', 'warrior'], 'warrior', 'warriors', 'person'],
+  [['caballero medieval', 'caballeros medievales'], 'medieval knight', 'medieval knights', 'person'],
+  [['caballero', 'caballeros', 'knight', 'knights'], 'knight', 'knights', 'person'],
+  [['gentleman'], 'gentleman', 'gentlemen', 'person'],
+  [['samurai'], 'samurai', 'samurais', 'person'],
+  [['mago', 'hechicero', 'wizard'], 'wizard', 'wizards', 'person'],
+  [['rey mago', 'reyes magos'], 'biblical Wise Man', 'biblical Wise Men', 'person'],
+  [['bruja', 'witch'], 'witch', 'witches', 'person'],
   [['robot', 'robots', 'androide', 'androides', 'android'], 'robot', 'robots', 'object'],
   [['personaje', 'personajes', 'protagonista'], 'character', 'characters', 'person'],
 
   // Vehicles
   [['coche', 'auto', 'carro', 'automovil', 'coches', 'autos', 'carros', 'car', 'cars'], 'car', 'cars', 'vehicle'],
-  [['camion', 'camiones', 'camioneta', 'truck', 'trucks'], 'truck', 'trucks', 'vehicle'],
+  [['camion', 'camiones', 'truck', 'trucks'], 'truck', 'trucks', 'vehicle'],
+  [['camioneta'], 'pickup truck', 'pickup trucks', 'vehicle'],
   [['autobus', 'bus', 'autobuses'], 'bus', 'buses', 'vehicle'],
   [['motocicleta', 'moto', 'motos', 'motorcycle'], 'motorcycle', 'motorcycles', 'vehicle'],
   [['bicicleta', 'bici', 'bicicletas', 'bicycle', 'bike'], 'bicycle', 'bicycles', 'vehicle'],
-  [['tren', 'trenes', 'locomotora', 'train', 'trains'], 'train', 'trains', 'vehicle'],
-  [['avion', 'aviones', 'avioneta', 'airplane', 'plane'], 'airplane', 'airplanes', 'vehicle'],
+  [['tren', 'trenes', 'train', 'trains'], 'train', 'trains', 'vehicle'],
+  [['locomotora'], 'locomotive', 'locomotives', 'vehicle'],
+  [['avion', 'aviones', 'airplane', 'plane'], 'airplane', 'airplanes', 'vehicle'],
+  [['avioneta'], 'small propeller plane', 'small propeller planes', 'vehicle'],
   [['helicoptero', 'helicopteros', 'helicopter'], 'helicopter', 'helicopters', 'vehicle'],
-  [['barco', 'barcos', 'velero', 'veleros', 'bote', 'yate', 'boat', 'ship', 'sailboat'], 'sailboat', 'sailboats', 'vehicle'],
+  [['barco', 'barcos', 'ship'], 'ship', 'ships', 'vehicle'],
+  [['barco de vela', 'barcos de vela', 'barco a vela', 'barcos a vela'], 'sailboat', 'sailboats', 'vehicle'],
+  [['barco de papel', 'barcos de papel', 'barquito de papel', 'barquitos de papel'], 'origami paper boat', 'origami paper boats', 'object'],
+  [['velero', 'veleros', 'sailboat'], 'sailboat', 'sailboats', 'vehicle'],
+  [['bote', 'boat'], 'boat', 'boats', 'vehicle'],
+  [['bote de basura', 'botes de basura'], 'trash can', 'trash cans', 'object'],
+  [['bote de reciclaje', 'botes de reciclaje'], 'recycling bin', 'recycling bins', 'object'],
+  [['bote de pintura', 'botes de pintura'], 'paint can', 'paint cans', 'object'],
+  [['yate'], 'yacht', 'yachts', 'vehicle'],
   [['submarino', 'submarinos', 'submarine'], 'submarine', 'submarines', 'vehicle'],
   [['cohete', 'cohetes', 'rocket', 'rockets'], 'rocket', 'rockets', 'vehicle'],
 
   // Plants, Food & Objects
   [['rosa', 'rosas', 'rose', 'roses'], 'rose flower', 'rose flowers', 'plant'],
-  [['flor', 'flores', 'tulipan', 'girasol', 'orquidea', 'flower', 'flowers'], 'flower', 'flowers', 'plant'],
-  [['arbol', 'arboles', 'cerezo', 'pino', 'roble', 'tree', 'trees'], 'tree', 'trees', 'plant'],
+  [['flor', 'flores', 'flower', 'flowers'], 'flower', 'flowers', 'plant'],
+  [['tulipan'], 'tulip', 'tulips', 'plant'],
+  [['girasol'], 'sunflower', 'sunflowers', 'plant'],
+  [['orquidea'], 'orchid', 'orchids', 'plant'],
+  [['arbol', 'arboles', 'tree', 'trees'], 'tree', 'trees', 'plant'],
+  [['cerezo'], 'cherry tree', 'cherry trees', 'plant'],
+  [['pino'], 'pine tree', 'pine trees', 'plant'],
+  [['roble'], 'oak tree', 'oak trees', 'plant'],
   [['hoja', 'hojas', 'leaf', 'leaves'], 'leaf', 'leaves', 'plant'],
+  [['hoja en blanco', 'hojas en blanco'], 'blank sheet of paper', 'blank sheets of paper', 'object'],
+  [['hoja de papel', 'hojas de papel'], 'sheet of paper', 'sheets of paper', 'object'],
+  [['hoja para colorear', 'hojas para colorear'], 'coloring page', 'coloring pages', 'object'],
   [['manzana', 'manzanas', 'apple', 'apples'], 'apple', 'apples', 'object'],
   [['naranja', 'naranjas'], 'orange fruit', 'orange fruits', 'object'],
   [['fresa', 'fresas', 'strawberry', 'strawberries'], 'strawberry', 'strawberries', 'object'],
   [['platano', 'banana', 'bananas'], 'banana', 'bananas', 'object'],
-  [['cafe', 'espresso', 'capuchino', 'coffee'], 'coffee', 'coffees', 'object'],
-  [['te', 'tea'], 'tea', 'teas', 'object'],
+  [['cafe', 'coffee'], 'coffee', 'coffees', 'object'],
+  // «té», told apart from the «te» of «te amo» by its accent.
+  [['tea'], 'tea', 'teas', 'object'], [['tea helado', 'tea frio'], 'iced tea', 'iced teas', 'object'], [['tea verde'], 'green tea', 'green teas', 'object'],
+  [['espresso'], 'espresso', 'espressos', 'object'],
+  [['capuchino'], 'cappuccino', 'cappuccinos', 'object'],
+  // «te» by itself is a pronoun: «te amo».
   [['pastel', 'torta', 'tarta', 'pasteles', 'cake'], 'cake', 'cakes', 'object'],
   [['helado', 'helados', 'ice cream'], 'ice cream', 'ice creams', 'object'],
   [['pizza', 'pizzas'], 'pizza', 'pizzas', 'object'],
   [['hamburguesa', 'hamburguesas', 'burger'], 'burger', 'burgers', 'object'],
-  [['pan', 'croissant'], 'artisan bread', 'artisan breads', 'object'],
+  [['pan'], 'artisan bread', 'artisan breads', 'object'],
+  [['croissant'], 'croissant', 'croissants', 'object'],
   [['copa', 'copas', 'vaso', 'vasos', 'glass'], 'glass', 'glasses', 'object'],
+  [['copa de vino', 'copas de vino'], 'glass of wine', 'glasses of wine', 'object'],
+  [['copa de vino tinto', 'copas de vino tinto'], 'glass of red wine', 'glasses of red wine', 'object'],
+  [['copa de vino blanco', 'copas de vino blanco'], 'glass of white wine', 'glasses of white wine', 'object'],
+  [['copa de vino rosado', 'copas de vino rosado'], 'glass of rosé wine', 'glasses of rosé wine', 'object'],
+  [['copa del mundo'], 'World Cup trophy', 'World Cup trophies', 'object'],
   [['taza', 'tazas', 'mug', 'cup'], 'cup', 'cups', 'object'],
   [['botella', 'botellas', 'frasco', 'frascos', 'bottle'], 'bottle', 'bottles', 'object'],
-  [['reloj', 'relojes', 'watch', 'clock'], 'watch', 'watches', 'object'],
+  [['reloj', 'relojes', 'watch'], 'watch', 'watches', 'object'],
+  [['reloj de pared', 'relojes de pared'], 'wall clock', 'wall clocks', 'object'],
+  [['clock'], 'clock', 'clocks', 'object'],
   [['libro', 'libros', 'book', 'books'], 'book', 'books', 'object'],
-  [['silla', 'sillas', 'sillon', 'chair', 'armchair'], 'chair', 'chairs', 'object'],
+  [['silla', 'sillas', 'chair'], 'chair', 'chairs', 'object'],
+  [['sillon', 'armchair'], 'armchair', 'armchairs', 'object'],
   [['sofa', 'sofas', 'couch'], 'sofa', 'sofas', 'object'],
-  [['mesa', 'mesas', 'escritorio', 'table', 'desk'], 'table', 'tables', 'object'],
+  [['mesa', 'mesas', 'table'], 'table', 'tables', 'object'],
+  [['escritorio', 'desk'], 'desk', 'desks', 'object'],
   [['cama', 'camas', 'bed'], 'bed', 'beds', 'object'],
   [['ventana', 'ventanas', 'window', 'windows'], 'window', 'windows', 'object'],
   [['puerta', 'puertas', 'door', 'doors'], 'door', 'doors', 'object'],
   [['pared', 'paredes', 'muro', 'muros', 'wall', 'walls'], 'wall', 'walls', 'object'],
-  [['cartel', 'carteles', 'letrero', 'letreros', 'poster', 'posters', 'afiche', 'sign'], 'sign', 'signs', 'object'],
-  [['logo', 'logotipo', 'icono'], 'logo', 'logos', 'object'],
+  [['cartel', 'carteles', 'letrero', 'letreros', 'sign'], 'sign', 'signs', 'object'],
+  [['afiche', 'poster', 'posters'], 'poster', 'posters', 'object'],
+  [['logo', 'logotipo'], 'logo', 'logos', 'object'],
+  [['icono'], 'icon', 'icons', 'object'],
   [['globo', 'globos', 'balloon', 'balloons'], 'balloon', 'balloons', 'object'],
   [['paraguas', 'sombrilla', 'umbrella'], 'umbrella', 'umbrellas', 'object'],
-  [['guitarra', 'guitarras', 'piano', 'violin', 'guitar'], 'guitar', 'guitars', 'object'],
-  [['espada', 'espadas', 'escudo', 'sword'], 'sword', 'swords', 'object'],
+  [['guitarra', 'guitarras', 'guitar'], 'guitar', 'guitars', 'object'],
+  [['piano'], 'piano', 'pianos', 'object'],
+  [['violin'], 'violin', 'violins', 'object'],
+  [['espada', 'espadas', 'sword'], 'sword', 'swords', 'object'],
+  [['escudo'], 'shield', 'shields', 'object'],
   [['corona', 'coronas', 'crown'], 'crown', 'crowns', 'object'],
-  [['sombrero', 'sombreros', 'gorra', 'gorras', 'hat', 'cap'], 'hat', 'hats', 'object'],
+  [['sombrero', 'sombreros', 'hat'], 'hat', 'hats', 'object'],
+  [['sombrero de copa', 'sombreros de copa'], 'top hat', 'top hats', 'object'],
+  [['gorra', 'gorras', 'cap'], 'cap', 'caps', 'object'],
   [['gafas', 'lentes', 'anteojos', 'glasses'], 'glasses', 'glasses', 'object'],
   [['bufanda', 'bufandas', 'scarf'], 'scarf', 'scarves', 'object'],
   [['traje', 'trajes', 'suit', 'suits'], 'tailored suit', 'tailored suits', 'object'],
   [['vestido', 'vestidos', 'dress'], 'dress', 'dresses', 'object'],
-  [['chaqueta', 'abrigo', 'capa', 'jacket', 'coat'], 'jacket', 'jackets', 'object'],
+  [['chaqueta', 'jacket'], 'jacket', 'jackets', 'object'],
+  [['abrigo', 'coat'], 'coat', 'coats', 'object'],
+  [['capa'], 'cape', 'capes', 'object'],
   [['corbata', 'corbatas', 'tie'], 'necktie', 'neckties', 'object'],
-  [['collar', 'collares', 'necklace', 'collar'], 'collar', 'collars', 'object'],
-  [['zapatilla', 'zapatillas', 'zapato', 'zapatos', 'botas', 'sneaker', 'shoe', 'shoes'], 'sneaker', 'sneakers', 'object'],
-  [['mochila', 'mochilas', 'maleta', 'backpack'], 'backpack', 'backpacks', 'object'],
-  [['lampara', 'lamparas', 'linterna', 'farol', 'lantern', 'lamp'], 'lantern', 'lanterns', 'object'],
-  [['pelota', 'balon', 'esfera', 'ball', 'sphere'], 'ball', 'balls', 'object'],
-  [['castillo', 'castillos', 'palacio', 'castle', 'palace'], 'castle', 'castles', 'place'],
-  [['casa', 'casas', 'cabana', 'house', 'cabin'], 'house', 'houses', 'place'],
-  [['edificio', 'edificios', 'rascacielos', 'torre', 'building', 'skyscraper', 'tower'], 'building', 'buildings', 'place'],
+  [['collar', 'collares'], 'collar', 'collars', 'object'],
+  [['collar de perlas', 'collares de perlas', 'pearl necklace', 'pearl necklaces'], 'pearl necklace', 'pearl necklaces', 'object'],
+  [['necklace', 'necklaces'], 'necklace', 'necklaces', 'object'],
+  [['zapatilla', 'zapatillas', 'sneaker'], 'sneaker', 'sneakers', 'object'],
+  [['zapato', 'zapatos', 'shoe', 'shoes'], 'shoe', 'shoes', 'object'],
+  [['botas'], 'boots', 'boots', 'object'],
+  [['mochila', 'mochilas', 'backpack'], 'backpack', 'backpacks', 'object'],
+  [['maleta'], 'suitcase', 'suitcases', 'object'],
+  [['lampara', 'lamparas', 'lamp'], 'lamp', 'lamps', 'object'],
+  [['linterna', 'farol', 'lantern'], 'lantern', 'lanterns', 'object'],
+  [['pelota', 'balon', 'ball'], 'ball', 'balls', 'object'],
+  [['esfera', 'sphere'], 'sphere', 'spheres', 'object'],
+  [['castillo', 'castillos', 'castle'], 'castle', 'castles', 'place'],
+  [['palacio', 'palace'], 'palace', 'palaces', 'place'],
+  [['casa', 'casas', 'house'], 'house', 'houses', 'place'],
+  [['cabana', 'cabin'], 'cabin', 'cabins', 'place'],
+  [['edificio', 'edificios', 'building'], 'building', 'buildings', 'place'],
+  [['skyscraper', 'rascacielos'], 'skyscraper', 'skyscrapers', 'place'],
+  [['torre', 'tower'], 'tower', 'towers', 'place'],
+  [['torre eiffel'], 'Eiffel Tower', 'Eiffel Towers', 'place'],
   [['puente', 'puentes', 'bridge'], 'bridge', 'bridges', 'place'],
   [['faro', 'faros', 'lighthouse'], 'lighthouse', 'lighthouses', 'place'],
 
   // Places, Settings & Nature
-  [['playa', 'playas', 'costa', 'orilla', 'beach', 'coast'], 'sandy beach', 'sandy beaches', 'place'],
-  [['mar', 'oceano', 'olas', 'sea', 'ocean'], 'ocean', 'oceans', 'place'],
+  [['playa', 'playas', 'beach'], 'sandy beach', 'sandy beaches', 'place'],
+  [['costa', 'coast'], 'coast', 'coasts', 'place'],
+  [['orilla'], 'shore', 'shores', 'place'],
+  [['mar', 'oceano', 'ocean'], 'ocean', 'oceans', 'place'], // «sea» is also in «que sea moderno»
+  [['olas'], 'waves', 'waves', 'place'],
   [['lago', 'laguna', 'lagos', 'lake'], 'lake', 'lakes', 'place'],
-  [['rio', 'rios', 'cascada', 'cascadas', 'river', 'waterfall'], 'river', 'rivers', 'place'],
-  [['bosque', 'bosques', 'selva', 'jungla', 'forest', 'jungle'], 'forest', 'forests', 'place'],
-  [['parque', 'parques', 'jardin', 'jardines', 'prado', 'campo', 'park', 'garden', 'meadow'], 'park', 'parks', 'place'],
-  [['montana', 'montanas', 'cordillera', 'volcan', 'valle', 'mountain', 'mountains'], 'mountain', 'mountains', 'place'],
-  [['desierto', 'dunas', 'desert'], 'desert', 'deserts', 'place'],
-  [['ciudad', 'ciudades', 'pueblo', 'aldea', 'city', 'town'], 'city', 'cities', 'place'],
-  [['calle', 'calles', 'avenida', 'callejon', 'street', 'avenue'], 'street', 'streets', 'place'],
-  [['oficina', 'oficinas', 'estudio', 'taller', 'office', 'studio', 'workshop'], 'office', 'offices', 'place'],
-  [['cafeteria', 'restaurante', 'bar', 'cocina', 'cafe', 'restaurant', 'kitchen'], 'cafe', 'cafes', 'place'],
-  [['biblioteca', 'libreria', 'museo', 'library', 'museum'], 'library', 'libraries', 'place'],
-  [['habitacion', 'dormitorio', 'cuarto', 'room', 'bedroom'], 'room', 'rooms', 'place'],
-  [['cielo', 'cielos', 'nube', 'nubes', 'sky', 'clouds'], 'sky', 'clouds', 'place'],
-  [['espacio', 'cosmos', 'galaxia', 'universo', 'outer space', 'galaxy'], 'outer space', 'galaxies', 'place'],
+  [['rio', 'rios', 'river'], 'river', 'rivers', 'place'],
+  [['cascada', 'cascadas', 'waterfall'], 'waterfall', 'waterfalls', 'place'],
+  [['bosque', 'bosques', 'forest'], 'forest', 'forests', 'place'],
+  [['selva', 'jungla', 'jungle'], 'jungle', 'jungles', 'place'],
+  [['parque', 'parques', 'park'], 'park', 'parks', 'place'],
+  [['jardin', 'jardines', 'garden'], 'garden', 'gardens', 'place'],
+  [['prado', 'meadow'], 'meadow', 'meadows', 'place'],
+  [['campo'], 'field', 'fields', 'place'],
+  [['montana', 'montanas', 'mountain', 'mountains'], 'mountain', 'mountains', 'place'],
+  [['cordillera'], 'mountain range', 'mountain ranges', 'place'],
+  [['volcan'], 'volcano', 'volcanoes', 'place'],
+  [['valle'], 'valley', 'valleys', 'place'],
+  [['desierto', 'desert'], 'desert', 'deserts', 'place'],
+  [['dunas'], 'sand dunes', 'sand dunes', 'place'],
+  [['ciudad', 'ciudades', 'city'], 'city', 'cities', 'place'],
+  [['pueblo', 'town'], 'small town', 'small towns', 'place'],
+  [['aldea'], 'village', 'villages', 'place'],
+  [['calle', 'calles', 'street'], 'street', 'streets', 'place'],
+  [['avenida', 'avenue'], 'avenue', 'avenues', 'place'],
+  [['callejon'], 'alley', 'alleys', 'place'],
+  [['oficina', 'oficinas', 'office'], 'office', 'offices', 'place'],
+  [['taller', 'workshop'], 'workshop', 'workshops', 'place'],
+  [['estudio', 'studio'], 'studio', 'studios', 'place'],
+  [['cafeteria'], 'cafe', 'cafes', 'place'],
+  [['restaurante', 'restaurant'], 'restaurant', 'restaurants', 'place'],
+  [['bar'], 'bar', 'bars', 'place'],
+  [['cocina', 'kitchen'], 'kitchen', 'kitchens', 'place'],
+  [['biblioteca', 'library'], 'library', 'libraries', 'place'],
+  [['libreria'], 'bookstore', 'bookstores', 'place'],
+  [['museo', 'museum'], 'museum', 'museums', 'place'],
+  [['habitacion', 'cuarto', 'room'], 'room', 'rooms', 'place'],
+  [['dormitorio', 'bedroom'], 'bedroom', 'bedrooms', 'place'],
+  [['cielo', 'cielos', 'sky'], 'sky', 'skies', 'place'],
+  [['nube', 'nubes', 'clouds'], 'cloud', 'clouds', 'place'],
+  [['espacio', 'cosmos', 'universo', 'outer space'], 'outer space', 'outer space', 'place'],
+  [['galaxia', 'galaxy'], 'galaxy', 'galaxies', 'place'],
   [['luna', 'moon'], 'moon', 'moons', 'place'],
   [['sol', 'sun'], 'sun', 'suns', 'place'],
-  [['nieve', 'hielo', 'snow'], 'snow', 'snow', 'place'],
+  [['nieve', 'snow'], 'snow', 'snow', 'place'],
+  [['hielo'], 'ice', 'ice', 'place'],
 ];
 
 const ADJECTIVE_MAP = new Map([
@@ -706,6 +858,7 @@ const ADJECTIVE_MAP = new Map([
   ['majestuoso', 'majestic'], ['majestuosa', 'majestic'], ['epico', 'epic'], ['epica', 'epic'],
   ['hermoso', 'beautiful'], ['hermosa', 'beautiful'], ['elegante', 'elegant'], ['elegantes', 'elegant'],
   ['moderno', 'modern'], ['moderna', 'modern'], ['modernos', 'modern'], ['modernas', 'modern'],
+  ['joven', 'young'], ['anciano', 'elderly'], ['anciana', 'elderly'],
   ['antiguo', 'ancient'], ['antigua', 'ancient'], ['viejo', 'weathered'], ['vieja', 'weathered'], ['colonial', 'colonial'],
   ['futurista', 'futuristic'], ['futuristas', 'futuristic'], ['espacial', 'space'], ['espaciales', 'space'],
   ['costero', 'coastal'], ['costera', 'coastal'], ['costeros', 'coastal'], ['costeras', 'coastal'],
@@ -761,6 +914,7 @@ const CONNECTOR_SPECS = [
   ['de cuerpo entero', 'in a full-body shot'],
   ['en primer plano', 'in the foreground'],
   ['al fondo', 'in the background'],
+  ['al pastel', 'in pastel'],
   ['en el centro', 'in the center'],
 
   // Multi-word spatial prepositions
@@ -820,6 +974,8 @@ const CONNECTOR_SPECS = [
   ['pintando', 'painting'],
   ['tocando', 'playing'],
   ['bailando', 'dancing'],
+  ['bailando flamenco', 'dancing flamenco'],
+  ['espacio para', 'empty space for'],
   ['cantando', 'singing'],
   ['tomando', 'drinking'],
   ['bebiendo', 'drinking'],
@@ -848,7 +1004,7 @@ const CONNECTOR_SPECS = [
 
   // Single-word prepositions & conjunctions
   ['con', '__WITH__'],
-  ['sobre', 'on top of'],
+  ['sobre', '__ON_OVER__'],
   ['bajo', 'under'],
   ['entre', 'between'],
   ['hacia', 'toward'],
@@ -874,7 +1030,7 @@ const NOUN_PHRASE_LOOKUP = [];
 for (const [forms, sg, pl, surfaceClass] of NOUN_ENTRIES) {
   for (let i = 0; i < forms.length; i += 1) {
     const normForm = normalizeTokenKey(forms[i]);
-    const isPluralForm = normForm !== normalizeTokenKey(forms[0]) && /s$/.test(normForm) && !/gafas|lentes|anteojos|paraguas|arcoiris/.test(normForm);
+    const isPluralForm = normForm !== normalizeTokenKey(forms[0]) && /s(?:$| )/.test(normForm) && !/gafas|lentes|anteojos|paraguas|arcoiris/.test(normForm); // «copas de vino»
     NOUN_PHRASE_LOOKUP.push({
       words: normForm.split(' '),
       sg,
@@ -915,20 +1071,42 @@ const CONNECTOR_LOOKUP = CONNECTOR_SPECS
   .map(([es, en]) => ({ words: normalizeTokenKey(es).split(' '), en }))
   .sort((a, b) => b.words.length - a.words.length);
 
+// «una familia joven», «un televisor chico»: how they are, and not one more person.
+const HOW_IT_IS = new Map([['young person', 'young'], ['young man', 'small'], ['young woman', 'small'], ['elderly man', 'elderly'], ['elderly woman', 'elderly']]);
+// What the picture is, and not something that it shows: «una ilustración digital de un perro rojo» locks the red of the dog.
+const MEDIUM_WORDS = new Map([['foto', 'photo'], ['fotos', 'photos'], ['fotografia', 'photo'], ['fotografias', 'photos'], ['ilustracion', 'illustration'], ['ilustraciones', 'illustrations'],
+  ['dibujo', 'drawing'], ['dibujos', 'drawings'], ['retrato', 'portrait'], ['retratos', 'portraits'], ['escena', 'scene'], ['escenas', 'scenes']]);
+const HOW_THEY_ARE = new Map([['jovenes', 'young'], ['ancianos', 'elderly'], ['ancianas', 'elderly']]); // «mujeres jóvenes»; by themselves they are who they are
+const GENTLEMAN_RE = /\b(?:trajes?|ternos?|smoking|esmoquin|corbat(?:a|in)s?|sombreros?|bastones|baston|bigotes?|monoculo|elegantes?|damas?|senoras?|ingles(?:es)?|anciano|mayor|\d+ anos|barber\w+|peluquer\w+|corte de (?:pelo|cabello)|ropa|moda|camisas?|pantalon(?:es)?|zapatos?|relojes|reloj|perfumes?|colonia|banos?|oficina|ejecutivo|empresario|boda|(?:tomando|bebiendo) (?:un )?(?:te|cafe|whisky))\b/;
+const ARMED_RE = /\b(?:espadas?|armaduras?|castillos?|caballos?|dragon(?:es)?|lanzas?|escudos?|medieval(?:es)?|reinos?|batallas?|templarios?|cruzad[oa]s?|zodiaco|mesa redonda|jedi|andantes?|princesas?|reina)\b/;
+const HAS_AGE_RE = /^(?:familia|pareja|matrimonio|gente|persona|modelo|actor|actriz|cantante|artista|senora?)$/;
+const HAS_SIZE_RE = /^(?:(?:televisor|departamento|tamano) chico|(?:familia|talla) chica)$/; // «una pareja chico y chica» are two
+// «un globo sobre el mar» is over it; «un gato sobre la casa» and «un barco sobre el mar» are on it.
+const NEVER_STANDS_RE = /^(?:balloon|airplane|small propeller plane|helicopter|rocket|moon|sun|cloud|rainbow|bridge)$/;
+const FLIES_RE = /^(?:dragon|bird|eagle|falcon|dove|raven|owl|hummingbird|parrot|macaw|butterfly|bee)$/;
+const POSED_RE = /^(?:sentad|parad|acostad|echad|dormid|recostad|arrodillad|apoyad|tumbad|posad)[oa]s?$|^pie$|(?:ando|iendo|yendo)$/;
+const MOVES_IN_THE_AIR_RE = /^(?:volando|flotando|planeando|brillando|cayendo|saliendo|asomando|pasando)$/;
+const IN_THE_SKY_RE = /^(?:moon|sun|cloud|rainbow)$/;
+const TELLS_RE = /^(?:\w+ )?(?:infografias?|afiches?|posters?|laminas?|folletos?|flyers?|volantes?|presentacion(?:es)?|diapositivas?|posts?|publicacion(?:es)?|portadas?|banners?|cuentos?|comics?|historietas?)(?: \w+)? sobre$/;
+const STOOD_ON_RE = /^(?:building|skyscraper|house|cabin|castle|palace|tower|Eiffel Tower|lighthouse|snow|ice|cloud)$/;
+const STORY_RE = /\b(?:infografias?|presentacion(?:es)?|diapositivas?|posts?|publicacion(?:es)?|cuentos?|comics?|historietas?)\b/;
+const LIES_ON_RE = /^(?:(?:un|una|unos|unas|el|la|los|las) )?(?:fondos?|papel|carton|madera|mesas?|alfombras?|telas?|lienzos?|marmol|escritorios?|superficies?|mantel(?:es)?|pared(?:es)?|piso|suelo|cesped|pasto|cemento|ladrillos?|puertas?|ventanas?|entradas?|fachadas?|techos?|escenarios?|pizarras?|parabrisas|vitrinas?|mostrador(?:es)?|autos?|carros?|camion(?:es)?)\b/;
 const WEARABLE_OBJECTS = new Set([
   'sunglasses', 'glasses', 'hat', 'hats', 'crown', 'crowns', 'scarf', 'scarves',
-  'tailored suit', 'tailored suits', 'dress', 'dresses', 'jacket', 'jackets',
-  'necktie', 'neckties', 'collar', 'collars', 'sneaker', 'sneakers', 'backpack', 'backpacks',
+  'top hat', 'top hats', 'tailored suit', 'tailored suits', 'dress', 'dresses', 'jacket', 'jackets', 'coat', 'coats', 'cape', 'capes', 'cap', 'caps',
+  'necktie', 'neckties', 'collar', 'collars', 'necklace', 'pearl necklace', 'sneaker', 'sneakers', 'shoe', 'shoes', 'boot', 'boots', 'backpack', 'backpacks',
   'spacesuit', 'spacesuits',
 ]);
 
 const ON_SURFACE_PLACES = new Set([
   'sandy beach', 'sandy beaches', 'table', 'tables', 'chair', 'chairs', 'sofa', 'sofas',
   'bed', 'beds', 'wall', 'walls', 'bridge', 'bridges', 'street', 'streets', 'moon', 'mountain', 'mountains',
+  'desk', 'desks', 'armchair', 'armchairs', 'avenue', 'avenues', 'coast', 'coasts', 'shore', 'shores', 'sand dunes',
 ]);
 
 const UNCOUNTABLE_OR_PLURAL_INVARIANT = new Set([
-  'sunglasses', 'glasses', 'coffee', 'tea', 'snow', 'ice cream', 'artisan bread', 'outer space',
+  'sunglasses', 'glasses', 'coffee', 'tea', 'iced tea', 'green tea', 'snow', 'ice', 'waves', 'boots', 'sand dunes', 'ice cream', 'artisan bread', 'outer space',
+  'Costa Rica', 'Black Forest', 'Iguazu Falls', 'Niagara Falls',
 ]);
 
 // Common English words so mixed or pure-English prompts aren't misclassified as untranslated Spanish.
@@ -957,8 +1135,107 @@ function matchWordsAt(normTokens, pos, patternWords) {
   return true;
 }
 
+const NOT_COUNTED_RE = /^(?:anos?|mes(?:es)?|semanas?|dias?|horas?|hrs|h|minutos?|min|segundos?|am|pm|soles|dolares|pesos|euros|kilos?|kg|gramos?|litros?|ml|metros?|cm|mm|m|km|px|pulgadas?|grados?|years?|months?|weeks?|days?|hours?|minutes?|dollars?|cuartos|a|al|o|u|e|por|que|es|no|junt[oa]s|tier|storey|story|layer|bedroom|door|seat|star|wheel|level|lane|piece)$/;
+const IS_PLURAL_RE = /^(?:\p{L}{2,}s|men|women|children|people|mice|feet|fish|sheep|deer)$/iu;
+/** «somos 5», «una familia de 4 en la playa»: people, that nothing names. */
+const countsPeople = (rawTokens, normTokens, at) => (/^(?:somos|eramos|seremos|sean)$/.test(normTokens[at - 1] || '') || (/^(?:de|of)$/.test(normTokens[at - 1] || '') && /^(?:familia|grupo|equipo|banda|family|group|team|band)$/.test(normTokens[at - 2] || '')))
+  && (!/^[\p{L}\d]/u.test(rawTokens[at + 1] || '') || CONNECTOR_LOOKUP.some(({ words }) => matchWordsAt(normTokens, at + 1, words)));
+/** «3 reyes», «dos pequeños hijos» and «2 black cats» are painted that many times; «el 5 de julio», «el número 10 rojo» and «5 años» are only said. */
+function countsWhatFollows(rawTokens, normTokens, at) {
+  const [next, word] = [rawTokens[at + 1], normTokens[at + 1]];
+  if (!/^\p{L}/u.test(next || '') || NOT_COUNTED_RE.test(word) || EXACT_COUNT_MAP.has(word) || CONNECTOR_LOOKUP.some(({ words }) => matchWordsAt(normTokens, at + 1, words))) return false;
+  if (at === 0) return true; // «3 Minions», «tres pequeñas hadas»
+  const isTrait = ADJECTIVE_MAP.has(word) || [COLOR_PHRASE_LOOKUP, MATERIAL_PHRASE_LOOKUP].some((known) => known.some(({ words }) => matchWordsAt(normTokens, at + 1, words)));
+  return isTrait ? IS_PLURAL_RE.test(next) || IS_PLURAL_RE.test(rawTokens[at + 2] || '') : /^\p{Ll}/u.test(next) || IS_PLURAL_RE.test(next); // «4 Avengers», and not «iPhone 15 Pro»
+}
+
+// ── The words that a picture has to say ───────────────────────────────────
+// «que diga Dulce Hogar con flores», «se llama Luna»: what is a name and what is a flower, only who reads the whole message can tell. The
+// scene stops there, so nothing of it is translated, and who paints reads it in their own message.
+const NAMES_WORDS = '(?:textos?|titulos?|frases?|palabras?|nombres?|mensajes?|lemas?|e?slogan)';
+// «con el texto en blanco y un gato» tells how it looks, and gives none.
+const LOOKS_SO = ' (?:(?:mas|muy) (?:grande|chic|pequen|alt|baj|claro|oscuro)\\p{L}*|igual|(?:en|sobre|con) (?:un )?fondo \\p{L}+|(?:en|de|a) (?:color )?(?:blanc|negr|roj|azul|verd|amarill|dorad|platead|naranj|rosa|morad|celest|gris|marron|turques|beige|violet)\\p{L}*)(?:$|[,.;]| (?:y|con|sobre|en|para) )';
+// «no le pongas texto», «quita el texto y pon el fondo azul», «no cambies el título», «el color del texto a dorado», «escribiendo un mensaje» give none.
+const GIVES_NONE = '(?:sin|ni|nada de|evit\\p{L}*|quit\\p{L}*|borr\\p{L}*|elimin\\p{L}*|sac(?:a|ar|ale|ame)|remuev\\p{L}*|dej\\p{L}*|mant\\p{L}*|conserv\\p{L}*|respet\\p{L}*|color|tamano|fuente|tipografia|haz|hacer|agrand\\p{L}*'
+  + '|(?:escrib|envi|mand|recib)\\p{L}*ndo|leyendo|no (?!olvid|falt|solo)(?:\\p{L}+ )?\\p{L}+)';
+const OF_IT = '(?: (?:el|la|los|las|es[ae]|est[ea]|del?|todos?|todas?|mis?|sus?|mas|otr[oa]|una?|ningun|ninguna|les?))';
+const GIVES_WORDS_RE = new RegExp(`(?<![\\p{L}\\p{N}])(?:${[
+  '(?:(?:y|para|donde) )?(?:que|donde) (?:(?:me|le|se|solo) )?(?:digan?|dicen?|pongan?)', 'que se lean?', 'diciendo', '(?:(?:que|y) )?se llaman?', 'llamad[oa]s?(?! (?:al?|por)\\b)', '(?:that|which) (?:says?|reads?)', 'saying',
+  `(?:(?:con|de|del|y|que|tenga|lleve|el|las?|los|una?|mis?|sus?|est[ae]s?|siguientes?) ){0,4}(?<!(?<!\\p{L})${GIVES_NONE}${OF_IT}{0,3} )(?!(?<=(?<!\\p{L})mi )nombre es )${NAMES_WORDS}(?!${LOOKS_SO})`, 'with the (?:text|words?|title|name)',
+].join('|')})(?![\\p{L}\\p{N}])(?!.{0,60}__Q\\d)`, 'iu');
+const NAMED_RE = /(?:se llaman?|llamad[oa]s?) *$/iu;
+const BEING_RE = /(?<!\p{L})(?:perr|gat|cachorr|conej|caball|mascota|hij|nin|nen|beb|sobrin|niet|abuel|herman|prim|espos|novi|amig|chic|joven|muchach|hombre|mujer|senor|princes|princip|superh|heroe|heroina|personaje|robot|dragon|unicorni|bruj|hada|duende|sirena|mag[oa]s?(?!\p{L})|guerrer|caballer|detective|astronaut|pirat|ninja|vampir|monstr|alien|munec|peluch|os[oa]s?(?!\p{L}))\p{L}*(?: \p{L}+){0,3} (?:que )?$/iu;
+// «el matrimonio de Rosa y Carlos», «la doctora Blanca Rojas», «los 15 de Luna»: names, and not a rose, two colours nor a moon. In «la Luna», «un gato Negro» or «un jardín de Rosas» they are not.
+const FIRST_NAME_RE = /^(?:rosa|celeste|luna|violeta|blanca|leon|paloma|estrella|sol|mar|perla|esmeralda|jazmin|margarita|aurora|azucena|iris|angel|rubi|paz|nieves|dolores)$/;
+const SURNAME_RE = /^(?:rojas|flores|rosas|blanco|leon|angeles|torres|rios?|rivera|campos?|castillo|cordero|lobo|delgado|moreno|rubio|calvo|reyes|rey|guerra|paz|cruz|silva|prado|valle|mesa|puentes?|iglesias|montes?|gallo|toro|estrada|plaza|bosque|cuadros|salas|palacios|casas|vega|luna|mar)$/;
+const TITLED_RE = /^(?:familia|doctora?|dra?|senora?|sra?|don|dona|profesora?|miss)$/;
+const CALLED_AFTER_RE = /^(?:de|para|a|con|y|e|soy|llama[ns]?|llamad[oa]s?|perr(?:[oa]|it[oa])|gat(?:[oa]|it[oa])|mascota|bebe|mama|papa|ti[ao]|abuel[ao]|hij[ao]|herman[ao]|novi[ao]|espos[ao]|amig[ao]|for|of|and|with)$/;
+/** The tokens where these rules look for things, without the ones that are somebody's name. `before`: the word that was cut from the front. */
+function withoutNames(rawTokens, normTokens, before) {
+  const isCapital = (at) => /^\p{Lu}\p{Ll}+$/u.test(rawTokens[at] || '');
+  const said = rawTokens.filter((token) => /^\p{L}{3,}$/u.test(token));
+  if (said.filter((token) => /^\p{Lu}/u.test(token)).length > said.length / 2) return normTokens; // «Un Banner Rojo Para Mi Tienda»
+  return normTokens.map((token, at) => {
+    const previous = at ? normTokens[at - 1] : before;
+    const isName = isCapital(at) && (TITLED_RE.test(previous) ? FIRST_NAME_RE.test(token) || SURNAME_RE.test(token)
+      : (CALLED_AFTER_RE.test(previous) && FIRST_NAME_RE.test(token)) || ((at > 1 || (at && before)) && isCapital(at - 1) && SURNAME_RE.test(token)));
+    return isName ? `_${token}` : token;
+  });
+}
+/** Where the words to write start, or null. «un perrito llamado Max en la playa» gives a name, and none to write; «una gata llamada luna» stops there, or a moon would be painted. */
+function wordsToWrite(text) {
+  const found = GIVES_WORDS_RE.exec(text);
+  if (!found || !NAMED_RE.test(found[0])) return found;
+  const start = found.index + found[0].length;
+  const [name = ''] = /^ [^,.;]{0,60}/u.exec(text.slice(start)) || [];
+  const [first, ...others] = name.trim().split(' ');
+  const said = [/^\p{Lu}/u.test(first) && FIRST_NAME_RE.test(normalizeTokenKey(first)) ? '' : first, ...others.slice(0, others.findIndex((word) => !/^\p{Lu}/u.test(word)) + 1 || others.length)].map(normalizeTokenKey);
+  const isKnown = said.some((word, at) => word && (ADJECTIVE_MAP.has(word) || [NOUN_PHRASE_LOOKUP, COLOR_PHRASE_LOOKUP, MATERIAL_PHRASE_LOOKUP].some((known) => known.some(({ words }) => matchWordsAt(said, at, words)))));
+  if (!first || isKnown || !BEING_RE.test(text.slice(Math.max(0, found.index - 60), found.index))) return found;
+  const next = wordsToWrite(text.slice(start));
+  return next && Object.assign(next, { index: next.index + start });
+}
+// «que diga Gran Venta | y el fondo rojo», «… | y agrega 2 globos»: that much is no name.
+const GOES_ON_RE = /(?<=\p{L}[\s,;]{1,3})(?:(?:(?<=[,;] ?)|(?:y|con|en|sobre|pero|and|with|on) )(?:(?:el|un|su|the|a) )?(?:fondo|background)|(?:y|pero|and) (?:pon|cambi|agreg|anad|quit|borr|elimin|add|remove|change)\p{L}*)(?!\p{L})/iu;
+/** Whether they give words to write without quotes: then the message has to reach whoever paints whole. */
+const givesWords = (text) => Boolean(wordsToWrite(plainCopy(shieldQuotedLiterals(collapseSpaces(text).normalize('NFC')).shielded)));
+const THEIR_WORDS = 'About the person\'s message: words to write, if it gives any, go exactly as spelled there and in their own language; the rest of it tells what to show.';
+// «que diga…» and «con la frase…», and not «un niño llamado Mateo» nor «dame una frase».
+const TO_WRITE_RE = new RegExp(`(?<![a-z\\d])(?:(?:que|donde) (?:(?:me|le|se|solo) )?(?:digan?|dicen?|pongan?)|diciendo|(?:that|which) (?:says?|reads?)|saying|(?:con|with) (?:(?:el|las?|los|una?|the|my|mis?|est[ae]) ){0,2}(?:${NAMES_WORDS}|text|words?|title|name)(?! (?:sobre|acerca|about)\\b))(?![a-z\\d])`, 'g');
+const ORDERS_RE = /(?<![a-z\d])(?:borr|quit|elimin|sac(?=a|ar|ale|alo|ala)|remov|delet|eras|haz|hag|hac|crea|gener|dibuj|disen|pint|ilustr|elabor|prepar|pon|agreg|anad|quier|quisier|necesit|make|create|generate|draw|paint|design|add|want|need)[a-z]*(?![a-z\d])/g;
+/** Where the last order of a text starts, and whether it takes something away: «borra las letras que dicen SALE» writes nothing. */
+function lastOrder(text) {
+  const { index = 0, 0: verb = '' } = [...text.toLowerCase().matchAll(ORDERS_RE)].pop() || {};
+  return { index, removes: /^(?:borr|quit|elimin|sac|remov|delet|eras)/.test(verb) };
+}
+/**
+ * A prompt by a model that read the whole message, with the words to write that it left out, in the order that gives them: «escribe un
+ * anuncio y haz un cartel que diga SE VENDE» → «haz un cartel que diga SE VENDE». What the person wants in the answer, a story or a
+ * translation, is no matter of whoever paints.
+ */
+function withWordsLeftOut(prompt, message) {
+  const wordsIn = (text) => text.match(/[a-z\d]+/g) || [];
+  const carried = ` ${wordsIn(plainCopy(prompt).toLowerCase()).join(' ')} `;
+  const given = String(message || '').slice(0, 4000).split(/[\n;]+|[.!?…]+(?=\s|$)/).flatMap((line) => {
+    const plain = plainCopy(line).toLowerCase();
+    return [...plain.matchAll(TO_WRITE_RE)].map((cue) => {
+      // The first two: «Lola y otro que diga Pepe» → «lola».
+      const [words] = plain.slice(cue.index + cue[0].length).replace(/^(?:[\s:"'«“]|(?:en|con|in|with|el|la|the)\b)+/, '').split(/[,:"»”]|\s(?:y|e|and|con|with|en|in|para|for)\s/);
+      return { line, plain, at: cue.index, words: wordsIn(words).slice(0, 2).join(' ') };
+    }).filter(({ words }) => words);
+  });
+  // What it says is already right, also when they asked to correct it or to translate it.
+  if (shieldQuotedLiterals(prompt).quotes.length || givesWords(prompt) || given.some(({ words }) => carried.includes(` ${words} `))) return prompt;
+  for (const { line, plain, at } of given) {
+    const { index, removes } = lastOrder(plain.slice(0, at));
+    const order = line.slice(index).trim();
+    if (!removes && !asksForWords(order) && !ordersWriting(order)) return `${prompt} In the person's own words: «${order}». ${THEIR_WORDS}`;
+  }
+  return prompt;
+}
+
 function fixEnglishIndefiniteArticle(phrase) {
-  return phrase.replace(/\ba\s+([aeiou8])/gi, (m, v) => `${m[0] === 'A' ? 'An' : 'an'} ${v}`);
+  return phrase.replace(/\ba\s+(?!uni|eu|one\b)([aeiou8])/gi, (m, v) => `${m[0] === 'A' ? 'An' : 'an'} ${v}`);
 }
 
 function capitalizeFirst(text) {
@@ -1031,11 +1308,13 @@ function renderNounPhraseEnglish(np, { isPrimarySubject = false, afterWith = fal
   return fixEnglishIndefiniteArticle(collapseSpaces(coreParts.join(' ')));
 }
 
+const TOKEN_RE = /__Q\d+__|#[0-9A-Fa-f]{3,6}\b|\d+(?:[.,:/]\d+)+%?|\d+%|[\p{L}\p{N}][\p{L}\p{N}'-]*|[,.;:!?]/gu;
+
 /**
  * Tier-1 (`<1ms` deterministic, zero network) Compositional ES→EN Visual Scene Compiler.
  */
 function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = null } = {}) {
-  const cleanedWrapper = stripCreationWrapper(rawPrompt);
+  const { order, shown: cleanedWrapper } = splitOrder(rawPrompt);
   if (!cleanedWrapper) {
     return {
       englishScene: '',
@@ -1049,21 +1328,35 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
 
   const { shielded, quotes } = shieldQuotedLiterals(cleanedWrapper);
   const forbidsPeople = /\b(?:sin\s+(?:ningun[oa]?\s+)?(?:personas?|gente|humanos?|peatones|multitud)|without\s+(?:any\s+)?people|no\s+people)\b/i.test(shielded);
-  const { text: positiveText, rewrote: rewroteNegation } = rewriteNegationsPositively(shielded);
+  const words = wordsToWrite(plainCopy(shielded));
+  const goesOn = words && GOES_ON_RE.exec(plainCopy(shielded).slice(words.index + words[0].length));
+  const known = words ? shielded.slice(0, words.index) + (goesOn ? shielded.slice(words.index + words[0].length + goesOn.index) : '') : shielded;
+  const { text: positiveText, rewrote: rewroteNegation } = rewriteNegationsPositively(known);
   const normFull = stripDiacritics(positiveText).toLowerCase();
-  const hasSpanish = SPANISH_SIGNAL_RE.test(normFull) || rewroteNegation;
+  const hasSpanish = SPANISH_SIGNAL_RE.test(stripDiacritics(shielded).toLowerCase()) || rewroteNegation || Boolean(words && !/^(?:that|which|saying|with)\b/i.test(words[0]));
 
   // Split into word + punctuation tokens while preserving `__Q0__` placeholders and `#HEX`.
-  const rawTokens = positiveText.match(/__Q\d+__|#[0-9A-Fa-f]{3,6}\b|[\p{L}\p{N}][\p{L}\p{N}'-]*|[,.;:!?]/gu) || [];
-  const normTokens = rawTokens.map((t) => normalizeTokenKey(t));
+  // «9:16», «10:30», «25.90» and «50%» are one figure each.
+  const rawTokens = positiveText.match(TOKEN_RE) || [];
+  const normTokens = withoutNames(rawTokens, rawTokens.map((t, at) => (/^té$/iu.test(t) || (/^te$/i.test(t) && /^(?:un|el|del|de|tomando|bebiendo|sirviendo|tomar|beber)$/i.test(rawTokens[at - 1] || '')) ? 'tea' : normalizeTokenKey(t))),
+    normalizeTokenKey((order.match(/\p{L}+(?=\P{L}*$)/u) || [''])[0]));
 
   const outFragments = [];
   const untranslatedTokens = [];
-  let totalContentTokens = 0;
+  let totalContentTokens = KNOWN_ORDER_RE.test(order) ? 0 : (order.match(/\p{L}{3,}/gu) || []).length;
   let translatedContentTokens = 0;
   let primarySubject = null;
-  let hasStrongLiteralTrait = Boolean(rewroteNegation || quotes.length > 0);
-  let pendingRelation = null; // '__WITH__' | '__IN_ON__' | null
+  let hasStrongLiteralTrait = Boolean(rewroteNegation || /__Q\d/.test(positiveText));
+  let pendingRelation = null; // '__WITH__' | '__IN_ON__' | '__ON_OVER__' | null
+  let lastNoun = '';
+  let lastNounClass = '';
+  let lastNounIsHeld = false;
+  // «una infografía sobre el agua», «un afiche sobre un perro perdido», and not «un flyer sobre fondo rojo» or «un banner sobre un edificio».
+  const tells = (at, noun) => {
+    const piece = normTokens.slice(Math.max(0, at - 3), at).join(' ');
+    return TELLS_RE.test(piece) && !LIES_ON_RE.test(normTokens.slice(at, at + 2).join(' '))
+      && (STORY_RE.test(piece) || !/^un[oa]?s?$/.test(normTokens[at]) || /^(?:furred|hide|feathered|scaled|person)$/.test(noun?.surfaceClass || ''));
+  };
 
   let i = 0;
   while (i < rawTokens.length) {
@@ -1082,6 +1375,7 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
 
     // 2. Quoted text placeholder passthrough
     if (/^__q\d+__$/i.test(rawTok)) {
+      if (pendingRelation === '__ON_OVER__') outFragments.push('on top of');
       pendingRelation = null;
       outFragments.push(rawTok.toUpperCase());
       i += 1;
@@ -1114,10 +1408,30 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
       }
     }
 
+    const how = !detInfo && !preAdjs.length && HOW_IT_IS.get(matchedNoun?.sg);
+    if (how && (how === 'small' ? HAS_SIZE_RE.test(`${normTokens[i - 1]} ${normTok}`) : HAS_AGE_RE.test(normTokens[i - 1] || ''))) {
+      outFragments.push(how);
+      totalContentTokens += 1;
+      translatedContentTokens += 1;
+      i += 1;
+      continue;
+    }
+
+    // He is a knight unless he wears a suit or dances with a lady, and an «estudio» of lawyers or with books is an office.
+    const sameAs = (sg) => NOUN_PHRASE_LOOKUP.find((entry) => entry.sg === sg && entry.plural === matchedNoun.plural) || matchedNoun;
+    if (/^caballeros?$/.test(matchedNoun?.words.join(' ')) && (matchedNoun.plural || /^para$/.test(normTokens[i - 1]) || GENTLEMAN_RE.test(normFull)) && !ARMED_RE.test(normFull)) matchedNoun = { ...matchedNoun, sg: 'gentleman', pl: 'gentlemen' };
+    if (matchedNoun?.sg === 'studio' && /\b(?:juridic[oa]s?|contables?|legal(?:es)?|notarial|abogad[oa]s?|arquitect\w+|biblioteca|(?:con|de) (?:\w+ )?(?:libros|escritorio))\b/.test(normFull)) matchedNoun = sameAs('office');
+    // «un joven», «una bella joven»
+    if (matchedNoun?.sg === 'young person') {
+      const article = [normTok, normTokens[i - 1], normTokens[i - 2]].find((word) => /^(?:un[ao]?|el|la|est[ae]|es[ae]|otr[ao])$/.test(word || ''));
+      const theirs = article && (article.endsWith('a') ? 'young woman' : 'young man');
+      matchedNoun = NOUN_PHRASE_LOOKUP.find(({ sg }) => sg === theirs) || matchedNoun;
+    }
+
     if (matchedNoun) {
       const np = {
         det: detInfo ? detInfo.det : '',
-        plural: Boolean((detInfo && detInfo.plural) || matchedNoun.plural),
+        plural: Boolean(detInfo?.plural || (matchedNoun.plural && detInfo?.exactCount !== 1)), // «un rascacielos»
         exactCount: detInfo ? detInfo.exactCount : null,
         preAdjs,
         noun: matchedNoun,
@@ -1179,8 +1493,11 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
         }
 
         // 3d. Post-nominal descriptive adjective (`costera`, `gigante`, `realista`, ...)
-        if (ADJECTIVE_MAP.has(normTokens[cursor])) {
-          np.postAdjs.push(ADJECTIVE_MAP.get(normTokens[cursor]));
+        // «un perro chico» is a small one; «un póster chica anime», «un robot chica» and «playa chica tomando sol» show her.
+        const adjective = ADJECTIVE_MAP.get(normTokens[cursor]) || HOW_THEY_ARE.get(normTokens[cursor])
+          || ((normTokens[cursor] === 'chico' || (normTokens[cursor] === 'chica' && /(?:a|moto|foto|mano|cion|dad)$/.test(normTokens[cursor - 1]) && !/(?:ando|iendo|yendo)$/.test(normTokens[cursor + 1] || ''))) && matchedNoun.surfaceClass !== 'person' && !/^(?:logo|poster|sign|icon)$|(?:wallpaper|banner)$/.test(matchedNoun.sg) && 'small');
+        if (adjective) {
+          np.postAdjs.push(adjective);
           cursor += 1;
           keepScanningMods = true;
         }
@@ -1216,9 +1533,20 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
       } else if (pendingRelation === '__IN_ON__') {
         const prep = ON_SURFACE_PLACES.has(matchedNoun.sg) ? 'on' : 'in';
         outFragments.push(prep);
+      } else if (pendingRelation === '__ON_OVER__') {
+        const isSurface = ON_SURFACE_PLACES.has(matchedNoun.sg);
+        const clause = normTokens.slice(rawTokens.findLastIndex((token, at) => at < i && /^[,.;:]$/.test(token)) + 1, i);
+        // «una niña mirando la luna sentada sobre un puente» is on it, and so is who has a balloon.
+        const isStanding = clause.some((word) => POSED_RE.test(word) && !MOVES_IN_THE_AIR_RE.test(word)) || (lastNounIsHeld && !IN_THE_SKY_RE.test(lastNoun));
+        const isOver = !isStanding && matchedNoun.surfaceClass === 'place'
+          && (NEVER_STANDS_RE.test(lastNoun) || (FLIES_RE.test(lastNoun) && !isSurface && !STOOD_ON_RE.test(matchedNoun.sg)));
+        outFragments.push(!isSurface && tells(i, matchedNoun) ? 'about' : isOver ? 'over' : 'on top of');
       }
       const wasAfterWith = pendingRelation === '__WITH__';
       pendingRelation = null;
+      lastNoun = matchedNoun.sg;
+      lastNounClass = matchedNoun.surfaceClass;
+      lastNounIsHeld = wasAfterWith;
 
       outFragments.push(renderNounPhraseEnglish(np, {
         isPrimarySubject: isPrimary,
@@ -1242,7 +1570,7 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
       }
     }
     if (matchedConnector) {
-      if (matchedConnector.en === '__WITH__' || matchedConnector.en === '__IN_ON__') {
+      if (matchedConnector.en.startsWith('__')) {
         pendingRelation = matchedConnector.en;
       } else {
         pendingRelation = null;
@@ -1260,6 +1588,9 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
       pendingRelation = null;
     } else if (pendingRelation === '__IN_ON__') {
       outFragments.push('in');
+      pendingRelation = null;
+    } else if (pendingRelation === '__ON_OVER__') {
+      outFragments.push(tells(i) ? 'about' : 'on top of');
       pendingRelation = null;
     }
 
@@ -1299,8 +1630,10 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
       continue;
     }
 
-    if (ADJECTIVE_MAP.has(normTok)) {
-      outFragments.push(ADJECTIVE_MAP.get(normTok));
+    const word = ADJECTIVE_MAP.get(normTok) || MEDIUM_WORDS.get(normTok);
+    if (word) {
+      if (/^[aeiou]/.test(word) && outFragments[outFragments.length - 1] === 'a') outFragments.splice(-1, 1, 'an');
+      outFragments.push(word);
       totalContentTokens += 1;
       translatedContentTokens += 1;
       i += 1;
@@ -1309,8 +1642,11 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
 
     if (EXACT_COUNT_MAP.has(normTok)) {
       const d = EXACT_COUNT_MAP.get(normTok);
-      if (d.exactCount && d.exactCount >= 2) hasStrongLiteralTrait = true;
-      if (d.det) outFragments.push(d.det);
+      const isAmount = d.exactCount >= 2;
+      const [counts, ofPeople] = isAmount ? [countsWhatFollows, countsPeople].map((test) => test(rawTokens, normTokens, i)) : [];
+      if (counts || ofPeople) hasStrongLiteralTrait = true;
+      const said = ofPeople ? d.det.replace('distinct', 'people') : isAmount && !counts ? String(d.exactCount) : d.det;
+      if (said) outFragments.push(said);
       totalContentTokens += 1;
       translatedContentTokens += 1;
       i += 1;
@@ -1319,7 +1655,7 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
 
     // 7. Proper Nouns (e.g. `Lima`, `París`, `Machu Picchu`, `Tokio`, brand names) & English words
     const isProperCapitalized = i > 0 && /^[A-ZÁÉÍÓÚÑ]/.test(rawTok);
-    const isKnownEnglish = COMMON_ENGLISH_WORDS.has(normTok) || /^\d+$/.test(normTok);
+    const isKnownEnglish = COMMON_ENGLISH_WORDS.has(normTok) || /^\d[\d.,:/%]*$/.test(normTok);
     totalContentTokens += 1;
     if (isProperCapitalized || isKnownEnglish) {
       translatedContentTokens += 1;
@@ -1335,7 +1671,11 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
     ? Number((translatedContentTokens / totalContentTokens).toFixed(3))
     : 1;
 
-  const sanitizedShielded = sanitizeCompiledScene(capitalizeFirst(collapseSpaces(outFragments.join(' '))));
+  // «un logo para mi bar, | que diga Kiki», «dos carteles, uno | que diga ENTRADA y otro…»
+  const isLoose = (said) => /^(?:for|with|and|or|of|of the|in|on|to the|the|an?|as|from|one|another)?[\s,;:]*$/.test(said);
+  while (words && outFragments.length && isLoose(outFragments[outFragments.length - 1])) outFragments.pop();
+  const scene = outFragments.join(' ').replace(words ? /[\s,;:]+$/ : /$^/, '');
+  const sanitizedShielded = sanitizeCompiledScene(capitalizeFirst(collapseSpaces(scene)));
   const englishScene = restoreQuotedLiterals(sanitizedShielded, quotes);
 
   return {
@@ -1347,6 +1687,9 @@ function compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor = n
     forbidsPeople,
     primarySubject,
     quotes,
+    givesWords: Boolean(words),
+    // «un niño que dice adiós» says it aloud.
+    writesWords: Boolean(words && !lastOrder(plainCopy(shielded).slice(0, words.index)).removes && !(/\b(?:dic|says?)/i.test(words[0]) && /^(?:person|furred|hide|feathered|scaled)$/.test(lastNounClass))),
   };
 }
 
@@ -1356,7 +1699,7 @@ const LITERAL_SCENE_TRANSLATOR_SYSTEM_PROMPT = [
   'You translate user image prompts into ONE concise, 100% literal English visual description (maximum 45 words) for an image diffusion encoder.',
   'STRICT RULES:',
   '1) Preserve EVERY subject, exact color, exact count, material, clothing/accessory, pose, action, spatial relation, setting, and lighting.',
-  '2) Keep any placeholder like __Q0__ or quoted text 100% verbatim without translating it.',
+  '2) Keep any placeholder like __Q0__ or quoted text 100% verbatim without translating it. The words that a sign, a logo, a cake or any other thing has to say ("que diga ...", "con el texto ...") stay in their own language, exactly as written, inside double quotes: those words only, never what tells how it looks or what else is in the picture.',
   '3) If an animal, bird, creature, or object has an unusual color (e.g., sky-blue dog, pink elephant, green cat), state the color positively on its fur coat, plumage, skin, scales, or surface (e.g., "A vivid sky-blue dog (#7DD3FC) with a bright sky-blue fur coat covering its entire head, body, and legs"). NEVER mention unwanted colors (never write "not brown" or "not gray").',
   '4) Convert "sin X" / "without X" into positive visual states (e.g., "in an uninhabited empty setting").',
   '5) Do NOT invent extra objects, dark chiaroscuro lighting, camera lenses, artist names, or commentary. Output ONLY the English visual sentence.',
@@ -1423,7 +1766,8 @@ async function runBoundedLiteralTranslation(shieldedPrompt, {
   }
 }
 
-const isHalfTranslated = (scene) => Boolean(scene.hasSpanish && scene.untranslatedTokens.length && scene.coverage < 0.85);
+/** Also when the scene stops before the words that they give. */
+const isHalfTranslated = (scene) => Boolean(scene.hasSpanish && (scene.givesWords || scene.coverage < 0.85));
 
 /**
  * Compile the high-attention `Exact scene specification:` block for `directImagePrompt`.
@@ -1441,9 +1785,12 @@ async function compilePromptFidelitySpec(rawPrompt, {
   allowLiveTranslation = !IS_TEST_RUNTIME,
   inheritedSubjectColor = null,
   signal = null,
+  // What goes to whoever paints with this scene, when it is not the message itself.
+  beside = rawPrompt,
 } = {}) {
   const tier1 = compileEnglishVisualSceneOffline(rawPrompt, { inheritedSubjectColor });
-  if (!tier1.englishScene) {
+  const theirWords = tier1.writesWords && givesWords(beside) ? THEIR_WORDS : '';
+  if (!tier1.englishScene && !tier1.givesWords) {
     return {
       clause: '',
       englishScene: '',
@@ -1509,7 +1856,7 @@ async function compilePromptFidelitySpec(rawPrompt, {
   if (source === 'offline-compiler' && isHalfTranslated(tier1) && !tier1.hasStrongLiteralTrait) finalScene = '';
 
   return {
-    clause: finalScene && `Exact scene specification: ${finalScene}`,
+    clause: [finalScene && `Exact scene specification: ${finalScene}`, source === 'offline-compiler' && theirWords].filter(Boolean).join(' '),
     englishScene: finalScene,
     source,
     coverage: tier1.coverage,
@@ -1524,19 +1871,21 @@ async function compilePromptFidelitySpec(rawPrompt, {
  * when a Spanish edit instruction specifies non-natural colors, surreal materials,
  * exact counts, or positive negations.
  */
-function compileEditFidelityClause(rawInstruction) {
+function compileEditFidelityClause(rawInstruction, beside = rawInstruction) {
   const tier1 = compileEnglishVisualSceneOffline(rawInstruction);
   if (!tier1.englishScene || (!tier1.hasSpanish && !tier1.hasStrongLiteralTrait)) {
     return '';
   }
   if (!tier1.hasStrongLiteralTrait) return '';
-  return `Exact edit target: ${tier1.englishScene}`;
+  return [`Exact edit target: ${tier1.englishScene}`, tier1.writesWords && givesWords(beside) && THEIR_WORDS].filter(Boolean).join(' ');
 }
 
 module.exports = {
   compilePromptFidelitySpec,
   compileEnglishVisualSceneOffline,
   compileEditFidelityClause,
+  givesWords,
+  withWordsLeftOut,
   stripCreationWrapper,
   shieldQuotedLiterals,
   restoreQuotedLiterals,

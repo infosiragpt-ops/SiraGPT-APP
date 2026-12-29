@@ -313,6 +313,7 @@ async function pictureFailure(ctx, tool, result, named) {
 }
 
 const pictureFormats = require('../media/picture-format');
+const { withWordsLeftOut } = require('../media/image-prompt-fidelity');
 const { fitPicture, keepInside, pictureFiles, shapeOf } = require('../media/picture-file');
 
 const HINTED_SHAPES = { square: [1, 1], wide: [16, 9], landscape: [16, 9], portrait: [3, 4] };
@@ -323,13 +324,21 @@ const HINTED_SHAPES = { square: [1, 1], wide: [16, 9], landscape: [16, 9], portr
  * prompt that the model wrote itself.
  */
 function canvasAsked([person, prompt], hint, read) {
-  const formatsOf = (text) => pictureFormats.readFormats(String(text || ''), read);
-  const said = formatsOf(person);
-  const named = said.length ? said : formatsOf(prompt);
+  const { sameShape, orientationOf } = pictureFormats;
   const [width, height] = HINTED_SHAPES[String(hint || '').trim().toLowerCase()] || [];
   const asked = width ? { name: '', width, height, exact: false } : pictureFormats.readFormat(hint);
+  const turn = asked && orientationOf(asked);
+  const formatsOf = (text) => {
+    const formats = pictureFormats.readFormats(String(text || ''), read);
+    const isTurned = (format) => orientationOf(format) === turn;
+    // «una historia con la promo 2x1», and the model asked for 9:16: the offer is written in it. A square is often no choice.
+    if (!turn || turn === 'square' || !formats.length || formats.some(isTurned)) return formats;
+    const others = pictureFormats.readFormats(pictureFormats.withoutDoubtful(text, formats, (shape) => orientationOf(shape) !== turn), read);
+    return !others.length || others.some(isTurned) ? others : formats;
+  };
+  const said = formatsOf(person);
+  const named = said.length ? said : formatsOf(prompt);
   if (said.length === 1 || !named.length || !asked) return named[0] || asked;
-  const { sameShape, orientationOf } = pictureFormats;
   return named.find((format) => sameShape(format, asked)) || named.find((format) => orientationOf(format) === orientationOf(asked)) || asked;
 }
 const upright = (buffer) => require('sharp')(buffer).rotate().png().toBuffer();
@@ -499,7 +508,7 @@ const generateImage = {
       const baseStyledPrompt = `${styleDesc} ${prompt}`;
       const { directImagePrompt, neutralizeNamedArtistImitation } = require('../media/image-rag-director');
       const ragDirection = briefed ? { prompt: neutralizeNamedArtistImitation(prompt).prompt } : await directImagePrompt({
-        prompt: baseStyledPrompt,
+        prompt: withWordsLeftOut(baseStyledPrompt, ctx.userQuery),
         rawUserPrompt: `${ctx.userQuery || ''} ${rawPrompt}`.trim(),
         style,
         imageType: directive.imageType,
@@ -791,7 +800,7 @@ const editImage = {
         const { directImagePrompt } = require('../media/image-rag-director');
         const effectiveRatio = format ? ratio : source.metadata?.aspectRatio || ratio;
         const lockedRag = await directImagePrompt({
-          prompt: cleanInstruction,
+          prompt: withWordsLeftOut(cleanInstruction, ctx.userQuery),
           rawUserPrompt: `${ctx.userQuery || ''} ${cleanInstruction}`.trim(),
           aspectRatio: effectiveRatio,
           quality: ctx.imageQuality || quality || 'hd',
@@ -853,7 +862,7 @@ const editImage = {
         if (!reframe) {
           const { directImageEditPrompt } = require('../media/image-rag-director');
           const ragEdit = await directImageEditPrompt({
-            editPrompt: editDirective.prompt,
+            editPrompt: change ? editDirective.prompt : withWordsLeftOut(editDirective.prompt, ctx.userQuery),
             rawInstruction: `${ctx.userQuery || ''} ${cleanInstruction}`.trim(),
             sourceImage: source,
             aspectRatio: ratio,

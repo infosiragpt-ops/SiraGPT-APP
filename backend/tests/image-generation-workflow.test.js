@@ -113,7 +113,7 @@ async function harness({ source = true, picture = null, painted = null, catalog 
     require: createRequire(routeFile), sharp, pictureFormats, pictureSet, pictureSheet, pictureFrame, Buffer, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
     console: { log() {}, warn() {}, error() {} },
     honorPickerModel: (model, { provider }) => ({ model, provider }), isGrokImageModelName: (model) => /^grok-/.test(model || ''),
-    normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Number(count) || 1,
+    normalizeImageAspectRatio: (ratio) => ratio || '1:1', normalizeImageQuality: (quality) => quality || '2K', normalizeImageCount: (count) => Math.min(pictureSet.LARGEST_SET, Number(count) || 1),
     promptWithImageAspectRatio: (prompt) => prompt,
     modelSyncService: { ensureStaticCatalogModels: async () => [], STATIC_CATALOG_MEMO_MS: 0 },
     checkPaidTokenCap, prisma, resolveImageOperation, prepareEditCanvas, finishEditCanvas, paintSides,
@@ -124,7 +124,7 @@ async function harness({ source = true, picture = null, painted = null, catalog 
     imageProviderAttemptTimeoutMs: () => 1000,
     pictureReader: async () => reader,
     readAutomaticMemory: async () => remembers,
-    pickedModelRuntime: async () => writer,
+    pickedModelRuntime: async () => { if (writer instanceof Error) throw writer; return writer; },
     imageEngine: {
       paintedShape,
       mostPictures,
@@ -1210,6 +1210,168 @@ test('every format of the message is delivered, from the picture of the chat', a
   assert.equal(JSON.parse(calls.messages.at(-1).files).length, 3);
 });
 
+/** The model the person chose, saying which formats they want (null: it does not say) before it words the picture. */
+function knowsFormats(said, reply = BRIEF) {
+  const asked = [];
+  const create = async ({ messages: [{ content: system }, { content: user }] }) => {
+    const isAboutFormats = /is a canvas that their words may be about/.test(system);
+    if (isAboutFormats) asked.push({ system, user });
+    return { choices: [{ message: { content: isAboutFormats ? (typeof said === 'function' ? said(system) : said) : reply } }] };
+  };
+  return { asked, writer: { provider: 'OpenAI', model: 'gpt-6-luna', client: { chat: { completions: { create } } } } };
+}
+
+test('in doubt, the model that they chose says which formats they want before any is painted', async () => {
+  const made = async (prompt, said, fields = {}) => {
+    const { asked, writer } = knowsFormats(said);
+    const { request, calls } = await harness({ source: false, writer });
+    const res = await request({ prompt, ...chatModel, ...fields });
+    assert.ok(!res.body.error, res.body.error);
+    const painted = [...calls.generate, ...calls.edit];
+    return { canvases: painted.flatMap(({ n = 1 }, index) => Array(n).fill(canvasesOf(painted)[index])).sort(), asked };
+  };
+  // It painted three pictures, and the three were paid for.
+  const FLYER = 'crea un flyer para mi pollería, WhatsApp y Facebook Pollería Don Pepe';
+  const flyer = await made(FLYER, '1');
+  assert.deepEqual(flyer.canvases, ['1748x2480']);
+  assert.equal(flyer.asked.length, 1);
+  assert.match(flyer.asked[0].system, /\n1\. [^\n]*volante[^\n]*\n2\. [^\n]*WhatsApp[^\n]*\n3\. [^\n]*Facebook[^\n]*\n0\. None of them: the message says no canvas\./);
+  assert.match(flyer.asked[0].user, /Pollería Don Pepe/);
+  for (const [prompt, said, canvases] of [
+    ['crea una historia de Instagram para mi bar: cervezas 2x1', '2', ['1080x1920']],
+    ['crea un flyer y un post para mi bar, letras grandes', '1 2', ['1080x1350', '1748x2480']],
+    ['Crea un flyer para mi bar. También quiero un post', '1 2', ['1080x1350', '1748x2480']],
+    // As many as were asked for, on that canvas.
+    ['crea 3 flyers para mi bar, cervezas 2x1', '2', ['1748x2480', '1748x2480', '1748x2480']],
+    ['Volante para mi inmobiliaria con 6 fotos de departamentos, Facebook Inmobiliaria Vive', '1', ['1748x2480']],
+    // A phone that is seen in the picture is no wallpaper.
+    ['una foto de un celular sobre una mesa', '0', ['1x1']],
+  ]) assert.deepEqual((await made(prompt, said)).canvases, canvases, prompt);
+
+  // Without its answer they are the ones that the words name.
+  for (const [prompt, canvases] of [[FLYER, ['1080x1350', '1080x1920', '1748x2480']], ['crea una historia de Instagram para mi bar: cervezas 2x1', ['2x1']], ['Crea un flyer para mi bar. También quiero un post', ['1080x1350', '1748x2480']], ['crea un flyer y un estado para mi bar, WhatsApp 987654321', ['1080x1920', '1748x2480']]]) {
+    for (const said of [null, 'The flyer, because the numbers 2 and 3 are how to call them']) assert.deepEqual((await made(prompt, said)).canvases, canvases, prompt);
+  }
+  // A clear request does not wait for an answer.
+  for (const [prompt, canvases] of [['crea un flyer para mi bar', ['1748x2480']], ['Hola, soy Ana. Necesito un flyer para mi bar', ['1748x2480']], ['crea un flyer para mi bar, WhatsApp 987654321', ['1748x2480']], ['crea una portada de Facebook para mi tienda, con fondo azul', ['1640x624']], ['crea una imagen de la costa en formato 2x1', ['2x1']], ['crea una historia de Instagram para mi bar: happy hour 2x1', ['1080x1920']], ['crea un flyer para mi bar, horizontal', ['2480x1748']], ['crea un flyer para mi bar, en 4K', ['1748x2480']], ['crea una historia para mi bar, en full HD', ['1080x1920']]]) {
+    const clear = await made(prompt, '0');
+    assert.deepEqual([clear.canvases, clear.asked.length], [canvases, 0], prompt);
+  }
+});
+
+test('which formats they want is asked of the model that they chose, and of nobody else', async () => {
+  const FLYER = 'crea un flyer para mi pollería, WhatsApp y Facebook Pollería Don Pepe';
+  const made = async (prompt, { asked = [], writer }, fields = {}, setup = {}) => {
+    const { request, calls, streamControllers } = await harness({ source: false, writer, ...setup });
+    const res = await request({ prompt, ...fields });
+    return { res, calls, streamControllers, asked, canvases: canvasesOf([...calls.generate, ...calls.edit]).sort() };
+  };
+  const read = ['1080x1350', '1080x1920', '1748x2480'];
+  // Nobody was chosen, or the one that was has no connection: the ones that the words name.
+  const nobody = await made(FLYER, knowsFormats('1'));
+  assert.deepEqual([nobody.canvases, nobody.asked.length], [read, 0]);
+  const unplugged = await made(FLYER, { writer: Object.assign(new Error('Luna no tiene conexión'), { status: 503 }) }, chatModel);
+  assert.deepEqual([unplugged.res.body.error, unplugged.canvases], [undefined, read]);
+  // As many as were asked for are never fewer: three pictures on two canvases, and not one on each.
+  const three = await made('crea 3 imágenes para mi bar, 2 verticales y 1 horizontal', knowsFormats('1 2'), chatModel);
+  assert.equal(three.asked.length, 1);
+  assert.equal([...three.calls.generate, ...three.calls.edit].reduce((sum, { n = 1 }) => sum + n, 0), 3);
+  // «con 4 fotos» may be what the post shows: the post and the story are two.
+  const two = await made('un post con 4 fotos de peinados. También quiero una historia', knowsFormats('1 2'), chatModel);
+  assert.deepEqual([two.asked.length, two.canvases], [1, ['1080x1350', '1080x1920']]);
+  // Stop cuts the question too: nothing is painted.
+  const cut = [];
+  const { request, calls, streamControllers } = await harness({
+    source: false,
+    writer: { provider: 'OpenAI', model: 'gpt-6-luna', client: { chat: { completions: { create: async (_question, { signal }) => {
+      const controller = streamControllers.get(streamControlKey('owner', 'asking-1', 'chat', 'image'));
+      controller.__siraStopReason = 'user_stop'; controller.abort();
+      cut.push(signal.aborted);
+      return { choices: [{ message: { content: '1' } }] };
+    } } } } },
+  });
+  await request({ prompt: FLYER, streamId: 'asking-1', operation: 'generate', ...chatModel });
+  assert.deepEqual([cut, calls.generate.length + calls.edit.length, calls.saves.length], [[true], 0, 0]);
+});
+
+test('what is put on a picture leaves its canvas alone', async () => {
+  const change = async (prompt, said, fields = {}) => {
+    const { asked, writer } = knowsFormats(said);
+    const { request, calls } = await harness({ writer, reader: sees().reader, picture: await image('#336699', 12, 8) });
+    const res = await request({ operation: 'edit', prompt, ...chatModel, ...fields });
+    assert.ok(!res.body.error, res.body.error);
+    return { canvases: canvasesOf(calls.edit), asked };
+  };
+  // «ponle un sombrero y un cartel» repainted the photograph as a poster, and a telephone made a phone wallpaper of the flyer.
+  for (const prompt of ['ponle un sombrero y un cartel que diga hola', 'agrega globos, el precio y mi logo', 'quita el 2x1 de la esquina']) {
+    const { canvases, asked } = await change(prompt, '0');
+    assert.deepEqual([canvases, asked.length], [['12x8'], 1], prompt);
+    assert.match(asked[0].system, /\n0\. None of them: the picture keeps the canvas that it has\./);
+  }
+  assert.deepEqual((await change('ponle un sombrero y un cartel que diga hola', null)).canvases, ['2514x3555']);
+  // A format alone is not asked about, and a marked zone keeps its canvas without reading any.
+  assert.deepEqual((await change('cambia el número de teléfono a 999888777', null)).canvases, ['12x8']);
+  const shaped = await change('hazla 2x1', '0');
+  assert.deepEqual([shaped.canvases, shaped.asked.length], [['2x1'], 0]);
+  assert.equal((await change('ponle un sombrero y un cartel', '1', { selection: { x: 0.1, y: 0.1, width: 0.4, height: 0.4 } })).asked.length, 0);
+  // Photos of other shapes have other lists, and those of the same one share the answer.
+  const { asked, writer } = knowsFormats((system) => /^(\d+)\..*\(4K\)/m.exec(system)[1]);
+  const pictures = { wide: await image('#336699', 12, 8), tall: await image('#663399', 8, 12), wider: await image('#993366', 12, 8) };
+  const { request, calls } = await harness({ writer, reader: sees().reader, pictures });
+  const res = await request({ prompt: 'ponles un sombrero y un cartel, en 4K', eachFileIds: Object.keys(pictures), ...chatModel });
+  assert.ok(!res.body.error, res.body.error);
+  assert.deepEqual([canvasesOf(calls.edit).sort(), asked.length], [['2560x3840', '3840x2560', '3840x2560'], 2]);
+});
+
+test('what is counted in the picture is not how many are painted, and in doubt whoever words it decides', async () => {
+  const made = async (prompt, reply, fields = {}) => {
+    const asked = [];
+    const create = async ({ messages }) => { asked.push(messages.map(({ content }) => content).join('\n')); return { choices: [{ message: { content: reply } }] }; };
+    const { request, calls } = await harness({ source: false, ...(reply && { writer: { provider: 'OpenAI', model: 'gpt-6-luna', client: { chat: { completions: { create } } } } }) });
+    const res = await request({ prompt, ...(reply && chatModel), ...fields });
+    assert.ok(!res.body.error, res.body.error);
+    return { painted: [...calls.generate, ...calls.edit].reduce((sum, { n = 1 }) => sum + n, 0), asked: asked.join('\n'), answer: calls.messages?.[1]?.content };
+  };
+  for (const [prompt, painted] of [['mi hija cumple 15 años, foto de ella con un vestido rosado', 1], ['un menú de 15 soles, foto de un ceviche', 1], ['crea una hoja con 20 stickers de gatos', 1], ['un volante con 6 fotos de casas', 1], ['crea 3 imágenes de gatos', 3], ['para un cumpleaños 4 fotos de globos', 4], ['un post con 4 fotos de mis tortas', 4], ['4 postres, foto de cada uno', 4]]) {
+    assert.equal((await made(prompt)).painted, painted, prompt);
+  }
+  // One post with the four photos in it, or a carousel of four.
+  const POST = 'un post con 4 fotos de peinados';
+  const FOUR = `SET: Photographs of a bright hair salon with soft daylight, beige walls and a round mirror.\n${['a braided bun seen from behind', 'loose copper waves over one shoulder', 'a short bob with a straight fringe', 'a high ponytail with a satin ribbon'].map((shows, index) => `${index + 1}. Peinado ${index + 1} | A woman with ${shows}, close up, in front of the mirror`).join('\n')}`;
+  const note = /The number 4 in the request may be how many pictures they want, each one of its own, or how many things a single picture shows/;
+  for (const [reply, painted] of [[BRIEF, 1], [FOUR, 4]]) {
+    const its = await made(POST, reply);
+    assert.equal(its.painted, painted);
+    assert.match(its.asked, note);
+    assert.doesNotMatch(its.asked, /They want 4 pictures/);
+  }
+  // The two pages are all that they asked for: no picture is missing.
+  const pages = await made('hazme un catálogo de 2 páginas con 6 fotos de carteras', FOUR.split('\n').slice(0, 3).join('\n'));
+  assert.equal(pages.painted, 2);
+  assert.doesNotMatch(pages.answer, /Van las primeras/);
+  // A clear amount is told as it is, and so is the one that another program says.
+  const clear = await made('crea 4 fotos de peinados', BRIEF);
+  assert.equal(clear.painted, 4);
+  assert.match(clear.asked, /They want 4 pictures/);
+  const said = await made(POST, BRIEF, { imageCount: 2 });
+  assert.deepEqual([said.painted, note.test(said.asked)], [2, false]);
+  // More than are made at once: the number that they said, and how to go on.
+  const animals = await made('necesito 30 imagen de animales para colorear', `SET: Line drawings with thick clean outlines on a white page.\n${Array.from({ length: 20 }, (_, index) => `${index + 1}. Animal ${index + 1} | Animal number ${index + 1} standing alone in the middle of the page, drawn with simple shapes`).join('\n')}`);
+  assert.deepEqual([animals.painted, animals.answer], [20, 'Van las primeras 20 de 30. Pídeme las que faltan y sigo.']);
+  assert.match(animals.asked, /The number 30 in the request may be how many pictures they want/);
+  // In several formats it is one design.
+  assert.doesNotMatch((await made('un post y una historia con 4 fotos de mis tortas', BRIEF)).asked, /may be how many pictures they want/);
+  // A change that shows the four is one, and without anybody who says it they are as many as the words say.
+  for (const [instruction, edits] of [[RENDER, 1], [null, 4]]) {
+    const { reader, asked } = sees('YES', instruction);
+    const { request, calls } = await harness({ reader });
+    const res = await request({ operation: 'edit', prompt: 'quiero que tenga 4 fotos de peinados', ...chatModel });
+    assert.ok(!res.body.error, res.body.error);
+    assert.equal(calls.edit.reduce((sum, { n = 1 }) => sum + n, 0), edits);
+    assert.match(asked.writes[0].user[0].text, note);
+  }
+});
+
 test('a new design in several formats is one design', async () => {
   const { request, calls } = await harness({ source: false, stateful: true });
   const res = await request({ prompt: 'crea un afiche para mi cafetería en historia y portada de Facebook' });
@@ -1271,6 +1433,25 @@ test('a few words reach the image model as the art direction of a studio', async
   assert.deepEqual(several.calls.generate.map(({ prompt, n }) => [prompt.split(',')[0], n]), [['Flat vector mark', 1], ['Monogram', 1], ['Badge', 1]]);
   assert.deepEqual(logos.body.files.map(({ title, formatLabel }) => [title, formatLabel]), [['Taza', 'Taza'], ['Monograma', 'Monograma'], ['Insignia', 'Insignia']]);
   assert.equal(several.calls.edit.length, 0, 'options do not look alike');
+});
+
+test('without an answer, a message with words to write reaches the image model whole', async () => {
+  const { request, calls } = await harness({ source: false, writer: async () => null });
+  // Its head was cut, and «diga Dulce Hogar con flores» is no logo.
+  await request({ prompt: 'hazme un logo que diga Dulce Hogar con flores', ...chatModel });
+  assert.match(calls.generate[0].prompt, /^hazme un logo que diga Dulce Hogar con flores About the person's message: words to write/);
+  await request({ prompt: 'hazme un logo de un gato', ...chatModel });
+  assert.match(calls.generate[1].prompt, /^un gato Exact scene specification: A logo of a cat\./);
+});
+
+test('without an answer, each of several pictures knows that it is one of them', async () => {
+  const sent = async (prompt) => { const { request, calls } = await harness({ source: false, writer: async () => null }); await request({ prompt, ...chatModel }); return calls.generate; };
+  // Each of the three was told to show three logos.
+  const logos = await sent('crea 3 logos de un perro');
+  assert.equal(logos.length, 3);
+  for (const { prompt } of logos) assert.match(prompt, /They want 3 pictures, each one painted by itself: this is one of them\./);
+  // Four, or one that shows them: nobody said which.
+  for (const words of ['un post con 4 fotos', 'crea un logo de 3 perros']) for (const { prompt } of await sent(words)) assert.doesNotMatch(prompt, /this is one of them/, words);
 });
 
 test('a new picture follows the notes of how they like them, and a change keeps what the picture is', async (t) => {

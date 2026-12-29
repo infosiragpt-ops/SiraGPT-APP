@@ -50,6 +50,7 @@ const {
   compilePromptFidelitySpec,
   compileEditFidelityClause,
 } = require('./image-prompt-fidelity');
+const { mayBeOne } = require('./media-request');
 
 const MAX_GROUNDING_CHARS = 480;
 const MAX_CONTINUITY_CHARS = 300;
@@ -1421,6 +1422,7 @@ async function directImagePrompt({
     translateComplete,
     inheritedSubjectColor,
     signal,
+    beside: safeBasePrompt,
   });
   if (fidelitySpec.forbidsPeople && harmonizedDirectionClause) {
     harmonizedDirectionClause = collapseSpaces(
@@ -1462,6 +1464,8 @@ async function directImagePrompt({
   if (visualState.frontLockPrefix) headSegments.push(visualState.frontLockPrefix);
   headSegments.push(coreSubjectPart);
   if (fidelitySpec.clause) headSegments.push(fidelitySpec.clause);
+  // «3 logos de un perro»: each of the three is painted from these same words, and paid for.
+  if (count > 1 && !mayBeOne(intentSource)) headSegments.push(`They want ${count} pictures, each one painted by itself: this is one of them.`);
   if (framingTailPart) headSegments.push(framingTailPart);
   let finalPrompt = collapseSpaces(headSegments.join(' '));
 
@@ -1603,7 +1607,7 @@ async function directImageEditPrompt({
     : { grounded: false, summary: '', sources: [] };
 
   const quotedTypography = extractQuotedTypography(intentSource);
-  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource).prompt || intentSource);
+  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource).prompt || intentSource, finalPrompt);
   let editIntentPlan = null;
   let strictEditContract = '';
   try {

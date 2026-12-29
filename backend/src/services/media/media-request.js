@@ -19,7 +19,7 @@
  * and can still use its tools.
  */
 
-const { meantWords } = require('../meant-words');
+const { meantWords, verbMeant } = require('../meant-words');
 const { asksOnlyForFormat } = require('./picture-format');
 const { recalledPictures } = require('./picture-recall');
 const { speaksOf3d } = require('./model-request');
@@ -54,7 +54,8 @@ const WISH = all('(?:quier(?:o|e|emos)|quisiera(?:mos)?|necesit(?:o|a|amos)|dese
   'i want', 'i need', 'i would like', 'i d like', 'give me', 'show me', 'can i (?:have|get)', 'could i (?:have|get)');
 
 const SOCIAL = '(?:facebook|fb|instagram|youtube|twitter|x|linkedin|tiktok|twitch|spotify|discord|whatsapp)';
-const TYPOED_IMAGE = '(?:imgaen|imagn|imgen|imajen|imangen|imagne|iamgen|aimgen|imegen)(?:es)?';
+const TYPOED = '(?:imgaen|imagn|imgen|imajen|imangen|imagne|iamgen|aimgen|imegen)';
+const TYPOED_IMAGE = `${TYPOED}(?:es)?`;
 const PICTURES = nouns(
   'imagen(?:es|cita)?', TYPOED_IMAGE, 'fotos?', 'fotografias?', 'fotitos?', 'ilustracion(?:es)?', 'dibuj(?:it)?os?', 'logos?', 'logotipos?', 'isotipos?', 'posters?', 'afiches?',
   'cartel(?:es)?', 'flyers?', 'banners?', 'renders?', 'retratos?', 'caricaturas?', 'wallpapers?', 'fondos? de (?:pantalla|escritorio)', 'pinturas?', 'stickers?',
@@ -296,7 +297,28 @@ const COUNTED = `(?:(l[ao]s|est[ao]s|es[ao]s|mis|tus|sus|the|these|those|my|your
 const VERSIONS_RE = new RegExp(`\\b${COUNTED}(?:versiones|variaciones|variantes|opciones|propuestas|versions|variations|options)\\b`);
 const FIRST_PICTURE_RE = new RegExp(`(?:\\b${COUNTED}(?:de )?)?${NOUN}`);
 // Each slide of a carousel and each page of a comic is a picture.
+const ASKS_FOR = `(?:${CREATE}|${CREATE_EN}|${WISH}|${DRAW}|${DRAW_EN}|pid(?:o|amos)|pedir(?:te|le|les)?|ocup(?:o|amos)|busc(?:o|amos)|requier(?:o|e|emos)|solicit(?:o|amos)|queria(?:mos)?|necesitaria(?:mos)?|(?:ayud[a-z]*|help(?: me| us)?) (?:con|with))`;
+const SOME_MORE = '(?:(?:me|nos|otr[oa]s|un[oa]s|sol[oa]s?|solamente|como|al menos|minimo|maximo|hasta|tambien|ademas|ahora|urgente|por favor|porfa(?:vor)?|please|only|just|about|at least|also) )*';
+const ORDERED_SET_RE = new RegExp(`\\b${ASKS_FOR} ${SOME_MORE}(?:${COUNT}) (?:(?!(?:${COUNT}) )[a-z]+ )?(?:de )?${NOUN}`);
+const THE_ONES_THERE_RE = /\b((?:con|with|using|usando|us[ae]|teng[oa]|tenemos|have|partir de|basad[oa]s? en|inspirad[oa]s? en|segun|from|aqui (?:esta|va|tienes|te dejo)|te (?:mando|envio|paso|dejo|adjunto|comparto)|adjunto|subi) (?:est[ae]|es[ae]|mi|el|la|tu|su|this|that|my|the)|(?:de|of) (?:est[ae]|es[ae]|this|that)) <([^>]*)>/g;
+const HELPS_RE = /\b(?:ayud[a-z]*|help(?: me| us)?) $/;
+/** «con esta foto hazme 5 imágenes», «ya tengo el logo, hazme 3 flyers»: what is there is not what they count. In «hazme el flyer, quiero 2 fotos», «en la imagen quiero 2 iconos» they go in it. */
+function withoutTheOnesThere(read) {
+  const order = read.search(ORDERED_SET_RE);
+  const there = read.slice(0, Math.max(order, 0));
+  return there.replace(THE_ONES_THERE_RE, (said, of, piece, at) => (HELPS_RE.test(there.slice(0, at)) ? said : `${of} ${piece}`)) + read.slice(there.length);
+}
 const PIECE_BY_PIECE_RE = new RegExp(`\\b(?:carrusel|carousel|comic|historieta)\\b.{0,40}? (?:de|en|con|of|with) ()(${COUNT}) (?:laminas|slides|imagenes|fotos|publicaciones|posts|paginas|images|photos|pages)\\b`);
+
+/** «una tele de 32", quiero 3 fotos, y otra de 50"»: inches, and nothing is said between them. */
+function withoutInches(text) {
+  let isOpen = false;
+  return text.replace(/\d?["“”«»]/g, (mark) => {
+    if (/\d"/.test(mark) && !isOpen) return `${mark[0]} `;
+    isOpen = /["“«]$/.test(mark) && !isOpen;
+    return mark;
+  });
+}
 
 /**
  * How many pictures the message asks for («tres imágenes», «un par de logos»),
@@ -304,10 +326,165 @@ const PIECE_BY_PIECE_RE = new RegExp(`\\b(?:carrusel|carousel|comic|historieta)\
  * in the picture, and «une las tres fotos» the ones there are.
  */
 function pictureCount(text) {
-  const words = clausesOf(fold(text)).join(' ');
-  const [, given, count] = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words) || FIRST_PICTURE_RE.exec(marked(words, PICTURES)) || [];
+  // On one line: what a flyer says may take several, and none of it is an order.
+  const words = clausesOf(withoutTheSold(fold(withoutInches(String(text ?? '')).replace(/\s+/g, ' ')))).join(' ');
+  const [, given, count] = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words) || FIRST_PICTURE_RE.exec(withoutTheOnesThere(marked(words, PICTURES))) || [];
   const pictures = given ? 0 : COUNTS[count] || Number(count);
-  return pictures > 1 ? pictures : null;
+  return pictures > 1 && whatIsCounted(text) !== 'shown' ? pictures : null;
+}
+
+/** Whether that number may be of what one picture shows: «un post con 4 fotos», «3 rosas foto realista». Whoever words the picture says it. */
+const mayBeOne = (text) => pictureCount(text) !== null && whatIsCounted(text) === 'either';
+
+// How old, how much, how far, when.
+const MEASURE_RE = /^(?:anos?|horas?|hrs?|am|pm|minutos?|segundos?|soles|dolares|pesos|euros|kilos?|kg|gramos?|litros?|metros?|cm|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|years?|hours?|minutes?|dollars?)$/;
+const DAYS_RE = /^(?:dias?|semanas?|mes(?:es)?|days?|weeks?|months?)$/; // «7 días, imágenes con frases» may be one a day
+const HOW_OLD_RE = /\b(?:(?:bebes?|hij[oa]s?|nin[oa]s?|niet[oa]s?|sobrin[oa]s?|cachorr[oa]s?|perrit[oa]s?|gatit[oa]s?|embarazo|aniversario|baby|puppy|kitten) (?:de|con|(?:[a-z]+ )?tienen?)|is|turns) $/; // «mi bebé de 8 meses, foto», and not «mi reto tiene 7 días, imágenes»
+// «10:30», «4:5», «S/ 20.50», «12€», «50%», and not «día 1: 3 imágenes», «10,15 imágenes» nor the next line of «cuesta 12$⏎4 imágenes»
+const FIGURE_RE = /\b24 ?\/ ?7\b|\b\d+(?:[.,]\d+)?(?:[$€]|\s[$€](?!\d))|(?:[$€]|\bs\/\.?)\s?\d+(?:[.,]\d+)?|\b\d{1,3}(?:[:.]\d\d|:\d|\s?x\s?\d{1,2})\b|\b\d{1,3}\s?%/g;
+const DESIGNS = '(?:disenos?|modelos?|ideas?|conceptos?|bocetos?|ejemplos?|muestras?|designs?|concepts?|samples?)';
+const DESIGNS_RE = new RegExp(`^${DESIGNS}$`);
+// «foto», and not «fotos»: people also write «3 foto de gatos». «5 photo cards» and «3 portrait photos» are not one photo.
+const ONE_RE = new RegExp(`^<(?:${TYPOED}|imagen|foto|fotografia|ilustracion|dibujo|pintura|retrato|caricatura|(?:image|photo|picture|drawing|illustration|painting|portrait)(?!> (?!(?:is|was|as|has|his|its|this|shows|features|across|plus)\\b)<?[a-z]+s\\b))>(?! ${DESIGNS}\\b)`);
+const BEINGS_RE = /^(?:(?:nin|alumn|amig|herman|hij|chic|perr|perrit|gat|gatit|pat|patit|poll|pollit)[oa]s|hombres|mujeres|bebes|estudiantes|personas|kids|children|boys|girls|men|women|people|dogs|cats)$/;
+const OF_ONE_BEING_RE = /<(?:retrato|portrait|avatar)|\b(?:perfil|carnet?|carne|pasaporte|rostro|cara|testimonios?|profile|passport|face|headshot|testimonials?|diferentes?|distint[oa]s?|different|pack|set)\b/; // «5 mujeres, foto carnet»
+const COUNT_BEFORE_RE = new RegExp(`\\b(${COUNT}) (?:(?!(?:${COUNT}) |de )([a-z]+) )?(de )?(, (?:(?!(?:${COUNT}) )[a-z]+ )?)?$`);
+// One of each: «4 postres, foto de cada uno», «3 niños, imagen de c/u», «7 días, una por día».
+const OF_EACH_RE = /\b(?:cada|c u|cu|un[oa] por (?!favor)[a-z]+|por (?:dia|semana|mes|persona|separado|nin[oa]|alumn[oa]|chic[oa]|perr[oa]|gat[oa])|separad[ao]s?|aparte|individual(?:es)?|diari[ao]s?|each|apiece|separate(?:ly|d)?|daily|per (?:day|week|month|person)|one by one)\b/;
+// «una portada con 3 imágenes para elejir», «una tarjeta con 2 imágenes, frente y vuelta», «un menú de 5 páginas con 10 fotos», «y otra con 6 de perros»
+const MAY_BE_MORE_RE = new RegExp(`\\b(?:ele[gj]i\\w*|eli[gj]\\w*|esco[gj]\\w*|decidir|votar|comparar?|compare|cual(?:es)?|which|choose|pick|alternativ[ao]s?|como opcion(?:es)?|as options`
+  + '|frente|frontal|adelante|delante(?:ra)?|atras|detras|trasera|dorso|vuelta|doble cara|contraportada|reverso|anverso|front|back'
+  + `|paginas|caras|lados|pages|sides|otr[oa]s?|another|(?:${COUNT}) ${DESIGNS})\\b`);
+// What has a number of its own: «iPad 10 foto», «capítulo 3 imagen»; before a comma, also «semana 3, imagen», which without it may be three for the week.
+const NUMBERED = ['iphone', 'ipad', 'galaxy(?: [a-z]+)?', 'redmi(?: note)?', 'pixel', 'moto(?: g)?', 'ps', 'play(?: ?station)?', 'xbox', 'windows', 'mazda', 'air (?:max|force|jordan)', 'formula', 'toy story', 'fifa', 'gta',
+  'covid', 'area', 'apolo', 'apollo', 'ruta', 'route', 'sub', 'talla', 'size', 'numero', 'number', 'nro', 'nivel', 'level', 'version', 'edicion', 'capitulo', 'chapter', 'parte', 'part', 'unidad', 'unit', 'leccion', 'lesson', 'ejercicio', 'exercise',
+  'opcion', 'option', 'figura', 'figure', 'paso', 'step', 'etapa', 'fase', 'phase', 'episodio', 'episode', 'temporada', 'season', 'tomo', 'volumen', 'volume', 'articulo', 'tiene', 'tienen', 'tengo', 'somos', 'eramos', 'cuesta', 'vale', 'turns',
+  'la', 'el', 'est[ae]', 'es[ae]']; // «la 2.ª foto»
+const NUMBERED_RE = new RegExp(`\\b(?:${NUMBERED.join('|')}) $`);
+const HOW_MANY_WE_ARE_RE = /\b(?:somos|eramos|tengo) $/; // «somos 3, fotos de perfil a juego» may be one for each, and «somos 5, foto familiar» is one
+const NUMBERED_APART_RE = /\b(?:dia|day|semana|week|mes|month|tema|clase|class|sesion|grado|grade|pregunta|question|actividad|tarea|post|pagina|page|piso|sala|room|mesa|lote|aula|salon|grupo|equipo|calle|menor(?:es)? de|mayor(?:es)? de) $/;
+// «iPhone 15 fotos», «salmo 91 imágenes»: that number is always its own. In «iPhone 12 fondos de pantalla» and «del salmo 3 imágenes» it may not be.
+const NAMED_RE = /\b(?:(?:salmo|psalm) (?:[2-9]\d|1\d\d)|iphone 1[1-9]|air max (?:9\d|\d{3})|windows 1[01]) (?:, )?<(?!fondo|wallpaper)/;
+const TURNS_RE = /(?:^|[^a-z])((?:el|un|del|al|mi|tu|su|este|por|para|de|feliz|fiesta|decoracion) )?cumpl(?:e|o|es|en|io|ira|i|iendo|ir) $/; // «cumple 15», and not «por mi cumple 4 fotos»
+const IN_THE_FEED_RE = /\b(?:mosaico|cuadricula)\b.*\b(?:feed|instagram|perfil)\b/; // each one is a post
+
+const HAS = '(?:con|with|que (?:lleve|tenga|incluya|muestre)|incluye|lleva|incluyendo|usando|using|showing|including)';
+const THEIRS = '(?: (?:l[ao]s|mis|un[ao]s|est[ao]s|my|these))?';
+const HAS_RE = new RegExp(`\\b${HAS}${THEIRS} $`);
+// What they order, where a sentence starts: «hola, me haces un volante con 4 fotos». In «quiero hacer una lámina con 6 dibujos», «no quiero una hoja con
+// 6 stickers» and «mi menú con 5 fotos», it may be the pictures that they want.
+const ORDER = `(?:${CREATE}|${CREATE_EN}|${WISH})`;
+const FROM_AN_ORDER = '(?:^|, )(?!(?:[a-z]+ ){0,3}?(?:(?:quier|quisier|necesit|dese|gustari|v)[a-z]* (?:a )?(?:me )?[a-z]+[aei]r(?:me)?|(?:want|need|like|love|going) to) )'
+  + `(?:(?:hola|buen[oa]s|dias|tardes|noches|por favor|porfa(?:vor)?|please|hi|hello|hey|oye|ok|ahora|me|puedes|podrias|puede|podria|can|could|you|help) )*(?:${ORDER} (?:que )?(?:me )?){0,2}`;
+const A_SET_OF = '(?:(?:una?|an?|the) (?:set|serie|series|coleccion|collection|juego|pack|kit|secuencia|sequence) (?:de|of|con|with) )?';
+const HAS_AN_ORDER_RE = new RegExp(`\\b${ASKS_FOR} ${SOME_MORE}${A_SET_OF}$`);
+const BEGINS_RE = new RegExp(`(?:^|, )(?:(?:hola|buen[oa]s|dias|tardes|noches|hi|hello|hey|oye|ok|y|entonces|luego|then|gracias) )*${SOME_MORE}${A_SET_OF}$`);
+// «sábado 15 un flyer», «talla 38 quiero fotos»: another sentence starts after that number.
+const STARTS_ANOTHER_RE = new RegExp(`^(?:una?|an?|the|el|la|mi|my|${ASKS_FOR})$`);
+// «ponle 3 fotos de mis tortas», «agrega 3 fotos al flyer», «une estas dos fotos», «te mando 3 fotos, …», «promo 6 fotos por 10 soles hazme un afiche»: one picture. «agrega 3 fotos de Cusco» may be three.
+const PUT_IN_RE = /\b(?:pon(?:le|les|er|erle|erles|ga|gan|gas|gale)?|agreg[a-z]*|anad[a-z]*|insert[a-z]*|incorpor[a-z]*|coloc[a-z]*|met(?:e|er|ele|erle|a)|add|put|insert) (?:un[oa]s |some )?$/;
+const PUT_IN_IT_RE = /les? (?:un[oa]s |some )?$|\bles? (?:[a-z]+ )?(?:pon|agreg|anad|insert|incorpor|coloc|met)[a-z]* (?:un[oa]s |some )?$/;
+const TO_THE_ONE_THERE_RE = /^<[^>]*>(?: [a-z]+){0,6}? (?:al?|en|to|on|in) (?:(?:el|la|mi|este|esta|ese|esa|the|my|this|that) )?(?:<|<?(?:disen|fond|esquin|lad|cost|centr|arrib|abaj|corner|design|background))/;
+// «ponme 2 fotos mías a los lados», «una tarjeta con espacio para 2 fotos»
+const AT_ITS_SIDE_RE = /^<[^>]*>(?: (?!(?:con|with|que|de un[ao]?)\b)[a-z]+){0,4}? (?:a (?:l[oa]s? |cada )?(?:lados?|costados?|izquierda|derecha|esquinas?)|al (?:lado|costado)|en las? esquinas?)\b(?! (?:del?|of)\b)/;
+const ROOM_FOR_RE = /\b(?:espacios?|lugar|marcos?|huecos?|plantilla|portarretratos?|room|space|frame|template)(?: [a-z]+){0,3} (?:para|for) $/;
+// «quiero que unas 2 fotos», and not «unas 3 fotos de mi perro».
+const JOINED_RE = /\b(?:un(?:e|ir)|que unas?|junt(?:a|ar|es|e)|fusion(?:a|ar|es|e)|combin(?:a|ar|es|e)|mezcl(?:a|ar|es|e)|merge|join|combine|blend)(?:me|nos)? $/;
+const GIVEN_RE = /\b(?:te (?:mando|mande|envio|envie|paso|pase|dejo|deje|adjunto|adjunte|comparto|comparti|subi)|adjunto|adjunte|subi|aqui (?:van|estan|tienes)|here are) $/;
+const ORDERS_SOME_RE = new RegExp(`\\b(?:${ASKS_FOR}|(?:conviert|convert|transform|pas|cambi|adapt)[a-z]* (?:en|a|into|to)) ${SOME_MORE}(?:${COUNT}) `); // «te mando 3 fotos, hazme 3 flyers», «…, conviértelas en 3 posts»
+const MORE_OF_THEM_RE = /\b(?:mas(?! una? )|more|otr[oa]s?|another|adicional(?:es)?|additional|extra)\b/;
+// «un post de oferta 20 stickers por 10 soles», «vendo 5 fotos a S/ 30, dame 2 imágenes»: what they sell, and not «hazme 20 stickers por 10 soles».
+const ASKS_FOR_ONE_RE = new RegExp(`(?:^|\\b${ASKS_FOR} (?:me |nos )?)(?:una?|an?) [a-z]`);
+const SOLD_FOR_RE = new RegExp(`\\b(?:${COUNT})\\s+((?:[a-z]+\\s+){0,3}?)(?:por|a|x|for|at)\\s+(?:(?:solo|apenas|only|just)\\s+)?(?:(?:s\\/\\.?|[$€])\\s?\\d[\\d.,]*|\\d+(?:[.,]\\d+)?\\s?(?:soles|pesos|dolares|dollars?|euros?|lucas|bolivianos|bs|usd|mxn|[$€]))`, 'g');
+// «agrega abajo: 5 fotos por 20 soles», «que diga: 20 stickers…»: the colon starts no other sentence.
+const AND_A_COLON_RE = /\b((?:pon|agreg|anad|coloc|inclu|insert|escrib|add|put|write)[a-z]*|dig[ao]n?|dice|says?|textos?|titulo|frase|mensaje|promo(?:cion)?|oferta)(?: [a-z]+){0,3} ?: ?(?=\d)/g;
+// What they sell, or what the picture says.
+const SELLS_RE = /\b(?:vend|alquil|ofrec|sesion|promo|ofert|combo|descuento|rebaj|remat|rifa|sorteo|precios?|paquetes?|servicios?|sell|sale|deal|price|dig[ao]|dice|says?|text|titul|frase|mensaje|pon(?:le|er|erle)?\b|agreg|anad|coloc|inclu|insert|escrib|add\b|put\b|write)/;
+function withoutTheSold(message) {
+  const folded = message.replace(AND_A_COLON_RE, '$1 ');
+  return folded.replace(SOLD_FOR_RE, (said, what, at) => {
+    const before = `${folded.slice(Math.max(0, at - 200), at).split(/[,;.:\n]+/).map((part) => clausesOf(part).join(' ')).join(' , ')} `.replace(/ +$/, ' ');
+    const isOneOfThem = ASKS_FOR_ONE_RE.test(before);
+    // «necesito para mi tienda 3 imágenes de tortas a 50 soles»: that is what the cakes cost.
+    const isOrdered = !isOneOfThem && !SELLS_RE.test(before) && !marked(before, PICTURES).includes('<') && marked(said, PICTURES).includes('<');
+    return what && (!before.trim() || HAS_AN_ORDER_RE.test(before) || (BEGINS_RE.test(before) && !isOneOfThem) || isOrdered) ? said : ', '; // «3 por $10 flyer» is an offer
+  });
+}
+const LATER_FOR_ONE_RE = new RegExp(`\\b${ASKS_FOR} (?:me |nos )?(?:una?|el|la|an?|the|one) (?:(?!(?:de|del|con|para|que|of|with|for)\\b)[a-z]+ ){0,2}<([a-z]+)`);
+const GOES_IN_ONE_RE = /^<(?:foto|imagen|fotografia|dibujo|ilustracion|icono|sticker|producto|logo|image|photo|picture|drawing|illustration|icon)/;
+const HOLDS_THEM_RE = /^(?:flyer|volante|afiche|poster|cartel|banner|collage|post|publicacion|portada|miniatura|invitacion|tarjeta|menu|folleto|catalogo|infografia|carrusel|anuncio|diploma|calendario|cover|card|ad)/;
+const THEIRS_RE = /^<(?:foto|imagen|fotografia|image|photo|picture)[^>]*> (?:de|del|of) (?:mis?|nuestr[oa]s?|l[ao]s?|el|my|our|the)\b|\b(?:con|with) (?:ell[ao]s|est[ao]s|es[ao]s|them|these|those)\b/;
+const PRICED_RE = /(?:s\/\.?|[$€]) ?\d|\d ?(?:soles|pesos|dolares|dollars?|euros?|lucas|bolivianos|bs|usd|mxn|[$€])/;
+const AND_ALSO_RE = new RegExp(`\\b(?:y|and) (?:tambien |ademas |also )?${ASKS_FOR}\\b`);
+/** «3 fotos de mis tortas, hazme un flyer»: they go in it. «3 imágenes para mi tienda, hazme un flyer» may be four pictures, and «3 logos, quiero que el logo sea azul» are three. */
+function goInTheNext(its, before, message) {
+  const [, piece] = LATER_FOR_ONE_RE.exec(its) || [];
+  const isSold = SELLS_RE.test(before) || PRICED_RE.test(message); // «10 fotos + 1 cuadro, S/ 80. Hazme un flyer»
+  if (!piece || !GOES_IN_ONE_RE.test(its) || !(HOLDS_THEM_RE.test(piece) || isSold)) return null;
+  return (isSold || THEIRS_RE.test(its)) && !AND_ALSO_RE.test(message) ? 'shown' : 'either';
+}
+// Nobody wants fifty different flyers: that many are printed of one.
+const PRINTED_RE = /^<(?:flyers?|afiches?|posters?|cartel(?:es)?|banners?)>/;
+const PRINT_RUN = 20;
+const SURELY_PRINTED = 50;
+const NOT_THE_SAME_RE = /\b(?:diferentes?|distint[oa]s?|varia\w*|unic[oa]s?|letras|abecedario|alfabeto|numeros|nombres|del 1 al|different|unique|letters|alphabet|numbers|names)\b/;
+const NOT_THIS = '(?:no|y|e|and|o|or|mas|pero|una?|an|the|mis?|tus?|sus?|el|l[ao]s?|my|your|est[aeo]s?|es[aeo]s?|this|otr[oa]s?|another|other|ahora|luego|tambien|ademas|junto|now|then|also|along|together|con|with|sets?|packs?|decks?|games?|series?|collections?|coleccion|kits?|suite|juegos?|paquetes?'
+  + `|ayud[a-z]*|help|complet[a-z]*|llen[a-z]*|${ORDER}|${DRAW}|${DRAW_EN})\\b`;
+const ITS_WORD = `(?!${NOT_THIS})[a-z0-9]+`;
+/** One of `pieces`, with how it is and what it is for: «volante para mi inmobiliaria», «birthday card», «infografía moderna sobre el agua». */
+const aPiece = (pieces, has) => new RegExp(`${FROM_AN_ORDER}(?:(?:una?|an?|1) )?(?:${ITS_WORD} )?(?:${pieces})(?: ${ITS_WORD})?(?: (?:de|del|para|sobre|por|en|al|tamano|about|for|of|on|in)(?: un[ao]?| el| la| mis?| my| the)?(?: ${ITS_WORD}){1,4}){0,2}(?: ,)? ${has}${THEIRS} $`);
+const ON_A_SHEET_RE = aPiece('hoja|lamina|plancha|pliego|mosaico|cuadricula|sheet|pagina(?= con| with| para colorear| de \\w+ <?dibujos)', `(?:${HAS}|de|of)`);
+const IN_A_PIECE_RE = aPiece('volante|tarjeta|invitacion|postal|menu|carta|folleto|triptico|diptico|portada|miniatura|diploma|certificado|infografia|moodboard|mapa|cuadro|card|postcard|invitation|leaflet|brochure|cover|infographic|board|map', HAS);
+const MORE_PICTURES_RE = new RegExp(`<[a-z]*s\\b|\\b(?:${COUNT}) (?:[a-z]+ )?<`);
+// «6 stickers de perritos en una sola imagen», and not «hazme 3 fotos: … y los dos juntos en una sola foto».
+const IN_ONE = '(?:en|in) (?:una|one|a) (?:sola|unica|misma|single) <?(?:imagen|foto|hoja|lamina|plancha|image|picture|photo|sheet)\\b';
+const IN_ONE_RE = new RegExp(`\\b${IN_ONE}`);
+const THEY_GO_IN_ONE_RE = new RegExp(`${FROM_AN_ORDER}(?:${COUNT}) (?:[a-z]+ )?(?:de )?(?:${NOUN}|versiones|variaciones|variantes|opciones|propuestas|versions|variations|options)(?: (?:de|of) <?[a-z]+>?)? ${IN_ONE}`);
+
+/**
+ * What that number counts: 'pictures', what one picture has ('shown': «cumple 15 años, foto de ella», «iPhone 15, fotos de producto»,
+ * «un volante con 6 fotos»), or 'either' of the two («mi menú con 10 fotos», «3 rosas foto realista»). Every picture is paid for, and
+ * one that they asked for has to come: 'shown' is only for what is certain, and nothing is when they speak of each one, or of choosing.
+ */
+function whatIsCounted(text) {
+  const folded = withoutTheSold(fold(text));
+  const words = clausesOf(folded).join(' ');
+  const isOfEach = OF_EACH_RE.test(words);
+  const shown = isOfEach || MAY_BE_MORE_RE.test(words) ? 'either' : 'shown';
+  const plain = folded.replace(FIGURE_RE, ',');
+  const apartWords = plain.split(/[,;.:\n()[\]!?¡¿/|–—]/).map((part) => clausesOf(part).join(' ')).filter(Boolean).join(' , ');
+  const read = withoutTheOnesThere(marked(apartWords, PICTURES));
+  const inOne = THEY_GO_IN_ONE_RE.exec(read);
+  if (inOne && !read.slice(0, inOne.index).includes('<')) return shown; // and not the 3 of «3 flyers, 10 stickers en una sola hoja»
+  const mayGoInOne = IN_ONE_RE.test(words);
+  const ofOne = PIECE_BY_PIECE_RE.exec(words) || VERSIONS_RE.exec(words);
+  if (ofOne) return mayGoInOne || HAS_RE.test(words.slice(0, ofOne.index)) ? 'either' : 'pictures'; // «un menú con 3 opciones de almuerzo»
+  const at = read.indexOf('<');
+  const until = read.slice(0, Math.max(at, 0));
+  const [said, , what = '', , apart] = COUNT_BEFORE_RE.exec(until) || [];
+  if (!said) return plain !== folded && !COUNT_BEFORE_RE.test(until.replace(/ ,(?= )/g, '')) ? shown : 'either'; // «a las 10:30, fotos»
+  if (DESIGNS_RE.test(what) || IN_THE_FEED_RE.test(apartWords)) return 'pictures';
+  const its = read.slice(at);
+  const before = until.slice(0, -said.length);
+  const isOne = ONE_RE.test(its);
+  const isOrdered = HAS_AN_ORDER_RE.test(before);
+  if (/\bpon(?:me|nos|le|les|erle)? $/.test(before) && (AT_ITS_SIDE_RE.test(its) || /le ?$/.test(before.trim()))) return 'shown';
+  if (STARTS_ANOTHER_RE.test(what)) return isOrdered && /^(?:una?|an?|the|el|la|mi|my)$/.test(what) ? 'pictures' : shown; // «quiero 3 una foto por color»
+  if (PRINTED_RE.test(its) && Number(said.match(/\d+/)) >= PRINT_RUN && !NOT_THE_SAME_RE.test(read)) return Number(said.match(/\d+/)) >= SURELY_PRINTED ? shown : 'either';
+  if (!isOrdered && !MORE_OF_THEM_RE.test(its)) {
+    if (PUT_IN_RE.test(before)) return PUT_IN_IT_RE.test(before) || TO_THE_ONE_THERE_RE.test(its) ? shown : 'either';
+    if (ROOM_FOR_RE.test(before) || JOINED_RE.test(before) || (GIVEN_RE.test(before) && !ORDERS_SOME_RE.test(its))) return shown;
+    const next = goInTheNext(its, before, folded);
+    if (next) return shown === 'shown' ? next : shown;
+  }
+  const turns = TURNS_RE.exec(before);
+  if (turns && !turns[1]) return isOne || apart || MEASURE_RE.test(what) ? shown : 'either';
+  if (NAMED_RE.test(read.slice(0, read.indexOf('>'))) || MEASURE_RE.test(what) || (DAYS_RE.test(what) && HOW_OLD_RE.test(before))
+    || (isOne && BEINGS_RE.test(what) && !OF_ONE_BEING_RE.test(read))
+    || ((isOne || (apart && !what && !HOW_MANY_WE_ARE_RE.test(before))) && (NUMBERED_RE.test(before) || (apart && NUMBERED_APART_RE.test(before))))
+    || ((ON_A_SHEET_RE.test(before) || IN_A_PIECE_RE.test(before)) && !MORE_PICTURES_RE.test(its.slice(its.indexOf('>'))))) return shown;
+  if (isOfEach && !HAS_RE.test(before)) return 'pictures';
+  return isOne || apart || DAYS_RE.test(what) || BEINGS_RE.test(what) || HAS_RE.test(before) || mayGoInOne || !(isOrdered || BEGINS_RE.test(before)) || Number(said.match(/\d+/)) > PRINT_RUN ? 'either' : 'pictures';
 }
 
 /** The message asks for a new video, song, voice or other recording. */
@@ -344,7 +521,7 @@ function asksForWords(text) {
   });
 }
 
-const HOW_IT_SHOULD_BE_RE = new RegExp(`^que\\s+(?:(?:ya|tambien|solo|solamente|tod[oa]s?|nadie|nada|siempre)\\s+)?(?:(?:no|nunca)\\s+)?(?:(?:se|me|te|le|les|lo|la|los|las)\\s+)?${ORDERED}\\b`);
+const HOW_IT_SHOULD_BE_RE = new RegExp(`^que\\s+(?:(?:ya|tambien|solo|solamente|tod[oa]s?|nadie|nada|siempre)\\s+)?(?:(?:no|nunca)\\s+)?(?:(?:se|me|te|le|les|lo|la|los|las)\\s+)?${ASKS_FOR}\\b`);
 /** «que sonría», «que no se vea la marca de agua». */
 const saysHowItShouldBe = (text) => HOW_IT_SHOULD_BE_RE.test(withoutLead(clausesOf(fold(text))[0] || ''));
 
@@ -473,6 +650,17 @@ function mayBeVisual(raw) {
   });
 }
 
+// «piña 3 soles», «tinta 5 litros» are lists, and «as a logo designer» is English.
+const ORDERED_NEXT_RE = new RegExp(`^(?:(?:un|una|unos|unas|el|la|los|las|mi|otr[oa]s?)\\s|(?!(?:a|an|the)\\s)(?:${SOME})?${ADJ}${NOUN})`);
+const LONG_AGO_RE = new RegExp(`^hace (?:(?:ya|como|casi|mas|menos|un(?:[oa]s?)?|much[oa]s?|poc[oa]s?|de|${COUNT}) )*(?:anos?|mes(?:es)?|semanas?|dias?|horas?|minutos?|segundos?|decadas?|rato|tiempo|poco|mucho)\\b`);
+/** «geenra una imagen», «divuja un gato», «ocupo un logo»: an order for a picture, if its first word is the verb it looks like. */
+const mayOrderPicture = (raw) => !/[?¿]/.test(raw) && clausesOf(raw).some((clause) => {
+  const said = withoutLead(clause);
+  const [first, ...rest] = said.split(' ');
+  const verb = !LONG_AGO_RE.test(said) && verbMeant(first); // «hace un mes vendo stickers» is no «haz»
+  return Boolean(verb && ORDERED_NEXT_RE.test(marked(rest.join(' '), PICTURES)) && pictureIn([verb, ...rest].join(' '), {}));
+});
+
 /** «ponlas todas en un PDF». */
 const bindsPictures = (text) => clausesOf(fold(text)).some((clause) => BOUND_RE.test(clause));
 /** What a message orders, one by one and without its courtesy. */
@@ -509,7 +697,7 @@ function pictureDoubt(text, { inView = false } = {}) {
   // «muéstrame otra vez el logo»: the chat finds it and shows it.
   if (recalled?.show) return null;
   const { asks, bare } = pictureRequest(text);
-  if (asks) return 'any';
+  if (asks || (!inView && mayOrderPicture(raw))) return 'any';
   if (!inView && namesAFile(raw)) return null;
   if (WITH_A_PICTURE_RE.test(raw) || IN_PICTURES_RE.test(raw)) return 'any';
   // «crea un gif de un perro corriendo» moves, like a video of it.
@@ -593,4 +781,4 @@ const DRAWN_NAME_RE = /^(?:image|imagen_editada)_[0-9a-f]{8}(?:_\d+)?\.(?:png|jp
 const linkedPictures = (content) => [...String(content || '').matchAll(PICTURE_LINK_RE)]
   .map(([, id, name]) => ({ id: `artifact:${id}`, name, figure: !DRAWN_NAME_RE.test(name) }));
 
-module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, pictureRequest, recordingRequest, videoRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, ordersWriting, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };
+module.exports = { PICTURE_IN_VIEW, linkedPictures, pictureCount, mayBeOne, pictureRequest, recordingRequest, videoRequest, asksForWords, turnsIntoText, askedPicture, onlyAsksPicture, namesExercise, wantsPicture, namesAFile: (text) => namesAFile(fold(text)), pictureDoubt, ordersWriting, picturesMeant, pictureOrdinal, bindsPictures, ordersIn, saysHowItShouldBe };
