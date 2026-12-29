@@ -203,10 +203,14 @@ const ARTIST_ATTRIBUTION_PATTERNS = [
 
 // Peoples, places and times are styles too: «in the style of Peruvian cumbia
 // flyers» lost all that it said, because it begins with a capital letter.
-const PEOPLE_RE = /^(?!titian$)\p{L}{2,}(?:ian|ean|ese|ish|ican|esque|eno|ense)$/u;
+const PEOPLE_RE = /^\p{L}{2,}(?:ian|ean|ese|ish|ican|esque|eno|ense|ism|ismo)$/u;
+// Names that end like the one of a people.
+const NAMES = new Set(`titian mondrian veronese parrish loish sarian moreno kardashian
+  adrian brian christian cristian damian dorian fabian florian gillian julian kilian lilian lillian marian maximilian sebastian vivian`.split(/\s+/));
 const PLACES_AND_TIMES = new Set(`swiss french dutch greek czech thai welsh german nordic scandinavian slavic soviet celtic viking roman ottoman byzantine persian arab
   arabic moorish gothic colonial modern modernist midcentury mid-century industrial tropical zen kawaii y2k disco punk rock jazz blues hip-hop chicha cumbia salsa criollo criolla
-  andean andino andina inca inka maya mayan aztec azteca moche mochica nazca paracas wari chimu chavin quechua aymara shipibo amazonian amazonico amazonica precolombino precolombina prehispanico
+  andean andino andina inca inka maya mayan aztec azteca moche mochica nazca paracas wari chimu chavin quechua aymara shipibo shipibo-conibo amazonian amazonico amazonica precolombino precolombina prehispanico
+  school escuela cusqueno cusquena limeno limena sarhua elizabethan day dia dead muertos carnaval carnival oruro fiestas patrias semana santa inti raymi selva
   art deco nouveau pop op memphis bauhaus hollywood bollywood broadway old new year ano nuevo navidad christmas halloween easter wild west western belle epoque
   america latina latin european europe europa asia africa african oriental mediterraneo mediterranean caribe caribbean
   peru cusco cuzco lima arequipa ayacucho puno trujillo iquitos piura chiclayo huancayo cajamarca miraflores barranco callao loreto machu picchu titicaca
@@ -219,7 +223,7 @@ const PLACES_AND_TIMES = new Set(`swiss french dutch greek czech thai welsh germ
 /** The capital letters are of a people, a place or a time, and not of a person. */
 function isPlaceOrTime(name) {
   const capitals = name.split(/\s+/).filter((word) => /^\p{Lu}/u.test(word)).map((word) => normalizePlain(word).replace(/[.'’-]+$/, ''));
-  return capitals.length > 0 && capitals.every((word) => PLACES_AND_TIMES.has(word) || PEOPLE_RE.test(word));
+  return capitals.length > 0 && capitals.every((word) => PLACES_AND_TIMES.has(word) || (PEOPLE_RE.test(word) && !NAMES.has(word)));
 }
 
 function isAllowedStylePhrase(candidate) {
@@ -244,16 +248,31 @@ function isAllowedStylePhrase(candidate) {
   return false;
 }
 
+// «"al estilo de Frida Kahlo"» is still an order to imitate, and «ilustrado por Ana Ruiz», the credit of a cover.
+const AN_ORDER_RE = /^(?:(?:al|en\s+el|in\s+the)\s+)?(?:estilo|style|inspirad)/;
+const BEGINS_WITH_A_STYLE_RE = /^(?:(?:al|en\s+el|in\s+the)\s+)?(?:estilo|style|pintad|ilustrad|fotografiad|dibujad|inspirad|art\s+by|artwork|painted|illustrated|photographed|drawn|styled)/i;
+
+const LONGEST_LETTERING = 160;
+/** Whatever its capital letters and its spaces are. */
+const anyWay = (words, flags) => new RegExp(words.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), flags);
+
 /**
  * Enforce AGENTS.md §10.3 (`NO DEBE: imitar artistas por nombre`).
  * Translates named-artist attributions into objective craft descriptors while
  * leaving art movements, mediums, eras, and reference cues untouched.
+ *
+ * `written`: the texts that go in the picture. «Ceviche al estilo de Doña Rosa»
+ * on a menu names nobody to imitate: it is written letter by letter.
  */
-function neutralizeNamedArtistImitation(prompt) {
+function neutralizeNamedArtistImitation(prompt, written = []) {
   const source = String(prompt == null ? '' : prompt);
   if (!source) return { prompt: '', neutralized: false, matchedNames: [] };
 
-  let out = source;
+  const kept = [];
+  const names = (words) => ARTIST_ATTRIBUTION_PATTERNS.some(({ re }) => words.search(re) >= 0);
+  let out = written.filter((words) => words.length <= LONGEST_LETTERING && names(words) && !AN_ORDER_RE.test(words))
+    .sort((one, other) => other.length - one.length)
+    .reduce((text, words) => text.replace(anyWay(words, BEGINS_WITH_A_STYLE_RE.test(words) ? 'g' : 'gi'), (found) => `\u0000${kept.push(found) - 1}\u0000`), source);
   const matchedNames = [];
 
   for (const { re, replacement } of ARTIST_ATTRIBUTION_PATTERNS) {
@@ -278,7 +297,7 @@ function neutralizeNamedArtistImitation(prompt) {
   }
 
   return {
-    prompt: collapseSpaces(out),
+    prompt: collapseSpaces(out).replace(/\u0000(\d+)\u0000/g, (_, index) => kept[index]),
     neutralized: matchedNames.length > 0,
     matchedNames,
   };
@@ -1289,12 +1308,12 @@ async function directImagePrompt({
     };
   }
 
-  // 1. Policy guard: neutralize named-artist imitation (AGENTS.md §10.3).
-  const artistGuard = neutralizeNamedArtistImitation(cleanSubjectBase);
-  const safeBasePrompt = artistGuard.prompt || cleanSubjectBase;
-
-  // 2. Quoted typography extraction from original user phrasing.
+  // 1. Quoted typography extraction from original user phrasing.
   const quotedTypography = extractQuotedTypography(intentSource);
+
+  // 2. Policy guard: neutralize named-artist imitation (AGENTS.md §10.3).
+  const artistGuard = neutralizeNamedArtistImitation(cleanSubjectBase, quotedTypography);
+  const safeBasePrompt = artistGuard.prompt || cleanSubjectBase;
 
   // 3. Tier-1 Document / Project / Chat RAG Grounding (zero DB reads unless triggered).
   const grounding = await retrieveImageDocumentGrounding({
@@ -1416,7 +1435,7 @@ async function directImagePrompt({
   const inheritedSubjectColor = visualState.hasHistoryContext
     ? (visualState.activeOverrides || []).find((o) => o && o.kind === 'color' && o.scope === 'subject') || null
     : null;
-  const fidelityInput = neutralizeNamedArtistImitation(intentSource).prompt || coreSubjectPart;
+  const fidelityInput = neutralizeNamedArtistImitation(intentSource, quotedTypography).prompt || coreSubjectPart;
   const fidelitySpec = await compilePromptFidelitySpec(fidelityInput, {
     translateComplete,
     inheritedSubjectColor,
@@ -1536,6 +1555,8 @@ async function directImageEditPrompt({
   // The instruction already says what changes and what stays, written by a
   // model that saw the picture: only the facts of the documents are added.
   complete = false,
+  // The texts that go in the picture, when who wrote the instruction said them.
+  written = null,
 } = {}) {
   const baseEditPrompt = stripPreviousImageDirection(String(editPrompt || rawInstruction || '').trim());
   const intentSource = stripPreviousImageDirection(String(rawInstruction || baseEditPrompt).trim()) || baseEditPrompt;
@@ -1550,7 +1571,8 @@ async function directImageEditPrompt({
     };
   }
 
-  const artistGuard = neutralizeNamedArtistImitation(baseEditPrompt);
+  const quotedTypography = extractQuotedTypography(intentSource);
+  const artistGuard = neutralizeNamedArtistImitation(baseEditPrompt, written || quotedTypography);
   let finalPrompt = artistGuard.prompt || baseEditPrompt;
 
   // When editing a chat-history image across multiple turns, recover prior
@@ -1602,8 +1624,7 @@ async function directImageEditPrompt({
     })
     : { grounded: false, summary: '', sources: [] };
 
-  const quotedTypography = extractQuotedTypography(intentSource);
-  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource).prompt || intentSource);
+  const editFidelityClause = compileEditFidelityClause(neutralizeNamedArtistImitation(intentSource, quotedTypography).prompt || intentSource);
   let editIntentPlan = null;
   let strictEditContract = '';
   try {

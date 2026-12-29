@@ -452,6 +452,17 @@ test('vision ladder: quota errors fail over; "cannot take images" fails over AND
   await client.chat.completions.create({ model: 'ignored', messages: [] });
   assert.deepEqual(seen, ['deepseek-flash'], '402 is transient: DeepSeek is tried again next time');
 
+  // Several questions of the same piece of work: the one that refused the first is the last to get the next.
+  behaviour['deepseek-flash'] = Array.from({ length: 2 }, () => Object.assign(new Error('402'), { status: 402 }));
+  seen.length = 0;
+  for (let i = 0; i < 2; i += 1) await client.chat.completions.create({ model: 'ignored', messages: [] }, undefined, { movesOn: true });
+  assert.deepEqual(seen, ['deepseek-flash', 'grok-4.6', 'grok-4.6']);
+  behaviour['grok-4.6'] = [Object.assign(new Error('503'), { status: 503 })];
+  behaviour['deepseek-flash'] = [];
+  seen.length = 0;
+  for (let i = 0; i < 2; i += 1) await client.chat.completions.create({ model: 'ignored', messages: [] }, undefined, { movesOn: true });
+  assert.deepEqual(seen, ['grok-4.6', 'deepseek-flash', 'deepseek-flash'], 'and the other way round');
+
   // A model that cannot take images fails on every image; a broken image
   // fails on every model. One 400 is not proof: two different images are.
   const image = (data) => ({ model: 'ignored', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${data}` } }] }] });

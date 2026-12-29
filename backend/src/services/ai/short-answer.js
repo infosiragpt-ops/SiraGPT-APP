@@ -29,13 +29,14 @@ function leastEffort(provider, model, maxTokens = MAX_TOKENS) {
 }
 
 /**
- * @param {{ client: object, provider: string, model: string, system: string, user: string|object[], timeoutMs?: number, maxTokens?: number, temperature?: number, signal?: AbortSignal }} request
- *   `user` can carry pictures, as the content parts of a message; `maxTokens` leaves room for a page of text.
+ * @param {{ client: object, provider: string, model: string, system: string, user: string|object[], timeoutMs?: number, maxTokens?: number, temperature?: number, rests?: string, signal?: AbortSignal }} request
+ *   `user` can carry pictures, as the content parts of a message; `maxTokens` leaves room for a page of text. `rests`: the kind of
+ *   question that waits when this one is late, when it is not all of its size: a slow look at a finished picture says nothing of the rest.
  * @returns {Promise<string|null>} null when the model did not answer in time or could not
  */
-async function shortAnswer({ client, provider, model, system, user, timeoutMs = 6000, maxTokens = MAX_TOKENS, temperature = 0, signal, now = Date.now }) {
+async function shortAnswer({ client, provider, model, system, user, timeoutMs = 6000, maxTokens = MAX_TOKENS, temperature = 0, rests = '', signal, now = Date.now }) {
   // One that is slow to look at pictures or to write a page still says a word at once.
-  const key = `${provider}:${model}${Array.isArray(user) ? ':pictures' : ''}${maxTokens > MAX_TOKENS ? ':page' : ''}`;
+  const key = `${provider}:${model}${rests ? `:${rests}` : `${Array.isArray(user) ? ':pictures' : ''}${maxTokens > MAX_TOKENS ? ':page' : ''}`}`;
   if (resting.get(key) > now() || signal?.aborted) return null;
   resting.delete(key);
   const deadline = AbortSignal.timeout(timeoutMs);
@@ -75,6 +76,7 @@ function visionReader(signal, eyes = require('../agent-runner').buildVisionLadde
       accept: (response) => Boolean(response?.choices?.[0]?.message?.content?.trim?.()),
       tune: ({ provider, model }) => leastEffort(provider, model, maxTokens),
       ...(timeoutMs >= PATIENT_MS ? { eachMs: timeoutMs } : {}),
+      movesOn: true, // a picture is looked at with several questions
     });
     return answer?.choices?.[0]?.message?.content || null;
   });

@@ -12,7 +12,7 @@ const { raiseDrawing } = require('./raised-shapes');
 const { changeGlb, convertGlb, FINISHES } = require('./glb');
 const { flatShapes } = require('./flat-picture');
 const { quoted, withoutThoughts, smallCopy } = require('./picture-instruction');
-const { readReview } = require('./picture-review');
+const { readLook } = require('./picture-review');
 const { measured } = require('./picture-colors');
 
 const MOST = 4; // models of one message
@@ -210,7 +210,7 @@ Otherwise answer NO: followed by one sentence in English that says what is wrong
 /** What keeps a drawn picture from being used, or null. */
 async function wrongIn(picture, { words, look }) {
   const answer = await look({ system: RIGHT, user: [{ type: 'text', text: quoted(words) }, await smallCopy(picture.buffer)], timeoutMs: 20_000 }).catch(() => null);
-  return readReview(answer || '').wrong;
+  return readLook(answer).whole;
 }
 
 const distance = (a, b) => [1, 3, 5].reduce((sum, at) => sum + (parseInt(a.slice(at, at + 2), 16) - parseInt(b.slice(at, at + 2), 16)) ** 2, 0);

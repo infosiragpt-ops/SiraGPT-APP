@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { LARGEST_SET, readSet, inLanes, inTurns, whatIsMissing } = require('../src/services/media/picture-set');
+const { LARGEST_SET, readSet, inLanes, inTurns, turnsOf, whatIsMissing } = require('../src/services/media/picture-set');
 
 test('one paragraph is one picture; a list is a set of at most twelve', () => {
   assert.equal(readSet('Photorealistic close-up of a burger. 1. is not a list.'), null);
@@ -26,6 +26,16 @@ test('a few at a time, in order, and one that fails does not end the others', as
   }, 2);
   assert.deepEqual([most, started], [2, [1, 2, 3, 4, 5, 6]]);
   assert.deepEqual(ends.map(({ value, error }) => value ?? error.message), [10, 20, 'refused', 40, 50, 60]);
+});
+
+test('how many turns a set takes: four at once, and one that is painted again after itself', () => {
+  const some = (count, more = {}) => Array.from({ length: count }, () => ({ ...more }));
+  assert.deepEqual([0, 1, 4, 5].map((count) => turnsOf(some(count))), [0, 1, 1, 2]);
+  assert.equal(turnsOf([{ leads: true }, ...some(4)]), 2, 'the others follow the first');
+  assert.equal(turnsOf([{ again: 1 }]), 2);
+  assert.equal(turnsOf([{ again: 2 }, ...some(3)]), 3);
+  assert.equal(turnsOf(some(4, { again: 1 })), 2);
+  assert.equal(turnsOf([{ leads: true, again: 1 }, ...some(3)]), 3);
 });
 
 test('a busy provider gets each picture once: the ones still to be sent wait for as long as it says', async () => {

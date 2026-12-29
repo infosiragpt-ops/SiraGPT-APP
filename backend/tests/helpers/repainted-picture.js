@@ -51,4 +51,9 @@ function same(a, b) {
   return (3 * equal) / a.data.length;
 }
 
-module.exports = { WIDTH, HEIGHT, HAT, LINES, CAT, svg, clouds, drawn, photo, withHat, repainted, pixels, near, same };
+const BARS = [(half) => `h${half}`, (half, tall) => `m0 ${tall / 2} h${half}`, (half, tall) => `m0 ${tall} h${half}`, (half, tall) => `l${half} ${tall}`, (half, tall) => `m${half} 0 v${tall}`];
+/** A line of letters, each of them a stem and the bar that says which one it is: the same ones on any machine, with or without fonts. */
+const written = (word, { x, y, tall, wide = 1, ink = '#fff' }) => [...word].map((kind, i) => (
+  `<path d="M${x + i * tall * 0.9 * wide} ${y} v${-tall} ${BARS[kind](tall * 0.55, tall)}" stroke="${ink}" stroke-width="${tall / 7}" fill="none"/>`)).join('');
+
+module.exports = { WIDTH, HEIGHT, HAT, LINES, CAT, svg, clouds, drawn, photo, withHat, repainted, pixels, near, same, written };

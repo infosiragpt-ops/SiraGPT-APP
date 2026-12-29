@@ -15,6 +15,8 @@ const { within } = require('../../utils/within');
 const STEP = 'direct';
 const PULSE_MS = 15_000; // the watchdog closes a task after two minutes of silence
 const ANSWER_MS = 60_000;
+const KEEP_MS = 1500; // to save what was ready when a restart cuts it, which does not wait longer
+const SAVE_MS = 6000; // and when the person stops it or its time is over: a picture in 4K or for print takes up to four seconds to be written
 const answers = new Map(); // taskId -> what its request was told, for the same request sent again
 const running = new Map(); // taskId -> { ended, interrupt(code) }
 
@@ -47,7 +49,8 @@ const database = () => require('../../config/database');
  *        artifact is shown in the card; files are drawn by the page with the reply;
  *        report tells how it goes, for a card that draws more than its single step. `{ type: 'wait', names, units }`: now it is known what it
  *        takes. `{ type: 'doing', label }`: what it does now
- * @param {() => object|null} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would return it
+ * @param {(ms: number) => object|null|Promise<object|null>} [spec.kept]  what is ready when it is stopped or runs out of time, as `work` would
+ *        return it. It has `ms` to say it: what is not saved by then is lost, and not the rest
  * @param {(error: Error) => { code: string, reply?: string }} spec.explain
  * @param {(made: object, content: string) => Promise<void>} [spec.settle]  usage and chat title: once, only after a saved success
  */
@@ -194,7 +197,8 @@ async function work({ db, tasks, spec, turn, pair, task, controller, startedAt, 
   }
 
   const cut = failure && signal.aborted && CUTS.has(signal.reason?.code) ? signal.reason.code : null;
-  const kept = failure && signal.aborted ? spec.kept?.() : null;
+  const ms = cut === 'E_SERVER_RESTART' ? KEEP_MS : SAVE_MS;
+  const kept = failure && signal.aborted ? await within(ms + 500, Promise.resolve(spec.kept?.(ms)).catch(() => null)) : null;
   if (cut && kept) {
     made = kept;
     failure = null;
