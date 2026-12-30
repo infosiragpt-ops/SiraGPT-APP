@@ -3285,12 +3285,13 @@ también el contenido de sus carteles.
   foto, logo, precio y teléfono» pintaba y cobraba tres. Si la frase puede decir otra cosa, `/generate-image` pregunta antes de
   pintar y de guardar la tarjeta (una petición corta, 6 s): numera los lienzos posibles y el modelo contesta «1», «1 3» o «0». Un
   pedido claro no espera: se pregunta en uno de cada diez.
-- **Una palabra de formato puede ser de otra cosa**: «vendo puertas de 90x210, hazme un anuncio», «covers para iPhone 13», «un
-  flyer con QR para WhatsApp», «cartel 2x1 en copas». Ninguna lista de cosas estaría completa, así que `format-doubts.js` (solo en el
+- **Una palabra de formato puede ser de otra cosa**: «vendo puertas de 90x210, hazme un anuncio», «covers para iPhone 13»,
+  «cartel 2x1 en copas». Ninguna lista de cosas estaría completa, así que `format-doubts.js` (solo en el
   servidor) quita lo que se dice donde nadie pide un lienzo, vuelve a leer y, si cambia, pregunta con las dos lecturas. Nunca cambia
   lo que se pinta sin respuesta. Una duda nueva va ahí; un lienzo que falte en la lista, en `namedAnywhere`, que solo ofrece.
 - **Lo que añadas a las reglas tiene que ser seguro.** Hoy no son otra imagen: lo que describe la pieza o cómo va («portada de
-  Facebook, con fondo azul», «un flyer, horizontal»), cómo encontrar o escribir a quien vende («Instagram @mibar», «síguenos en…»,
+  Facebook, con fondo azul», «un flyer, horizontal»), lo que muestra («con mi foto, mi logo y mis redes», `withoutShown`; «…, para
+  Facebook y TikTok» sí dice dónde va), cómo encontrar o escribir a quien vende («Instagram @mibar», «síguenos en…»,
   «para enviar por WhatsApp y Facebook», `withoutCalls`), una promoción («happy hour 2x1», `OFFER_RE`), un versículo, un precio en miles
   («almuerzos a 8k») ni lo que solo suena igual (`ANOTHER_THING_RE`: «Times Square», «tarjeta madre», «techo panorámico»).
 - **«En 4K» dice cuántos píxeles, no la forma** (`anyShape`): un retrato en 4K salía apaisado. La forma la elige quien redacta la imagen
@@ -3305,14 +3306,17 @@ también el contenido de sus carteles.
 - **En un cambio** (`asItShouldBe`, `withoutAdded`) cuenta la forma que quieren, no la que tiene («pásalo de vertical a horizontal»,
   «convierte esto en historia», «con este diseño hazme una tarjeta»). Lo que se pone, se quita o se escribe no dice nada del lienzo:
   «ponle 2x1», «agrega las medidas», «pon el precio en un cuadrado rojo», «agrégale mi logo y un sticker». Lo que se dice del diseño
-  entero, sí (`PUTS_A_SHAPE_RE`, `SETS_ITS_SIZE_RE`): «pon el flyer horizontal», «cambia las medidas a 90x50», «ponle 9:16».
+  entero, sí (`PUTS_A_SHAPE`, `SETS_ITS_SIZE_RE`): «pon el flyer horizontal», «cambia las medidas a 90x50», «ponle 9:16». También
+  unos píxeles al final («ponle fondo blanco 1000x1000», `IN_PIXELS_RE`). Cada línea es una orden, y dictada sin comas también
+  (`APART_RE`: «cambia el fondo a azul hazla vertical»). Unos píxeles o una proporción que se dejan fuera se preguntan (`sizeLeftOut`).
 - **Tamaños**: una hoja sin unidad es la suya si va junto a la pieza («menu 11x17», «volante 14x21», «tarjeta 9x5»; `INCH_SHEETS`,
   `CM_SHEETS`), y con palabras también («3 metros de largo por 1 de alto», «3 mts x 80 cm»). No los de lo que venden (`isSold`). Lo que
   cuelga va acostado (`LIES_RE`: «un banner 3x6»), salvo un pendón, uno que se para solo («0.80 x 1.80») o con «vertical». La foto de la
   visa de Estados Unidos mide 2 × 2 pulgadas.
 - **Una lista se lee entera** (`listed`, `punctuated`): por líneas, con números o marcas en una sola línea («1) un logo 2) un flyer»,
-  `unmarked`), dictada sin comas («un flyer una historia y un post»), en otra frase («un flyer. También quiero un logo») o con «baner» y
-  «targeta» (`MISTYPED`). «Dos banners, uno para Facebook y otro para YouTube» son esos dos (`those` en `readFormats`).
+  `unmarked`), dictada sin comas («un flyer una historia y un post»), en otra frase («un flyer. También quiero un logo», «…, además una
+  tarjeta») o con «baner» y «targeta» (`MISTYPED`). «Dos banners, uno para Facebook y otro para YouTube» son esos dos (`those` en
+  `readFormats`), y lo dicho al final es de las piezas («un flyer y un menú, horizontales», «…, tamaño A4», `saidAtTheEnd`).
 - **Cuántas** (`media/media-request.js` `whatIsCounted`): «cumple 15 años, foto de ella» pintaba quince. Un número cuenta imágenes
   (`pictures`), algo de una sola (`shown`: «a 15 soles», «viernes 13», «talla 40», «una hoja con 20 stickers», «un volante con 6
   fotos») o puede ser las dos cosas (`either`: «un post con 4 fotos», «cartel menú del día 3 opciones»). En la duda decide quien
@@ -3326,12 +3330,14 @@ también el contenido de sus carteles.
   que puede ser otra cosa («planes», «Brujas») o es el nombre de alguien («para Rosa», `withoutNames`) se deja como está. «Que diga
   Dulce Hogar con flores», sin comillas, no dice dónde termina el texto: la escena se detiene ahí y el mensaje llega entero al modelo
   de imagen (`givesWords`).
+- **El primer mensaje no espera a las reglas**: preparar estos patrones tarda más que usarlos, así que `media/warm-readers.js` lo hace al
+  arrancar el servidor y en las pausas de la página (`lib/chat/warm-picture-reading.ts`). Uno nuevo y largo va en `COSTLY`.
 - **Antes de tocar una regla**, compárala con producción en frases reales: ninguna puede quedar peor. Pruébala en combinaciones al
   azar («post, formato post, formato» la rompía; si aun así falla, la imagen se pinta como si nadie hubiera dicho un formato) y en un
   texto de 40.000 letras: lo que se mira junto a una palabra es solo lo que la rodea (`BESIDE`). Compara también a quien la usa:
   `asksOnlyForFormat`, `continuesRecentImage` y la página cuando el modelo no responde (`lib/chat/image-followup.ts`).
 - Tests: `format-judge`, `picture-format`, `media-request`, `meant-words`, `image-prompt-fidelity`, `picture-instruction`,
-  `visual-media-tools`, `chat-picture-tools`, `direct-task-http` e `image-generation-workflow`.
+  `visual-media-tools`, `chat-picture-tools`, `warm-readers`, `readers-long-texts`, `direct-task-http` e `image-generation-workflow`.
 
 ## Imágenes con GPT Image 2.6 (added 2026-12-26)
 

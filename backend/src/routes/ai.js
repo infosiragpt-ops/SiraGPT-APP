@@ -12435,7 +12435,8 @@ router.post(
         if (operation !== 'generate' || !wantsNoBackground(prompt)) return [];
         const own = pieces.length > 1 && prompt.match(/fondo|background/gi)?.length > 1 ? jobs.filter(({ piece }) => wantsNoBackground([piece?.text, piece?.prompt].join('. '))) : [];
         if (own.length) return own;
-        const called = [({ piece, canvas }) => (pieces.length > 1 ? piece?.name : canvas.format?.name), ({ piece }) => piece?.prompt];
+        const nameOf = ({ format }) => (format?.isLogo ? `logo, ${format.name}` : format?.name); // «un logo sin fondo para mi Instagram» is the photo of that profile
+        const called = [({ piece, canvas }) => (pieces.length > 1 ? piece?.name : nameOf(canvas)), ({ piece }) => piece?.prompt];
         return called.map((words) => jobs.filter((job) => isWithoutBackground(prompt, words(job)))).find(({ length }) => length) || jobs;
       };
       const comesClear = (job) => !job.target.source && clearOnes().includes(job);

@@ -14,7 +14,7 @@ const { asksForAFile, formatAsked, codeFileAsked } = require('../src/services/fi
 const { readDocumentRequest } = require('../src/services/document-request');
 const { readComputerRequest } = require('../src/services/computer/computer-request');
 const { readCodingRequest, chatGithubRepository, isCodeOnlyRequest } = require('../src/services/agents/coding-request');
-const { readNeeds } = require('../src/services/agents/request-needs');
+const { readNeeds, goesOnToToday } = require('../src/services/agents/request-needs');
 const { buildRequestBrief } = require('../src/services/request-brief');
 const { buildUniversalTaskContract } = require('../src/services/agents/universal-task-contract');
 const { needsFreshWebContext } = require('../src/orchestration/web-search-tools');
@@ -22,6 +22,9 @@ const { withoutRefused } = require('../src/services/request-negation');
 const { routeTurn } = require('../src/services/turn-router');
 const { extractConcepts } = require('../src/services/concept-extractor');
 const pictureFormat = require('../src/services/media/picture-format');
+const { formatReadings } = require('../src/services/media/format-doubts');
+const { pictureCount, pictureDoubt, saysHowItShouldBe } = require('../src/services/media/media-request');
+const { recalledPictures } = require('../src/services/media/picture-recall');
 const { readableText } = require('../src/services/media/chat-pictures');
 const { backgroundIntent } = require('../src/services/media/image-cutout');
 const { leansOnTheLast } = require('../src/services/media/whole-request');
@@ -59,6 +62,7 @@ const READERS = {
   aboutARepository: (said) => readCodingRequest(`${said} https://github.com/acme/tienda, ${said}`),
   isCodeOnlyRequest: (said) => isCodeOnlyRequest(`crea una app con ${said}`), // of what is not an order to make something it reads nothing
   readNeeds,
+  goesOnToToday,
   buildRequestBrief: (prompt) => buildRequestBrief({ prompt }),
   buildUniversalTaskContract: (said) => buildUniversalTaskContract({ rawUserRequest: said.slice(0, 12_000) }), // the most it takes
   needsFreshWebContext,
@@ -68,6 +72,12 @@ const READERS = {
   readFormat: pictureFormat.readFormat,
   readFormats: (said) => pictureFormat.readFormats(said, pictureFormat.readFormat),
   readFileTypes: pictureFormat.readFileTypes,
+  formatReadings: (said) => formatReadings(said, pictureFormat.readFormat),
+  formatReadingsOfAChange: (said) => formatReadings(said, pictureFormat.readNewFormat),
+  recalledPictures,
+  pictureCount,
+  pictureDoubt: (said) => pictureDoubt(said, { inView: true }),
+  saysHowItShouldBe,
   readableText,
   backgroundIntent,
   leansOnTheLast,
@@ -92,7 +102,7 @@ const READERS = {
   whatItGave: (stdout) => record({ stdout }),
   answerOfARun: (answer) => record({ answer }),
 };
-const REPEATED = ['.', '-', '\\', 'a\\', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d ', 'a.', 'a-', 'a\n', 'a/', 'de ', 'no ', 'la imagen ', '#', '[', '![', '<'];
+const REPEATED = ['.', '-', '\\', 'a\\', '…', '`', '```', '```js\n', '~~~\n', '«', '“', '"', "'", '(', '- ', '. ', ', ', ': ', '\n', ' ', '\t', '|', '> ', '👍 ', '0', '0 ', '1.000 ', 'x', 'A', 'a ', 'en un ', 'el la los las ', 'un una el la ', 'hoja de ', 'formato para ', 'hazme ', 'hazme una tabla de ', 'necesito un excel ', '«crea un word» ', 'no me des ni ', 'me dijo que haga ', '¿qué ', 'código html ', 'cambia la cita ', 'abre www.a.com/ ', 'https://a.com/a?b=c ', 'github.com/a/b ', 'a.b.c/d ', 'a.', 'a-', 'a\n', 'a/', 'de ', 'no ', 'la imagen ', '#', '[', '![', '<', 'una historia de mi bar ', 'gracias ', 'con mi logo y ', 'a 25 soles '];
 const LONG = 12_000;
 const SLOW = 60; // milliseconds: what takes less than this at the double cannot be growing too fast
 

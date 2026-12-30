@@ -339,6 +339,9 @@ test('the number of a price, a day, a size or a team paints one picture, and so 
   const editing = { editing: true }
   each('ponle 3 opciones de sopa | agrega combo 1: 1 hamburguesa + papas | agrega 4 fotos de mis tortas | pon 3 logos abajo', (phrase) => pictureCount(phrase, editing) === null)
   each('hazme 3 versiones | dame 4 opciones', (phrase) => pictureCount(phrase, editing) > 2 && !mayBeOne(phrase, editing))
+  // How many of the change they want, with it or in the next line.
+  const several = { 'cambia el color en 4 versiones': 4, 'ponle un fondo diferente, 3 opciones': 3, 'cambia el fondo\ndame 3 versiones': 3, 'ponme un terno 4 fotos diferentes': 4, 'cambia el fondo, 4 imágenes': 4, 'change the background, 3 options': 3, 'ponle 3 opciones de pago': null, 'agrega logos, 4 imágenes': null }
+  assert.deepEqual(Object.fromEntries(Object.keys(several).map((phrase) => [phrase, pictureCount(phrase, editing)])), several)
 })
 
 test('each offer with its own piece is one picture', () => {

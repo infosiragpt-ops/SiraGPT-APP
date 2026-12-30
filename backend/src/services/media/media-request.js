@@ -345,7 +345,25 @@ function eachItsOffer(words) {
   if (told.filter((part) => new RegExp(OFFER).test(part)).length !== offers) return 0;
   return offers + told.filter((part) => /^otr[oa] \S/.test(part) && !new RegExp(OFFER).test(part)).length; // «… y otro 50% off»
 }
+// «cambia el color en 4 versiones», «ponle otro fondo, 3 opciones», «ponme un terno 4 fotos diferentes»: so many results,
+// and not «ponle 3 opciones de pago» nor «agrega 4 fotos de mis platos», which go in the picture.
+const VERSIONS_OF_IT_RE = new RegExp(`(?<put>\\b(?:pon|agreg|anad|inclu|coloc|escrib|add|put|write)[a-z]* (?:otr[oa]s? )?)?\\b(?<count>${COUNT}) (?:(?:diferentes|distint[oa]s|nuevas|different|new) )?(?<of>versiones|variaciones|variantes|opciones|propuestas|alternativas|versions|variations|options|fotos|imagenes|photos|pictures|images)(?<other> (?:diferentes|distint[oa]s|different))?(?: (?:por favor|porfa(?:vor)?|please|para (?:elegir|escoger)|to choose))*(?= ?(?:$|[,.;:!)]| (?:y|and|una|uno|con cada|one)\\b))`, 'g');
+const PUTS_ME_RE = /(?:^|[,.;] ?| )(?:pon(?:me|nos|er(?:me|nos))|cambia(?:me|nos)|viste(?:me|nos)|put (?:me|us)) (?=\S+ )/;
+const CHANGES_IT_RE = /^(?:(?:ahora|por favor|porfa|please|y|ok) )*(?:cambi|quit|borr|elimin|corrig|reemplaz|change|remove|replace)/; // «cambia el fondo, 4 imágenes»
+function versionsOfIt(message) {
+  const line = fold(String(message ?? '').split('\n').map((one) => one.trim()).filter(Boolean).join(', ')).replace(/\s+/g, ' ');
+  const putsMe = line.search(PUTS_ME_RE);
+  const onlyChanges = CHANGES_IT_RE.test(line);
+  for (const { groups: { put, count, of, other }, index } of line.matchAll(VERSIONS_OF_IT_RE)) {
+    const isOfPhotos = /^(?:foto|imagen|photo|picture|image)/.test(of);
+    if (put || (isOfPhotos && !other && !(putsMe >= 0 && putsMe < index) && !(onlyChanges && /, $/.test(line.slice(0, index))))) continue;
+    return COUNTS[count] || Number(count);
+  }
+  return 0;
+}
 function pictureCount(message, { editing = false } = {}) {
+  const several = editing ? versionsOfIt(message) : 0;
+  if (several > 1) return several;
   const text = editing ? changeIn(message) : message; // «ponle 3 opciones de sopa»
   // On one line: what a flyer says may take several, and none of it is an order.
   const line = withoutTheSold(fold(withoutInches(String(text ?? '')).replace(/\s+/g, ' ')));

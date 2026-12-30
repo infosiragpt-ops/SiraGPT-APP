@@ -336,7 +336,8 @@ function canvasAsked([person, prompt], hint, read) {
     const others = pictureFormats.readFormats(pictureFormats.withoutDoubtful(text, formats, (shape) => orientationOf(shape) !== turn), read);
     return !others.length || others.some(isTurned) ? others : formats;
   };
-  const said = formatsOf(person);
+  // «vendo puertas de 90x210, escribe el anuncio y haz una imagen»: the size of the doors, and the model knows it.
+  const said = require('../media/format-doubts').namesNoCanvas(String(person || ''), read) ? [] : formatsOf(person);
   // «un retrato en 4K»: the model knows that it stands.
   if (asked && said.length === 1 && said[0].anyShape) return pictureFormats.withPixelsOf(said[0], asked);
   const named = said.length ? said : formatsOf(prompt);

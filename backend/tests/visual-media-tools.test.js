@@ -4356,6 +4356,8 @@ test('generate_image: an offer written in the picture is not its shape, and a sh
     ['escribe un post y haz un banner 3x1 para mi tienda', '1:1', { width: 3, height: 1 }],
     // A print has the size that they gave, and a poster is not as large as the land that it sells.
     ['dame ideas de texto y haz una lona de 2x3 metros para mi taquería', '3:2', { width: 2441, height: 3661 }], ['escribe el anuncio y haz un flyer de un terreno de 20x10 metros', '3:4', { width: 1748, height: 2480 }],
+    // The size of what they sell: the model knows what for.
+    ['vendo puertas de 90x210, escribe el anuncio y haz una imagen', '4:5', { width: 4, height: 5 }], ['escribe la ficha y haz una imagen de 1080x1350', '1:1', { width: 1080, height: 1350 }],
     // Two numbers, and the model asks for one of them.
     ['escribe un devocional de Romanos 5:8 y haz un banner 3:1', '3:1', { width: 3, height: 1 }], ['escribe los textos y crea una tarjeta 5:7 y un banner 4:1', '4:1', { width: 4, height: 1 }],
     ['escribe la nota del partido Alianza 1:2 Universitario y haz una portada 2:1', '2:1', { width: 2, height: 1 }], ['escribe el copy y crea un banner 3:1 y un separador 1:3', '1:3', { width: 1, height: 3 }],

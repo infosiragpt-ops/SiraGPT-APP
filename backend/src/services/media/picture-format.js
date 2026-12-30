@@ -61,7 +61,14 @@ const THANKS_AT_THE_END_RE = /(?:[ ,.;!]{1,4}(?:(?:por favor|porfa(?:vor)?|porfi
 const IS_WRITTEN_RE = /(?:^|\b(?:dig[ao]n?|dicen?|says?|saying|reads?|textos?|frase|palabra|mensaje|tarjet(?:a|ita)s?|cards?|stickers?|de|con|y|e|un|una|unas|the|and|with|solo|accion|dar|dando|dia))$/; // «una tarjeta con flores que diga gracias»
 // «un menú A4 acostado», «hoja carta parada»
 const [LIES_DOWN_RE, STANDS_RE] = ['(?:acostad[oa]|echad[oa]|tumbad[oa]|de lado|de costado)', '(?:parad[oa]|de pie)'].map((so) => new RegExp(`\\b(a[0-7]|carta|oficio|hoja|papel|tabloide|formato) ${so}\\b`, 'g'));
-const plain = (text) => withoutRefused(withItsSides(published(String(text ?? '')
+// «voltea la imagen horizontalmente», «flip it horizontally»: the same canvas, the other way round
+const FLIPS_IT_RE = /\b((?:volte|reflej|inviert|invert|espej|flip|mirror|dale la vuelta|efecto espejo)[^,.;]{0,40}?) (?:horizontalmente|verticalmente|horizontally|vertically)\b/g;
+/** They are looked for only at the end, however long the message is. */
+const withoutThanks = (value) => {
+  const from = Math.max(0, value.length - 200);
+  return value.slice(0, from) + value.slice(from).replace(THANKS_AT_THE_END_RE, (said, at) => (IS_WRITTEN_RE.test(value.slice(Math.max(0, from + at - 40), from + at)) ? said : ''));
+};
+const plain = (text) => withoutRefused(withItsSides(published(withoutThanks(String(text ?? '')
   // What goes in quotes is written in the picture, it does not describe it.
   .replace(/"[^"]*"|«[^«»]*»|“[^“”]*”/g, ' ')
   .normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -73,6 +80,7 @@ const plain = (text) => withoutRefused(withItsSides(published(String(text ?? '')
   // A space that slipped one letter, and the usual misspellings.
   .replace(/\bpara? a?p[oa]rtadas?\b/g, 'para portada')
   .replace(/\bmin(?:i|u)a?tu[rt]a(s?)\b|\bminitura(s?)\b/g, 'miniatura$1$2')
+  .replace(FLIPS_IT_RE, '$1')
   .replace(/\bo?h?orizontal\w*|\borisontal\w*/g, 'horizontal')
   .replace(/\bvert(?:ial|cal|ica)\b/g, 'vertical')
   .replace(/\b(formato|tamano|format|size) ?: ?(?=[a-z\d])/g, '$1 ') // «Formato: historia»
@@ -93,7 +101,7 @@ const plain = (text) => withoutRefused(withItsSides(published(String(text ?? '')
   .replace(TO_PUBLISH_RE, 'para ').replace(EACH_SCREEN_RE, '$1 $3 y $2 $3').replace(ITS_COVER_AND_PROFILE_RE, '$1 $2 y foto de perfil $2').replace(/\b(portadas?) (?:y|e) (?:(?:el|la|un|una|mi) )?perfil\b/g, '$1 y foto de perfil')
   .replace(PIXELS_OF_A_THING_RE, (said, price, thing) => `${price || thing || ''}${ANOTHER_THING}`).replace(VERSE_RE, (said, cited, book) => cited || book).replace(ANOTHER_THING_RE, ANOTHER_THING).replace(FOR_A_CAREER_RE, 'foto de perfil$1 para ')
   .replace(LIES_DOWN_RE, '$1 horizontal').replace(STANDS_RE, '$1 vertical').replace(/\bfondos? pantallas?\b/g, 'fondo de pantalla')
-  .replace(THANKS_AT_THE_END_RE, (said, at, all) => (IS_WRITTEN_RE.test(all.slice(0, at)) ? said : '')).trim())));
+).trim())));
 
 const px = (name, width, height) => ({ name, width, height, exact: true });
 const shape = (name, width, height) => ({ name, width, height, exact: false });
@@ -157,6 +165,9 @@ const A_CARD_RE = new RegExp(`\\b(?:${A_CARD})\\b`);
 const OF_A_CARD_RE = new RegExp(`\\b(?:${A_CARD})\\b(?: (?!lotes?|terrenos?|local|locales|casas?|cuartos?|mesas?|puestos?|fotos? de\\b)[a-z]+){0,6} ?$`);
 const IN_THE_HAND = 'trifolds?|tripticos?|dipticos?|flyers?|volantes?|menus?|cards?|tarjetas?|postcards?|postal(?:es)?|invitations?|invitacion(?:es)?|brochures?|folletos?|leaflets?|handouts?|programs?|programas?|certificates?|certificados?|diplomas?|prints?|photo|foto|pictures?|sheets?|hojas?|papel|paper|labels?|etiquetas?';
 const ON_THE_WALL = 'posters?|afiches?|carteles|cartel|letreros?|menu boards?|signs?';
+// «menú tamaño 15x25», «póster científico 90x120»: centimetres, that nobody says.
+const SAYS_ITS_SIZE_RE = new RegExp(`\\b(?:${IN_THE_HAND}|${ON_THE_WALL})\\b[^.,;:]{0,40}? (?:tamano|medidas?|mid[ae]n?)(?: (?:de|es))? ?$`);
+const A_POSTER_RE = /\b(?:posters?|afiches?|laminas?)(?: (?!(?:para|con|y|de|a)\b)[a-z]+){0,2} ?$/;
 const besideASheet = (pieces) => [new RegExp(`\\b(?:${pieces})(?: (?:de|en|a|of|in|size|tamano|medidas?|vertical|horizontal))* ?$`),
   new RegExp(`^ ?(?:inch )?(?:(?!(?:para|pa|de|en|con|y|for|of|with|and|to|in|on|m|cm|mts?|metros?)\\b)[a-z]+ ){0,3}?(?:${pieces})\\b`)];
 const A_PRICE = '(?:(?:s/\\.?|us\\$|\\$) ?\\d|\\d+(?:[.,]\\d+)? ?(?:soles|pesos|dolares|euros|cents?|¢|usd|\\$))';
@@ -164,9 +175,9 @@ const FOR_ITS_PRICE_RE = new RegExp(`^ ?(?:(?:(?:a|por|desde|solo|for|from|at|on
 const AND_ITS_PRICE_RE = new RegExp(`^ ?${A_PRICE}`); // «photo prints 4x6 25 cents», and not «flyer 8.5x11 $5 car wash»
 const [SMALL_SHEET, ANY_SHEET] = [besideASheet(IN_THE_HAND), besideASheet(`${IN_THE_HAND}|${ON_THE_WALL}`)];
 // «hazlo 8.5x11», «make it 11x17 please»: the size of the picture in view.
-const RESIZED_RE = /^(?:(?:(?:haz|pon|pasa|deja|convierte|cambia|adapta|imprime)(?:me)?l[ao]|que sea|make|turn|change|put|resize|print|need|want|it|this|to|in|at|en|a|de|tamano|size|formato|now|ahora|i|lo|la|necesito|quiero|vertical|horizontal|landscape|portrait|acostad[ao]|parad[ao]) )*$/;
+const RESIZED_RE = /^(?:(?:(?:haz|pon|pasa|deja|convierte|cambia|adapta|imprime)(?:me)?l[ao]|que sea|can|could|you|please|make|turn|change|put|resize|print|need|want|it|this|to|in|at|en|a|de|tamano|size|formato|now|ahora|i|lo|la|necesito|quiero|vertical|horizontal|landscape|portrait|acostad[ao]|parad[ao]) )*$/;
 const RESIZED_IN_ENGLISH_RE = /\b(?:make|turn|change|resize|print|need|want|put) (?:it|this|that)\b|\bresize to\b/;
-const AND_NO_MORE_RE = /^[ ,.!]*(?:(?:please|por favor|porfa\w*|gracias|thanks|thx|para imprimir\w*|to print(?: it)?)[ .!]*)?$/;
+const AND_NO_MORE_RE = /^[ ,.!]*(?:(?:for (?:the|my|our|a) [a-z]+|please|por favor|porfa\w*|gracias|thanks|thx|para imprimir\w*|to print(?: it)?)[ .!]*)?$/;
 const PHOTO_OF_A_RE = /\b(?:photos?|pictures?|prints?|fotos?) (?:of|de) (?:an?|una?|the|el|la) $/; // «a photo of a 8.5x11 frame»
 // «we print 11x17 posters», «mi imprenta: volantes 8.5x11 el ciento», «canvas prints 16x20 for $35»: what they sell.
 const PRINTS_THEM_RE = /\b(?:imprentas?|impresiones|imprimimos|copias|copiado|we print|print(?:ing)? (?:shop|service|store)s?|copy (?:shop|center))\b/;
@@ -190,7 +201,7 @@ const HANGS_RE = new RegExp(`\\b${HANGS}(?: de)? (\\d{1,2}(?:[.,]\\d{1,2})?) ?(?
 const IN_CM = '(?:roll ?ups?|cuadros?|lienzos?|murales|mural|backings?|telon(?:es)?|photocalls?|biombos?|vinil(?:o|es)?)';
 const HANGS_EXACTLY_RE = new RegExp(`(?:\\b(?:${HANGS}|(?!roll)${IN_CM}|mamparas?|toldos?|anuncios?|disenos?|impresion(?:es)?)(?: (?:vinilic[oa]s?|luminos[oa]s?|impres[oa]s?|led))?(?: de| en)?|\\b${HANGS}\\b[^.;:]{0,60}? (?:medidas?|tamano)(?: de)?:?|\\b(?:mid[ae]n?|sea|quede|(?:haz|pon|pasa|deja|cambia)l[ao])(?: (?:de|en|a))*|^(?:en|de|medidas?|tamano)) (?:(\\d{1,2}[.,]\\d{1,2}) ?(?:x|por) ?(\\d{1,2}(?:[.,]\\d{1,2})?)|(\\d{1,2}) ?(?:x|por) ?(\\d{1,2}[.,]\\d{1,2}))\\b(?! ?(?:soles|pesos|dolares|euros|cm|mm)\\b)`);
 // «una gigantografía para mi pollería 5x2», «lona para mi local 4x2», and not «banner para mi cancha 5x5» nor «… 4x3», that is an offer.
-const HANGS_AT_THE_END_RE = /\b(gigantografias?|vallas?|lonas?|mantas?|banners?|letreros?|rotulos?|pancartas?)(?: \w+)? (?:para|de) (?:(?:mis?|la|el|una?|nuestr[oa]) )?[a-z]+(?: de [a-z]+)? (?!4 ?x ?3\b)([4-9]|1\d) ?(?:x|por) ?(\d{1,2})(?= ?(?:$|[,.;]|m\b|mts?\b|metros?\b))/;
+const HANGS_AT_THE_END_RE = /\b(gigantografias?|vallas?|lonas?|mantas?|banners?|letreros?|rotulos?|pancartas?)(?: \w+)? (?:para (?:(?:mis?|la|el|una?|nuestr[oa]) )?[a-z]+(?: de [a-z]+)?|de (?:(?:mis?|la|el|una?|nuestr[oa]) )?(?:[a-z]+eria|tiendas?|bodega|restaurante?|farmacia|hotel|hostal|clinica|consultorio|gimnasio|gym|taller|colegio|academia|iglesia|negocio|local|empresa|bienvenida|cumpleanos|bodas?|grado|graduacion|promocion|navidad|aniversario|inauguracion|apertura|venta|alquiler|publicidad)) (?!4 ?x ?3\b)([4-9]|1\d) ?(?:x|por) ?(\d{1,2})(?= ?(?:$|[,.;]|m\b|mts?\b|metros?\b))/;
 // «un banner 0.80 x 1.80»: the one that stands by itself
 const isAStand = (width, height) => width < 1.3 && height >= 1.5 && height <= 2.5 && height >= 1.5 * width;
 // «a 3x6 banner for my car wash»: the size comes first in English.
@@ -253,10 +264,11 @@ function measured(text) {
     } else {
       const size = `${Math.min(width, height)}x${Math.max(width, height)}`;
       const isOfACard = CARD_SHEETS.has(size) && (OF_A_CARD_RE.test(text.slice(Math.max(0, index - 60), index)) || (ONLY_PAPER.has(size) && A_CARD_RE.test(text))); // «credencial 5.5x8.5» is in centimetres
-      const unitSaid = isOfACard ? 'cm' : INCH_SHEETS.has(size) && !(CM_SHEETS.has(size) && PHOTO_IN_CM_RE.test(justBefore(text, index))) ? 'in' : CM_SHEETS.has(size) ? 'cm' : '';
+      const isInCm = SAYS_ITS_SIZE_RE.test(justBefore(text, index)) ? Math.min(width, height) >= 4 && Math.max(width, height) <= 200 : Math.min(width, height) >= 40 && Math.max(width, height) <= 200 && A_POSTER_RE.test(justBefore(text, index));
+      const unitSaid = isOfACard || (isInCm && !INCH_SHEETS.has(size)) ? 'cm' : INCH_SHEETS.has(size) && !(CM_SHEETS.has(size) && PHOTO_IN_CM_RE.test(justBefore(text, index))) ? 'in' : CM_SHEETS.has(size) ? 'cm' : '';
       const isAlone = (ONLY_PAPER.has(size) || (INCH_SHEETS.has(size) && (/\b(?:print|impri[mt]\w*)\b/.test(text) || RESIZED_IN_ENGLISH_RE.test(text)))) && RESIZED_RE.test(text.slice(0, index)) && AND_NO_MORE_RE.test(text.slice(index + said.length));
       const isOfABook = /^(?:5\.5x8\.5|6x9|8x10|8\.5x11)$/.test(size) && BOOK_COVER_RE.test(text) && !isSold(text, index, said.length); // «portada KDP 6x9»
-      const isBeside = isAlone || isOfACard || isOfABook || (unitSaid && isASheet(text, index, said.length, Math.max(width, height)));
+      const isBeside = isAlone || isOfACard || isOfABook || (isInCm && !isSold(text, index, said.length)) || (unitSaid && isASheet(text, index, said.length, Math.max(width, height)));
       if (isBeside || (ONLY_PAPER.has(size) && !isSold(text, index, said.length))) return { ...paper(`${a} × ${b} ${unitSaid}`, width * CENTIMETRES[unitSaid], height * CENTIMETRES[unitSaid]), isEitherWay: true, isBeside, isOfABook, lies: LIES_ON_PAPER_RE.test(`${text.slice(Math.max(0, index - 40), index)} ${text.slice(index + said.length, index + said.length + 40)}`) };
     }
   }
@@ -341,6 +353,11 @@ const LOGO_RE = /\b(?:logos?|logotipos?|isotipos?|imagotipos?)\b(?! (?:announcem
 /** «ahora el logo para mi página de face», «ajusta mi logo para Facebook», and not «pon el logo más grande y pásala a Facebook». */
 const isTheirLogo = (before, between) => /^(?:(?:ahora|ajusta(?:me)?|acomoda(?:me)?|adapta(?:me)?|pasa(?:me)?|haz(?:me)?|deja(?:me)?|dame|quiero|necesito|es|now|make|adjust|fit|give me) )*(?:el|mi|este|ese|the|my|this) $/.test(before) && /^\w+(?: (?:nuevo|mas grande|mas pequeno|mejor))? (?:para|pa|for) (?:(?:el|la|mi|mis|the|my) )?(?:(?:pagina|perfil|cuenta|page|profile)(?: de)? )?(?:el |la )?$/.test(between);
 
+const CHANNEL_OF_VIDEOS_RE = /\b(?:canal|channel|pagina|cuenta|perfil)(?: [a-z]+){0,3}? (?:de|of|for|about|con|with|sobre) (?:(?:mis?|los|my) )?videos?\b/g;
+const WORKS_IN_EVENTS_RE = /\b(?:empresa|salon|local|agencia|organiz\w+|decoracion|servicios?|negocio|centro|sala|productora|casa|montaje|catering|planner|dj|animacion|fotograf\w+)(?: [a-z]+)? (?:de|para|en) (?:(?:los|mis|todo tipo de) )?eventos?\b|\bevents? (?:plann\w+|rentals?|venues?|decor\w*|halls?|compan\w+|business|agency|services?|photograph\w+|management|production|organi[sz]\w+|catering|spaces?|studio)\b/g;
+const GOODS_RE = /^(?:catalogo|productos?|listing)$/;
+const ABOUT_IT_RE = /\b(?:del?|sobre|con|about|of|with)(?: (?:mis?|el|la|l[ao]s|una?|nuestr[oa]s?|the|my|our|an?))? $/;
+const OF_A_CLASS_RE = /\b(?:clases?|cursos?|profes\w*|taller(?:es)?|libros?|examen(?:es)?|maestr[oa]s?|asesorias?|tutorias?|reforzamiento|nivelacion) de $/; // «flyer clases de historia, WhatsApp 987…»
 function onPlatform(text, { editing = false } = {}) {
   for (const platform of PLATFORMS) {
     const found = platform.re.exec(text);
@@ -350,19 +367,21 @@ function onPlatform(text, { editing = false } = {}) {
     if ((IS_THE_THEME_RE.test(before) && !IS_PUBLISHED_RE.test(before)) || (platform.name === 'Amazon' && BOOK_COVER_RE.test(text))) continue;
     const end = at + found[0].length;
     let place = null;
-    for (const [key, re, label] of PLACES) {
-      if (!platform[key]) continue;
-      for (const match of text.matchAll(re)) {
-        if (/^(?:fotos|imagenes|fotografias) de perfil$/.test(match[0]) && SHOWN_RE.test(text.slice(0, match.index))) continue;
-        const distance = match.index < at ? at - (match.index + match[0].length) : match.index - end;
-        if (!place || distance < place.distance) place = { key, label, distance };
-      }
+    const places = PLACES.filter(([key]) => platform[key]).flatMap(([key, re, label]) => [...text.matchAll(re)].map((match) => ({ key, label, word: match[0], index: match.index })))
+      .filter(({ word, index }) => !(/^(?:fotos|imagenes|fotografias) de perfil$/.test(word) && SHOWN_RE.test(text.slice(0, index))) && !OF_A_CLASS_RE.test(justBefore(text, index)));
+    // «historia para Instagram de productos de limpieza», «post para Instagram de historia del Perú»: that story, and that post.
+    const isSaidBefore = places.some(({ index }) => index < at);
+    const isNotGoods = platform.story && places.some(({ word }) => !GOODS_RE.test(word));
+    for (const { key, label, word, index } of places) {
+      if ((isSaidBefore && index > at && (/^(?:anuncios?|ads?)$/.test(word) || ABOUT_IT_RE.test(text.slice(Math.max(end, index - 30), index)))) || (isNotGoods && GOODS_RE.test(word))) continue;
+      const distance = index < at ? at - (index + word.length) : index - end;
+      if (!place || distance < place.distance) place = { key, label, distance };
     }
     const about = (words) => new RegExp(`\\b(?:${words})\\b`).test(text);
     if (place?.key === 'cover') {
       // «la portada de mi video de YouTube» is its thumbnail.
-      if (about('videos?') && platform.name === 'YouTube') place = { key: 'thumb', label: 'miniatura' };
-      else if (platform.event && about('eventos?|event')) place = { key: 'event', label: 'portada de evento' };
+      if (/\bvideos?\b/.test(text.replace(CHANNEL_OF_VIDEOS_RE, ' ')) && platform.name === 'YouTube') place = { key: 'thumb', label: 'miniatura' };
+      else if (platform.event && /\beventos?\b|\bevent\b/.test(text.replace(WORKS_IN_EVENTS_RE, ' '))) place = { key: 'event', label: 'portada de evento' };
       else if (platform.group && about('grupos?|group')) place = { key: 'group', label: 'portada de grupo' };
       else if (platform.company && about('empresa|compania|company|negocio|marca')) place = { key: 'company', label: 'portada de empresa' };
     }
@@ -377,6 +396,7 @@ function onPlatform(text, { editing = false } = {}) {
       ...px(place ? `${place.label} de ${platform.name}` : platform.name, ...platform[key]),
       ...(note ? { note } : {}),
       ...(key === 'sticker' || isLogo ? { redesign: true } : {}),
+      ...(isLogo ? { isLogo } : {}),
       wide: key === platform.use || key === 'post' ? platform.wide : null,
     };
   }
@@ -409,7 +429,13 @@ const STORY_OF_RE = new RegExp(`(?:^|\\b(?:una|otra|mis?|y|e|\\d{1,2}|dos|tres|c
 // «una historia de mi barbería, corte más barba 25 soles» is one to publish, and so are «3 historias para mi barbería». «Una historia de mi colegio» may be told: the model is asked.
 const ANNOUNCES_RE = new RegExp(`\\b(?:promo\\w*|ofertas?|descuentos?|sorteos?|rifas?|abiert\\w*|inscri\\w+|matriculas?|horarios?|delivery|pedidos|reservas?|inaugura\\w*|apertura|estreno|gratis|visitanos|siguenos|combos?|campanas?|lanzamiento|publicar|subir|compartir)\\b|(?:s/\\.?|[$€]) ?\\d|\\d ?(?:soles|pesos|dolares|euros|%)|(?:^|\\D)(?!(?:19|20)\\d\\d[ ,-]+(?:19|20)\\d\\d\\b)\\d(?:[ .-]?\\d){5}|@[a-z\\d._]{3}|contacto_`);
 const STORIES_OF_RE = new RegExp(STORY_OF_RE, 'g');
-const published = (value) => value.replace(STORIES_OF_RE, (said) => (/historias| para /.test(said) || ANNOUNCES_RE.test(value) ? said.replace(/\b(?:(?:\d{1,2}|dos|tres|cuatro|cinco) )?historias?/, (stories) => (/^h/.test(stories) ? 'story' : 'una story')) : said));
+const published = (value) => {
+  let announces = null; // looked up once, however many stories the text names
+  return value.replace(STORIES_OF_RE, (said) => {
+    announces = announces ?? ANNOUNCES_RE.test(value);
+    return /historias| para /.test(said) || announces ? said.replace(/\b(?:(?:\d{1,2}|dos|tres|cuatro|cinco) )?historias?/, (stories) => (/^h/.test(stories) ? 'story' : 'una story')) : said;
+  });
+};
 const SHEET_BEFORE = '(?:tamano|hoja|papel|formato|size|paper|imprimir|impresion|impreso|print)(?: (?:de|en|en hoja|en papel|tamano|on|size))?';
 
 const CALL = 'contacto_'; // what stands where the message said how to call them
@@ -477,7 +503,7 @@ const PIECES = [
   { re: new RegExp(screenOf('(?:tablet|ipad)')), format: px('fondo de tableta', 2048, 2732), loose: true },
   // «para la pantalla led de la cancha». In «el partido en pantalla gigante» it is where they show it, and nobody asks for that picture.
   { re: new RegExp(`${screenOf(TV)}|\\b(?:para|for|formato|tamano|medidas?)(?: (?:mostrar|proyectar|poner|pasar|usar|exhibir|publicar)(?:l[ao])? en)?(?: (?:de|la|las|una?|mis?|el|los|nuestr[ao]s?))* pantallas? (?:led|gigantes?|de tv)\\b|\\b(?:adapt|pas|ajust|conviert)\\w* (?:a|en) (?:(?:una?|la|las|mi) )?pantallas? (?:led|gigantes?|de tv)\\b`), format: px('pantalla', 3840, 2160), loose: true },
-  { re: new RegExp(`\\bfondos?(?: \\w+){0,3}? (?:para|for) (?:(?:mis?|las?|el|una?) )?${CALLS}\\b|\\bfondos? (?:virtual(?:es)? )?(?:(?:de|en) (?:(?:la|el|mi) )?)?${CALLS}\\b|\\b(?:zoom|teams|meet) backgrounds?\\b`), format: px('fondo de videollamada', 1920, 1080), loose: true },
+  { re: new RegExp(`\\bfondos?(?: \\w+){0,3}? (?:para|for) (?:(?:mis?|las?|el|una?) )?(?:(?:reunion(?:es)?|llamadas?|clases?|meetings?|calls?) (?:de|en|por|on) (?:la |el |mi )?)?${CALLS}\\b|\\bfondos? (?:virtual(?:es)? )?(?:(?:de|en) (?:(?:la|el|mi) )?)?${CALLS}\\b|\\b(?:zoom|teams|meet) backgrounds?\\b`), format: px('fondo de videollamada', 1920, 1080), loose: true },
   // «un fondo con montañas nevadas y un lago, para mi laptop», and not «un logo con fondo azul para mi tienda de computadoras»
   { re: new RegExp(`\\b(?:${WALLPAPER}|${A_BACKGROUND})(?:[ ,]+\\w+){0,14}?[ ,]+(?:para(?: (?:poner|usar|tener)(?:l[ao])? en)?|for) ${OWN}${DESKTOP}\\b`), format: px('fondo de escritorio', 3840, 2160) },
   { re: new RegExp(`\\b${WALLPAPER}\\b`), format: { ...px('fondo de pantalla', 1290, 2796), note: NOTES.clock } },
@@ -493,6 +519,7 @@ const PIECES = [
   { re: coverOf('portadas?|caratulas?|tapas?|covers?', 'revistas?|magazines?', '|\\bmagazine covers?\\b'), format: paper('portada de revista', 21.3, 27.6), redesign: true },
   { re: coverOf('portadas?|caratulas?|tapas?|covers?|arte', 'disco|album|cancion(?:es)?|single|sencillo|mixtape|podcast|playlist|ep|cd|vinilo|song|track|beats?|remix|tema musical', '|\\b(?:album|podcast|single) (?:covers?|art)\\b'), format: px('portada de álbum', 3000, 3000), redesign: true },
   // «la portada de mi menú», «portada para catálogo de pastelería», «portada de cómic»: the front of something that stands.
+  { re: /\b(?:portadas?|covers?|miniaturas?|thumbnails?)(?: (?:de|para|del|for))? (?:(?:mi|un|el|my|an?|the) )?(?:online |udemy |virtual )?(?:curso|clase|taller|course|class)s?(?: [a-z]+){0,3}? (?:online|virtual(?:es)?|en linea|(?:de|en|on|for) (?:udemy|hotmart|domestika|coursera|platzi|crehana|skillshare|teachable))\b|\b(?:covers?|thumbnails?)(?: for)? (?:(?:my|an?|the) )?(?:online|udemy|hotmart|skillshare|teachable) (?:course|class)\b|\b(?:udemy|hotmart|domestika|skillshare|teachable) (?:course )?(?:covers?|thumbnails?|portadas?)\b/, format: px('portada de curso', 1920, 1080) },
   { re: coverOf('portadas?|caratulas?|tapas?|covers?', '(?:menus?|cartas?)(?! de (?:presentacion|motivacion|recomendacion))|catalogos?|catalog(?:ue)?s?|comics?|mangas?|historietas?|periodicos?|newspapers?'), format: paper('portada A4', 21, 29.7), redesign: true },
   { re: coverOf('portadas?|caratulas?|covers?(?: pages?)?', '(?:science |school |math |english |history )?(?:notebooks?|essays?|homework|assignments?|thesis|reports?)', '|\\bcover pages?\\b'), format: paper('portada A4', 21, 29.7), redesign: true },
   { re: coverOf('portadas?|caratulas?', 'tesis|tesina|informes?|trabajos?|monografias?|word|documento|cuadernos?|libretas?|carpetas?|agenda|normas apa|apa|portafolios?(?= (?:docente|de evidencias|escolar|de estudiante|universitario|impreso|del? curso)\\b)|diario(?! mural)|folder|tfg|tfm|tp|proyecto|curso|tarea|ensayo', '|\\bportadas? (?:en |con |estilo |tipo )?(?:(?:el |las )?(?:formato|normas?|estilo|reglas) )?apa\\b'), format: paper('portada A4', 21, 29.7), redesign: true },
@@ -517,6 +544,8 @@ const PIECES = [
   { re: A_PASS_RE, when: (value) => !/\bfotos?(?: (?:tamano|tipo|de|para|y|pasaporte|visa|[ck]arne)){0,3} (?:carnets?|credencial(?:es)?)\b/.test(value) && A_PASS_RE.test(value.replace(/\btamano carnets?\b/g, ' ')), format: paper('credencial', 5.4, 8.56), redesign: true },
   { re: /\b(?:separador(?:es)? (?:de libros?|de paginas?)|marca ?paginas?|bookmarks?)\b/, format: paper('separador', 5, 15), redesign: true },
   { re: EATERY_MENU_RE, when: (value) => !isAPicture(whatIsForThat(value, EATERY_MENU_RE).replace(THEY_HAVE_RE, ' ').replace(ITS_COVER_RE, ' ').replace(/\b(?:imagen|image|picture)\b/, ' ')), format: paper('menú', 21, 29.7), redesign: true },
+  { re: /\b(?:offline|starting soon|stream(?:ing)? (?:starting|ending)|be right back|brb|intro|outro|end|ending) screens?\b|\bpantallas? (?:de )?(?:offline|inicio|espera|intro|final) (?:de |del |para )?(?:stream|directo|twitch|youtube)\b/, format: px('pantalla', 1920, 1080) },
+  { re: /^(?:hola )?historias? con (?:(?:mis?|el|la|l[ao]s) )?(?:logo|precios?|promo\w*|ofertas?|fotos?|productos?|servicios?|menu|direccion|horarios?|descuentos?|detalles|helados?|comida|postres?|platos?)\b/, format: { ...px('historia', ...STORY), note: NOTES.story } }, // and not «historia con moraleja»
   { re: MENU_RE, when: (value, editing) => !A_MEAL_RE.test(value) && !NOT_THE_MENU_RE.test(value) && !NEW_MENU_RE.test(value) && !SAYS_NEW_MENU_RE.test(value) && (!editing || TO_A_MENU_RE.test(value)) && !isMenuOfTheScene(value) && !THEIR_MENU_RE.test(value) && !goesInThat(value, MENU_RE, editing), format: paper('menú', 21, 29.7), redesign: true },
   { re: /\bcalendarios?\b|\balmanaques?\b|\bcalendars?\b/, format: paper('calendario', 29.7, 42), redesign: true },
   { re: /\b(?:flyers?|flayers?|fliers?|volantes?|volantitos?|bolantes?|folletos?|octavillas?)\b/, format: paper('volante', 14.8, 21), redesign: true },
@@ -527,7 +556,7 @@ const PIECES = [
   { re: /\bminiaturas?\b|\bminaturas?\b|\bthumbnails?\b/, format: { ...px('miniatura', 1280, 720), note: NOTES.length } },
   { re: /\breels?\b|\bstor(?:y|ies)\b|\bshorts?\b(?! (?:y |de |deportiv|para (?:damas?|hombres?|mujer(?:es)?|nin[oa]s?|caballeros?)|and |for (?:men|women|kids)))/, format: { ...px('historia', ...STORY), note: NOTES.story } },
   // «la historia del Perú», «una historia de terror» tell something.
-  { re: /(?<=\b(?:una|mis?|formato|tamano|modo|para|como|en|sea|sino|hazl[ao]|(?:pasa|convierte|cambia|adapta|transforma)l[ao] a)(?: (?:una|mis?|de)){0,3} )histori(?:a|as)\b(?! (?:de|del|sobre|acerca)\b| que (?!dig|teng|muestr|llev|inclu|salg))/, when: (value) => !TALE_RE.test(value), format: { ...px('historia', ...STORY), note: NOTES.story } },
+  { re: /(?<=\b(?:una|mis?|formato|tamano|modo|para|como|en|sea|sino|hazl[ao]|(?:pasa|convierte|cambia|adapta|transforma)(?:l[ao])? a)(?: (?:una|mis?|de)){0,3} )histori(?:a|as)\b(?! (?:de|del|sobre|acerca)\b| que (?!dig|teng|muestr|llev|inclu|salg))/, when: (value) => !TALE_RE.test(value), format: { ...px('historia', ...STORY), note: NOTES.story } },
   { re: new RegExp(`(?<=\\b(?:mis?|para(?: el)?|una?|formato|hazme|modo) )${STATUS}`), when: (value) => !OF_A_COUNTRY_RE.test(value) && !SMALL_FOR_RE.test(value), format: { ...px('estado', ...STORY), note: NOTES.story } },
   { re: /\b(?:posts?|publicacion(?:es)?|feed|(?:(?:slides?|diapositivas?|laminas?)(?: \d+)? (?:de|del|para|of|for) (?:(?:mi|un|el|my|a|the) )?)?carrusel(?:es)?|(?:slides? (?:(?:of|for) (?:(?:my|a|the) )?)?)?carousels?)\b/, format: px('publicación', ...POST) },
   { re: /\b(?:portadas?|postadas?|covers?(?! letters?\b)|banners?|cabeceras?|encabezados?|headers?)\b/, format: shape('portada', 16, 9) },
@@ -549,9 +578,12 @@ const WHERE_IT_IS_SEEN = [
   ['(?:diapositivas?|slides?)', px('diapositiva', 1920, 1080)],
 ].map(([place, format]) => ({ re: new RegExp(`^(?:${SEEN_AS} ${FRAMED} ${place}|[^,.;]{0,60}? (?:en |a )?(?:formato|tamano)(?: (?:de|para|tipo))? ${place}|[^,.;]{0,60}? in(?: an?)? ${place} (?:format|size))\\b`), format }))
   // «para historia de mi fiesta», and not «para la historia de mi colegio» nor «para historia del Perú»
-  .concat({ re: new RegExp(`^${SEEN_AS} (?:en |a )?(?:formato|tamano|version)(?: (?:de|para|tipo))? historias?\\b`), format: FOR_A_STORY }, { re: new RegExp(`^${SEEN_AS} para historias? (?:de|del)\\b(?! (?:peru|mexico|argentina|colombia|chile|ecuador|bolivia|venezuela|espana|america|roma|egipto|mundo|arte|derecho|amor|terror|vida|la (?:humanidad|musica|medicina|psicologia|filosofia|educacion|iglesia))\\b)`), format: FOR_A_STORY });
+  .concat({ re: new RegExp(`^${SEEN_AS} (?:en |a )?(?:formato|tamano|version)(?: (?:de|para|tipo))? historias?\\b`), format: FOR_A_STORY }, { re: new RegExp(`^${SEEN_AS} para historias? (?:de|del)\\b(?! (?:exito|superacion|clientes?|pacientes?|alumnos?|egresados?|fantasmas|miedo|horror|fe|guerra|heroes|santos|migrantes|emprendedor\\w*|emprendimiento|hadas|peru|mexico|argentina|colombia|chile|ecuador|bolivia|venezuela|espana|america|roma|egipto|mundo|arte|derecho|amor|terror|vida|la (?:humanidad|musica|medicina|psicologia|filosofia|educacion|iglesia))\\b)`), format: FOR_A_STORY });
 // «a flyer for my reels workshop», «a poster for my post punk band»: only a word of that name.
 const PART_OF_A_NAME_RE = /^[^,.;]{0,60}? (?:for|as|in|to) (?:(?:my|the|our|your|an?|this) )?(?:stor(?:y|ies) (?:of|about)|(?:feed|stories) (?:and|&) \w+ (?:shop|stores?|supply|show|night|class|club|festival|hour))\b|^[^,.;]{0,60}? (?:for|as|in|to) (?:(?:my|the|our|your|an?|this) )?(?:posts?|reels?|shorts?|feed|stor(?:y|ies)|status)[ -](?!(?:with|without|about|on|of|and|or|that|in|for|to|by|at|from|now|too|please|thanks|sized?|formats?|images?|pictures?|covers?|templates?|designs?|highlights?|versions?|vertical|horizontal|square)\b)[a-z]/;
+
+// «un flyer para post operadas», «… para El Post Restobar»: a word that goes on, and no place.
+const GOES_ON_RE = new RegExp(`^[^,.;]{0,60}? (?:para|pa)(?: (?:mis?|el|la|los|las|una?|the|nuestr[oa]s?))? (?:posts?|reels?|shorts?|feed|stor(?:y|ies)|status)[ -](?!(?:del?|con|sin|en|y|e|o|para|pa|que|sobre|por|al?|mis?|el|la|los|las|una?|tipo|estilo|formato|tamano|cuadrad[oa]s?|vertical(?:es)?|horizontal(?:es)?|hd|full|realista|elegante|modern[oa]|llamativ[oa]|colorid[oa]|bonit[oa]|lind[oa]|profesional|sencill[oa]|minimalista|urgente|porfa\\w*|gracias|hoy|ahora|please|with|for|of|about|on|in|and|feed|reels?|stor(?:y|ies)|historias?|posts?|anuncio|carrusel|${PLATFORMS.map(({ re }) => re.source).join('|')})\\b)[a-z]`);
 
 // «una infografía para historia, el imperio incaico»: the subject, though it may be the story of a phone.
 const FOR_A_CLASS_RE = /\b(?:infografias?|infographics?|folletos?|afiches?|posters?|carteles|cartel|letreros?)\b[^,.;]{0,40}? para historia\b(?! (?:de )?(?:instagram|insta|ig|facebook|fb|whats\w*|wsp|tik ?tok|estados?|redes|vertical)\b)/;
@@ -582,7 +614,7 @@ function sheet(text) {
 const words = (list) => new Set(list.split(' '));
 // «hazme un afiche», «quiero una miniatura», «diseña mi tarjeta»: only words
 // like these come before what is asked for. «Una chica con un afiche» has others.
-const OPENING = words(`${CALL} por favor porfavor porfa please hola oye ok vale bueno bien perfecto genial excelente listo gracias esta este esa ese ultima ultimo asi me nos te mejor solo tambien ahora luego entonces now next then puedes podrias can could you ayudame a necesito que quiero quisiera deseo dame necesitamos queremos want need give i d like would to crea crear creame creas cree genera generar generame haz hazme hacer hacerme haga hagas hagame disena disenar disename elabora elaborar elaborame prepara preparame arma armame dibuja dibujame realiza realizar imagina pinta make create generate draw design build un una uno unos unas el la los las mi mis tu su the my an otro otra otros nuevo nueva nuevos nuevas another new dos tres cuatro cinco seis varios varias two three four five several bonito bonita lindo linda hermoso hermosa buen buena gran profesional profesionales moderno moderna elegante minimalista creativo creativa simple sencillo sencilla colorido colorida llamativo llamativa bello bella super muy pequeno pequena grande diseno arte modelo plantilla propuesta boceto idea imagen foto de para del of for sea seas quede quedes como formato tamano tipo version medidas en convierte conviertela conviertelo convertir convertirla convertirlo transforma transformala transformalo pasala pasalo pasame adapta adaptala adaptalo vuelvela vuelvelo hazla hazlo ponla ponlo dejala dejalo cambiala cambialo turn it into as sus digital impreso impresa vertical horizontal cuadrado cuadrada in al a`);
+const OPENING = words(`${CALL} ases hases asme azme hasme aseme haseme por favor porfavor porfa please hola oye ok vale bueno bien perfecto genial excelente listo gracias esta este esa ese ultima ultimo asi me nos te mejor solo tambien ahora luego entonces now next then puedes podrias can could you ayudame a necesito que quiero quisiera deseo dame necesitamos queremos want need give i d like would to crea crear creame creas cree genera generar generame haz hazme hacer hacerme haga hagas hagame disena disenar disename elabora elaborar elaborame prepara preparame arma armame dibuja dibujame realiza realizar imagina pinta make create generate draw design build un una uno unos unas el la los las mi mis tu su the my an otro otra otros nuevo nueva nuevos nuevas another new dos tres cuatro cinco seis varios varias two three four five several bonito bonita lindo linda hermoso hermosa buen buena gran profesional profesionales moderno moderna elegante minimalista creativo creativa simple sencillo sencilla colorido colorida llamativo llamativa bello bella super muy pequeno pequena grande diseno arte modelo plantilla propuesta boceto idea imagen foto de para del of for sea seas quede quedes como formato tamano tipo version medidas en convierte conviertela conviertelo convertir convertirla convertirlo transforma transformala transformalo pasala pasalo pasame adapta adaptala adaptalo vuelvela vuelvelo hazla hazlo ponla ponlo dejala dejalo cambiala cambialo turn it into as sus digital impreso impresa vertical horizontal cuadrado cuadrada in al a`);
 // «haceme un logo», «buenas tardes, ocupo un flyer», «me gustaría una tarjeta»: only for a new picture, where nothing else can be meant.
 const ALSO_OPENING = words('inch inches ft foot feet sided double single full color colour page fold haceme haces hagan haganme hace hicieras hiciera harias haria podria podrian podes puede pueden pudieras gustaria queria necesitaria regalas regalame mandame mandas enviame disene disenes elabore elabores realice realices ayudas ayudes ayude ayuda ayudar usted ustedes amigo amiga estimados ocupo ocupamos busco buscamos requiero requerimos encargo imprimir imprime imprimeme urgente buenas buenos dia dias tardes noches');
 // «mi negocio se llama Dulce Luna quiero una publicación»: what they tell first is no scene. Not «un cartel que diga quiero un logo».
@@ -647,6 +679,9 @@ const clauseOf = (before) => before.split(/[.,;:!?]|\b(?:y|and|pero|but)\b|\b(?=
 /** «agrega fotos carnet a 10 soles», «add icons for phone and email». Not «pon la foto para mi celular» nor «ponle tamaño de celular». */
 const isAddedOn = (before, words) => ADDS_RE.test(clauseOf(before)) && !/\b(?:pon|put|coloca|agrega|add) (?:la|el|est[ae]|the|this|it|(?:mi|my) (?:foto|imagen|diseno|flyer|afiche|post|photo|image|picture|design))\b|\b(?:como|formato|tamano|medidas?|version)\b/.test(`${clauseOf(before)} ${words}`);
 
+// «pon la foto en formato historia»
+const PUTS_IT_SO_RE = /\bpon\w* (?:el|la|est[ae]|es[ae]|mi) (?:imagen|foto|diseno|flyer|volante|afiche|poster|cartel|banner|post|publicacion|invitacion) (?:en|a|como)(?: (?:formato|tamano|modo|version)(?: (?:de|para))?)?$/;
+
 function isAskedFor(text, match, { editing }) {
   const before = text.slice(0, match.index);
   const after = text.slice(match.index + match[0].length);
@@ -657,9 +692,9 @@ function isAskedFor(text, match, { editing }) {
     if (isPutOnIt(before.slice(0, before.length - own.length), `${own}${text.slice(match.index)}`.trim())) return false;
   }
   const lead = (editing ? clause : clause.replace(TELLS_FIRST_RE, '').replace(WHO_THEY_ARE_RE, '').replace(HELP_WITH_RE, '')).split(' ').filter(Boolean);
-  const framed = /\b(?:para|como|formato|tamano|version|medidas|sea|sino|quede|into|as|for|convertir\w*|convierte\w*|transforma\w*|adapta\w*|pasal[ao]|vuelvel[ao]|hazl[ao])(?: (?:de|en|un|una|mi|mis|tu|el|la|a|an|my|the|formato|tamano|usarl[ao]|usar|que|sea))*$|^en$|\b(?:dame(?:l[ao])?|damel[ao]|pasamel[ao]|mandamel[ao]|ponl[ao]|ponmel[ao]|l[ao] (?:quiero|necesito)|versiones|tambien) en$/.test(clause);
+  const framed = /\b(?:para|como|formato|tamano|version|medidas|sea|sino|quede|into|as|for|convertir\w*|convierte\w*|transforma\w*|adapta\w*|pasal[ao]|vuelvel[ao]|hazl[ao]|cambia(?= a\b))(?: (?:de|en|un|una|mi|mis|tu|el|la|a|an|my|the|formato|tamano|usarl[ao]|usar|que|sea))*$|^en$|\b(?:dame(?:l[ao])?|damel[ao]|pasamel[ao]|mandamel[ao]|ponl[ao]|ponmel[ao]|l[ao] (?:quiero|necesito)|versiones|tambien) en$/.test(clause);
   if (HOW_MANY_RE.test(before) && isWhatTheyPrint(before, after)) return false;
-  if (framed) return !(editing && /\b(?:agrega|anade|coloca|inserta|add|put|insert|pon(?!l[ao]\b|mel[ao]\b))\w*\b/.test(clause)) || /\b(?:pon|agreg|anad)\w*(?: (?:en|un|el))* (?:formato|tamano)(?: (?:de|para|una?))*$/.test(clause);
+  if (framed) return (editing && PUTS_IT_SO_RE.test(clause)) || !(editing && /\b(?:agrega|anade|coloca|inserta|add|put|insert|pon(?!l[ao]\b|mel[ao]\b))\w*\b/.test(clause)) || /\b(?:pon|agreg|anad)\w*(?: (?:en|un|el))* (?:formato|tamano)(?: (?:de|para|una?))*$/.test(clause);
   if (!lead.every((word) => OPENING.has(word) || (!editing && ALSO_OPENING.has(word)) || (editing ? /^\d{1,2}$/ : /^\d{1,4}(?:x\d{1,4})?$/).test(word)) || (PLACED_RE.test(after) && !TO_PUT_UP_RE.test(after))) return false;
   if (!editing) return true;
   // «la portada en azul», «al menú quítale las bebidas», «ese cartelito quítalo», «mi logo ponlo más grande»: the design that is there.
@@ -766,7 +801,7 @@ const AT_ITS_PIECE_RE = new RegExp(`(?:${PIECES.map(({ re }) => re.source).join(
 const isSeenOnATv = (value) => [...value.matchAll(ON_A_TV_RE)].some(({ index, 0: said }) => {
   const before = justBefore(value, index);
   if (/^ (?:del|de(?: la| el| mi| nuestr[ao])|en (?:el|la|mi)|(?:in|at|of) (?:the|my)) (?!tu\b|su\b)/.test(value.slice(index + said.length))) return true; // «… para la tele del restaurante»
-  if (SELLS_SCREENS_RE.test(before)) return false;
+  if (SELLS_SCREENS_RE.test(before) || (/^(?:para|pa|for) (?:pantallas|televisores|tvs|screens)$/.test(said) && !/\bmenus?\b/.test(before) && !/^ ?(?:$|[,.;]|(?:led|gigantes?|digital(?:es)?|publicitari[oa]s?|de (?:cine|tv|led))\b)/.test(value.slice(index + said.length)))) return false;
   return /^para proyectar|^\w+ (?:la|el|las|los|mi|una?|the|my|our|a) /.test(said) || /\bmenus?\b/.test(before) || AT_ITS_PIECE_RE.test(before);
 });
 
@@ -818,13 +853,20 @@ const WANTED_FOR_RE = new RegExp(`\\b(?:quier|necesit|ocup|dese|prefier|pon|us|s
 const FROM_THIS_RE = new RegExp(`^(?:(?:ahora|tambien|now|also|y|and|oye|hola) )*(?:con|usando|usa|use|using|with|from|en base a|basad[oa] en|a partir de|partiendo de) (?:(?:est[ae]|es[ae]|el|la|mi|this|that|the|my)(?: mism[oa])? ${A_DESIGN}|esto|eso|this|that|it),? (?=(?:y |and )?(?:haz|hac|crea|genera|disen|arma|prepara|dame|quiero|necesito|make|create|design|give|i (?:want|need)))`);
 // «del post hazme una historia», and not «del flyer quiero 2 fotos más grandes»
 const MADE_OF_IT_RE = new RegExp(`^(?:(?:ahora|tambien|now|also|y|and|oye|hola) )*(?:del|de (?:est[ae]|es[ae]|la|mi)) ${A_DESIGN},? (?=(?:haz|hac|crea|genera|saca|dame)\\w* (?:una?|otr[oa]) ${A_FORM})`);
+// «puedes pasarla a historia», «que la pases a A4», «me la conviertes en post»
+const PASSES_IT_RE = /\b(?:(?:pasar|convertir|cambiar|transformar)l[ao]|l[ao] (?:pas|cambi|adapt|transform)(?:es|as|e)|l[ao] conviert(?:as|es|a))(?= (?:al?|en|como|para)\b)/g;
+// A long pattern is prepared the first time that it is used: only when a word that it needs is there.
+const replaceIf = (value, needs, re, by) => (needs.test(value) ? value.replace(re, by) : value);
+const SAYS_HOW_IT_IS_RE = /\b(?:estan?|salio|salieron|sale|quedo|hiciste|hizo|diste|dio|mandaste|pasaste|pusiste|dejaste|entregaste|generaste|creaste|tengo|tenia|vino|viene|came|was|made|gave|sent|got|have|encant\w+|gust\w+|love|liked?|es|is|its|it['’]s)\b/;
 /** A change of `value`: «está vertical y la quiero horizontal», «de post a historia», «convierte este flyer en historia» say what it has to be. */
 function asItShouldBe(value) {
   const isTold = (said, before, at, all) => (NAMES_A_FORM_RE.test(`${all.slice(0, at)} ${all.slice(at + said.length)}`) ? before || ' ' : said);
-  const now = value.replace(FROM_THIS_RE, '').replace(MADE_OF_IT_RE, '').replace(HOW_IT_IS_RE, isTold);
+  const passed = value.replace(PASSES_IT_RE, 'pasala');
+  const made = replaceIf(replaceIf(passed, /\b(?:con|usando|usa|use|using|with|from|en base a|basad[oa] en|a partir de|partiendo de) /, FROM_THIS_RE, ''), /\b(?:haz|hac|crea|genera|saca|dame)\w* (?:una?|otr[oa]) /, MADE_OF_IT_RE, '');
+  const now = replaceIf(made, SAYS_HOW_IT_IS_RE, HOW_IT_IS_RE, isTold);
   // «la quiero de post a historia» has no verb that changes it.
-  const changed = WANTED_FOR_RE.test(now) ? now : now.replace(FROM_ONE_RE, (said, at, all) => (!at ? 'conviertela ' : /\b(?:quiero|necesito|prefiero|ocupo) $/.test(all.slice(0, at)) ? 'pasarla ' : ''));
-  return changed.replace(TURN_THIS_RE, (said, inSpanish) => (inSpanish ? 'conviertela ' : 'make it ')).replace(THIS_AS_RE, (said, inEnglish) => (inEnglish ? 'make it ' : 'conviertela ')).replace(TO_THEIR_PAGE_RE, (said, inEnglish) => (inEnglish ? 'make it ' : 'adaptala ')).replace(FORMAT_TO_RE, '$1 ')
+  const changed = !(/\b(?:de|from) /.test(now) && / (?:al?|to|into|hacia) /.test(now)) || WANTED_FOR_RE.test(now) ? now : now.replace(FROM_ONE_RE, (said, at, all) => (!at ? 'conviertela ' : /\b(?:quiero|necesito|prefiero|ocupo) $/.test(all.slice(0, at)) ? 'pasarla ' : ''));
+  return replaceIf(changed, /\b(?:conviert|convert|transform|pasa|cambia|adapt|vuelve|volver|turn|change|make|switch|resize)/, TURN_THIS_RE, (said, inSpanish) => (inSpanish ? 'conviertela ' : 'make it ')).replace(THIS_AS_RE, (said, inEnglish) => (inEnglish ? 'make it ' : 'conviertela ')).replace(TO_THEIR_PAGE_RE, (said, inEnglish) => (inEnglish ? 'make it ' : 'adaptala ')).replace(FORMAT_TO_RE, '$1 ')
     .replace(THE_NEXT_ONE_RE, (said, order, gives) => `${order || gives} ${/ las? $/.test(said) ? 'una' : 'un'} `).replace(/ +/g, ' ').trim();
 }
 
@@ -834,7 +876,7 @@ function asItShouldBe(value) {
 // «ponle que hacemos tarjetas, volantes y lonas», «agrega las medidas de la mesa», «ponle 2x1». The other ones say its new shape: «y hazla para historia».
 const LEADS = '(?:(?:y|e|and|pero|but|mejor|better|ahora|tambien|ademas|por favor|porfa|porfavor|please|oye|ok|ya|si|solo|luego|despues|entonces|then|also|now|just) )*';
 const WISHES = '(?:(?:(?:le|les|me|nos|se) )?(?:quiero|quisiera|necesito|gustaria|podrias|puedes|puede|pudieras|can you|could you|i (?:want|need)(?: you)? to|hay que|falta que) )*';
-const PUTS_RE = new RegExp(`^${LEADS}${WISHES}(?:que )?(?:(?:le|les|me|nos|se le) )?(?:(?:pon|agreg|anad|escrib|coloc|insert|inclu|quit|borr|elimin|cambi|reemplaz|sustitu|corrig|corrij|arregl|aument|reduc|ajust)(?!\\w*l[ao]s?\\b)\\w*`
+const PUTS_RE = new RegExp(`^${LEADS}${WISHES}(?:que )?(?:(?:le|les|me|nos|se le) )?(?:(?:pon|agreg|anad|escrib|coloc|insert|inclu|encierr|encerr|enmarc|rode|quit|borr|elimin|cambi|reemplaz|sustitu|corrig|corrij|arregl|aument|reduc|ajust)(?!\\w*l[ao]s?\\b)\\w*`
   + '|sac(?:a|ar|ale|arle)|falta\\w*|dig[ao]n?|tengan?|lleven?|haz(?:le|les)|hagas? que|dale|make it say|add|put(?! it\\b)|write|insert|remove|delete|erase|change(?! it\\b)|replace|say|include)\\b');
 const A_SHAPE = `(?:vertical|horizontal|cuadrad[oa]s?|square|portrait|landscape|apaisad[oa]|a[0-7]\\b|carta\\b|oficio\\b|\\d{1,5}(?:[.,]\\d+)? ?[x:] ?\\d|[48]k\\b|(?:full )?hd\\b|${PLACES.map(([, re]) => re.source).join('|')}|${PLATFORMS.map(({ re }) => re.source).join('|')}|redes\\b)`;
 const TO_A_SHAPE = `(?:para|a|en|como|for|to|into|in|as) (?:(?:el|la|un|una|mis?|the|my|an?|formato|tamano|hoja|modo|version|medidas?|size|format)(?: de)? )*${A_SHAPE}`;
@@ -847,21 +889,40 @@ const IN_ITS_PLACE = '(?:arriba|abajo|al? (?:centro|lado|costado|fondo|la (?:der
 const A_PLACE_OF_ITS_OWN = `(?:para|pa|for) (?:(?:el|la|mi|mis|my|the) )?(?:pagina de |canal de |historias? de )?(?:${ANY_NETWORK}|\\b(?:web|pagina|blog|tienda (?:online|virtual|en linea))\\b)`;
 const GOES_THERE_RE = new RegExp(`^ ?${A_PLACE_OF_ITS_OWN}`); // «agrega un banner horizontal para mi web» is another one
 // «cambia a historia», «ponle formato vertical», «pon la foto en cuadrado», «agrega también una historia», «y un banner para Facebook»: that is its shape, or one more picture.
-const PUTS_A_SHAPE_RE = new RegExp(`^ ?(?:${TO_A_SHAPE}|(?:(?:el|la|un|una|otr[oa]|the|an?) )?(?:formato|tamano|orientacion|proporcion|version|resolucion|size|format)\\b(?! (?:de|del|of) (?:l[ao]s?|el|mis?|the|my|texto|letras?|fuente|titulo|logo)\\b)|(?:(?:las|los) )?(?:medidas|tamanos|formatos|sizes) (?:de|para|for|of) ${A_SHAPE}`
-  + `|(?:${THE_ONE})?(?:${ITS_NOUN}|logo(?! (?:de \\d|(?:en|in) (?:el|un|the|a) (?:cuadrado|square)\\b|.{0,30}\\b${IN_ITS_PLACE}\\b))) (?:(?:mas|muy|toda|completa|pero|but) )?${ITS_NEW_SHAPE}`
-  + `|${THE_ONE}${ITS_NOUN}`
-  + ' (?:(?:mas|muy|toda|pero|but) )*(?:vertical|horizontal|cuadrad[oa]|rectangular|apaisad[oa]|panoramic[oa]|square|portrait|landscape)\\b(?! (?:a(?:l| la| un)|en|arriba|abajo|encima|debajo|atras|detras|junto|on|at|to|behind|next)\\b)'
-  + '|(?:\\d{1,2} ?: ?\\d{1,2}|\\d{2,4} ?x ?\\d{2,4}(?: ?(?:cm|mm|px))?)(?: (?:por favor|porfa\\w*|please))? ?$'
-  + `|(?:tambien |also )?(?:una?|otr[oa]|an?|another) (?:banner|logo|cartel|sticker|tarjeta|menu)(?: \\w+)? ${A_PLACE_OF_ITS_OWN}`
-  + `|(?:tambien |also )?(?:una?|otr[oa]|an?|another) (?:historia|story|post|publicacion|flyer|volante|version|portada|cover|foto de perfil|reel|afiche|poster|miniatura|invitacion|diploma|folleto)\\b)`);
-const SHAPES_IT_RE = new RegExp(`^${LEADS}(?:${WISHES}(?:(?:me|te|nos) )?(?:(?:haz|hac|hag|pas|convert|conviert|transform|adapt|pon|dej|vuelv|acomod|ajust|recort|agrand|redimension|gir|rot|cambi|mand|envi|da|entreg|saca)\\w*l[ao]s?\\b|hazme|haceme|dame|creame|genera(?:me)?|crea|make|turn|convert|resize|crop|give me)`
+const PUTS_A_SHAPE = [ // apart: one pattern with all of them takes three times as long to prepare
+  TO_A_SHAPE,
+  `(?:(?:el|la|un|una|otr[oa]|the|an?) )?(?:formato|tamano|orientacion|proporcion|version|resolucion|size|format)\\b(?! (?:de|del|of) (?:l[ao]s?|el|mis?|the|my|texto|letras?|fuente|titulo|logo)\\b)`,
+  `(?:(?:las|los) )?(?:medidas|tamanos|formatos|sizes) (?:de|para|for|of) ${A_SHAPE}`,
+  `(?:${THE_ONE})?(?:${ITS_NOUN}|logo(?! (?:de \\d|(?:en|in) (?:el|un|the|a) (?:cuadrado|square)\\b|.{0,30}\\b${IN_ITS_PLACE}\\b))) (?:(?:mas|muy|toda|completa|pero|but) )?${ITS_NEW_SHAPE}`,
+  `(?:(?:el|la) )?(?:forma|shape) (?:a|por|to) (?:(?:una?|mas) )?${A_SHAPE}`,
+  `(?:a|por|to|into) (?:(?:una?|an?) )?${ITS_NOUN} (?:(?:en|mas) )?${A_SHAPE}`,
+  `(?:(?:${THE_ONE}|mis |l[ao]s |amb[ao]s |both |the |these |my ))?(?:(?:dos|tres|cuatro|cinco|\\d{1,2}|two|three|four) )?(?:${ITS_NOUN}|imagenes|fotos|images|photos|pictures|logos?) (?:(?:en|in|into|on|onto) (?:una?|an?|one) (?:(?:sol[ao]|mism[ao]|unic[ao]|single) )?(?:(?:${ITS_NOUN}|lienzo|fondo|hoja|collage|canvas|background)(?: (?:blanc[ao]|negr[ao]))? (?:en )?(?:vertical|horizontal|cuadrad[ao]|rectangular|apaisad[ao])|(?:vertical|horizontal|square|portrait|landscape) (?:${ITS_NOUN}|canvas|background|collage)))\\b`,
+  `${THE_ONE}${ITS_NOUN} (?:(?:mas|muy|toda|pero|but) )*(?:vertical|horizontal|cuadrad[oa]|rectangular|apaisad[oa]|panoramic[oa]|square|portrait|landscape)\\b(?! (?:a(?:l| la| un)|en|arriba|abajo|encima|debajo|atras|detras|junto|on|at|to|behind|next)\\b)`,
+  '(?:\\d{1,2} ?: ?\\d{1,2}|\\d{2,4} ?x ?\\d{2,4}(?: ?(?:cm|mm|px))?)(?: (?:por favor|porfa\\w*|please))? ?$',
+  `(?:tambien |also )?(?:una?|otr[oa]|an?|another) (?:banner|logo|cartel|sticker|tarjeta|menu)(?: \\w+)? ${A_PLACE_OF_ITS_OWN}`,
+  `(?:tambien |also )?(?:una?|otr[oa]|an?|another) (?:historia|story|post|publicacion|flyer|volante|version|portada|cover|foto de perfil|reel|afiche|poster|miniatura|invitacion|diploma|folleto)\\b`,
+].map((shape) => new RegExp(`^ ?(?:${shape})`));
+const putsAShape = (said) => PUTS_A_SHAPE.some((re) => re.test(said));
+const SHAPES_IT_RE = new RegExp(`^${LEADS}(?:(?:hacer|dejar|pasar|poner|volver|convertir|cambiar)(?:l[ao]s?)? (?:(?:mas|muy|al?|en|como|todo|formato|tamano) )*${A_SHAPE}|h?a[csz]l[ao]s?\\b|${WISHES}(?:(?:me|te|nos) )?(?:(?:haz|hac|hag|pas|convert|conviert|transform|adapt|pon|dej|vuelv|acomod|ajust|recort|agrand|redimension|gir|rot|cambi|mand|envi|da|entreg|saca)\\w*l[ao]s?\\b|hazme|haceme|dame|creame|genera(?:me)?|crea|make|turn|convert|resize|crop|give me)`
   + `|(?:me )?(?:la|lo|las|los) (?:quier|necesit|ocup|prefier|dese|pas|conviert|adapt|cambi|vuelv|hac|hag|pon|dej)\\w*|(?:quiero|necesito|ocupo|quisiera|i (?:need|want))\\b|que (?:sea|quede|este|vaya|salga)\\b|${TO_A_SHAPE}|(?:formato|tamano|modo|version|orientacion|size|format)\\b`
   + '|(?:una?|otr[oa]|one|another|an?) (?:(?:mas|version|copia) )?(?:para|en|for|in|vertical|horizontal|cuadrad[oa]|historia|story|post|publicacion|flyer|volante|version|portada|cover|foto de perfil|reel|afiche|poster|miniatura|invitacion|diploma|folleto)\\b'
   + `|(?:una?|otr[oa]|an?|another) (?:banner|logo|cartel|sticker|tarjeta|menu)(?: \\w+)? ${A_PLACE_OF_ITS_OWN})`);
 const ENDS_IN_THE_DESIGN_RE = new RegExp(`(?:^| )(?:mism[oa] |same )?${A_DESIGN} ?$`);
-const ONLY_A_SHAPE_RE = /^(?:vertical|horizontal|cuadrad[oa]|square|portrait|landscape|\d{1,2} ?: ?\d{1,2}) ?$/;
+const ONLY_A_SHAPE_RE = /^(?:vertical|horizontal|cuadrad[oa]|square|portrait|landscape|\d{1,2} ?: ?\d{1,2}|(?:(?:de|a|en|at|in) )?\d{3,5} ?x ?\d{3,5}(?: ?(?:px|pix\w*))?) ?$/;
+// «ponle fondo blanco 1000x1000», «quita el fondo 1080x1080 para mercado libre»: the pixels of the picture, unless they are written on it.
+const IN_PIXELS_RE = /( \d{3,5} ?x ?\d{3,5}(?: ?(?:px|pix\w*))?(?: (?:para|pa|for) .*)?)$/;
+const WRITTEN_PIXELS_RE = /\b(?:textos?|letras?|titulo|frase|numeros?|codigo|medidas|modelo|monitor|resolucion de|dig[ao]n?|dice|mide|escrib\w*|says?|text|write)\b/;
+// «ponle fondo blanco 1:1», «ponle un fondo azul cuadrado»
+const ON_A_BACKGROUND_RE = /\b(?:fondo|background)(?: [a-z]+){0,3}( (?:(?:formato|en|in|a) )*(?:\d{1,2} ?: ?\d{1,2}|vertical|horizontal|cuadrad[ao]|square))$/;
 // «agrega mi nombre para Facebook» may say where the picture goes; «ponle que hacemos volantes para Facebook» and «agrega mis servicios: logos, flyers» do not.
-const ENDS_IN_A_SHAPE_RE = new RegExp(`^.*( (?:para que (?:quede|sea|salga|este|se vea|entre|quepa)|para|for|en formato|en tamano|en una(?: sola)? (?:hoja|pagina|plana|lamina)(?: tamano)?|en(?= \\d{1,2} ?: ?\\d{1,2}\\b)|formato|tamano)(?: (?:en|como|mas|el|la|un|una|mis?|the|my|an?|formato|${ITS_PAGE}))* (?:${A_SHAPE}|foto (?:de |tamano |tipo )?(?:carnet|pasaporte|visa|dni)\\b).*)$`);
+const TO_USE_IT = '(?:para|for|to) (?:(?:mandar|llevar)(?:l[ao]s?)? a )?(?:usar|imprimir|publicar|subir|poner|colgar|mandar|enviar|compartir|colocar|postear|use|print|post|upload|put|send|share)(?:l[ao]s?)?(?: (?:it|this))?';
+const ENDS_IN_A_SHAPE_RE = new RegExp(`^.*( (?:para que (?:quede|sea|salga|este|se vea|entre|quepa)|que (?:quede|salga)|que (?:entre|quepa) en|so (?:that )?(?:i|we) can use (?:it|this)|${TO_USE_IT}|para|for|en formato|en tamano|(?:a|de|en|at|to|in)(?= \\d{3,5} ?x ?\\d{3,5}\\b)|en(?= foto (?:de |tamano |tipo )?(?:carnet|pasaporte|visa)\\b)|en una(?: sola)? (?:hoja|pagina|plana|lamina)(?: tamano)?|en(?= \\d{1,2} ?: ?\\d{1,2}\\b)|formato|tamano)(?: (?:en|de|como|mas|as|on|in|el|la|un|una|mis?|the|my|an?|formato|${ITS_NOUN}|${ITS_PAGE}))* (?:${A_SHAPE}|(?:(?:${PHONE}|${DESKTOP}) )?${WALLPAPER}|foto (?:de |tamano |tipo )?(?:carnet|pasaporte|visa|dni)\\b).*)$`);
+// «cambia el fondo a blanco para un afiche», «pon mi foto tamaño carnet», and not «agrega espacio para tarjetas» nor «pon la foto para el flyer»
+const TO_BE_ONE = '(?:flyers?|flayers?|volantes?|afiches?|posters?|carteles|cartel|banners?|tarjetas?|business cards?|postal(?:es)?|folletos?|tripticos?|invitacion(?:es)?|diplomas?|letreros?|lonas?|gigantografias?|vallas?|pendon(?:es)?|roll ?ups?|diapositivas?|slides?|etiquetas?|credencial(?:es)?|carnets?|pasaportes?|visa|portadas?|miniaturas?)';
+const ENDS_AS_A_PIECE_RE = new RegExp(`^(.*)( (?:para que (?:sea|quede)|${TO_USE_IT} (?:en|como|as|on|in|de|por)|para|for|como|as|en formato|en tamano|formato|tamano)(?: (?:una?|an?|formato|tamano|hoja))* ${TO_BE_ONE}\\b.*)$`);
+const HOLDS_THEM_RE = /\b(?:espacios?|lugar|huecos?|sitio|room|space|marcos?|sobres?|servicios?|precios?|disenos)$/;
+// «quita el texto para mi celular»
+const FOR_THEIR_PHONE_RE = new RegExp(`^ ?(?!pon|agreg|anad|coloc|insert|inclu|add|put)[^ ].*( (?:para|for) (?:(?:mi|el|un|my|the|an?) )?(?:${PHONE}|${DESKTOP})) ?$`);
 // «ponme en la playa en vertical» is the picture, and «ponle el título en vertical» is not.
 const AND_SO_IT_IS_RE = / (?:en|in) (?:(?:formato|modo|version|orientacion) )?(?:vertical|horizontal|cuadrad[oa]|apaisad[oa]|panoramic[oa]|retrato|portrait|landscape|square)(?: (?:mode|format|version|orientation))?$/;
 const WRITES_RE = /\bdig[ao]n?\b|\bsay\b|\bescrib|\bwrite\b|\bservicios?\b|\bservices?\b|\blista\b|:(?!\d)|\bque (?:tambien |ya )?(?:\w+mos|hay|hag[oa]|vend[oea]|tengo|se|est\w+)\b/;
@@ -872,28 +933,43 @@ const THE_ONE_OF_A_NETWORK_RE = new RegExp(`^ (?:el|la|the|mi|my) (?:${PIECE_OF_
 const IS_IN_THE_PICTURE_RE = /(?:^|\s)(?:le|les) \w+$|(?:le|les)$|\b(?:quit|borr|elimin|sac|remove|delete|erase)\w*$/;
 // «cambia las medidas a 90x50», «pon la medida 60x40», and not «agrega las medidas 90x50» nor «cambia las medidas de la mesa a 90x50»
 const SETS_ITS_SIZE_RE = new RegExp(`\\b(?:(?:cambi|ajust|corrig|change)\\w* (?:el|la|los|las|sus?|the)|pon (?:la|el)) (?:medidas?|dimension(?:es|s)?|tamanos?|sizes?)(?: (?:del?|of) (?:la |el |the )?${A_DESIGN})?:? (?:(?:a|en|por|de|to) )?${A_SIZE_SAID}`);
+// «ajusta el diseño para un flyer», «ajusta mi foto a tamaño carnet», and not «agrega la foto para el flyer»
+const FITS_A_PIECE_RE = new RegExp(`^${LEADS}${WISHES}(?:ajust|adapt|acomod|arregl|prepar|cambi|pon|modific|adjust|resize|fit|format|change)\\w* (?:${THE_ONE})(?:${ITS_NOUN}|logo|texto) (?:para|a|como|for|to|into|as) (?:(?:el|la|un|una|unas|unos|mis?|the|an?|my|tamano|formato|foto|hacer|usar|imprimir) )*(?:${LISTED}|lonas?|pendon(?:es)?|roll ?up|gigantografias?|vallas?|${WALLPAPER}|carnet|pasaporte|visa)\\b`);
 // «me falta el cuadrado», «agrega una vertical»: one more of it.
 const ONE_MORE_SHAPE_RE = /\b(?:agreg|anad|falta|add)\w*(?: (?:tambien|also))? (?:(?:una|otra|la)(?: version)? (?:vertical|horizontal|cuadrada)|(?:uno|otro|el) (?:vertical|horizontal|cuadrado)|(?:the|an?) (?:square|portrait|landscape) (?:version|post|one|image))(?= ?$| (?:para|pa|for|tambien|too|also)\b)/;
+// «que la puerta sea más ancha», «que el botón sea cuadrado», «pon la botella en vertical»: the shape of that thing. «Que la foto sea vertical» and «ponme en la playa en vertical» are of the picture.
+const OF_THE_CANVAS = `(?:(?:mism[oa]|nuev[oa]) )?(?:${ITS_NOUN}|${LISTED}|logotipo|ilustracion|retrato|pintura|cuadro|arte|caricatura|fondo|collage|mapa|plano|caratula|etiqueta|calendario|lona|gigantografia|valla|pendon|pancarta|captura|paisaje|estado|reel|render|version|orientacion|forma|medidas?|tamano|proporcion|formato|hoja|pagina|lamina|composicion|vista|toma|escena|cosa)`;
+const SHAPE_OF_A_THING_RE = new RegExp(`^${LEADS}(?:(?:quiero|necesito|quisiera|me gustaria) )?que (?:el|la|l[ao]s|mis?|sus?) (?!${OF_THE_CANVAS}\\b)(?!(?:quier|necesit|pong|hag|dej|pas|conviert|cambi)\\w*\\b)[a-z]+(?: (?:de|del) (?:(?:la|el|l[ao]s|mis?) )?[a-z]+)? (?:sean?|esten?|queden?|se vean?|salgan?)\\b`);
+const A_THING_STANDS_RE = new RegExp(`(?:^|(\\S+) )(?:el|la|l[ao]s|mis?|the|my) (?!${OF_THE_CANVAS}\\b)[a-z]+(?: (?:de|del|of) (?:(?:la|el|mi|the|my) )?[a-z]+)? (?:en|in) (?:vertical|horizontal|cuadrado|landscape|portrait|square) ?$`);
+const WHERE_IT_IS_RE = /^(?:en|in|on|at|sobre|por|de|del|a|hacia|frente|ante|desde|con|with|by|near|cerca)$/;
+const standsInIt = (part) => { const found = A_THING_STANDS_RE.exec(part); return Boolean(found) && !WHERE_IT_IS_RE.test(found[1] || ''); };
+// Also dictated, with nothing between them: «cambia el fondo a azul hazla vertical»
+const APART_RE = new RegExp(`((?:, |;|\\.(?= |$)) ?(?:(?:y|e|and|pero|but) )?| (?:y|e|i(?= (?:pon|haz|pas|dej|agreg|quit|cambi|sac|que|en|l[ao]|el|un|con|mi)\\w*\\b)|and|pero|but) | (?=(?:h?a[csz]|hac[eé]|pon|pas[ae]|dej[ae]|conviert[ea]|vuelv[ea])(?:me)?l[ao]s? (?:(?:en|a|para|como|mas|formato|tamano|una?|mi) )*${A_SHAPE})| (?=make it (?:a |an )?${A_SHAPE}))`);
 /** The words of a change without what it puts, takes away or writes. */
 function withoutAdded(value) {
   let [adds, writes] = [false, false];
-  const parts = value.split(/((?:, |;|\.(?= |$)) ?(?:(?:y|e|and|pero|but) )?| (?:y|e|and|pero|but) )/);
+  const parts = value.split(APART_RE);
   return parts.map((part, at) => {
     if (at % 2) { if (/[.;]/.test(part)) adds = false; return part; }
     const [puts] = PUTS_RE.exec(part) || [];
-    if (puts !== undefined) adds = !(PUTS_A_SHAPE_RE.test(part.slice(puts.length)) || SETS_ITS_SIZE_RE.test(part) || ONE_MORE_SHAPE_RE.test(part) || (THE_ONE_OF_A_NETWORK_RE.test(part.slice(puts.length)) && !IS_IN_THE_PICTURE_RE.test(puts))) || (/^ an? (?:square|portrait|landscape)\b(?! (?:format|version|size|canvas))/.test(part.slice(puts.length)) && !ONE_MORE_SHAPE_RE.test(part));
+    if (SHAPE_OF_A_THING_RE.test(part)) { adds = true; return EACH; }
+    if (puts !== undefined) adds = !(putsAShape(part.slice(puts.length)) || SETS_ITS_SIZE_RE.test(part) || ONE_MORE_SHAPE_RE.test(part) || FITS_A_PIECE_RE.test(part) || (THE_ONE_OF_A_NETWORK_RE.test(part.slice(puts.length)) && !IS_IN_THE_PICTURE_RE.test(puts))) || (/^ an? (?:square|portrait|landscape)\b(?! (?:format|version|size|canvas))/.test(part.slice(puts.length)) && !ONE_MORE_SHAPE_RE.test(part));
     else if (adds && (SHAPES_IT_RE.test(part) || (ONLY_A_SHAPE_RE.test(part) && (parts[at - 1]?.startsWith(',') || (/pero|but/.test(parts[at - 1]) && ENDS_IN_THE_DESIGN_RE.test(parts[at - 2])))))) adds = false;
     if (!adds || !part) return part;
     writes = puts === undefined ? writes : WRITES_RE.test(part);
-    const its = (!writes && (ENDS_IN_A_SHAPE_RE.exec(part)?.[1] || (AND_SO_IT_IS_RE.test(part) && spokenShape(part, true) && AND_SO_IT_IS_RE.exec(part)[0]))) || '';
+    const [, before, asAPiece] = ENDS_AS_A_PIECE_RE.exec(part) || [];
+    const inPixels = !WRITTEN_PIXELS_RE.test(part) && IN_PIXELS_RE.exec(part)?.[1];
+    const its = inPixels || (!writes && (ON_A_BACKGROUND_RE.exec(part)?.[1] || ENDS_IN_A_SHAPE_RE.exec(part)?.[1] || (asAPiece && !HOLDS_THEM_RE.test(before) && asAPiece) || FOR_THEIR_PHONE_RE.exec(part)?.[1] || (AND_SO_IT_IS_RE.test(part) && !standsInIt(part) && spokenShape(part, true) && AND_SO_IT_IS_RE.exec(part)[0]))) || '';
     return `${EACH}${PRICED_RE.test(its) ? '' : its}`; // «ponle cuaderno tamaño carta a $45»
   }).join('');
 }
 const changeOf = (value) => withoutAdded(asItShouldBe(value));
+/** On one line, and each line a clause of its own: «cambia el fondo a azul⏎hazla vertical». */
+const inClauses = (text) => plain(String(text ?? '').split('\n').map((line) => line.trim()).filter(Boolean).join(', '));
 /** What a message says of the picture that changes, with no word of what goes in it: «agrega:⏎- logos⏎- flyers». */
 const changeIn = (message) => {
   const text = String(message ?? '');
-  const flat = plain(text);
+  const flat = inClauses(text);
   const rest = changeOf(flat);
   return rest === flat ? text : rest;
 };
@@ -903,7 +979,7 @@ const changeIn = (message) => {
 const AMERICAN_PHOTO_RE = /\b(?:visa|pasaporte) (?:(?:de|para) )?(?:(?:los |la )?(?:estados unidos|eeuu|ee ?uu|usa|eua)|american[oa]|estadounidense)\b|\b(?:us|usa|u\.s\.|american) (?:passport|visa)\b|\bgreen card\b/;
 const OFFICIAL_SIZE_RE = /\b([2-5](?:[.,]5)?) ?x ?([2-6](?:[.,]5)?)\b(?![.,]\d)/;
 function read(text, { editing, current = null }) {
-  const value = editing ? changeOf(plain(text)) : plain(text);
+  const value = editing ? changeOf(inClauses(withoutShown(text))) : plain(withoutShown(text));
   if (!value) return null;
   let measures = measured(value);
   const page = sheet(value);
@@ -917,7 +993,7 @@ function read(text, { editing, current = null }) {
       if (!match || (piece.when && !piece.when(value, editing))) continue;
       if (piece.loose ? editing && isAddedOn(value.slice(0, match.index), match[0]) : !isAskedFor(value, match, { editing })) continue;
       const itself = value.slice(match.index, match.index + 160);
-      return WHERE_IT_IS_SEEN.find(({ re, format }) => re.test(itself) && !PART_OF_A_NAME_RE.test(itself) && !(format === FOR_A_STORY && (OF_A_COUNTRY_RE.test(itself) || itself.search(FOR_A_CLASS_RE) === 0)))?.format || { ...piece.format, ...(piece.redesign ? { redesign: true } : {}) };
+      return WHERE_IT_IS_SEEN.find(({ re, format }) => re.test(itself) && !PART_OF_A_NAME_RE.test(itself) && !GOES_ON_RE.test(itself) && !(format === FOR_A_STORY && (OF_A_COUNTRY_RE.test(itself) || itself.search(FOR_A_CLASS_RE) === 0)))?.format || { ...piece.format, ...(piece.redesign ? { redesign: true } : {}) };
     }
     return null;
   })();
@@ -991,11 +1067,16 @@ function listed(said) {
 const UNPUNCTUATED_RE = new RegExp(`\\b((?:un|una|an?|\\d) ${LISTED})(?: -)? (?=(?:un|una|an?|otr[oa]) ${LISTED}\\b)`, 'g');
 // «necesito historia, post y flyer»: among pieces, a story needs no article. «Necesito historia para mi clase» is something else.
 const LISTED_STORY_RE = new RegExp(`\\bhistorias?(?=(?:,| y| e|, y|, e) (?:(?:un|una|mis?|1) )?${LISTED}\\b)`);
+// «logo & business card», and not «flyer for Smith & Sons»
+const PIECES_JOINED_RE = new RegExp(`\\b(${LISTED}) & (?=(?:(?:an?|my|${PLATFORMS.map(({ re }) => re.source).join('|')}) )?(?:business cards?|${LISTED})\\b)`, 'g');
+// «un anuncio en historia y post», «el mismo diseño en post, historia y portada de Facebook»: that one, in each place.
+const A_PLACE = '(?:historias?|stor(?:y|ies)|posts?|publicacion|reels?|estados?|feed|portada|cover)';
+const IN_SEVERAL_PLACES_RE = new RegExp(`\\b(?:(?:el|la|un|una|mi|este|esta|the|an?|my) )?(?:(?:mism[oa]|same) )?(?:anuncio|diseno|imagen|arte|foto|publicidad|ad|design|image) (en|in|para|for|as)(?: formato)? (?=${A_PLACE}(?:, ?| y | e | and )(?:(?:en|para|in|for) )?${A_PLACE}\\b)`);
 function punctuated(value) {
   const at = value.search(LISTED_STORY_RE);
   const before = value.slice(0, Math.max(at, 0)).split(/[^a-z\d]+/).filter(Boolean);
   const isBare = before.length > 0 && before.every((word) => OPENING.has(word) || ALSO_OPENING.has(word)) && !/^(?:una|otra|mis?|la|las|de|en|a|para|como|formato|tamano|modo)$/.test(before[before.length - 1]);
-  return (isBare || /: ?$/.test(value.slice(0, Math.max(at, 0))) ? `${value.slice(0, at)}una ${value.slice(at)}` : value).replace(UNPUNCTUATED_RE, '$1, ');
+  return (isBare || /: ?$/.test(value.slice(0, Math.max(at, 0))) ? `${value.slice(0, at)}una ${value.slice(at)}` : value).replace(UNPUNCTUATED_RE, '$1, ').replace(PIECES_JOINED_RE, '$1 and ').replace(IN_SEVERAL_PLACES_RE, '$1 ');
 }
 
 const MOST_FORMATS = 8;
@@ -1046,12 +1127,13 @@ function opensWithFormat(part, readOne) {
   return false;
 }
 
-const NEXT_PART_RE = /\s*(,|;|\.(?= (?:y )?(?:tambien|ademas|aparte) )|\+|\/(?!\d)|\be\b(?!-)|\by\b(?: (?:tambien|ademas|otr[oa]|(?:aparte|de paso|de una vez|luego|despues|si se puede|si puedes)(?= (?:tambien |hazme |haceme |dame |quiero )?(?:una?|otr[oa]|\d)\b)))?|\band\b(?: (?:also|another))?|\bmas\b(?= (?:una?|\d{1,2}|dos|tres|cuatro|cinco) \w))\s*/;
+const NEXT_PART_RE = /\s*([,;.] (?:(?:y|and) )?(?:tambien|ademas|aparte|also|plus)(?= (?:una?|otr[oa]|an?|another|\d{1,2}) )|,|;|\.(?= (?:y )?(?:tambien|ademas|aparte|also|plus) )|\+|\/(?!\d)|\be\b(?!-)|\by\b(?: (?:tambien|ademas|otr[oa]|(?:aparte|de paso|de una vez|luego|despues|si se puede|si puedes)(?= (?:tambien |hazme |haceme |dame |quiero )?(?:una?|otr[oa]|\d)\b)))?|\band\b(?: (?:also|another))?|\bmas\b(?= (?:una?|\d{1,2}|dos|tres|cuatro|cinco) \w))\s*/;
 const PIXELS_RE = new RegExp(`${RESOLUTION_RE.source}|${SCREEN_RE.source}`);
 const ONLY_PIXELS_RE = new RegExp(`^(?:(?:en|in|a|con|de|y|todo|la|muy|super|alta|buena|gran|maxima|mejor|calidad|resolucion|definicion|quality|resolution|high|hd|(?:hiper|foto|ultra)?realista|detallad[oa]|nitid[oa]|profesional|por favor|porfa(?:vor)?|please|${PIXELS_RE.source})(?: |$))+$`);
 const DESCRIBES_RE = /^(?:con|sin|que|estilo|letras?|tipografia|colou?r(?:es)?|tonos?|fondo|tema|tematica|inspirad[oa]|donde|with|without|colou?rs|background|theme)\b/;
 const ANOTHER_SCREEN_RE = new RegExp(`^(?:para |for |de )?(?:(?:mis?|el|la|una?|my|the) )?(?:${PHONE}|${DESKTOP}|tablet|ipad)\\b`);
 const FOR_IT_RE = /^(?:un[oa]? )?(?:para|en|de|for|in|on)\b/;
+const A_RATIO_ALONE_RE = /^(?:(?:en|a|de|in|formato|format|proporcion|ratio) ){0,3}\d{1,2} ?: ?\d{1,2}$/;
 const SELLS_RE = /\b(?:vend\w*|ventas?|alquil\w*|remat\w*|sell\w*|sales?|rent\w*)\b/;
 const ONLY_TURNS_RE = /^(?:(?:en|in|formato|format|orientacion|que sea|que quede) )*(?:vertical|horizontal|cuadrad[oa]|apaisad[oa]|landscape|portrait|square)$/;
 const MORE_THAN_ONE_RE = /(?:^|[^\d.,:/-])(?:[2-9]|[1-9]\d) [a-z]{3}/;
@@ -1074,9 +1156,16 @@ const ONE_OF_THEM_RE = /^(?:un[oa]|(?:(?:el|la) )?otr[oa]|one|another|the other)
 const FIRST_OF_THEM_RE = new RegExp(`(?:: ?|(\\b(?:${SEVERAL})(?: para(?: [a-z]+){1,3}?)?) )(?:un[oa]|one) (?:(?:de|en|para|con|que|vertical|horizontal|cuadrad[oa]|for|with|in|that|\\d)\\b).*$`);
 // «un logo para mi Facebook y para las tarjetas», and not «… y tarjetas de presentación»: that logo, printed there
 const WHERE_A_LOGO_GOES_RE = /^(?:(?:para|pa|en|for|on) )?(?:(?:imprimir(?:lo)?|poner(?:lo)?|usar(?:lo)?) )?(?:(?:en|para|on|for) )?(?:mis?|l[ao]s?|my|the) (?:tarjetas?|volantes?|flyers?|folletos?|afiches?|polos?|camisetas?|uniformes?|gorras?|tazas?|bolsas?|etiquetas?|empaques?|facturas?|letreros?|cards?|shirts?|bags?)\b(?!.*\b(?:con|que dig\w+|with)\b)/;
+const FOR_NETWORKS_RE = /\b(?:para|pa|for|en|on) (?:(?:mis?|l[ao]s?|nuestras?|tod[ao]s|my|our|the) )*(?:redes(?: sociales)?|red social|social (?:media|networks?))\b/;
 const GOES_IN_A_MENU_RE = /\b(?:fotos?|imagen(?:es)?|photos?|pictures?)\b.* (?:para|pa|for) (?:el|la|mi|nuestr[ao]|the|my) (?:menu|carta) (?:de|del|of|for)\b/;
 const A_PICTURE_FOR_RE = /\b(?:una?|an?|1) (?:imagen|foto|diseno|arte|image|photo|picture|design)\b.* (?:para|pa|for) /;
 const PIECES_RE = new RegExp(`^(?:(?:tambien|ademas|also) )?(?:\\d{1,4} )?(?:${SEVERAL})\\b`);
+/** «un post para Instagram de afiches»: that post is about them, and so are the «volantes» that come next. In «diseño de afiches y volantes» they are what is asked for. */
+function isWhatItIsAbout(part, readOne) {
+  const before = part.slice(0, Math.max(part.search(ENDS_WITH_A_PIECE_RE), 0));
+  const of = / (?:de|del|of|sobre|about)(?: (?:l[ao]s|mis|nuestr[oa]s|my|our|the))? $/.exec(before);
+  return / a la $/.test(before) || Boolean(of && readOne(before.slice(0, of.index))?.name); // «platos a la carta y menú ejecutivo»
+}
 const WARES_RE = new RegExp(`^(?:\\d{1,4} )?(?:${SEVERAL}|certificados|lonas|gigantografias|pancartas|calendarios|credenciales|infografias)\\b`);
 // «con este flyer hazme:», «usa mi logo para:», «con mi logo necesito lo siguiente:»: what comes next is what they order.
 const ORDERS_THESE_RE = new RegExp('(?:\\b(?:haz|hac|cre|gener|disen|dibuj|elabor|prepar|arm|quier|quisier|neces|ocup|dese|dame|dan|mand|envi|pas|sac|adapt|aplic|conviert|convert|transform|falta|make|create|design|need|want|give)\\w*'
@@ -1138,7 +1227,7 @@ const FOLLOW_US = '\\b(?:s[ei]gu?(?:e|i|an?|en?)(?:d?(?:me|nos))?|busc(?:a|ame|a
 // «con mi Facebook y mi WhatsApp», «mi Instagram es luna.dibuja»: in «quiero renovar mi Facebook», «una portada pa mi TikTok» it is the place.
 const WRITTEN_ON = '(?:banner|flyer|volante|afiche|poster|cartel|letrero|lona|anuncio|post|diseno|imagen)';
 const WITH_MINE = `(?:\\b(?:con|with|salga|tenga|lleve|diga siguenos en)|\\b(?:al?|en) (?:(?:el|la|mi) )?${WRITTEN_ON}) (?:mi|la|nuestra|my|our) (?:pagina|cuenta|page) (?:de|en|on) ${NETWORK}`
-  + `|\\b(?:mi|la|nuestra|my|our|the) (?:pagina|cuenta|page) (?:de|en|on) ${NETWORK}(?= (?:al|(?:en|a|on|to) (?:el|la|the)) ${WRITTEN_ON}\\b)|\\b(?:con|with|incluy\\w*|agreg\\w*|anad\\w*|pon(?:le|er|erle|ga|gan)?) (?:mi|nuestro|my|our|(?:mis|nuestras) redes(?: sociales)?:?) (?:${NETWORK}|whats ?app)(?:(?:,? (?:y|e|and) |, | ?[/&+] ?)(?:(?:mi|my) )?(?:${NETWORK}|whats ?app)){0,5}|\\b(?:mi|my) ${NETWORKS}(?= (?:es|is|son|se llama)\\b(?! (?:de|sobre|para|about)\\b))`;
+  + `|\\b(?:mi|la|nuestra|my|our|the) (?:pagina|cuenta|page) (?:de|en|on) ${NETWORK}(?= (?:al|(?:en|a|on|to) (?:el|la|the)) ${WRITTEN_ON}\\b)|\\b(?:con|with|incluy\\w*|agreg\\w*|anad\\w*|pon(?:le|er|erle|ga|gan)?) (?:mi|nuestro|my|our|(?:mis|nuestras) redes(?: sociales)?:?) (?:${NETWORK}|whats ?app)(?:(?:,? (?:y|e|and) |, | ?[/&+] ?| )(?:(?:mi|my) )?(?:${NETWORK}|whats ?app)){0,5}|\\b(?:mi|my) ${NETWORKS}(?= (?:es|is|son|se llama)\\b(?! (?:de|sobre|para|about)\\b))`;
 // «un flyer con Facebook, Instagram y WhatsApp», «con los logos de Facebook e Instagram», «agrega el QR de WhatsApp», «with Instagram and TikTok icons»: they are seen on it. Not «un flyer para Facebook e Instagram».
 const A_NETWORK = `(?:${NETWORK}|face|messenger|whats ?app|whatsap|wasap|wsp|wpp|youtube|twitter|linkedin|pinterest)`;
 const THEIR_NETWORKS = `${A_NETWORK}(?:(?:,? (?:y|e|o|and|or) |, | ?[/&+|] ?| )(?:(?:mi|el|la|nuestro|my|our) )?${A_NETWORK}){0,7}`;
@@ -1147,17 +1236,71 @@ const THE = '(?:(?:el|la|los|las|mis?|sus?|nuestr[oa]s?|the|my|our) )?';
 const ITS_REDES = '(?:(?:redes(?: sociales)?|contactos?):? (?:(?:de|como|en) )?)?';
 const SHOWN_ON_IT = `\\b(?:con|with|incluy\\w*|agreg\\w*|anad\\w*|pon(?:le|er|erle|ga|gan)?|add|put|quit\\w*|borr\\w*|elimin\\w*|remove) ${THE}(?:${SIGNS_OF} (?:(?:de|del|of) )?${THE})?${ITS_REDES}${THEIR_NETWORKS}(?: (?:icons?|logos?|links?|handles?|buttons?|qr codes?|usernames?))?`
   + `|\\b${SIGNS_OF} (?:de|del|of) ${THE}${ITS_REDES}${THEIR_NETWORKS}|\\b${THEIR_NETWORKS} (?:icons?|logos?|links?|handles?|buttons?|qr codes?|usernames?)|${FOLLOW_US} redes(?: sociales)?:? ${THEIR_NETWORKS}`;
+// «con mi logo y mi Instagram», «con mi foto, mi teléfono y mi Facebook»: one more thing on it. Not «… y mi portada de Facebook» nor «… para mi web y mi Instagram».
+const AND_MINE = `(?:,|y|e|and) (?:mis?|nuestr[oa]s?|my|our) (?:redes(?: sociales)?:? )?${THEIR_NETWORKS}(?! (?:stor|post|feed|reel|page|profile|cover|banner|ad\\b|portada|historia|estado))`;
+const WITH_THINGS_RE = /\b(?:con|with|incluy\w*|incluyendo|including|teng\w*|llev\w*|has|having)(?: (?!(?:para|pa|for|en|on|una?|an?|otr[oa]s?|another)\b)[^ .;:]+){1,12} ?$/;
 const IS_SHOWN_RE = new RegExp(`^(?:${SHOWN_ON_IT})$`);
 const A_SIGN_RE = new RegExp(`^(${SIGNS_OF}) (?:de|del|of) |^${THEIR_NETWORKS} (icons?|logos?)$`);
 // «una tarjeta con nombre, teléfono, correo e Instagram», «un flyer con dirección y redes sociales»: how to find them.
 const HOW_TO_FIND_RE = /^(?:(?:el|la|los|las|mis?|sus?|nuestr[oa]s?|the|my|our|una?) )?(?:nombres?|apellidos?|telefonos?|celular(?:es)?|cel|movil|correos?|e-?mails?|mail|direccion(?:es)?|ubicacion(?:es)?|numeros?|horarios?|cargo|datos|contactos?|pagina web|web|website|phone|name|address|numbers?|hours|whats\w*|wsp|wpp)\b/;
 const TELLS_RE = /^.*(?:\b(?:con|with|incluy\w*|teng\w*|llev\w*|dig\w*|agreg\w*|anad\w*|pon\w*|add|espacios? para|space for)\b|:) ?/;
 const A_NETWORK_ALONE_RE = new RegExp(`^${THE}(?:${THEIR_NETWORKS}|redes(?: sociales)?)(?: (?:con|with|y|abajo|arriba|al final|por favor|porfa|please)\\b.*)?$`);
+const A_NETWORK_FIRST_RE = new RegExp(`^\\(?${THE}${A_NETWORK}\\b`);
 const ITS_NAME_ON_IT_RE = /^(?:con|with|incluy|agreg|anad|pon|salga|tenga|lleve|mi|my|nuestr|our)|\b(?:pagina|cuenta|page) (?:de|en|on) /; // «ponle al banner mi página de Facebook»
 const WHERE_ON_IT_RE = /^ (?:abajo|arriba|debajo|encima|al|a la|en (?:el|la|una?)|at|on|in) ?\b/;
 const TO_CALL_RE = new RegExp(`\\b(?:(?:numeros? (?:(?:de|del) )?)?(?:${PHONE}|whats(?: ?app)?|wasap|wsp|wpp|telf?|fono)(?: (?:numero|nro|num|al?|es))*\\.? ?[:#]? ?(?!\\d{3,4}[ -]\\d{3,4}(?![ -]?\\d))\\+?\\d[\\d ()-]{5,}\\d${NO_SIZE}`
-  + `|(?:www\\.)?(?:facebook|fb|instagram|tiktok|wa|t)\\.(?:com|me)/[\\w.@/-]*\\w|${FOLLOW_US} ${NETWORKS}\\b(?! ?[@:])|(?:${WITH_MINE}|${SHOWN_ON_IT})\\b(?! ?[@:])|\\bpor (?:el |nuestro |mi )?(?:${NETWORK}|messenger|whats ?app|whatsap|wsp|wpp)\\b(?:(?:,| ?/| (?:y|e|o|and|or))(?: por)?(?: (?:el|mi|nuestro))? (?:${NETWORK}|messenger|whats ?app|whatsap|wsp|wpp|correo|email|redes)\\b)*`
+  + `|(?:www\\.)?(?:facebook|fb|instagram|tiktok|wa|t)\\.(?:com|me)/[\\w.@/-]*\\w|${FOLLOW_US} ${NETWORKS}\\b(?! ?[@:])|(?:${WITH_MINE}|${SHOWN_ON_IT}|${AND_MINE})\\b(?! ?[@:])|\\bpor (?:el |nuestro |mi )?(?:${NETWORK}|messenger|whats ?app|whatsap|wsp|wpp)\\b(?:(?:,| ?/| (?:y|e|o|and|or))(?: por)?(?: (?:el|mi|nuestro))? (?:${NETWORK}|messenger|whats ?app|whatsap|wsp|wpp|correo|email|redes)\\b)*`
   + `|${NETWORKS}(?:(?: es)?\\.? ?:? ?@[\\w.]*\\w| ?:(?= ?(?!(?:${PLACES.map(([, re]) => re.source).join('|')})|una?\\b|foto|imagen|video|version|formato|tamano|cuadrad|vertical|horizontal)[a-z])))`, 'g');
+// «un flyer con mi foto, mi logo y mis redes», «with my photo, our logo and phone»: what that flyer shows, and no other picture. «…, un logo y una tarjeta» may be.
+const THEIR = '(?:mis?|nuestr[oa]s?|sus?|tus?|el|la|l[ao]s|my|our|your|the)';
+const SHOWN_THING_RE = new RegExp(`^(?:(${THEIR}) )?(?:(logos?|logotipos?|isotipos?|imagotipos?|iconos?|icons?|fotos? de perfil|redes(?: sociales)?|social media|(?:pagina|sitio) web|web(?:site)?|e-?mails?|correos?|(?:numeros? (?:de|del) )?(?:telefonos?|celular(?:es)?|phone(?: number)?)|(?:codigos? )?qr(?: codes?)?|menus?)|(${A_NETWORK})|(canal(?: de ${A_NETWORK})?|pagina(?: de ${A_NETWORK})?))(?: (?:de|del|of) (?:${THEIR} )?(?!(?:en|a|al|abajo|arriba)\\b)[a-z]+(?: (?!(?:en|a|al|abajo|arriba)\\b)[a-z]+)?)?(?=$| (?:en|al?|abajo|arriba|centrad[oa]s?|grandes?|pequen[oa]s?|visibles?|at|on|in|big|small)\\b)`);
+const A_BARE_PIECE_RE = new RegExp(`^(?!logos?\\b|menus?\\b)${LISTED}\\b`);
+const AN_ARTICLE = '(?:una?|otr[oa]s?|an?|another|\\d{1,2}|dos|tres|cuatro|cinco)';
+const ENDS_ITS_LIST_RE = new RegExp(`^${AN_ARTICLE} (?:[a-z]+ )?${LISTED}\\b|\\b(?:haz(?:me|nos|l[ao]s?)?|hacer?(?:me)?|hagas?|crea(?:me|r|rme)?|genera(?:me|r|rme)?|disena(?:me|r|rme)?|dibuja(?:me|r|rme)?|quier[oe]|queremos|necesit(?:o|amos)|dame|make|create|need|want)\\b`);
+const WITH_A_LIST_RE = /\b(?:con|with|incluyendo|including|que (?:tenga|lleve|incluya)) /g;
+const HELPS_WITH_RE = /\b(?:ayud\w*|apoy\w*|help(?: (?:me|us))?|empe[zc]\w*|comen[zc]\w*|start)(?: \w+)? $/;
+const LONGEST_LIST = 300;
+// «con mi logo, para Facebook y TikTok», «con mi logo en formato Facebook y TikTok»: where it goes is no part of the list.
+const SAYS_WHERE_RE = new RegExp(`^(?:para|pa|for)\\b|^ (?:.* )?(?:formato|format|version|tamano|size|${A_NETWORK})\\b`);
+const OF_ITS_NETWORK_RE = new RegExp(`^ (?:para|pa|de|a|for|to) (?:(?:mis?|el|la|nuestr[oa]|my|our) )?${A_NETWORK}\\b`); // «un QR para mi WhatsApp»
+function withoutShown(message) {
+  const text = String(message ?? '').normalize('NFC');
+  const folded = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (folded.length !== text.length) return text;
+  const cuts = [];
+  let skip = 0; // where the last list ended
+  for (const { 0: opens, index } of folded.matchAll(WITH_A_LIST_RE)) {
+    if (index < skip || HELPS_WITH_RE.test(justBefore(folded, index))) continue;
+    let at = index + opens.length;
+    const [list] = folded.slice(at, at + LONGEST_LIST).split(/[.;:\n()|!?"«»]/, 1);
+    const isIntroduced = folded[at + list.length] === ':'; // «con mis redes: Instagram y TikTok»
+    const items = list.split(/(,? (?:y|e|and) |, ?| ?[&+] ?)/);
+    const hasAPiece = items.some((item) => A_BARE_PIECE_RE.test(item));
+    for (let next = 0; next < items.length; next += 2) {
+      const item = items[next];
+      if (ENDS_ITS_LIST_RE.test(item) || SAYS_WHERE_RE.test(item)) break;
+      const [thing] = item.split(/ (?:para|pa|for|que|donde|that|where) /, 1);
+      const [said = '', theirs, one, network] = (!(isIntroduced && next + 1 >= items.length) && SHOWN_THING_RE.exec(thing)) || [];
+      // «con mi foto, Instagram» may be for that place, and «con fondo azul, logo y tarjeta» three pieces.
+      if (theirs || (one && !hasAPiece) || (network && items.length > 1 && (next + 1 < items.length || / (?:y|e|and) $/.test(items[next - 1])))) {
+        const [itsNetwork = ''] = /\b(?:qr|icon)/.test(said) ? OF_ITS_NETWORK_RE.exec(item.slice(said.length)) || [] : [];
+        cuts.push([at, at + said.length + itsNetwork.length]);
+        if (itsNetwork) { at += item.length + (items[next + 1] || '').length; continue; }
+      }
+      if (thing !== item || SAYS_WHERE_RE.test(said ? item.slice(said.length) : ` ${item}`)) break;
+      at += item.length + (items[next + 1] || '').length;
+    }
+    skip = at;
+  }
+  if (!cuts.length) return text;
+  let [rest, done] = ['', 0];
+  for (const [from, to] of cuts) {
+    rest += `${text.slice(done, from)}detalles`;
+    done = to;
+  }
+  return rest + text.slice(done);
+}
+
 // «para nuestro | Instagram @luna», «para Facebook, Instagram y | TikTok @luna»
 const FOR = '\\b(?:para|for|en|on|in|de|del|of|(?:sub|pon|public|post|compart|upload|share)\\w* (?:a|al|to)|formato|tamano|version|vertical|fondos?|pantallas?|wallpapers?)';
 const ITS_PLACE = `(?: (?:mis?|el|las?|los|tu|su|nuestr[oa]s?|my|our|the|una?|pagina|cuenta|canal|perfil|muro|tienda|y|e|and|tambien|also|[/&+]|redes(?: sociales)?[:,]?|(?:${PLATFORMS.map(({ re }) => re.source).join('|')}),?))* $`;
@@ -1218,8 +1361,22 @@ function withoutCalls(text, calls = [], isSure = false) {
     .replace(OFFER_OF_RE, (said, at, all) => (tellsThemApart(at, said, all) || isBeforeItsDay(at, said, all) || isItsShape(justBefore(all, at), said, justAfter(all, at + said.length)) ? said : 'oferta')).replace(ENTRY_RE, 'entrada ');
   const rest = value.replace(TO_CALL_RE, ' ');
   const mayBeOfIt = !isSure && (COVER_RE.test(value) || /\bbanners?\b.{0,120}?\bpor /.test(value)) && !PLATFORMS.some(({ re }) => re.test(rest)); // not «una portada para Facebook, … TikTok @luna»
-  let placeEnds = -1;
+  let [placeEnds, opensUntil] = [-1, -1];
+  /** Whether nothing but «crea», «quiero», «un», «los» is said before that place. */
+  const isItsOpening = (at) => {
+    if (opensUntil < 0) {
+      opensUntil = value.length;
+      for (const { 0: word, index } of value.matchAll(/[a-z\d]+/g)) if (!OPENING.has(word) && !ALSO_OPENING.has(word)) { opensUntil = index; break; }
+    }
+    return at <= opensUntil;
+  };
   return value.replace(TO_CALL_RE, (said, at) => {
+    const [joins] = /^(?:,|y|e|and) /.exec(said) || [];
+    if (joins) {
+      if (!WITH_THINGS_RE.test(justBefore(value, at))) return said;
+      calls.push(said.slice(joins.length));
+      return `${joins}${CALL}`;
+    }
     if (mayBeOfIt && ITS_NETWORK_RE.test(said)) return said;
     if (/^por .*(?:whats|wsp|wpp|telegram)/.test(said) && A_STICKER_RE.test(value)) return said;
     // «para Instagram @luna, Facebook @luna y TikTok @luna»
@@ -1228,9 +1385,9 @@ function withoutCalls(text, calls = [], isSure = false) {
     if (said.startsWith('por ') && SHARED_BY_RE.test(before)) return said.replace(/(?:,| ?\/| (?:y|e|o|and|or)) .*$/, ''); // «para enviar por WhatsApp y Facebook» is one picture
     // «los logos de Facebook e Instagram en dorado»: those are the picture.
     const [, sign, signs] = A_SIGN_RE.exec(said) || [];
-    if ((sign || signs) && value.slice(0, at).split(/[^a-z\d]+/).every((word) => !word || OPENING.has(word) || ALSO_OPENING.has(word))) return `${sign || signs} ${CALL}`;
+    if ((sign || signs) && isItsOpening(at)) return `${sign || signs} ${CALL}`;
     const itsPlace = /: ?$/.test(said) ? OF_A_PLACE_RE : said.includes('@') ? (isSure ? FOR_A_PLACE_RE : OF_A_PLACE_RE) : A_PHONE_RE.test(said) ? FOR_ITSELF_RE : FOR_A_PLACE_RE;
-    if (!isNext && (!itsPlace.test(before) || FOLLOW_US_RE.test(before) || (!said.includes('@') && /, ?$/.test(before)))) {
+    if (!isNext && (!itsPlace.test(before) || OF_A_CLASS_RE.test(before.replace(/historia $/, '')) || FOLLOW_US_RE.test(before) || (!said.includes('@') && /, ?$/.test(before)))) {
       // «un cartel con mi página de Facebook abajo»: that is where they want it, and the sign is not in the scene.
       const isPutThere = /^(?:con|with) /.test(said) && WHERE_ON_IT_RE.test(justAfter(value, at + said.length));
       calls.push(isPutThere ? said.replace(/^\w+ /, '') : said);
@@ -1282,6 +1439,25 @@ const saysTheSheet = (part) => /^(?:hoja|papel|a[0-7])\b/.test(part) || ONLY_ITS
 /** «un diploma, tamaño A4»: the same sheet, that a diploma has lying down. */
 const isTheSheetOf = (sheetSaid, piece) => Boolean(sheetSaid.dpi && piece.dpi) && sheetSaid.width === piece.height && sheetSaid.height === piece.width;
 
+const AN_ITEM_RE = /\b(?:una?|an?|one|otr[oa]|another|\d{1,2}|dos|tres|two|three) [a-z]/;
+const OF_THEM_ALL_RE = /^(?:(?:(?:para|for|en|in) )?(?:(?:los|las) (?:dos|tres|cuatro)|amb[ao]s|tod[ao]s|both|all)(?: (?:of them|de ell[ao]s))? )(?=[a-z\d])/;
+const ONLY_FOR_NETWORKS_RE = /^(?:para|pa|for) (?:(?:mis?|l[ao]s?|nuestras?|tod[ao]s|my|our|the) )*(?:redes(?: sociales)?|social (?:media|networks?))$/;
+/** «un menú y un flyer, para redes sociales», «…, horizontales», «…, tamaño A4»: said at the end, it is of the pieces before it, and no other picture. */
+function saidAtTheEnd(parts, readOne, message) {
+  const at = parts.length - 1;
+  if (at < 4 || parts[at - 1] !== ',' || parts.filter((part, index) => index % 2 === 0 && index < at && AN_ITEM_RE.test(part) && readOne(part)?.name).length < 2) return null;
+  const said = parts[at].replace(OF_THEM_ALL_RE, '').replace(/\b(cuadrad[ao]|apaisad[ao])s$/, '$1');
+  if (ONLY_FOR_NETWORKS_RE.test(said)) return (formats) => formats;
+  const isOfAll = said !== parts[at] || /(?:vertical|horizontal)es\W*$|(?:cuadrad|apaisad)[ao]s\W*$/i.test(message);
+  if (ONLY_TURNS_RE.test(said)) return (formats) => formats.map((format, index) => (isOfAll || index === formats.length - 1 ? tidy(turned(format, spokenShape(said))) : format));
+  if (!asksOnlyForFormat(said) || PIECE_RE.test(said)) return null;
+  const size = sheet(said) || measured(said);
+  if (!size?.exact || size.isEitherWay) return null;
+  const sized = (format) => tidy({ ...format, ...(size.dpi && format.width > format.height ? turned(size, 'landscape') : size), name: [format.name, size.name].filter(Boolean).join(', ') });
+  const isPrinted = ({ dpi }) => Boolean(dpi);
+  return (formats) => (sheet(said) || isOfAll ? formats.map((format) => (isOfAll || isPrinted(format) ? sized(format) : format)) : [...formats.slice(0, -1), sized(formats[formats.length - 1])]);
+}
+
 /**
  * Every format of a message: «en historia, post y portada de Facebook», «16:9 y
  * 1:1», «en todos los formatos». The parts of a list open with their format:
@@ -1294,7 +1470,7 @@ const isTheSheetOf = (sheetSaid, piece) => Boolean(sheetSaid.dpi && piece.dpi) &
  * @returns {PictureFormat[]}
  */
 function readFormats(message, reader, editing = reader !== readFormat) {
-  const text = listed(editing ? changeIn(message) : message);
+  const text = listed(withoutShown(editing ? changeIn(message) : message));
   const readOne = remembering(reader);
   const opens = once((words) => opensWithFormat(words, readOne));
   const said = punctuated(plain(text));
@@ -1304,6 +1480,8 @@ function readFormats(message, reader, editing = reader !== readFormat) {
   const isInAPlace = PLACES.some(([, re]) => (calls.some((call) => ITS_NAME_ON_IT_RE.test(call)) ? said.replace(/\bbanners?\b/g, ' ') : said).search(re) >= 0);
   const value = withItsPlace(withArticles(!readOne(quiet) && isInAPlace ? said : quiet, readOne), readOne);
   const parts = value.split(NEXT_PART_RE);
+  const saidOfThem = saidAtTheEnd(parts, readOne, String(message ?? ''));
+  if (saidOfThem) parts.splice(-2);
   // «dámela en full HD y en 4K», «en 4K y en A4» are two files of it.
   const areFiles = (asksOnlyForFormat(text) && (Boolean(sheet(value)) || parts.filter((part) => PIXELS_RE.test(part)).length > 1))
     || parts.some((part, at) => at % 2 === 0 && /^(?:y|e|and)$/.test(parts[at - 1]) && ONLY_PIXELS_RE.test(part) && PIXELS_RE.test(parts[at - 2]));
@@ -1329,6 +1507,7 @@ function readFormats(message, reader, editing = reader !== readFormat) {
     // «una portada, para mi menú», «un logo para TikTok y reels»: that one, wherever it goes.
     if (formats.length && WHERE_IT_GOES_RE.test(part) && MENU_RE.test(part)) continue;
     if (sign === ',' && WHERE_IT_GOES_RE.test(part) && !ITS_COVER_RE.test(part) && formats.some(({ name }) => /^portada de /.test(name)) && IS_ITS_COVER_RE.test(readOne(`portada ${part}`)?.name)) continue; // «una portada de Facebook, para mi libro»
+    if (isALogo === 'logo' && A_NETWORK_FIRST_RE.test(part) && !PIECE_RE.test(part)) continue; // «un logo para mis redes, Instagram y Facebook»
     if (isALogo && (/^(?:(?:para|en|mis?|l[ao]s?|for|my) )*(?:reels?|historias?|stories|estados?|shorts|redes)\b/.test(part) || WHERE_A_LOGO_GOES_RE.test(part))) continue;
     const isAnother = /otr|another/.test(sign);
     const isOneOfThem = Boolean(those.format) && (isAnother || ONE_OF_THEM_RE.test(part));
@@ -1340,10 +1519,11 @@ function readFormats(message, reader, editing = reader !== readFormat) {
     inScene = inScene && !isNext;
     // «un post para Instagram y un logo», «historia, post y flyer» are other pieces, «una portada para Facebook y una para Instagram» are both covers, and «un banner con un gato y un logo» is one.
     // «logo, banner y tarjetas de presentación para mi bar» are three; in «un banner para mi imprenta, tarjetas, volantes» they are sold.
-    const isInList = wasRead === at - 2 && (Boolean(readOne(part.match(/^[a-z]*[^s\W](?=\W|$)/)?.[0] || '')) || (ENDS_WITH_A_PIECE_RE.test(parts[at - 2]) && PIECES_RE.test(part)));
+    const isInList = wasRead === at - 2 && (Boolean(readOne(part.match(/^[a-z]*[^s\W](?=\W|$)/)?.[0] || '')) || (ENDS_WITH_A_PIECE_RE.test(parts[at - 2]) && PIECES_RE.test(part) && !isWhatItIsAbout(parts[at - 2], readOne)));
     const isByItself = !inScene && (ITS_OWN_RE.test(part) || isInList) && Boolean(readOne(part)?.name);
     inScene = inScene || hasScene(part);
-    const isOfThePlace = (words) => !named && Boolean(place) && formats.length > 0 && !words.startsWith(CALL) && (!/^(?:fotos|imagenes|fotografias)\b/.test(place) || PLATFORMS.some(({ re }) => re.test(words)));
+    // «un logo con un león para mi Instagram y una tarjeta de presentación»: that card is no photo of the profile.
+    const isOfThePlace = (words) => !named && Boolean(place) && formats.length > 0 && !words.startsWith(CALL) && !(isALogo && ITS_OWN_RE.test(part) && PIECE_RE.test(part)) && (!/^(?:fotos|imagenes|fotografias)\b/.test(place) || PLATFORMS.some(({ re }) => re.test(words)));
     // «un fondo de pantalla para celular y PC», «… para mi celular y otro para mi PC»
     const [itsScreen] = onScreens ? part.match(ANOTHER_SCREEN_RE) || [] : [];
     // «dos afiches, uno vertical y otro horizontal»: each one is a poster.
@@ -1399,8 +1579,8 @@ function readFormats(message, reader, editing = reader !== readFormat) {
     }
     if (isAfterElse && !formats.length && MENU_RE.test(part) && A_MENU_RE.test(part)) continue;
     onScreens = onScreens || (ON_A_SCREEN_RE.test(part) && ON_A_DEVICE_RE.test(format.name));
-    isALogo = !named && format.name.startsWith('foto de perfil de ');
-    if (isALogo) place = 'foto de perfil'; // «un logo para Facebook e Instagram»
+    isALogo = !named && (format.name.startsWith('foto de perfil de ') || (format.name === 'logo' && FOR_NETWORKS_RE.test(part) && 'logo'));
+    if (isALogo === true) place = 'foto de perfil'; // «un logo para Facebook e Instagram»
     const onlyTurns = ONLY_TURNS_RE.test(part) && !isAnother;
     // One picture serves two places that publish the same size; «9:16» adds nothing to a story, nor «vertical» to a flyer.
     const last = formats[formats.length - 1];
@@ -1454,6 +1634,7 @@ function readFormats(message, reader, editing = reader !== readFormat) {
   const isIts = (name) => !name || name === only.name || only.name.startsWith(`${name} de `);
   // «hazme un banner, medidas 2x1 metros»: it says nothing else that could be so large.
   const isAll = isMeasured || (turn > 0 && Boolean(measured(parts[turn])?.exact) && asksOnlyForFormat(text));
+  const isAShape = turn > 0 && A_RATIO_ALONE_RE.test(parts[turn].trim()) && !doubtfulWords(value, formats).length; // «un post para vender polos, 4:5»: nothing for sale measures that
   // «hazme un post, 1:1» is one, and «en historia, 1:1», «pásala a historia, 4:5» are two.
   const isOrdered = () => /\b(?:una?|one|1|(?:make|create|design|generate|draw|need|want|me) an?) (?:[a-z]+ )?$/.test(parts[0].slice(0, PIECE_RE.exec(parts[0])?.index || 0));
   // «un flyer, formato historia, formato cuadrado» are two: what goes to a story is not square.
@@ -1461,8 +1642,8 @@ function readFormats(message, reader, editing = reader !== readFormat) {
   const isAnotherPiece = turn > 1 && Boolean(only) && PIECES.some(({ re, format }) => format.name !== only.name && parts[turn].search(re) >= 0); // «un logo, flyer A5»
   const isTurned = formats.length === 2 && !turns.length && !isForAStory && !isAnotherPiece && (parts[turn - 1] === ',' || (parts[turn - 1] === 'y' && /^que (?:sea|quede|este) /.test(parts[turn]))) && Boolean(only.name) && !A_PICTURE_RE.test(parts[turn])
     && (ONLY_TURNS_RE.test(parts[turn]) ? isIts(second.name) && whole?.name === only.name
-      : (isSure || isAll) && (!spokenShape(parts[turn]) || measured(parts[turn])) && (isIts(second.name) || [measured(parts[turn])?.name, sheet(parts[turn])?.name].includes(second.name)) && (isAll || whole?.name === only.name) && (measured(parts[turn])?.exact || sheet(parts[turn]) || !asksOnlyForFormat(text) || isOrdered()));
-  if (formats.length > 1 && !isTurned) return formats.slice(0, MOST_FORMATS);
+      : (isSure || isAll || isAShape) && (!spokenShape(parts[turn]) || measured(parts[turn])) && (isIts(second.name) || [measured(parts[turn])?.name, sheet(parts[turn])?.name].includes(second.name)) && (isAll || whole?.name === only.name) && (measured(parts[turn])?.exact || sheet(parts[turn]) || !asksOnlyForFormat(text) || isOrdered()));
+  if (formats.length > 1 && !isTurned) return (saidOfThem ? saidOfThem(formats) : formats).slice(0, MOST_FORMATS);
   if (formats.length === 1 && isOnlyACall && !isMeasured && !(whole && (only.name ? whole.name.includes(only.name) : !whole.name))) return formats;
   if (!whole && wantsEveryFormat(value)) return EVERY_FORMAT;
   // «un banner para mi web de diseño, logos, tarjetas» is that banner.
@@ -1703,7 +1884,7 @@ function isOnePiece(value) {
  *   `all` is null when nothing is open; `whole`: the message read as one picture, which knows the name of its shape
  */
 function formatReadings(message, reader, editing = reader !== readFormat) {
-  const text = listed(editing ? changeIn(message) : message);
+  const text = listed(withoutShown(editing ? changeIn(message) : message));
   const readOne = remembering(reader);
   const read = readFormats(text, readOne, editing);
   const [said, calls] = [plain(text), []];
@@ -1724,7 +1905,7 @@ function formatReadings(message, reader, editing = reader !== readFormat) {
   const without = isOpen ? readFormats(withoutDoubtful(text, read), readOne, editing) : [];
   // Each part, sentence and line by itself: «Crea un flyer. También quiero un post», «- Un logo⏎- Un flyer», «un flyer más una historia».
   const inPlace = withItsPlace(quiet, readOne);
-  const sentences = (inPlace === quiet && !quiet.includes(EACH) && !calls.some((call) => IS_SHOWN_RE.test(call)) ? String(text) : inPlace).split(/\n+|[.,;+]+(?=\s|$)|\s(?:y|e|and|m[aá]s(?=\s+(?:una?|\d{1,2}|dos|tres|cuatro|cinco)\s))\s/i).map((part) => withoutCalls(plain(part.replace(/^[^\p{L}\d]+/u, ''))).replace(/\b(?:\d{1,2}|dos|tres|cuatro|cinco|seis) (?=historias\b)/, 'una '));
+  const sentences = (inPlace === quiet && !quiet.includes(EACH) && !calls.some((call) => IS_SHOWN_RE.test(call)) ? String(text) : inPlace).split(/\n+|[.,;+]{1,8}(?=\s|$)|\s(?:y|e|and|m[aá]s(?=\s+(?:una?|\d{1,2}|dos|tres|cuatro|cinco)\s))\s/i).map((part) => withoutCalls(plain(part.replace(/^[^\p{L}\d]+/u, ''))).replace(/\b(?:\d{1,2}|dos|tres|cuatro|cinco|seis) (?=historias\b)/, 'una '));
   const parts = sentences.filter((part) => !ONLY_PIXELS_RE.test(part))
     .flatMap((part) => [readOne(part), AN_AD_RE.test(part) ? readOne('un post') : null, isOpen ? readOne(withoutDoubtful(part, read)) : null].filter((one) => one && !(read.length === 1 && saysTheSheet(part) && isTheSheetOf(one, read[0]))))
     .filter((one) => one && (one.name || !read.some((format) => orientationOf(format) === orientationOf(one))));
@@ -1764,9 +1945,13 @@ function formatsPicked(picks, { all, whole }) {
   return picked.length === 1 && whole && (sameCanvas(only, whole) || (only.name === whole.name && isTheSheetOf(only, whole))) ? [whole] : picked;
 }
 
+// The ones that take the longest to prepare, for warm-readers.js.
+const COSTLY = [ENDS_WITH_A_PIECE_RE, AT_ITS_PIECE_RE, PIECE_RE, ...PUTS_A_SHAPE, APART_RE, MADE_OF_IT_RE, FROM_THIS_RE, HOW_IT_IS_RE, TO_CALL_RE, SHAPES_IT_RE, WANTED_FOR_RE, LISTED_STORY_RE, ADDS_RE, FORMAT_TO_RE, SHAPE_OF_A_THING_RE, ENDS_IN_A_SHAPE_RE,
+  ENDS_ITS_LIST_RE, THE_NEXT_ONE_RE, IN_SEVERAL_PLACES_RE, FROM_ONE_RE, STORY_OF_RE, HANGS_EXACTLY_RE, HOW_TO_FIND_RE, TURN_THIS_RE, TO_THEIR_PAGE_RE, THIS_AS_RE, ANOTHER_SCREEN_RE, PUT_ON_IT_RE, COUNTED_RE, THE_ONE_OF_A_NETWORK_RE, ...PIECES.map(({ re }) => re), ...WHERE_IT_IS_SEEN.map(({ re }) => re)];
+
 module.exports = {
   readFormat, readNewFormat, readFormats, readFileTypes, replacedFiles, fileNote, readQuality, asksOnlyForFormat: showsNothing, changesTheCanvas, onlyConverts, formatReadings, formatsPicked, withoutDoubtful, changeIn, withPixelsOf,
   nearestRatio, sameShape, wholeRatio, orientationOf, canvasName, formatLabel, KNOWN_RATIOS,
   // How it reads, for format-doubts.js.
-  READER: { plain, BOOKS, sameCanvas, namedAnywhere, OPENING, ALSO_OPENING, FILLER, SHAPE_WORDS, MEASURES_RE, RATIO_RE, RATIOS, PIECES, PLACES, PLATFORMS, PIECE_RE, PHONE, DESKTOP },
+  READER: { COSTLY, plain, withoutShown, BOOKS, sameCanvas, namedAnywhere, OPENING, ALSO_OPENING, FILLER, SHAPE_WORDS, MEASURES_RE, RATIO_RE, RATIOS, PIECES, PLACES, PLATFORMS, PIECE_RE, PHONE, DESKTOP },
 };

@@ -18,7 +18,12 @@ describe("image follow-up without a tool", () => {
       expect(isImageEditFollowup(text), text).toBe(true)
       expect(isAttachedImageEditPrompt(text), text).toBe(true)
     }
-    for (const text of ["cambia 2026 por 2027 en ambos documentos", "pon 3 ejemplos más", "fondo de pantalla del real madrid para mi compu"]) {
+    for (const text of ["cambia las medidas de la foto", "cambia las medidas del flyer", "pon el teléfono 987654321", "pon el precio a 25 en la esquina", "un logo para mi Instagram"]) {
+      expect(isImageEditFollowup(text), text).toBe(true)
+    }
+    for (const text of ["cambia 2026 por 2027 en ambos documentos", "pon 3 ejemplos más", "fondo de pantalla del real madrid para mi compu",
+      // Of something else, or one more picture.
+      "cambia las medidas de la receta", "pon el teléfono 987654321 en mis contactos", "pon la fecha 12 de mayo en mi calendario", "mi papá cumple 60 años, quiero una tarjeta", "un logo para mi menú"]) {
       expect(isImageEditFollowup(text), text).toBe(false)
     }
   })

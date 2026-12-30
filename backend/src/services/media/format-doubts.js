@@ -9,7 +9,7 @@
 
 const pictureFormats = require('./picture-format');
 const { readFormat, readFormats, changeIn, READER } = pictureFormats;
-const { plain, BOOKS, sameCanvas, namedAnywhere, OPENING, ALSO_OPENING, FILLER, SHAPE_WORDS, MEASURES_RE, RATIO_RE, RATIOS, PIECES, PLACES, PLATFORMS, PIECE_RE, PHONE, DESKTOP } = READER;
+const { plain, withoutShown, BOOKS, sameCanvas, namedAnywhere, OPENING, ALSO_OPENING, FILLER, SHAPE_WORDS, MEASURES_RE, RATIO_RE, RATIOS, PIECES, PLACES, PLATFORMS, PIECE_RE, PHONE, DESKTOP } = READER;
 
 const OTHER = 'otra_cosa';
 const anywhere = (re) => new RegExp(re.source, 'g');
@@ -46,7 +46,8 @@ const PRINTED = 'vallas?|gigantografias?|lonas?|mantas?|pendon(?:es)?|pancartas?
 const HANGS_RE = /^(?:(?:hazme|crea|creame|disena|disename|quiero|necesito|haz|dame|una?|la|el|mi|an?|the|make|design) ){0,4}(?:vallas?|gigantografias?|lonas?|mantas?|pendon(?:es)?|pancartas?|rotulos?|letreros?|banners?|cartel(?:es)?|afiches?|posters?|cuadros?|murales|mural|vinil(?:o|es)?|roll ?ups?|signs?)\b/;
 const PRINTED_NEAR_RE = new RegExp(`\\b(?:${PRINTED})(?: (?!(?:para|for|con|with|y|que)\\b)[a-z]+){0,4} $`);
 const PRICE = '(?:(?:\\$|s\\/\\.?) ?\\d|\\d+(?:[.,]\\d+)? ?(?:soles|pesos|dolares|euros|lucas|bs|bolivianos)\\b)';
-const SOLD_RE = new RegExp(`\\b(?:vend\\w*|ventas?|alquil\\w*|remat\\w*|oferta|precios?|sell\\w*|sale|rent\\w*)\\b|${PRICE}`);
+// By its last digit: a long number is looked at once.
+const SOLD_RE = /\b(?:vend\w*|ventas?|alquil\w*|remat\w*|oferta|precios?|sell\w*|sale|rent\w*)\b|(?:\$|s\/\.?) ?\d|\d ?(?:soles|pesos|dolares|euros|lucas|bs|bolivianos)\b/;
 // «flyer de cuadros personalizados 30x40 a 45 soles», «flyer fotos 10x15 a 1 sol»: the size of each one. «Un letrero de 60x40 $10 el agua» is that sign.
 const PRICED_NEXT_RE = new RegExp(`^ ?(?:(?:cm|in|pulgadas|m|mts?) ?)?(?:(?:c/u|cada un[oa]|mil|unidades|impres[oa]s?|a|por|desde|solo|x) ?){0,4}(?:${PRICE}|\\d+ sol\\b)`);
 const THEIRS_BEFORE_RE = /\b(?:flyers?|volantes?|afiches?|posts?|publicacion|publicidad|anuncios?|historia|cartel(?:es)?|letreros?|imagen)\b(?: (?:de|con|para|mis?|l[ao]s))* (?!(?:tamano|medidas?|formato|publicitari\w*|digital|impreso|vertical|horizontal|cuadrado|size)\b)[a-z]{4,}(?: [a-z]+){0,4} $/;
@@ -112,15 +113,19 @@ const isOnTheScreen = (theirs, before, after) => {
   return ON_A_SCREEN_RE.test(before) || !thing || (/\b(?:mis?|my|el|tu|the)\b/.test(theirs) ? !(PIECE_RE.test(`un ${thing}`) || /\b(?:invitacion(?:es)?|stickers?|iconos?|icons?|logos?|widgets?|tarjetas?)\b/.test(before)) : PICTURE_RE.test(thing));
 };
 
+// «un post para vender cuadros, tamaño 50x70»: what they sell is printed too, and that is its size.
+const PRINTS_FOR_SALE_RE = /\b(?:vend[a-z]*|ventas?|sell[a-z]*|sale)(?: (?:de|of|mis|los|las|estos|estas|my|our)){0,2} [a-z]{4,}(?: [a-z]+){0,3},? (?:(?:de|en|tamano|medidas?|of|size) ){0,2}$/;
 /** What is said beside a word is enough to know what it is of, however long the message is. */
 const BESIDE = 200;
 /** «vendo puertas de 90x210», «flyer fotos 10x15 a 1 sol», «cartel 2x1 en copas». */
 function isASizeElsewhere({ said, before, after, match, message }) {
-  if (isAnOffer(said, before, after) || (PRICED_NEXT_RE.test(after) && THEIRS_BEFORE_RE.test(before))) return true;
+  if (isAnOffer(said, before, after) || PRINTS_FOR_SALE_RE.test(before) || (PRICED_NEXT_RE.test(after) && THEIRS_BEFORE_RE.test(before))) return true;
   if (isOfThePicture(before, after) || isInPixels(match, before)) return false;
   return message.isSold || !(PRINTED_NEAR_RE.test(before.replace(/ (?:de|en|a|tamano|medidas?|of)(?= $)/, '')) || (AT_THE_END_RE.test(after) && message.hangs));
 }
 
+const TURNS_IT_ROUND_RE = /\b(?:gir|rot)[a-z]*(?: [a-z]+){0,4} $/; // «gira la foto horizontalmente»: the other way round, or lying down
+const justBeside = (value, index) => `${index > BESIDE ? '… ' : ''}${value.slice(Math.max(0, index - BESIDE), index)}`;
 /** Every word of a canvas that is said where nobody asks for one. */
 function saidElsewhere(value, editing) {
   const told = editing ? 0 : toldFirst(value);
@@ -129,12 +134,12 @@ function saidElsewhere(value, editing) {
   const look = (re, isElsewhere) => {
     for (const match of value.matchAll(re)) {
       const [index, said] = [match.index, match[0]];
-      const before = `${index > BESIDE ? '… ' : ''}${value.slice(Math.max(0, index - BESIDE), index)}`;
+      const before = justBeside(value, index);
       const after = value.slice(index + said.length, index + said.length + BESIDE);
       if (said.trim() && (index < told || isElsewhere({ said, before, after, match, message }))) found.push({ index, said });
     }
   };
-  for (const [, re] of SHAPE_WORDS) look(re, ({ before, after }) => !isOfThePicture(before, after));
+  for (const [, re] of SHAPE_WORDS) look(re, ({ before, after }) => !isOfThePicture(before, after) || (editing && TURNS_IT_ROUND_RE.test(before)));
   look(MEASURES_RE, isASizeElsewhere);
   look(RATIO_RE, ({ said, before, after, match }) => isAnOffer(said, before, after) || (RATIOS.has(`${Number(match[1])}:${Number(match[2])}`) && !isRatioOfThePicture(said, before, after)));
   look(/\bultra ?(?:wide|panoramic[oa])\b/g, ({ before, after }) => !isOfThePicture(before, after));
@@ -145,6 +150,19 @@ function saidElsewhere(value, editing) {
     for (const re of NETWORKS) look(re, ({ before }) => OF_THEIR_THING_RE.test(before));
   }
   return found.sort((one, other) => one.index - other.index || other.said.length - one.said.length);
+}
+
+/**
+ * «agrega el horario 1080x1080», «pon mi nombre 4:5 porfa»: pixels or a ratio that the rules left to what is put in the picture,
+ * and that may be the picture's own. Null when they are sure of it: «agrega Mateo 9:16».
+ */
+function sizeLeftOut(message) {
+  const value = plain(message);
+  const [last] = [MEASURES_RE, RATIO_RE].flatMap((re) => [...value.matchAll(re)].slice(0, 8)).filter((match) => {
+    const before = justBeside(value, match.index);
+    return match[0].includes(':') ? RATIOS.has(`${Number(match[1])}:${Number(match[2])}`) && isRatioOfThePicture(match[0], before, value.slice(match.index + match[0].length, match.index + match[0].length + BESIDE)) : isInPixels(match, before);
+  }).sort((one, other) => other.index - one.index);
+  return last ? readFormat(`imagen ${last[0].trim()}`) : null;
 }
 
 /** The message without those words. */
@@ -182,8 +200,11 @@ const saidOf = (formats) => JSON.stringify(formats.map(({ name, width, height })
 function formatReadings(message, reader) {
   const editing = reader !== readFormat;
   const readings = pictureFormats.formatReadings(message, reader, editing);
-  if (!readings.read.length) return readings;
-  const value = editing ? changeIn(message).replace(/\s+/g, ' ') : plain(message);
+  if (!readings.read.length) {
+    const its = editing && !readings.all ? sizeLeftOut(message) : null;
+    return its ? { ...readings, all: [its] } : readings;
+  }
+  const value = editing ? changeIn(message).replace(/\s+/g, ' ') : plain(withoutShown(message));
   if (editing && !readings.all && pictureFormats.asksOnlyForFormat(message)) return readings;
   const elsewhere = saidElsewhere(value, editing);
   const surely = elsewhere.length ? readFormats(without(value, elsewhere), reader, editing) : readings.read;
@@ -195,4 +216,13 @@ function formatReadings(message, reader) {
 }
 const MOST_OFFERED = 16;
 
-module.exports = { formatReadings };
+/** «vendo puertas de 90x210, escribe el anuncio y haz una imagen»: every word of a canvas is of something else. */
+function namesNoCanvas(message, reader) {
+  const editing = reader !== readFormat;
+  if (editing && pictureFormats.asksOnlyForFormat(message)) return false;
+  const value = editing ? changeIn(message).replace(/\s+/g, ' ') : plain(withoutShown(message));
+  const elsewhere = saidElsewhere(value, editing);
+  return elsewhere.length > 0 && !readFormats(without(value, elsewhere), reader, editing).length;
+}
+
+module.exports = { formatReadings, namesNoCanvas };

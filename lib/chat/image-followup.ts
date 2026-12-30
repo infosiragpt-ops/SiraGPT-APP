@@ -36,12 +36,14 @@ const HOMEWORK_RE = /\b(?:por mi|paso a paso|notas?|respuestas?|ejercicios?|preg
 const WORKS_ON_IT_RE =
   /\b(?:completa|termina|colorea|regenera|restaura|arregla|une|junta)\w* (?:el|la|los|las|esta|este|estas|estos) (?:\w+ )?(?:dibujos?|imagen(?:es)?|fotos?|logos?|ilustracion(?:es)?|afiches?|carteles?)\b|^(?:haz|deja|pon|pasa|vuelve|convierte)(?:me)? (?:el|la|mi|esta|este) (?:dibujo|imagen|foto|logo|ilustracion|afiche|cartel) (?:en|a|como|estilo|mas|menos|con|sin)\b|^(?:ahora |pero |y )*que (?:(?:diga|lleve)n?|(?:el|la|los|las|su|sus) .{2,40} (?:sean?|tengan?|digan?|lleven?|esten?))\b|\b(?:quiero|necesito) (?:esta?|el|la) (?:misma? )?(?:dibujo|imagen|foto|logo|afiche) (?:con|sin|en|mas|pero)\b|\b(?:primer|segundo|medio) plano\b/
 // «pon todo en vertical», «cambia el 2x1 por 3x1», «cambia las medidas», «al flyer ponle mi logo»
+// Not «cambia las medidas de la receta» nor «pon el teléfono 987654321 en mis contactos».
+const A_DESIGN = "(?:imagen(?:es)?|fotos?|diseno|flyer|volante|afiche|poster|tarjeta|cartel|letrero|banner|post|logo|portada|lienzo|image|photo|picture|design)"
 const CHANGES_WHAT_IS_THERE_RE = new RegExp(
   "^(?:(?:ahora|pero|y|mejor|solo|ok|vale|si)[\\s,]+)*(?:" + [
     "pon(?:me)? .{0,40}\\b(?:vertical|horizontal|cuadrad[oa]s?|tamano)\\b",
     "pon(?:me)? .{2,60} en (?:el|la|mi|este|esta) (?:banner|flyer|volante|tarjeta|imagen|foto|diseno|post|portada|poster|invitacion)\\b",
-    "pon(?:le|lo|la)? (?:un |el )?\\d{1,4} ?[x:] ?\\d|pon (?:el|la|las) (?:medidas?|precio|telefono|numero|fecha|hora) (?:de |a )?\\S{0,3}\\d",
-    "(?:cambi|reemplaz|change|replace)\\w* (?:(?:solo|only|el|la|los|las|the) ){0,2}(?:(?:\\S+ ){0,3}\\d[\\d.,:x]* ?(?:por|a|to|for|with) (?:el |la |the )?\\d|(?:medidas?|dimension(?:es|s)?|flyer|volante|afiche|tarjeta|cartel|letrero|post|pantalla)\\b)",
+    "pon(?:le|lo|la)? (?:un |el )?\\d{1,4} ?[x:] ?\\d|pon (?:el|la|las) (?:medidas?|precio|telefono|numero|fecha|hora) (?:de |a )?\\S{0,3}\\d(?!.{0,60}\\b(?:en|a) (?:mis?|el|la|los|una?) (?:contactos?|agenda|calendario|lista|notas?|recordatorios?)\\b)",
+    "(?:cambi|reemplaz|change|replace)\\w* (?:(?:solo|only|el|la|los|las|the) ){0,2}(?:(?:\\S+ ){0,3}\\d[\\d.,:x]* ?(?:por|a|to|for|with) (?:el |la |the )?\\d|(?:medidas?|dimension(?:es|s)?)\\b(?! (?:del|de (?:la|el|l[ao]s|mis?|una?)|of (?:the|my|an?)) (?!" + A_DESIGN + "\\b))|(?:flyer|volante|afiche|tarjeta|cartel|letrero|post|pantalla)\\b)",
     "al? (?:(?:la|este|esta|mi) )?(?:flyer|volante|afiche|poster|cartel|banner|post|logo|tarjeta|imagen|foto|diseno) (?:pon|cambi|quit|agreg|anad|borr)",
   ].join("|") + ")",
 )
@@ -104,8 +106,11 @@ export function ordersChange(text: string): boolean {
     && (EDIT_LEAD_RE.test(value) || PIECE_CHANGE_RE.test(value) || saysHowItShouldBe(text))
 }
 
+// «un logo para mi menú», «mi papá cumple 60 años, quiero una tarjeta»: one more picture, and not another format of this one.
+const A_NEW_PIECE_RE = /\b(?:una?|an?) (?:logo|logotipo|icono|icon|sticker) (?:para|pa|for) (?:mis?|el|la|l[ao]s|my|the) (?:menus?|cartas?|flyers?|volantes?|afiches?|tarjetas?|banners?|posters?|folletos?|etiquetas?|invitacion(?:es)?|cards?|labels?)\b|\bcumplen? \d/
+
 export function isImageEditFollowup(text: string): boolean {
-  if (asksOnlyForFormat(text)) return true
+  if (asksOnlyForFormat(text)) return !A_NEW_PIECE_RE.test(normalize(text))
   const value = plainOrder(normalize(text))
   if (!value || value.split(" ").length > 40) return false
   if (asks(value, text) || OTHER_DELIVERABLE_RE.test(value) || NEW_THING_RE.test(value) || pictureRequest(text).asks || NON_IMAGE_EDIT_RE.test(value) || asksAboutPicture(text)) return false

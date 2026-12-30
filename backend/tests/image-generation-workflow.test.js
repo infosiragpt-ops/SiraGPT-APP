@@ -1210,6 +1210,11 @@ test('of «un logo sin fondo y una tarjeta», the logo is the one with nothing b
   assert.deepEqual(res.body.files.map(({ formatLabel, background }) => [formatLabel.split(' · ')[0], background]), [['logo', 'transparent'], ['tarjeta de presentación', undefined]]);
   const [logo, card] = await Promise.all(calls.saves.map(({ buffer }) => emptyShare(buffer)));
   assert.ok(logo > 70 && card === 0, `${logo} % and ${card} %`);
+  // Also when that logo is the photo of a profile.
+  const profile = await harness({ reader, painted: obeys() });
+  await profile.request({ operation: 'generate', prompt: 'un logo sin fondo para mi Instagram y un menú', ...chatModel });
+  const [its, menu] = await Promise.all(profile.calls.saves.map(({ buffer }) => emptyShare(buffer)));
+  assert.ok(its > 70 && menu === 0, `${its} % and ${menu} %`);
 });
 
 test('what has nothing behind it stays so when it changes, and not when it goes on or in something', async () => {

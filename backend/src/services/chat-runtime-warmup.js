@@ -15,6 +15,11 @@ function warmChatRuntime(usageService) {
   warm('tool_manifest', () => require('./agents/tool-manifest').warmManifestValidator());
   warm('cira_task', () => require('./agents/cira-cognitive-task-envelope').warmCiraTaskValidator());
   warm('text_encoder', () => usageService.warmDefaultTextEncoder());
+  warm('picture_readers', () => {
+    for (const step of require('./media/warm-readers').readerSteps()) step();
+    const { formatReadings } = require('./media/format-doubts');
+    formatReadings('un flyer con menú y logo para mi bar', require('./media/picture-format').readFormat);
+  });
   return failures;
 }
 
