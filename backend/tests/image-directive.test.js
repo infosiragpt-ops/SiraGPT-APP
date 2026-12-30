@@ -69,6 +69,11 @@ test('detectImageCount covers digits, words, pairs and "varias"', () => {
   assert.equal(directive.detectImageCount('crea 12 imágenes de un gato'), 5, 'what the route makes at once');
 });
 
+test('each line is read by itself: the number of a model is not how many', () => {
+  assert.equal(directive.detectImageCount('Vendo iPhone\n12 fotos', 20), 12);
+  assert.equal(directive.detectImageCount('Vendo iPhone 12 fotos', 20), null);
+});
+
 test('detectImageStyle + detectImageType', () => {
   assert.equal(directive.detectImageStyle('estilo realista'), 'realistic');
   assert.deepEqual(directive.detectImageType('un logo para mi marca'), {

@@ -267,6 +267,7 @@ import { pendingMediaDeliveries, pendingHandoffKey as handoffKeyOf } from "@/lib
 import { runningVideos } from "@/lib/chat/running-videos"
 import { asksAboutPicture, plainPictureOrder } from '@/lib/chat/image-followup'
 import { codeWordsMeanPicture, isPlainlyForTheChat, readPictureTurn, readToolTurn } from '@/lib/chat/picture-intent'
+import { warmPictureReading } from '@/lib/chat/warm-picture-reading'
 import { pictureAct } from '@/backend/src/services/media/picture-which'
 import { onlyAsksGif, videoInView, wantsGif } from '@/backend/src/services/media/gif-request'
 import { answeredPiece, askedWith, asksForModel, besidePiece, pieceFor, PIECE_LABELS, type CloudPiece } from '@/lib/chat/cloud-pieces'
@@ -7628,6 +7629,8 @@ But first, you need to connect your Spotify account securely using the button be
     });
   }, [chatDraft, resizeComposerTextarea]);
 
+  // The first message does not wait for what reads it to be prepared.
+  React.useEffect(() => warmPictureReading(), []);
   const handleTextareaFocus = React.useCallback(() => {
     if (textareaRef.current) writingCorrector.prepare(textareaRef.current);
     setComposerInputFocused(true);

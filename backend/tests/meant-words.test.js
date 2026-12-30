@@ -4,8 +4,8 @@
 // excelente que pueda medir mis ingresos y gatos», and the chat drew a picture.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { meantWords } = require('../src/services/meant-words');
-const { pictureRequest } = require('../src/services/media/media-request');
+const { meantWords, verbMeant } = require('../src/services/meant-words');
+const { pictureRequest, pictureDoubt } = require('../src/services/media/media-request');
 const { shouldRunAgentRunner } = require('../src/services/agent-runner');
 const { buildRequestBrief } = require('../src/services/request-brief');
 
@@ -46,4 +46,21 @@ test('an excellent summary and real cats stay as they are', () => {
   ]) assert.equal(meantWords(said), said);
   for (const [said, meant] of [['kero un resumen', 'quiero un resumen'], ['hola kero una ppt', 'hola quiero una ppt'], ['crea un excelente, que sume mis gastos', 'crea un excel, que sume mis gastos']]) assert.equal(meantWords(said), meant);
   assert.equal(meantWords(null), '');
+});
+
+test('an order with its verb a slip away is asked about, and nobody\'s words change', () => {
+  for (const [typed, verb] of [['geenra', 'genera'], ['ahz', 'haz'], ['jenera', 'genera'], ['divuja', 'dibuja'], ['crae', 'crea'], ['hzme', 'hazme'], ['ocupo', 'necesito'], ['asme', 'hazme'],
+    ['crea', null], ['pina', null], ['busco', null], ['resume', null], ['constructor', null], ['', null]]) assert.equal(verbMeant(typed), verb, typed);
+
+  for (const text of ['geenra una imagen de un gato', 'ahz un logo para mi tienda', 'divuja un gato en la luna', 'ocupo un logo para mi cafetería', 'buenas tardes crae un logo', 'hacé un afiche', 'crae seis imágenes de autos']) {
+    assert.equal(meantWords(text), text);
+    // Without the answer of the model nothing is drawn.
+    assert.deepEqual([pictureDoubt(text), pictureRequest(text).asks], ['any', false], text);
+  }
+  // Price lists, addresses, compliments and what somebody else does.
+  for (const text of ['Piña 3 soles, sandía 5 soles', 'Cra 15 # 93-60, Bogotá', 'Amé la portada, gracias', 'hase un par de días que no puedo dormir', 'ocupo una foto de stock en mi web, ¿me pueden cobrar?',
+    'as a logo designer, I charge 50', 'Pedro hace una canción en 3 horas', 'repárame la ppt', 'tinta 5 litros, papel 3 cajas',
+    // Words of their own, one letter away from an order.
+    'dime una pintura famosa del renacimiento', 'dime un meme gracioso', 'creo un logo y no me gusta cómo queda', 'pinto una pared de azul y se ve oscura', 'name 5 famous logos',
+    'hace un mes vendo stickers y casi nadie compra', 'hace 3 meses vendo stickers', 'hace unos días borré fotos de mi iphone, ¿se pueden recuperar?']) assert.equal(pictureDoubt(text), null, text);
 });

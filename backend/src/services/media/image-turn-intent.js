@@ -13,7 +13,7 @@
 
 const directive = require('../agents/image-directive');
 const { pictureRequest } = require('./media-request');
-const { asksOnlyForFormat, canvasName, readNewFormat } = require('./picture-format');
+const { asksOnlyForFormat, canvasName, changesTheCanvas } = require('./picture-format');
 
 const norm = (text) => directive.canonicalizeImageTypos(directive.normalizeImageText(text))
   .replace(/[¡!¿?"«»“”]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -57,7 +57,7 @@ const CURRENT_RE = /\b(?:est[aeo]s?|es[aeo]s?|la misma|el mismo|lo mismo|(?:la i
 const NEW_CREATION_RE = new RegExp(`\\b${CREATE}\\s+(?:me\\s+)?(?:${ARTICLE}|${NEW_QUALIFIER})\\s+[a-z]|\\b${CREATE}\\s+(?:${PICTURE})\\b|\\b${WANT}\\s+(?:${ARTICLE}|${NEW_QUALIFIER})\\s+[a-z]|\\b${NEW_QUALIFIER}\\s+${PICTURE}\\b|\\b(?:desde cero|from scratch|empecemos de nuevo)\\b`);
 // «ahora un perro en la playa», «un gato astronauta».
 const BARE_SCENE_RE = new RegExp(`^(?:(?:ahora|y|mejor|ok|vale|now)\\s+)?${ARTICLE}\\s+[a-z]`);
-const CHANGE_RE = /\b(?:edita|modific|retoc|ajust|cambi|quit|elimin|borr|agreg|anad|recort|restaur|aclar|oscure|gira|volte|rota|ampli|escal|mejor|conviert|convert|transform|reempla|sustitu|coloc|desenfoc|pon(?:le|l[ao]|me|er|gas?)?\b|dej(?:a|al|es)|hazl|vuelv|dale|sub(?:e|ir)|baj(?:a|ar|al)|reduc|aument|corrig|correg|traduc|escrib|inclu|mueve|muev|centr|aline|acomod|separ|junt|adapt|pasal|resalt|destac|optimiz|complet|arregl|cubr|tapa|saca|usa(?:r|ndo)?\b|falta|sobra|edit|modify|remove|erase|crop|replace|move|resize|translate|fix|add\b|put\b|keep\b|change)/;
+const CHANGE_RE = /\b(?:edita|modific|retoc|ajust|cambi|quit|elimin|borr|agreg|anad|recort|restaur|aclar|oscure|gira|volte|rota|ampli|escal|mejor|conviert|convert|transform|reempla|sustitu|coloc|desenfoc|pon(?:le|l[ao]|me|er|gas?)?\b|dej(?:a|al|es)|hazl|vuelv|dale|sub(?:e|ir)|baj(?:a|ar|al)|reduc|aument|corrig|correg|traduc|escrib|inclu|mueve|muev|centr|aline|acomod|separ|junt|adapt|pasal|resalt|destac|optimiz|complet|arregl|cubr|tapa|saca|usa(?:r|ndo)?\b|falta|sobra|edit|modify|remove|erase|crop|replace|move|resize|translate|fix|add\b|put\b|keep\b|change)|\bwrite\b.{1,60} letters\b|\b(?:haz|make) (?:el|la|los|las|the) (?:\w+ ){1,4}?(?:mas|menos|more|less|bigger|smaller|larger|darker|lighter|brighter)\b/;
 const STATE_RE = /\b(?:que (?:sea|quede|tenga|diga|este|se vea|no|el|la|los|las)|mas|menos|sin|con|solo|demasiado|muy|more|less|without|with)\b/;
 const DEFINITE_LEAD_RE = /^(?:(?:pero|y|ahora|me gusta|bien|ok|perfecto|genial)[\s,]+)*(?:pero\s+)?(?:el|la|los|las|mi|mis|su|al|en|de|the|my)\b/;
 
@@ -83,7 +83,7 @@ function continuesRecentImage(text) {
   if (ownPicture) return false;
   if (currentNamed || PART_OBJECT_RE.test(value)) return true;
   if (BARE_SCENE_RE.test(value)) return false;
-  if (CHANGE_RE.test(value) || DEFINITE_LEAD_RE.test(value) || readNewFormat(text) || asksOnlyForFormat(text)) return true;
+  if (CHANGE_RE.test(value) || DEFINITE_LEAD_RE.test(value) || changesTheCanvas(text) || asksOnlyForFormat(text)) return true;
   const words = value.split(' ').length;
   if (words <= 3) return true;
   // «afiche de pizza con queso», «paisaje de montañas al atardecer»: a scene

@@ -53,6 +53,9 @@ test('of a request for several things, only the one that was said so has nothing
     ['un logo y un sticker sin fondo', [logo, sticker], []],
     ['un logo, una tarjeta y un sticker, todos sin fondo', [logo, card, sticker], []],
     ['un logo sin fondo', [logo, 'A cup of coffee'], []],
+    ['un logo sin fondo y un menú', [logo], ['menú', 'The menu of a coffee shop']],
+    ['un logo sin fondo para mi Instagram y un calendario', ['logo, foto de perfil de Instagram'], ['calendario']],
+    ['un logo sin fondo para mi menú', [logo], []],
     ['una tarjeta y un logo', [], [logo, card]],
   ]) {
     for (const thing of clear) assert.equal(isWithoutBackground(request, thing), true, `${request}: ${thing}`);

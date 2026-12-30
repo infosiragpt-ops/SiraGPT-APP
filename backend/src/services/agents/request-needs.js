@@ -82,7 +82,7 @@ const ADDS_RE = /^(?:agreg|anad|inclu|add|include)/;
 function goesOnToToday(raw) {
   const { orders, questions } = readOrders(raw);
   if (orders.some(({ no, verb, said }) => !no && ADDS_RE.test(verb) && isOfToday(said) && !/^\S+ (?:que|that)\b/.test(said))) return true;
-  const said = plain(raw).replace(/^\W+|\W+$/g, '');
+  const said = plain(raw).replace(/^\W+|(?<!\W)\W+$/g, '');
   return !orders.length && GOES_ON_RE.test(said) && wordCount(said) <= (questions.length ? 8 : 3) && (WHEN_RE.test(said) || CHANGES_RE.test(said));
 }
 

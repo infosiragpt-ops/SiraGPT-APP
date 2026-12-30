@@ -120,6 +120,8 @@ const KINDS = [
   ['logo', /\b(?:logo|isotip|imagotip|emblem)[a-z]*/g], ['sticker', /\b(?:sticker|pegatina|calcomania|decal)s?\b/g], ['icon', /\b(?:icon|favicon)[a-z]*/g], ['badge', /\b(?:insignia|badge|sello|stamp)s?\b/g],
   ['cover', /\b(?:portada|caratula|cover)s?\b/g], ['poster', /\b(?:afiches?|posters?|cartel(?:es)?|flyers?|volantes?|folletos?|banners?)\b/g], ['card', /\b(?:tarjeta|card|invitacion|invitation)(?:e?s)?\b/g],
   ['photo', /\b(?:foto|photo)[a-z]*/g], ['drawing', /\b(?:dibujo|drawing|ilustracion|illustration)(?:e?s)?\b/g], ['post', /\b(?:posts?|publicacion(?:es)?|historias?|story|stories)\b/g],
+  ['menu', /\b(?:menus?|cartas?)\b/g], ['calendar', /\b(?:calendarios?|calendars?)\b/g], ['diploma', /\b(?:diplomas?|certificad[oa]s?|certificates?|credencial(?:es)?)\b/g],
+  ['thumbnail', /\b(?:miniatura|thumbnail)s?\b/g], ['label', /\b(?:etiqueta|label)s?\b/g], ['infographic', /\b(?:infografia|infographic|catalogo|catalog)s?\b/g],
 ];
 const CUT_OUT = new Set(['logo', 'sticker', 'icon', 'badge']);
 const kindsIn = (said) => KINDS.flatMap(([kind, how]) => [...said.matchAll(how)].map(({ index }) => ({ kind, index }))).sort((a, b) => a.index - b.index);

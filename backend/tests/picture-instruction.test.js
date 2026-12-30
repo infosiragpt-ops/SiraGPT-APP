@@ -168,6 +168,21 @@ test('a place is understood as each model says it', () => {
   for (const reply of ['Only the hat changes: 3 stripes and 2 bows.', 'ONLY the hat', 'ONLY x=38 y=2 …', 'KEEP the cat', '']) assert.equal(takePart(reply).part, null, reply);
 });
 
+test('a number that may be of what the picture shows is one change, with its place', async () => {
+  const pictures = [await picture(20, 20)];
+  const word = async (more) => {
+    const model = says(`ONLY 5,60,90,35\n${RENDER}`);
+    const { part, instruction } = await writePictureInstruction({ ask: model.ask, request: 'quiero que tenga 4 fotos de peinados', pictures, count: 4, ...more });
+    return { part, instruction, text: parts(model.questions[0]).text };
+  };
+  const open = await word({ mayBeOne: true });
+  assert.deepEqual([open.instruction, open.part], [RENDER, { only: [{ x: 5, y: 60, width: 90, height: 35 }] }]);
+  assert.match(open.text, /The number 4 in the request may be how many pictures they want, each one of its own, or say something of a single picture: how many things it shows/);
+  const four = await word({});
+  assert.equal(four.part, null, 'each of the four would have its own');
+  assert.match(four.text, /They want 4 pictures\./);
+});
+
 test('one photo in three styles is three changes of the same photo', async () => {
   const styles = ['Nórdico | The same living room with light wood and white walls', 'Industrial | The same living room with exposed brick and black metal', 'Rústico | The same living room with stone and thick beams'];
   const model = says(`SET: The windows, the camera angle and the size of the room stay.\n${styles.map((style, index) => `${index + 1}. ${style}.`).join('\n')}`);

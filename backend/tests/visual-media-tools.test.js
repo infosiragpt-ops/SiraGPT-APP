@@ -4350,6 +4350,38 @@ test('generate_image: with several formats, each call draws the one that the mod
   }
 });
 
+test('generate_image: an offer written in the picture is not its shape, and a shape that the person gave stays', async () => {
+  for (const [userQuery, aspectRatio, canvas] of [
+    ['escribe un post y haz una historia con la promo 2x1', '9:16', { width: 1080, height: 1920 }], ['escribe un post y haz una historia con la promo 2x1', undefined, { width: 1080, height: 1920 }],
+    ['escribe un post y haz un banner 3x1 para mi tienda', '1:1', { width: 3, height: 1 }],
+    // A print has the size that they gave, and a poster is not as large as the land that it sells.
+    ['dame ideas de texto y haz una lona de 2x3 metros para mi taquería', '3:2', { width: 2441, height: 3661 }], ['escribe el anuncio y haz un flyer de un terreno de 20x10 metros', '3:4', { width: 1748, height: 2480 }],
+    // The size of what they sell: the model knows what for.
+    ['vendo puertas de 90x210, escribe el anuncio y haz una imagen', '4:5', { width: 4, height: 5 }], ['escribe la ficha y haz una imagen de 1080x1350', '1:1', { width: 1080, height: 1350 }],
+    // Two numbers, and the model asks for one of them.
+    ['escribe un devocional de Romanos 5:8 y haz un banner 3:1', '3:1', { width: 3, height: 1 }], ['escribe los textos y crea una tarjeta 5:7 y un banner 4:1', '4:1', { width: 4, height: 1 }],
+    ['escribe la nota del partido Alianza 1:2 Universitario y haz una portada 2:1', '2:1', { width: 2, height: 1 }], ['escribe el copy y crea un banner 3:1 y un separador 1:3', '1:3', { width: 1, height: 3 }],
+  ]) {
+    const { calls } = await drawing('generate_image', { prompt: 'a pizza', aspectRatio }, { ctx: { userQuery } });
+    assert.deepEqual(calls.generate[0].canvas, canvas, `${userQuery} ${aspectRatio}`);
+  }
+});
+
+test('generate_image: the words of a sign reach whoever paints, also when the prompt of the model leaves them out', async () => {
+  const sent = async (userQuery, prompt) => (await drawing('generate_image', { prompt }, { ctx: { userQuery } })).calls.generate[0].prompt;
+  const sign = await sent('escribe un anuncio y haz un cartel que diga SE VENDE con una casa', 'Cartel inmobiliario rojo');
+  assert.ok(sign.includes('In the person\'s own words: «haz un cartel que diga SE VENDE con una casa».'), sign);
+  assert.match(sign, /About the person's message: words to write/);
+  // What is for the answer is not painted, nor the words of another picture.
+  for (const [userQuery, prompt] of [
+    ['escribe un anuncio y haz un cartel de una casa', 'Cartel inmobiliario rojo'], ['escribe un cuento de un niño llamado Mateo y haz una imagen', 'A boy under a big tree'],
+    ['escríbeme un poema con el título Soledad y una imagen que lo acompañe', 'A lonely man on a pier'], ['dame una frase motivadora y una imagen', 'A mountain climber'],
+    ['traduce este mensaje y haz una imagen: feliz día mamá te quiero mucho', 'A mother and her child'],
+    ['escribe un post y haz 2 imágenes, una que diga Oferta de verano y otra que diga Envíos gratis', 'A delivery van with the words "ENVÍOS GRATIS"'],
+    ['haz 2 logos: uno que diga Kiko y otro que diga Lola', 'Logo de Lola, minimalista'],
+  ]) assert.doesNotMatch(await sent(userQuery, prompt), /own words|About the person/, userQuery);
+});
+
 test('generate_image: a brief of the model is painted as it wrote it', async () => {
   const brief = `Photorealistic portrait of a fox in the snow, ${Array.from({ length: 45 }, (_, index) => `detail${index}`).join(' ')}.`;
   const { calls } = await drawing('generate_image', { prompt: brief }, { ctx: { userQuery: 'ilustra el cuento' } });

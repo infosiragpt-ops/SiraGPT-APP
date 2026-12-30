@@ -12,6 +12,22 @@ describe("image follow-up without a tool", () => {
     }
   })
 
+  it("takes how it should be, its shape and a figure in it for a change of the picture", () => {
+    for (const text of ["que sonría", "que tenga 15 velas", "que no se vea la marca de agua", "pon el flyer horizontal", "pon todo en vertical", "pon las fotos en horizontal", "cambia las medidas a 90x50", "cambia el 2x1 por 3x1", "cambia 2024 por 2025",
+      "al flyer ponle mi logo", "pon mi página de Facebook en el banner", "tarjeta de cumpleaños", "menú para mi restaurante"]) {
+      expect(isImageEditFollowup(text), text).toBe(true)
+      expect(isAttachedImageEditPrompt(text), text).toBe(true)
+    }
+    for (const text of ["cambia las medidas de la foto", "cambia las medidas del flyer", "pon el teléfono 987654321", "pon el precio a 25 en la esquina", "un logo para mi Instagram"]) {
+      expect(isImageEditFollowup(text), text).toBe(true)
+    }
+    for (const text of ["cambia 2026 por 2027 en ambos documentos", "pon 3 ejemplos más", "fondo de pantalla del real madrid para mi compu",
+      // Of something else, or one more picture.
+      "cambia las medidas de la receta", "pon el teléfono 987654321 en mis contactos", "pon la fecha 12 de mayo en mi calendario", "mi papá cumple 60 años, quiero una tarjeta", "un logo para mi menú"]) {
+      expect(isImageEditFollowup(text), text).toBe(false)
+    }
+  })
+
   it("never redraws homework: it is solved in words", () => {
     for (const text of ["hazlo por mi", "hazlo paso a paso", "ponle nota", "ponle la respuesta correcta", "resuelve el ejercicio", "cuantos gatos hay"]) {
       expect(asksAboutPicture(text), text).toBe(true)

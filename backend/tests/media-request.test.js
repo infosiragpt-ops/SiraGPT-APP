@@ -6,7 +6,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { pictureRequest, pictureDoubt, pictureCount, recordingRequest, asksForWords, turnsIntoText, askedPicture, picturesMeant } = require('../src/services/media/media-request')
+const { pictureRequest, pictureDoubt, pictureCount, mayBeOne, recordingRequest, asksForWords, turnsIntoText, askedPicture, picturesMeant, saysHowItShouldBe } = require('../src/services/media/media-request')
 
 const list = (text) => text.split('|').map((phrase) => phrase.trim()).filter(Boolean)
 const each = (text, check) => assert.deepEqual(list(text).filter((phrase) => !check(phrase)), [])
@@ -214,6 +214,142 @@ test('the amount counts pictures, never what is in them', () => {
   assert.deepEqual(Object.fromEntries(Object.keys(counts).map((phrase) => [phrase, pictureCount(phrase)])), counts)
 })
 
+test('each picture is paid for: what is counted beside it, or on one sheet, is no amount', () => {
+  // «cumple 15 años, foto de ella» painted fifteen, and «nike air max 90 foto de estudio» asked for ninety.
+  each(`
+  mi hija cumple 15 años, foto de ella | cumple 15 años fotos de ella | mi hija cumple 15, fotos de su fiesta | 24 diciembre, imagen navideña |
+  un menú de 15 soles, foto de ceviche | hamburguesa a 15 soles foto realista | $20 foto de una hamburguesa | descuento 50% foto de zapatillas |
+  12 personas, foto grupal | un aula con 20 niños, imagen para colorear | mi perro de 3 años, retrato | 2 people photo |
+  iPhone 15, fotos de producto | nike air max 90 foto de estudio | cambia la 2.ª foto | capítulo 3 ilustración de un dragón |
+  nike air max 90 fotos de estudio | iPhone 15 fotos de producto | una hoja A4 con 12 stickers | una hoja tamaño A4 con 20 stickers |
+  hoja A4 con 8 stickers de dinosaurios | 6 stickers de perritos en una sola imagen | quiero 3 opciones de logo en una sola imagen | 5 patitos imagen para colorear |
+  Volante para mi inmobiliaria con 6 fotos de departamentos | una tarjeta con 4 fotos de mis trabajos | crea una infografía con 8 iconos | an infographic about water with 8 icons | una lámina de matemáticas con 12 dibujos |
+  crea un moodboard con 9 fotos de decoración | un mapa con 10 dibujos de animales | un cuadro con 3 fotos de mi familia |
+  una hoja con 20 stickers de este dibujo | una lámina de 12 dibujos de animales | una página con 4 dibujos para colorear | reunión a las 10:30, fotos de la oficina | en 4:5 fotos de gatos |
+  menú a 12€ foto de paella | desde 5 € foto de croquetas | mi bebé tiene 8 meses, foto con globos | somos 5, foto familiar
+  `, (phrase) => pictureCount(phrase) === null)
+  // What a flyer says takes several lines, and none of them is an order.
+  for (const phrase of ['Crea un flyer que diga "Menú del día\n3 opciones de segundo\nS/ 12"', 'hazme un anuncio que diga “Sesión de cumpleaños\n15 fotos impresas”', 'hazme una invitación para el sábado 20 por favor\nfoto de globos dorados']) {
+    assert.equal(pictureCount(phrase), null, phrase)
+  }
+  const asked = {
+    'invitación de 15 años, 3 imágenes': 3, '3 imagen de gatos': 3, 'quiero 3, fotos de gatos': 3, '20 stickers de mi perro': 20, '3 different logos': 3, 'for my shop 5 photo ideas': 5,
+    '3 diseños, logo minimalista': 3, '3 diseños diferentes de logo': 3, '3 lindos fondos de pantalla': 3, 'para mi página web hazme un set de 6 iconos': 6, 'dame 3 (tres) imágenes': 3, 'en 9:16 3 fotos de gatos': 3,
+    'crea 3 perros, imágenes realistas': 3, 'carrusel para mi tienda, de 5 láminas': 5, 'un cuento de 5 páginas con 5 ilustraciones': 5,
+    // As people write on a phone, and with words around the number.
+    'unas 3 fotos de mi perro': 3, 'tengo teles de 32"\nquiero 3 imágenes para venderlas\ntambién de 50"': 3, 'hazme unas 5 imajenes de comida para vender': 5, 'necesito para mi tienda 4 foto de ropa': 4, 'quiero 3 lindas foto de mi perro': 3, 'me puedes dar 3 foto de un gato': 3, 'necesito urgente 3 foto de producto': 3,
+    'necesito para un cumpleaños 10 stickers': 10, 'hazme para mi cumple 5 stickers': 5, 'quiero por mi cumpleaños 4 fotos mías en la playa': 4, 'crea 7 días de fotos motivacionales para mi página': 7, 'crea 4 semanas de imágenes para mis redes': 4,
+    'necesito llenar mi página de facebook con 6 fotos de comida': 6, 'quiero completar mi catálogo con 10 fotos de zapatos': 10, 'crea del salmo 23: 3 imágenes para compartir': 3, 'crea para la semana 2: 5 imágenes de frases': 5,
+    'haz un cómic de superhéroes, para niños, divertido, de 4 páginas': 4, 'haz un carrusel de instagram sobre ahorro, minimalista, de 7 láminas': 7,
+    // A picture of each thing, or for each day.
+    '4 postres, foto de cada uno': 4, '3 platos, foto por separado': 3, '5 posts, imagen de fondo clara y texto grande': 5, 'hazme 3 historias imagen de fondo rosado para mi spa': 3, 'contenido para 7 días, imágenes con frases': 7, '12 meses, imágenes para un calendario': 12, 'plan de 4 semanas, imágenes para mis posts': 4,
+    'feliz cumple 3 imágenes para mi hermana': 3, 'Serían 15, fotos de mis productos': 15, 'en total son 12, imágenes de frutas': 12, 'Para la clase de mañana 15 imagen de animales': 15,
+    'dibuja 3 niños, imagen de c/u': 3, 'crea 3 gatos, imagen por gato': 3, 'quiero 7 días, imagen por día con una frase': 7, '5 mujeres foto carnet': 5, 'necesito 3 personas, foto para testimonios': 3,
+    // The number first, and what each one is after it.
+    'quiero 3, una imagen para cada plato': 3, 'hazme 3: una imagen de día, otra de tarde y otra de noche': 3, 'crea un carrusel de 5, con fotos de mis productos': 5, 'hazme 4, estilo caricatura': 4,
+    'necesito 4. Las imágenes deben ser realistas': 4, 'make two: a photo of a cat and a photo of a dog': 2, 'semana 1 : 5 fotos de ropa': 5, 'necesito 10,15 imágenes para mi catálogo': 15,
+    // The sheet, the menu or «una sola imagen» is not what they order.
+    'hazme 3 imágenes: mi papá, mi mamá y los dos juntos en una sola foto': 3, 'te pedí 4 imágenes y me las diste todas en una sola imagen': 4, 'mejor hazme 3 imágenes, en una sola imagen se ve amontonado': 3,
+    'mi hijo tiene que llevar una lámina con 4 imágenes, necesito 4 imágenes de plantas': 4, 'estoy haciendo un folleto con 4 fotos de Cusco, genera las fotos': 4, 'quiero hacer una lámina con 6 dibujos, dame los dibujos': 6,
+    'no quiero una hoja con 6 stickers, quiero 6 stickers separados': 6, 'quiero ilustrar una carta con 4 dibujos': 4, 'quiero darle vida a mi menú con 5 fotos de mis platos': 5, 'hazme una tarjeta junto con 3 stickers': 3,
+    'quiero iniciar una página de motivación con 5 imágenes con frases': 5, 'crea una página en instagram con 9 fotos': 9, 'make a flash card set with 10 images of fruits': 10,
+    // «iPhone» in one line, and what they want of it in the next.
+    'Vendo iPhone\n12 fotos con fondo blanco': 12, 'crea sobre los salmos 4 imágenes con versículos bonitos': 4, 'nike air max 3 photos on a white background': 3,
+    // A price on the line above, a phone that has a number of its own, and another order.
+    'La pizza familiar cuesta 12$\n4 imágenes para instagram': 4, 'la clase 10€\n3 fotos de yoga': 3, 'quiero 4 fotos de mi iPhone 13, foto profesional para vender': 4, 'hazme 5 imágenes del salmo 91, imágenes con letras doradas': 5,
+    'quiero 3 flyers con toda la información en una sola página': 3, 'need 5 christmas photo cards': 5, 'we need 3 portrait photos for our website': 3, 'create 5 people illustrations for my app': 5,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(asked).map((phrase) => [phrase, pictureCount(phrase)])), asked)
+})
+
+test('a number that may be of what one picture shows stays, and whoever words the picture decides', () => {
+  // Read as one for sure, these lost pictures that were asked for.
+  const open = {
+    'un post con 4 fotos de mis tortas': 4, 'historia con 3 fotos de mis postres': 3, 'quiero hacer un catálogo con 10 fotos de mis productos': 10, 'mi menú con 10 fotos': 10, 'un menú con 3 opciones de almuerzo': 3,
+    'una torta con 5 velas, foto': 5, 'Paula 25 foto con globos': 25, '3 rosas foto realista': 3, '4 paisajes imagen': 4, 'porfavor 20 imagen': 20, 'Para la tarea 3 imagen de mamíferos': 3, 'para la página 3 ilustración de un dragón': 3, 'saludos cumple 3 imágenes': 3,
+    'hazme una portada con 3 imágenes para elejir': 3, 'una tarjeta de presentación con 2 imágenes, frente y vuelta': 2, 'business card with 2 images, front and back': 2, 'una invitación con 4 imágenes para que mi hija vea cuál le gusta': 4,
+    'hazme 3 flyers de mi tienda, 10 stickers en una sola hoja': 3, 'somos 3, fotos de perfil a juego': 3, 'mi reto tiene 7 días, imágenes para historias': 7,
+    'ayúdame con 5 fotos para mi menú': 5, 'ya tengo la portada, ahora ilustra el cuento con 5 imágenes': 5, 'crea una portada y un cuento con 5 ilustraciones': 5,
+    'quiero una portada con 3 imágenes distintas para elegir': 3, 'tarjeta de presentación con 2 imágenes, frente y reverso': 2, 'una tarjeta para mi mamá y otra con 3 fotos': 3,
+    'hazme 4 fotos de gatos, no en una sola imagen': 4,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(open).map((phrase) => [phrase, pictureCount(phrase)])), open)
+  each(Object.keys(open).join(' | '), mayBeOne)
+  each('4 fotos de peinados | un carrusel de 5 láminas | un set de 6 iconos | 3 opciones de logo | 4 postres, foto de cada uno | un volante con 6 fotos de casas | mi hija cumple 15 años, foto de ella | un perro en la playa', (phrase) => !mayBeOne(phrase))
+  assert.equal(mayBeOne(''), false)
+})
+
+test('an amount is sure only where it is ordered, and what they send, put in or print is one picture', () => {
+  // Each of these painted and charged as many pictures as its number.
+  each(`
+  vendo zapatillas talla 38 quiero fotos con fondo blanco | vendo tortas a 45 quiero imágenes para facebook | gran apertura sábado 10 am flyer | necesito para el sábado 15 un flyer para mi pollada |
+  te mando 3 fotos hazme un flyer | adjunto 3 fotos para que hagas un afiche de mi negocio | me puedes unir dos fotos mi papá que falleció y yo | promo 6 fotos carnet por 10 soles hazme un afiche |
+  ponle 3 fotos de mis tortas | ponle unas 3 fotos de tortas | quiero que unas 2 fotos | agrega abajo: 5 fotos por 20 soles | que diga: 20 stickers por 10 soles | ponle el texto: 12 fotos por 25 soles | promo: 5 fotos por 20 soles | agrégale dos fotos de hamburguesas | ponme 2 fotos mías a los lados | una tarjeta de aniversario con espacio para 2 fotos | necesito 50 flyers para mi negocio |
+  hazme un post de oferta 20 stickers por 10 soles | haz un post de oferta 5 fotos por 20 soles | un post para mi estudio, 6 fotos a S/ 50 | vendo 20 stickers por 10 soles, hazme un flyer | make a post 5 photos for $20
+  `, (phrase) => pictureCount(phrase) === null)
+  // Nor are the figures of a price: «$219 flyer» asked for nineteen.
+  each(`
+  promo 2 pizzas por $219 flyer para facebook | combo 2 hamburguesas y papas a $115 flyer | caja de 12 donas a $219 flyer | pollería combo 2 pollos por S/ 115 flyer | combo 2 pizzas y refresco a $299, imagen | promo 2 pizzas por $1,219 flyer |
+  3 por $10 flyer | 2 for $15 flyer | corte $15 flyer | s/ 5 flyer | polo $9.90 imagen | dos hamburguesas x $12.500 afiche
+  `, (phrase) => pictureCount(phrase) === null)
+  const sure = {
+    'hazme 3 flyers por $20': 3, 'necesito 3 imágenes de tortas a $50': 3,
+    'con esta foto hazme 5 imágenes para mis redes': 5, 'ya tengo el logo, ahora hazme 3 flyers': 3, 'te paso mi logo hazme 3 flyers para mi negocio': 3, 'hola buenas tardes me puedes hacer 3 fotos de mi producto': 3,
+    'otras 3 fotos más': 3, 'mi hijo cumple 5 años y quiero 3 imágenes de dinosaurios': 3, '7 imágenes de cuenta regresiva para mi cumpleaños': 7, 'i need 5 images for my website': 5,
+    'hazme 20 stickers por 10 soles': 20, 'vendo 3 afiches por 50 pesos, dame 2 imágenes para promocionarlos': 2, 'hazme 5 fotos por favor': 5,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(sure).map((phrase) => [phrase, pictureCount(phrase)])), sure)
+  each(Object.keys(sure).join(' | '), (phrase) => !mayBeOne(phrase))
+  // Each of these lost pictures, or painted one for each thing that goes in it (2026-12-29).
+  each(`
+  hazme el flyer de la pollada, quiero 2 fotos de pollo y el precio 15 soles | en la imagen quiero 2 iconos, uno de whatsapp y uno de instagram | ayúdame con el flyer, quiero 2 fotos de comida |
+  3 fotos de mis tortas, hazme un flyer | vendo 3 polos por $20, hazme un flyer | paquete de 20 fotos por 150 soles, hazme un afiche | abierto 24/7, foto de mi farmacia | cumple 15 una foto de ella | quiero para el sábado 15 un flyer
+  `, (phrase) => pictureCount(phrase) === null)
+  const all = {
+    '4 imágenes de la playa, quiero una con atardecer, una con lluvia, una con gente y una de noche': 4, '3 logos para mi marca de ropa, quiero que el logo sea minimalista': 3, '5 imágenes para mi tienda. Necesito que la imagen tenga fondo blanco': 5,
+    'ponme 3 fotos de un perro con la torre Eiffel al fondo': 3, 'ponme 3 logos con el nombre abajo': 3, 'hazme 20 afiches diferentes sobre el cuidado del agua': 20, 'dame 5 imágenes de mis productos a 20 soles': 5,
+    // As it is dictated, with nothing between the number and what each one is.
+    'quiero 3 una foto por color': 3, 'crea 3 una foto en la playa una en la montaña y una en la ciudad': 3, 'genera 4 el logo en azul, rojo, verde y negro': 4, 'create 2 an image of a cat and an image of a dog': 2,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(all).map((phrase) => [phrase, pictureCount(phrase)])), all)
+  each(Object.keys(all).join(' | '), (phrase) => !mayBeOne(phrase))
+  // Nobody decides for them what these are: the number stays, and whoever words the picture reads the rest.
+  const either = {
+    'te mando 3 fotos, hazme 3 flyers': 3, 'aquí tienes 3 fotos, conviértelas en 3 posts': 3, 'quiero agregar 5 fotos a mi catálogo de zapatos': 5, 'te mando 4 fotos de mis productos, quiero 4 historias para instagram': 4, 'necesito para mi tienda 3 imágenes de tortas a 50 soles': 3, '3 fotos, ahora hazme un collage': 3,
+    '27 carteles con las letras del abecedario': 27, 'hazme 30 flyers para mi bar': 30, 'quiero 4 (una imagen por estación)': 4, 'dame 2 (una imagen de un gato y una de un perro)': 2,
+  }
+  assert.deepEqual(Object.fromEntries(Object.keys(either).map((phrase) => [phrase, pictureCount(phrase)])), either)
+  each(Object.keys(either).join(' | '), mayBeOne)
+  // Of what one picture shows, or as many pictures: whoever words it decides.
+  each('agrega 3 imágenes más | un niño pegando 3 stickers en su cuaderno | una pared con un espejo y 4 fotos familiares | quiero 30 stickers para mis productos', mayBeOne)
+})
+
+// Read wrong in the messages that five readers wrote as shops, trades and families (2026-12-29).
+test('the number of a price, a day, a size or a team paints one picture, and so do several things on one sheet', () => {
+  each(`
+  combo pollo papas y gaseosa 1.5 lt flyer | almuerzo casero 3.50 flyer | combo 1/4 pollo flyer | fiesta viernes 13 flyer | torneo de fútbol 7 flyer | zapatillas talla 40 imagen | 12 inch poster of a cat | 24x36 poster of my dog |
+  2 sided flyer for my gym | 8 stickers de princesas en una hoja A4 | 5 fotos en una imagen | 4 fotos en un solo flyer | 6 fotos carnet por 10 soles, hazme un letrero
+  `, (phrase) => pictureCount(phrase) === null)
+  const ordered = { 'hazme 3 flyers': 3, '3 diseños de logo': 3, 'dame 3 opciones de logo': 3, '5 different versions of my logo': 5, 'hazme 8 stickers': 8 }
+  assert.deepEqual(Object.fromEntries(Object.keys(ordered).map((phrase) => [phrase, pictureCount(phrase)])), ordered)
+  each(Object.keys(ordered).join(' | '), (phrase) => !mayBeOne(phrase))
+  // What is on the menu, or who they look for: whoever words the picture says it.
+  each('cartel menú del día 3 opciones | logo para mi restaurante 3 opciones | necesito 4 costureras flyer | un post con 3 versiones del logo', (phrase) => pictureCount(phrase) > 2 && mayBeOne(phrase))
+  // In a change, what is put on the picture is not counted.
+  const editing = { editing: true }
+  each('ponle 3 opciones de sopa | agrega combo 1: 1 hamburguesa + papas | agrega 4 fotos de mis tortas | pon 3 logos abajo', (phrase) => pictureCount(phrase, editing) === null)
+  each('hazme 3 versiones | dame 4 opciones', (phrase) => pictureCount(phrase, editing) > 2 && !mayBeOne(phrase, editing))
+  // How many of the change they want, with it or in the next line.
+  const several = { 'cambia el color en 4 versiones': 4, 'ponle un fondo diferente, 3 opciones': 3, 'cambia el fondo\ndame 3 versiones': 3, 'ponme un terno 4 fotos diferentes': 4, 'cambia el fondo, 4 imágenes': 4, 'change the background, 3 options': 3, 'ponle 3 opciones de pago': null, 'agrega logos, 4 imágenes': null }
+  assert.deepEqual(Object.fromEntries(Object.keys(several).map((phrase) => [phrase, pictureCount(phrase, editing)])), several)
+})
+
+test('each offer with its own piece is one picture', () => {
+  const each = { 'un flyer 2x1 en pizzas y un flyer 3x2 en hamburguesas': 2, 'una historia con 2x1 en cafés y otra con 3x2 en postres': 2, '2 posts: martes 2x1, jueves 3x2': 2, 'post lunes 2x1, post jueves 3x2': 2, 'haz un cartel 2x1, otro 3x2 y otro 50% off': 3, '3 flyers: 2x1 pizzas, 3x2 alitas y 4x3 cervezas': 3 }
+  assert.deepEqual(Object.fromEntries(Object.keys(each).map((phrase) => [phrase, pictureCount(phrase)])), each)
+  for (const phrase of ['un flyer con 2x1 en pizzas y 3x2 en alitas', 'un flyer: lunes 2x1, martes 3x2', 'un flyer que diga 2x1', 'un flyer del 2x1 y otro para mi bar', 'un flyer 2x1 en cortes y un logo']) assert.equal(pictureCount(phrase), null, phrase)
+})
+
 test('beside a picture, a remark needs no answer about it and an order is always looked at', () => {
   const doubt = (phrase) => pictureDoubt(phrase, { inView: true })
   each('gracias | gracias, me encanta | esta muy bonito | no me gusta | perfecto | jajaja | ok | te quedó genial | no, gracias', (phrase) => doubt(phrase) === null)
@@ -221,6 +357,13 @@ test('beside a picture, a remark needs no answer about it and an order is always
   each('cuantos gatos hay | ¿qué dice aquí? | cual es la respuesta correcta', (phrase) => doubt(phrase) === 'answer')
   // Without a picture none of these has anything to do with one.
   each('cuantos gatos hay | hazlo por mi | ahora en azul | hazme un chiste', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+})
+
+test('what is printed to hang or to hand out is asked about, and so is how the picture should be', () => {
+  each('lona para mi taquería | pendón para mi clínica | flayer para mi pollería | roll up para mi feria | rótulo para mi peluquería | tríptico de los derechos del niño | certificate for my students', (phrase) => pictureDoubt(phrase, { inView: false }) === 'any')
+  each('¿cuánto cuesta una lona? | qué es un pendón | resume el tríptico | hazme un tríptico en word', (phrase) => pictureDoubt(phrase, { inView: false }) === null)
+  each('que sonría | que tenga 15 velas | que no se vea la marca de agua | que parezca un dibujo', saysHowItShouldBe)
+  each('que es una lona | que tiene de malo | crea un logo', (phrase) => !saysHowItShouldBe(phrase))
 })
 
 test('a format alone is about the picture in view, and says nothing without one', () => {
@@ -233,11 +376,12 @@ test('a format alone is about the picture in view, and says nothing without one'
 })
 
 test('a long laugh or a pasted page is read at once', () => {
-  const started = Date.now()
-  for (const text of ['ja'.repeat(300), 'jaja'.repeat(200) + ' ponle un sombrero', 'no '.repeat(2000), 'hi'.repeat(200) + 'z', 'crea una imagen de '.repeat(3000)]) {
-    pictureDoubt(text, { inView: true }); pictureRequest(text); pictureCount(text); recordingRequest(text); askedPicture(text)
+  const started = process.cpuUsage() // its own work, whatever else the machine does
+  for (const text of ['ja'.repeat(300), 'jaja'.repeat(200) + ' ponle un sombrero', 'no '.repeat(2000), 'hi'.repeat(200) + 'z', 'crea una imagen de '.repeat(3000), '3 fotos '.repeat(3000), 'crea un volante para mi '.repeat(2000)]) {
+    pictureDoubt(text, { inView: true }); pictureRequest(text); mayBeOne(text); recordingRequest(text); askedPicture(text)
   }
-  assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`)
+  const { user } = process.cpuUsage(started)
+  assert.ok(user < 1_500_000, `${Math.round(user / 1000)} ms`)
 })
 
 test('a message about a picture that wants words is told from one that changes it', () => {

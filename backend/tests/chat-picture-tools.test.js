@@ -243,6 +243,37 @@ test('a change made inside an answer takes only what changed, and the rest is th
   assert.match(of('write')[0].words, /escríbeme un poema/, 'with what the whole message asks for');
 });
 
+test('the words of a sign reach whoever changes the picture, once', async () => {
+  const [userQuery, instruction] = ['escribe el anuncio y ponle un cartel que diga SE VENDE', 'Add a red sign to the house'];
+  const OWN = 'In the person\'s own words: «ponle un cartel que diga SE VENDE».';
+  // The model of the chat left them out of the instruction.
+  const plain = paints(repainted(await photo));
+  await run('edit_image', { instruction, imageUrl: await urlOf(photo) }, context({ userQuery }));
+  assert.equal(plain[0].prompt.split(OWN).length, 2, plain[0].prompt);
+  // Who sees the picture reads the whole message: it is painted as they wrote it.
+  const { pictureReader } = seenBy(HAT_ON);
+  const written = paints(repainted(await withHat));
+  await run('edit_image', { instruction, imageUrl: await urlOf(photo) }, context({ userQuery, pictureReader }));
+  assert.doesNotMatch(written[0].prompt, /own words/);
+  // A model that only draws from words makes it again, with them too.
+  const { canEditImage } = engine;
+  const drawnAgain = [];
+  engine.canEditImage = () => false;
+  engine.generateImage = async (spec) => { drawnAgain.push(spec); return { ok: true, images: [{ b64: PIXEL.toString('base64'), mime: 'image/png' }], provider: 'test', model: spec.model, attempts: [] }; };
+  const house = { id: 'house', filename: 'generated-house.png', mimeType: 'image/png', path: path.join(artifacts, 'generated-house.png') };
+  fs.writeFileSync(house.path, await photo);
+  const again = context({ userQuery, imageModel: 'fal-ai/flux/schnell' });
+  Object.assign(again.prisma, {
+    chat: { findFirst: async () => ({ id: 'c1' }) }, message: { findMany: async () => [{ files: [{ type: 'image/png', fileId: 'house' }] }] },
+    file: { findFirst: async () => house, findMany: async () => [house] },
+  });
+  try {
+    await run('edit_image', { instruction }, again);
+  } finally { engine.canEditImage = canEditImage; }
+  assert.equal(drawnAgain.length, 1);
+  assert.ok(drawnAgain[0].prompt.includes(OWN), drawnAgain[0].prompt);
+});
+
 test('a colour that is given by its code is exactly that one, in a new picture and in a change', async () => {
   const sharp = require('sharp');
   const flat = (red) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="#ffffff"/><circle cx="512" cy="512" r="260" fill="${red}"/></svg>`)).png().toBuffer();

@@ -189,6 +189,9 @@ describe("image workspace", () => {
   })
 
   it("says in plain words what a tool without text does", async () => {
+    // jsdom draws only with the optional «canvas» package, which npm leaves out when its download fails.
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect: vi.fn(), fillRect: vi.fn() } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,mask")
     const onEdit = vi.fn().mockResolvedValue(undefined)
     render(<ImageModal isOpen onClose={vi.fn()} images={[beach]} onEdit={onEdit} />)
     fireEvent.click(screen.getByRole("button", { name: "Quitar fondo", exact: true }))

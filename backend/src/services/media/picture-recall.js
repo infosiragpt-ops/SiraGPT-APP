@@ -192,7 +192,8 @@ function recalledPictures(text, now = new Date()) {
   // «haz en 3D el gato que hicimos ayer»
   const inThreeD = orders3d(text);
   const elsewhere = said.match(ELSEWHERE_RE);
-  const formatted = said === asked && (readFileTypes(text).length > 0 || Boolean(readNewFormat(text)));
+  // Only an order to see a picture may name its format, and most messages are none.
+  const isFormatted = () => said === asked && (readFileTypes(text).length > 0 || Boolean(readNewFormat(text)));
   const shows = !creates && said.match(SHOW_RE);
   const verb = shows || (!creates && said.match(HAVE_RE));
   const upTo = (index) => said.slice(0, index).trim();
@@ -225,8 +226,9 @@ function recalledPictures(text, now = new Date()) {
   }
   const wanted = verb ? verb[0].length : -1;
   const first = found.find(({ at }) => at === wanted);
-  const opens = shows && !first && !formatted && said.slice(wanted).match(OPENS_PICTURE_RE);
-  const finds = Boolean(first || (opens && (found.length || !NEW_ONE_RE.test(said.slice(wanted)))));
+  const opens = shows && !first && said.slice(wanted).match(OPENS_PICTURE_RE);
+  const formatted = Boolean(first || opens) && isFormatted();
+  const finds = Boolean(first || (opens && !formatted && (found.length || !NEW_ONE_RE.test(said.slice(wanted)))));
   const known = finds && (found.length > 0 || said !== asked || FROM_BEFORE_RE.test(said));
   const then = finds ? said.slice(first ? first.end : wanted + opens[0].length) : '';
   const more = finds && (formatted || /^ (?:a|to|into) /.test(then) || MORE_RE.test(then));

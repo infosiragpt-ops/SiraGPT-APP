@@ -18,7 +18,7 @@
  * default; it never invents visual content.
  */
 
-const { pictureCount } = require('../media/media-request');
+const { pictureCount, mayBeOne } = require('../media/media-request');
 const { canvasName, nearestRatio, orientationOf, readFormat, readQuality } = require('../media/picture-format');
 
 // ── Normalisation (accent + case insensitive, typo-tolerant) ─────────────
@@ -394,14 +394,10 @@ function resolveReframeDirective(text, aspectRatio, format = null) {
   };
 }
 
+const withoutTypos = (text) => TYPO_REPLACEMENTS.reduce((out, [re, replacement]) => out.replace(new RegExp(re.source, 'gi'), replacement), String(text == null ? '' : text));
+
 /** Fix known chat typos inside an original-cased string (for prompts). */
-function fixKnownTypos(originalText) {
-  let out = String(originalText == null ? '' : originalText);
-  for (const [re, replacement] of TYPO_REPLACEMENTS) {
-    out = out.replace(new RegExp(re.source, 'gi'), replacement);
-  }
-  return out.replace(/\s+/g, ' ').trim();
-}
+const fixKnownTypos = (originalText) => withoutTypos(originalText).replace(/\s+/g, ' ').trim();
 
 // ── Frames ────────────────────────────────────────────────────────────────
 
@@ -448,10 +444,13 @@ function toolQualityFor(appQuality) {
 // ── Count ─────────────────────────────────────────────────────────────────
 
 /** How many images the user asked for (2..5), or null when unspecified or singular. */
-function detectImageCount(text, most = 5) {
-  const count = pictureCount(fixKnownTypos(text));
+function detectImageCount(text, most = 5, { editing = false } = {}) {
+  const count = pictureCount(withoutTypos(text), { editing }); // with its lines: «Vendo iPhone⏎12 fotos»
   return count && Math.min(most, count);
 }
+
+/** Whether that number may be of what one picture shows. */
+const isCountOpen = (text, { editing = false } = {}) => mayBeOne(withoutTypos(text), { editing });
 
 // ── Style + image type ────────────────────────────────────────────────────
 
@@ -991,6 +990,7 @@ module.exports = {
   detectImageQuality,
   toolQualityFor,
   detectImageCount,
+  isCountOpen,
   detectImageStyle,
   detectImageType,
   stripImageCommand,

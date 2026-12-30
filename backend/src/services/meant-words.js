@@ -51,4 +51,29 @@ function meantWords(text) {
   }), said);
 }
 
-module.exports = { meantWords };
+// ── The verb of an order, one slip away ───────────────────────────────────
+// «geenra una imagen», «divuja un gato», and «ocupo un logo», which is «necesito» in Mexico. It may be another word,
+// so it only serves to ask what they meant (media-request.js): nobody's words change with it.
+const ORDER_VERBS = ['crea', 'creame', 'crear', 'genera', 'generame', 'generar', 'haz', 'hazme', 'hacer', 'dibuja', 'dibujame', 'dibujar', 'disena', 'disename', 'disenar',
+  'pinta', 'pintame', 'ilustra', 'ilustrame', 'quiero', 'quisiera', 'necesito', 'dame'];
+const SAID_SO = new Map(Object.entries({ as: 'haz', hase: 'haz', hace: 'haz', asme: 'hazme', aser: 'hacer', ocupo: 'necesito', ocupamos: 'necesito' }));
+
+// Real words one letter away: «dime una pintura famosa», «creo un sticker y no se guarda», «piña una rodaja».
+const OWN_WORDS = new Set(('ame area brea clear corea cream crean crear creas creer crei creia crema creo creta crew cria crian criar rea rear urea general generan generara genero venera haber hacen hacker haze nacer racer '
+  + 'dibujan dibujara dibujo disenan disenara diseno disnea cinta pina pinata pinta pint pintan pinto pinza pista pita punta tinta ilustran ilustre ilustro lustra quiera quiere quieto quisieran necesita necesite '
+  + 'came dale dam dama dame damn damp dare date dave dime dome fame game lame name same tame').split(' '));
+
+/** Two letters swapped, or one missing, added or changed. */
+function oneSlipAway(typed, word) {
+  if (Math.abs(typed.length - word.length) > 1) return false;
+  let at = 0;
+  while (at < typed.length && typed[at] === word[at]) at += 1;
+  if (typed[at] === word[at + 1] && typed[at + 1] === word[at] && typed.slice(at + 2) === word.slice(at + 2)) return true;
+  const [left, wanted] = [typed.slice(at), word.slice(at)];
+  return word.length > 3 && (left.slice(1) === wanted.slice(1) || left.slice(1) === wanted || left === wanted.slice(1));
+}
+
+/** The verb that a word looks like, in lower case and without accents, or null: also when it is one. */
+const verbMeant = (word) => (ORDER_VERBS.includes(word) || OWN_WORDS.has(word) ? null : SAID_SO.get(word) || ORDER_VERBS.find((verb) => oneSlipAway(word, verb)) || null);
+
+module.exports = { meantWords, verbMeant };
